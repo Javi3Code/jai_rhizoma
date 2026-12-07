@@ -199,7 +199,7 @@ Two more, on the same side:
 
 Which is measurable rather than arguable. On this corpus — [measured], with the full table in
 [Benchmarks](../README.md#benchmarks) and its error bars in the
-[benchmark record](benchmark.md#7-the-ablation-record-error-bars-cache-and-two-retractions) — the lexical arm
+[benchmark record](benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions) — the lexical arm
 alone reached recall@1 0.420 while the semantic pipeline reached 0.640 overall, and lexical-class recall stayed
 at 0.980: the pipeline did not buy its win
 by giving up the queries keyword search already answered. The gap sits exactly where the argument above

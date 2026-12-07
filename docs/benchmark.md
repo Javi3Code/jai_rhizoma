@@ -216,8 +216,9 @@ and any instruction-aware embedder is configured the same way.
 
 - **Pure cosine, not the pipeline.** No reranker, no fusion, no first-stage filter: this table says what the
   embedder contributes and nothing about the end-to-end ordering.
-- **The end-to-end effect is unmeasured.** The paced comparison against the remote reranker aborted at query 11 of
-  75 on the first rate-limit response and was not re-run, so no figure here stands for the full pipeline.
+- **The end-to-end effect is measured separately.** The paced comparison against the remote reranker aborted at
+  query 11 of 75 on the first rate-limit response; section 7 re-ran it to completion. No figure in this section
+  stands for the full pipeline.
 - **One run, no spread.** These are point estimates under the rule in section 3; the margins inside the table are
   what one run showed, and the +0.027-sized gaps are the ones to treat with the most suspicion.
 - **A defect, not a model property.** The uninstructed rows are the configuration we had been shipping. The
@@ -225,7 +226,60 @@ and any instruction-aware embedder is configured the same way.
 
 The same numbers head the [repository README](../README.md#at-a-glance), which links back here for the record.
 
-## 7. The ablation record: error bars, cache, and two retractions
+## 7. Fourth measurement: the instruction end to end, and what the reranker absorbs
+
+Section 6 measured the instruction where it is largest, in pure cosine, and left the end-to-end effect
+explicitly unmeasured. This closes that gap with the reranker in the loop, and the answer is smaller than
+section 6 suggests.
+
+**Method.** The full pipeline over the same 75 queries and 70 documents: keyword first stage, local
+embeddings, remote reranker, weighted fusion. One variable held constant across the two runs — the query-side
+instruction — with the same embedder, the same reranker and the same corpus on both sides. Both runs
+completed 75 of 75 queries. The rerank score cache was shared, keyed on the endpoint, the reranker model,
+the raw query and the candidate documents; the instruction is not part of that key, because it changes the
+embedding and not the query the reranker reads, so the second run reused the first run's scores.
+
+| metric | without | with | delta |
+| --- | ---: | ---: | ---: |
+| recall@1 | 0.693 | **0.713** | +0.020 |
+| recall@5 | 0.840 | **0.887** | +0.047 |
+| recall@10 | 0.920 | **0.960** | +0.040 |
+| MRR@10 | 0.884 | **0.913** | +0.029 |
+| nDCG@5 | 0.820 | **0.858** | +0.038 |
+| nDCG@10 | 0.851 | **0.887** | +0.035 |
+
+By query class, recall@1 and recall@5:
+
+| class | recall@1 | recall@5 |
+| --- | --- | --- |
+| lexical | 0.980 → 0.980 (±0) | 1.000 → 0.980 (−0.020) |
+| paraphrase | 0.700 → **0.780** (+0.080) | 0.840 → **0.960** (+0.120) |
+| conceptual | 0.400 → 0.380 (−0.020) | 0.680 → **0.720** (+0.040) |
+
+**What the reranker absorbs.** Section 6 measured +0.153 recall@1 for the instruction in pure cosine. Here
+the same instruction is worth **+0.020**. This is not a contradiction and not a loss: the reranker re-reads
+the candidates the embedder retrieved and reorders them, so it repairs much of what a better query
+representation would have done. The instruction is worth **0.153 where there is no reranker and 0.020 where
+there is one**, and the second number is the one that describes a shipped pipeline.
+
+**The honest reading of +0.020.** Section 8 records a run-to-run range of 0.627–0.660 on recall@1 for
+identical configurations — a spread of 0.033, wider than this delta. So the headline figure is **not
+established** by one run each, and is not claimed as established. What is established is the shape: every
+metric moves the same way, and the gain concentrates where section 6 predicted it would — paraphrase, at
++0.080 recall@1 and +0.120 recall@5, the class that depends on wording rather than on lexical overlap.
+
+**Caveats.**
+
+- **One run per arm.** The +0.020 headline sits inside the documented run-to-run noise. The by-class split
+  is the more trustworthy part of this table, because it is a larger movement in the same direction.
+- **Latency is not comparable.** Both runs crossed rate-limit responses while the shared budget was spent
+  elsewhere; the recorded p95 is the throttle, not the model. Section 5 is the throughput record.
+- **The reranker is shared and remote.** Its scores are cached by query and candidate set, so the second
+  run is cheaper than the first; the cache changes what a run costs, not what it measures.
+- **Conceptual queries stay weak.** 0.38 recall@1 with the instruction, 0.40 without. Neither configuration
+  solves them, and the instruction is not the lever for that class.
+
+## 8. The ablation record: error bars, cache, and two retractions
 
 The ablation tables themselves stay in the [repository README](../README.md#benchmarks); this section holds the
 part of that record a newcomer should not have to hold in their head at once, so the front page can stay
@@ -260,7 +314,7 @@ scannable.
   fallback returning candidates in arrival order instead of ranked; that one cost ~0.4 recall@1. Both now have
   regression tests.
 
-## 8. Reading the result
+## 9. Reading the result
 
 - Report the spread, not the best run. A difference inside the observed run-to-run range is noise,
   and saying so is part of the result.
@@ -268,7 +322,7 @@ scannable.
   lives in [research-notes.md](research-notes.md) and is labelled as documented, inferred or
   contested; measured numbers live in this page (section 4 for the embedding A/B, section 5 for
   embedding throughput, section 6 for the embedding variants and the instruction, section 7 for the
-  ablation's error bars) and in [bench/results/](../bench/results/) and the [repository
+  instruction end to end, section 8 for the ablation's error bars) and in [bench/results/](../bench/results/) and the [repository
   README](../README.md#benchmarks) for the ablation.
 - When a run cannot be made clean (the endpoint is busy, the checkpoint is missing), record the
   obstacle and the affected artifact instead of publishing a point estimate and a caveat in

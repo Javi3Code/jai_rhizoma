@@ -12,10 +12,11 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | | The number | Record |
 | :--- | :--- | :--- |
 | **Shipped configuration** | recall@1 **0.620** with the query instruction, **0.467** without it — no extra request, no extra latency | [§6](docs/benchmark.md#6-third-measurement-embedding-variants-and-what-the-instruction-buys) |
+| **The instruction end to end** | with the reranker in the loop it is worth **+0.020** recall@1, not +0.153: the reranker absorbs it. Paraphrase recall@5 **+0.120** | [§7](docs/benchmark.md#7-fourth-measurement-the-instruction-end-to-end-and-what-the-reranker-absorbs) |
 | **Embedder size** | larger **7.9 s** vs smaller **1.4 s** to embed 20 documents / 8 227 words — **5.6x** for **+0.027** recall@1 | [§6](docs/benchmark.md#6-third-measurement-embedding-variants-and-what-the-instruction-buys) |
 | **Paraphrase recall@5** | keyword **0.040** → **0.840**, overall recall@1 **0.420** → **0.660** | [Benchmarks](#benchmarks) |
 | **Local embedder** | p50 **469 ms** vs **919 ms**, p95 **4.2 s** vs **11.1 s**; quality a wash | [§4](docs/benchmark.md#4-first-measurement-one-run) |
-| **Rerank cache** | a repeat ask over the same candidates costs **0** requests instead of 1, and the cold ask is the slow one — **7 s** median, **18.9 s** max | [§7](docs/benchmark.md#7-the-ablation-record-error-bars-cache-and-two-retractions) |
+| **Rerank cache** | a repeat ask over the same candidates costs **0** requests instead of 1, and the cold ask is the slow one — **7 s** median, **18.9 s** max | [§7](docs/benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions) |
 | **Cache keys** | embed cache: endpoint + model; rerank cache adds the query and every document — moving one leaves the other valid | [Settings](#settings) |
 | **Tests** | **253** in the suite; the fallback path needs no key | [Tests](#tests) |
 
@@ -456,7 +457,7 @@ sensible one — which is exactly why it stayed in the box.
 
 One run, a remote reranker: aggregates are stable, per-class numbers are not. The run-to-run range, the latency
 tail, the scope, the degenerate union arm, the pooled ground truth and the two retracted numbers are in the record
-— [section 7](docs/benchmark.md#7-the-ablation-record-error-bars-cache-and-two-retractions).
+— [section 8](docs/benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions).
 
 ## Design
 
