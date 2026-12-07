@@ -3,10 +3,11 @@ Smart retrieval — surgical enhancement of Engram memory search.
 """
 
 import math
+import os
 from typing import Any, Dict, List, Optional
 
 from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
-from stores import EmbeddingStore
+from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
 from fusion import RRFFusion, WeightedFusion
 from tiering import tiers
 from memory import MemoryFactors
@@ -28,6 +29,7 @@ class SmartRetrieval:
         provider: Optional[Provider] = None,
         fusion: Optional[Any] = None,
         store: Optional[EmbeddingStore] = None,
+        rerank_store: Optional[RerankStore] = None,
         rerank_depth: int = 20,
         top_k: int = 10,
         memory_factors: Optional[MemoryFactors] = None,
@@ -43,6 +45,11 @@ class SmartRetrieval:
                 (recall@1 0.073 vs 0.507): it discards the score magnitudes that
                 carry the signal at 70 documents. See bench/results/fusion_comparison.md.
             store: EmbeddingStore for caching.
+            rerank_store: RerankStore for caching rerank scores. When omitted it
+                follows the embedding cache: ``NAN_RERANK_CACHE_PATH`` wins, and
+                otherwise the scores live next to the embeddings (in memory when
+                that store is in memory), so one configuration and the same ``-``
+                / ``off`` tokens govern both.
             rerank_depth: How many docs to send to reranker.
             top_k: Max number of results to return.
             memory_factors: For recency/trust boosting.
@@ -64,6 +71,16 @@ class SmartRetrieval:
         self.provider = provider or self._auto_select_provider()
         self.fusion = fusion or WeightedFusion()
         self.store = store or EmbeddingStore()
+        self.rerank_store = (
+            rerank_store
+            if rerank_store is not None
+            else RerankStore(
+                cache_path=resolve_rerank_cache_path(
+                    os.environ.get("NAN_RERANK_CACHE_PATH"),
+                    embedding_cache_path=getattr(self.store, "cache_path", None),
+                )
+            )
+        )
         self.rerank_depth = rerank_depth
         self.top_k = top_k
         self.memory_factors = memory_factors or MemoryFactors()
@@ -197,7 +214,13 @@ class SmartRetrieval:
             rerank_map: Dict[int, float] = {}
             subset_contents = [contents[i] for i in subset_indices]
             if subset_contents:
-                rerank_results = self.provider.rerank(query, subset_contents)
+                # The one ranking rerank in the module. It goes through the
+                # score cache: the endpoint can only move a number by being
+                # asked a different question, and every such difference is in
+                # the key (endpoint, model, query, every document's content).
+                rerank_results = self.rerank_store.scores(
+                    self.provider, query, subset_contents
+                )
                 for item in rerank_results:
                     rerank_map[subset_indices[item["index"]]] = item["score"]
 

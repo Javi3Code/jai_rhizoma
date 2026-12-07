@@ -46,6 +46,19 @@ class Provider(ABC):
         """
         return self.name()
 
+    def rerank_fingerprint(self) -> str:
+        """Identity of the rerank function, for content-addressed score caching.
+
+        Kept separate from ``fingerprint()`` on purpose. The two capabilities
+        resolve their endpoint, credential and model independently, so a rerank
+        knob must not invalidate a cache of embeddings (which no rerank setting
+        can move) and an embedding knob must not invalidate a cache of scores.
+        Providers whose scores depend on configuration must override this to
+        include everything that changes them; the default preserves a
+        ``name()`` key for providers that have no such knobs.
+        """
+        return self.name()
+
 
 class NaNProvider(Provider):
     """
@@ -241,6 +254,15 @@ class NaNProvider(Provider):
         """
         return f"{self.name()}:{self.embed_model}:{self.embed_base_url}"
 
+    def rerank_fingerprint(self) -> str:
+        """Provider, rerank model and rerank endpoint: the scoring function.
+
+        The counterpart of ``fingerprint()``: everything that can change a
+        score, and nothing that cannot. Neither the credential nor any other
+        secret is part of it -- a cache file is never allowed to hold one.
+        """
+        return f"{self.name()}:{self.rerank_model}:{self.rerank_base_url}"
+
 
 class KeywordProvider(Provider):
     """
@@ -332,3 +354,7 @@ class OpenAIProvider(Provider):
     def fingerprint(self) -> str:
         """Same generic client, env-configurable model and base URL."""
         return f"{self.name()}:{self.embed_model}:{self.base_url}"
+
+    def rerank_fingerprint(self) -> str:
+        """Provider, rerank model and base URL: the scoring function."""
+        return f"{self.name()}:{self.rerank_model}:{self.base_url}"

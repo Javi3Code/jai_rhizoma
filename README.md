@@ -186,6 +186,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_RERANK_BASE_URL` | falls back to `NAN_BASE_URL` | rerank endpoint |
 | `NAN_RERANK_API_KEY` | falls back to `NAN_API_KEY` | credential for the rerank endpoint |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
+| `NAN_RERANK_CACHE_PATH` | beside the embedding cache | rerank score cache: scores are keyed by rerank endpoint, rerank model, query text and every document's content, so the same query over the same candidates costs no request and returns the same numbers. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/rerank.json` when `NAN_CACHE_PATH` is the default one), in memory when that cache is in memory; `-` or `off` disables the disk cache too |
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
 | `NAN_TELEMETRY_MAX_BYTES` | `1048576` | rotate the live telemetry log to a dated sibling past this size |
@@ -217,9 +218,12 @@ export NAN_RERANK_API_KEY="$(security find-generic-password -s NAN_KEY -w)"
 
 `NAN_TIMEOUT`, `NAN_MAX_RETRIES` and `NAN_MAX_RETRY_WAIT` stay shared by both. The embedding cache follows
 the endpoint that actually produces the vectors: changing `NAN_EMBED_BASE_URL` or `NAN_EMBED_MODEL` starts
-a fresh set of entries, while changing the rerank endpoint costs nothing — rerank produces no vectors. The
-embed credential is what makes the provider usable at all: a configuration with only a rerank key cannot
-embed, so it runs the keyword fallback instead of failing on every call.
+a fresh set of entries, while changing the rerank endpoint leaves every stored vector valid. The rerank score
+cache follows the rerank endpoint the other way round: it is keyed on the rerank endpoint, the rerank model,
+the query text and every document's content, so moving the **rerank** endpoint starts a fresh set of scores
+(the first ask is paid again, and the answer cannot differ) while moving the embed endpoint leaves them
+valid. The embed credential is what makes the provider usable at all: a configuration with only a rerank key
+cannot embed, so it runs the keyword fallback instead of failing on every call.
 
 ### The same move from the plugin settings file
 
@@ -445,8 +449,9 @@ regression tests.
   sampling, **not** re-run variance; the figures above are one run, and per-class numbers move more than the
   aggregates.
 - **Latency.** p50 ≈ 1.0 s for any semantic arm, p95 up to ~11 s under load (the provider retries 429/5xx rather
-  than silently degrading, which is what inflates the tail). The embedding side is cached by content hash so a
-  warm query never re-embeds the corpus; the `keyword` and `engram` arms cost under a millisecond.
+  than silently degrading, which is what inflates the tail). Both remote calls are cached by content hash: a
+  warm query never re-embeds the corpus, and the same query over the same documents never re-reranks them. The
+  `keyword` and `engram` arms cost under a millisecond.
 - **Scope.** 70 synthetic-but-realistic memories, 75 queries, one machine, one language pair, ground truth
   authored by the same person who wrote the corpus. Treat it as a proof of the mechanism, not a leaderboard.
 - **A first-stage filter can only lose at this size.** With 70 memories, "Engram's top-k unioned with our
@@ -465,6 +470,7 @@ Small composable pieces, each independently testable:
 | `SmartRetrieval` | `src/smart_retrieval.py` | public API; wires the pieces below |
 | `Provider` | `src/providers.py` | `embed()` / `rerank()` / `is_available()` / `name()`; NaN, Keyword, OpenAI |
 | `EmbeddingStore` | `src/stores.py` | content-hash vector cache; a warm store never re-embeds |
+| `RerankStore` | `src/stores.py` | content-hash score cache; a warm store never re-reranks |
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion` |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting |

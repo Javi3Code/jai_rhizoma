@@ -4,26 +4,65 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-class EmbeddingStore:
+# Two values, case-insensitive and whitespace-tolerant, mean "in-memory only,
+# write no file at all". `tools/smart_retrieval_mcp.py` uses the same pair for the
+# embedding cache; the rerank cache honours them too, so one vocabulary disables
+# both and there is no second place to learn.
+CACHE_DISABLE_VALUES = ("-", "off")
+
+# The rerank cache has no filename of its own to guess: it is the embedding
+# cache's sibling, so it lands in whatever directory that one was put in.
+RERANK_CACHE_FILENAME = "rerank.json"
+
+
+def resolve_rerank_cache_path(
+    env_value: Optional[str], embedding_cache_path: Optional[Any] = None
+) -> Optional[str]:
+    """Turn the ``NAN_RERANK_CACHE_PATH`` value into the store's cache_path.
+
+    explicit path  -> that path, verbatim
+    "-" or "off"   -> None: in-memory only, no file is created or read
+    unset / blank  -> next to the embedding cache, in the same directory
+                      (``~/.engram/smart-retrieval/rerank.json`` by default)
+
+    The inherited case is what keeps one configuration in charge of both
+    caches: a warm embedding cache on disk gets a warm rerank cache beside it,
+    and the library default -- an in-memory embedding store, because a library
+    must not drop a surprise file in the caller's directory -- keeps the rerank
+    cache in memory too.
     """
-    Caches embeddings using content hashes to avoid redundant API calls.
+    value = (env_value or "").strip()
+    if value.lower() in CACHE_DISABLE_VALUES:
+        return None
+    if value:
+        return value
+    if not embedding_cache_path:
+        return None
+    return str(Path(embedding_cache_path).with_name(RERANK_CACHE_FILENAME))
+
+
+class _JsonFileCache:
+    """Mechanics shared by the two content-addressed caches.
+
+    One JSON file, one key per answer, atomic save, and nothing in this class
+    can fail the retrieval path: a corrupt, unreadable, or wrong-shaped file is
+    an empty cache, and a failed write costs only a future recomputation.
+    Subclasses own the key derivation, the provider identity and the shape a
+    stored answer must have.
     """
 
     def __init__(self, cache_path: Optional[str] = None):
-        """
-        Args:
-            cache_path: Optional path to a JSON cache file for persistence across
-                processes. When omitted the cache is in-memory only: a library must
-                not drop a surprise file in whatever directory the caller happens to
-                run from. In-memory still gives the win that matters -- the corpus is
-                embedded once and reused for every query in the process.
-        """
         self.cache_path = Path(cache_path) if cache_path else None
 
         self.hits = 0
         self.misses = 0
-        self._cache: Dict[str, List[float]] = {}
+        self._cache: Dict[str, Any] = {}
         self._load_cache()
+
+    @staticmethod
+    def _entry_is_usable(value: Any) -> bool:
+        """Whether a loaded value may be served as a cached answer."""
+        return True
 
     def _load_cache(self) -> None:
         """Load the cache, or start empty when it cannot be read.
@@ -42,7 +81,9 @@ class EmbeddingStore:
             # way; ValueError covers JSONDecodeError and undecodable bytes.
             self._cache = {}
             return
-        if isinstance(loaded, dict):
+        if isinstance(loaded, dict) and all(
+            self._entry_is_usable(value) for value in loaded.values()
+        ):
             self._cache = loaded
         else:
             self._cache = {}
@@ -50,17 +91,17 @@ class EmbeddingStore:
     def _save_cache(self) -> None:
         """Persist the cache atomically, tolerating any write failure.
 
-        Keys are content-addressed by the provider's ``fingerprint()`` (see
-        ``_identity``), so an entry can never go stale for the same text and
-        the same embedding function, and no TTL or size cap is needed.
+        Keys are content-addressed by the provider's identity fingerprint, so
+        an entry can never go stale for the same input and the same function,
+        and no TTL or size cap is needed.
 
         Two guarantees, both load-bearing for the retrieval path:
 
         * the write goes to a temporary file in the same directory and is moved
           into place with ``os.replace``, so a concurrent reader sees either
           the previous cache or the new one, never a half-written file;
-        * nothing raises. A failed write costs only a future re-embed, and
-          an unserialisable vector is a failed write like any other.
+        * nothing raises. A failed write costs only a future recomputation, and
+          an unserialisable value is a failed write like any other.
         """
         if not self.cache_path:
             return
@@ -73,7 +114,7 @@ class EmbeddingStore:
                 json.dump(self._cache, f, indent=2)
             os.replace(temp_path, self.cache_path)
         except (OSError, TypeError, ValueError):
-            # Read-only volume, path blocked by a file, disk full, or a vector
+            # Read-only volume, path blocked by a file, disk full, or a value
             # json cannot encode: keep serving from memory instead of failing
             # the search, and leave no debris behind.
             try:
@@ -81,24 +122,53 @@ class EmbeddingStore:
             except OSError:
                 pass
 
-    def _compute_hash(self, model: str, text: str) -> str:
-        return hashlib.sha256(f"{model}:{text}".encode("utf-8")).hexdigest()
-
     @staticmethod
-    def _identity(provider: Any) -> str:
-        """The part of the key that identifies the embedding function itself.
+    def _provider_identity(provider: Any, fingerprint_method: str) -> str:
+        """The provider's own statement of which function produced the answer.
 
-        ``fingerprint()`` is opt-in: third-party providers that only implement
+        The fingerprint is opt-in: third-party providers that only implement
         ``name()`` keep working with the historical key, and a provider whose
         fingerprint is not a usable string falls back the same way rather than
         poisoning the cache with an unstable key.
         """
-        fingerprint = getattr(provider, "fingerprint", None)
+        fingerprint = getattr(provider, fingerprint_method, None)
         if callable(fingerprint):
             value = fingerprint()
             if isinstance(value, str) and value:
                 return value
         return provider.name()
+
+    def stats(self) -> Dict[str, int]:
+        return {
+            "hits": self.hits,
+            "misses": self.misses,
+            "size": len(self._cache)
+        }
+
+
+class EmbeddingStore(_JsonFileCache):
+    """
+    Caches embeddings using content hashes to avoid redundant API calls.
+    """
+
+    def __init__(self, cache_path: Optional[str] = None):
+        """
+        Args:
+            cache_path: Optional path to a JSON cache file for persistence across
+                processes. When omitted the cache is in-memory only: a library must
+                not drop a surprise file in whatever directory the caller happens to
+                run from. In-memory still gives the win that matters -- the corpus is
+                embedded once and reused for every query in the process.
+        """
+        super().__init__(cache_path)
+
+    def _compute_hash(self, model: str, text: str) -> str:
+        return hashlib.sha256(f"{model}:{text}".encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _identity(provider: Any) -> str:
+        """The part of the key that identifies the embedding function itself."""
+        return _JsonFileCache._provider_identity(provider, "fingerprint")
 
     def vectors(self, provider: Any, texts: List[str]) -> List[List[float]]:
         """
@@ -138,9 +208,95 @@ class EmbeddingStore:
 
         return results
 
-    def stats(self) -> Dict[str, int]:
-        return {
-            "hits": self.hits,
-            "misses": self.misses,
-            "size": len(self._cache)
-        }
+
+class RerankStore(_JsonFileCache):
+    """Caches rerank scores so the same query over the same documents is free.
+
+    The rerank is one request per query and used to be paid on every call:
+    telemetry showed one observation queried eight times, re-reranked each time,
+    at a median of 7 s. The key covers everything that can change a score --
+    the provider's rerank fingerprint (endpoint and model) plus the query text
+    and every document's content -- so the cache is quality-neutral by
+    construction: a hit can only remove the latency, never move a number.
+
+    Scores are stored and returned exactly as the endpoint produced them, in
+    the order it produced them: the caller maps them back onto its own
+    candidate list by position and by index.
+    """
+
+    def __init__(self, cache_path: Optional[str] = None):
+        """
+        Args:
+            cache_path: Optional path to a JSON cache file, persisted across
+                processes. Omitted means in-memory only, matching
+                ``EmbeddingStore``: a library does not create files unasked.
+        """
+        super().__init__(cache_path)
+
+    @staticmethod
+    def _entry_is_usable(value: Any) -> bool:
+        """A stored answer is a list of ``{"index": int, "score": float}``."""
+        if not isinstance(value, list):
+            return False
+        for item in value:
+            if not isinstance(item, dict):
+                return False
+            index = item.get("index")
+            score = item.get("score")
+            if not isinstance(index, int) or isinstance(index, bool):
+                return False
+            if not isinstance(score, (int, float)) or isinstance(score, bool):
+                return False
+        return True
+
+    @staticmethod
+    def _identity(provider: Any) -> str:
+        """The rerank function itself: provider, rerank model, rerank endpoint.
+
+        Deliberately a separate fingerprint from ``fingerprint()``: the two
+        capabilities resolve their endpoints independently, and widening the
+        embedding identity with a rerank knob would invalidate every existing
+        embedding cache for a change that cannot move a vector.
+        """
+        return _JsonFileCache._provider_identity(provider, "rerank_fingerprint")
+
+    def _compute_hash(self, identity: str, query: str, documents: List[str]) -> str:
+        # JSON, not string concatenation: the boundary between the query and
+        # each document must not be forgeable (["ab", "c"] vs ["a", "bc"]).
+        payload = json.dumps(
+            [identity, query, list(documents)], ensure_ascii=False, separators=(",", ":")
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _copy(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Hand the caller its own dicts, so a mutation cannot rewrite the cache."""
+        return [dict(item) for item in entries]
+
+    def scores(
+        self, provider: Any, query: str, documents: List[str]
+    ) -> List[Dict[str, Any]]:
+        """The endpoint's ranking of *documents* for *query*, from cache if warm.
+
+        A miss delegates to ``provider.rerank()``; a hit returns the stored
+        scores untouched. Provider failures propagate, exactly as they did
+        before the cache existed: the retrieval path already degrades there.
+        """
+        if not documents:
+            return []
+
+        key = self._compute_hash(self._identity(provider), query, documents)
+        cached = self._cache.get(key)
+        if cached is not None:
+            self.hits += 1
+            return self._copy(cached)
+
+        self.misses += 1
+        results = provider.rerank(query, list(documents))
+        if not isinstance(results, list) or not self._entry_is_usable(results):
+            # Nothing safe to store: hand back what the provider said, exactly
+            # as an uncached caller would have received it.
+            return results
+        self._cache[key] = results
+        self._save_cache()
+        return self._copy(results)
