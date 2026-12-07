@@ -7,12 +7,23 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 [![Optional NaN provider](https://img.shields.io/badge/provider-nan-orange.svg)](https://nan.builders)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](tests/)
 
+## At a glance
+
+| | The number | Record |
+| :--- | :--- | :--- |
+| **Shipped configuration** | recall@1 **0.620** with the query instruction, **0.467** without it — no extra request, no extra latency | [§6](docs/benchmark.md#6-third-measurement-embedding-variants-and-what-the-instruction-buys) |
+| **Embedder size** | larger **7.9 s** vs smaller **1.4 s** to embed 20 documents / 8 227 words — **5.6x** for **+0.027** recall@1 | [§6](docs/benchmark.md#6-third-measurement-embedding-variants-and-what-the-instruction-buys) |
+| **Paraphrase recall@5** | keyword **0.040** → **0.840**, overall recall@1 **0.420** → **0.660** | [Benchmarks](#benchmarks) |
+| **Local embedder** | p50 **469 ms** vs **919 ms**, p95 **4.2 s** vs **11.1 s**; quality a wash | [§4](docs/benchmark.md#4-first-measurement-one-run) |
+| **Rerank cache** | a repeat ask over the same candidates costs **0** requests instead of 1, and the cold ask is the slow one — **7 s** median, **18.9 s** max | [§7](docs/benchmark.md#7-the-ablation-record-error-bars-cache-and-two-retractions) |
+| **Cache keys** | embed cache: endpoint + model; rerank cache adds the query and every document — moving one leaves the other valid | [Settings](#settings) |
+| **Tests** | **253** in the suite; the fallback path needs no key | [Tests](#tests) |
+
 ## Why
 
-Engram's keyword search misses semantic connections: "proveedor inference" won't find "configurar modelo NaN".
-NaN's `qwen3-embedding` + rerank endpoints are **free and unmetered** — but need data.
-This module bridges the gap: it layers on top of keyword results, scores them semantically, and re-ranks.
-It never replaces Engram — it enhances it surgically, only where keyword falls short.
+Keyword search misses semantic connections: "proveedor inference" won't find "configurar modelo NaN", and no
+word in common means no result at all. This module layers on top of keyword results, scores them semantically
+and re-ranks — it never replaces Engram, it enhances it where keyword falls short.
 
 ## Features
 
@@ -74,11 +85,8 @@ flowchart LR
     style F fill:#14321f,stroke:#16a34a,color:#bbf7d0
 ```
 
-Read that second diagram as *what changes*, not as a ranking of parts. Each route improves on the one before it
-for a different job, and every one of them is shipped and selectable. Where a route stops improving is the useful
-part: a reranker stacked on Engram's first stage can only order what Engram returned, and Engram reaches a
-target for 72% of queries — so with a small corpus the route that ranks everything gives the agent more to work
-with. Details in [Benchmarks](#benchmarks).
+Read it as *what changes*, not as a ranking of parts: every route is shipped and selectable. Which one to use,
+the 72% first-stage ceiling behind those numbers, and the error bars are in [Benchmarks](#benchmarks).
 
 ## What this improves, and what it opens
 
@@ -91,8 +99,8 @@ words with your question stop being invisible.
 | "keep several lines of work alive without disturbing the checkout" | nothing | the memory about `git worktree` |
 | "git worktree management" | already correct | still correct, with better neighbours |
 
-Measured on 75 queries: paraphrase recall@5 goes from **0.040 to 0.840**, overall recall@1 from **0.420 to
-0.660**, and the lexical class does not regress. Numbers, intervals and caveats are in [Benchmarks](#benchmarks).
+On 75 queries, and without the lexical class regressing: numbers, intervals and caveats in
+[Benchmarks](#benchmarks).
 
 ### The paths this opens
 
@@ -113,10 +121,9 @@ Measured on 75 queries: paraphrase recall@5 goes from **0.040 to 0.840**, overal
 
 ### What it deliberately does not do
 
-No vector database, no ANN index, no daemon, no required dependency. At tens of thousands of memories a linear
-cosine scan is exact and fast enough, and adding infrastructure would trade a 0.1 ms fallback for a service to
-operate. For the same reason it does not replace Engram: Engram keeps the memories, this only reorders the
-candidates it is given.
+No vector database, no ANN index, no daemon, no required dependency: at tens of thousands of memories a linear
+cosine scan is exact and fast enough, and infrastructure would trade a 0.1 ms fallback for a service to operate.
+It does not replace Engram either — Engram keeps the memories, this only reorders the candidates it is given.
 
 ## Install
 
@@ -207,7 +214,7 @@ on a local OpenAI-compatible server while rerank stays remote — no code change
 
 ```bash
 # Embeddings: the local server (any OpenAI-compatible /v1)
-export NAN_EMBED_BASE_URL="http://127.0.0.1:8000/v1"
+export NAN_EMBED_BASE_URL="http://localhost:<port>/v1"
 export NAN_EMBED_MODEL="qwen3-embedding"
 export NAN_EMBED_API_KEY="<whatever key your local server expects>"
 
@@ -351,9 +358,10 @@ skill the agent actually loads).
 
 ## Benchmarks
 
-Measured, not claimed. `bench/` is an in-repo lab: 70 Engram-style memories and **75 queries** (25 lexical /
-25 paraphrase / 25 conceptual). Every arm ranks **the same candidate pool** with the same inputs, so the setup
-cannot decide the outcome. Regenerate everything with one command:
+Measured, not claimed, and every number here links to the record that carries its method, error bars and caveats:
+[the benchmark record](docs/benchmark.md). `bench/` is the in-repo lab — 70 Engram-style memories and **75
+queries** (25 lexical / 25 paraphrase / 25 conceptual), with every arm ranking **the same candidate pool** from the
+same inputs, so the setup cannot decide the outcome. Regenerate everything with one command:
 
 ```bash
 export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"   # optional
@@ -362,18 +370,17 @@ python3 bench/make_charts.py          # rebuilds the SVGs from bench/results/sum
 python3 bench/audit_queries.py        # proves paraphrases share no content word
 ```
 
-**Local embeddings vs remote, in one run.** Two manual runs diffed by hand cannot promise the same
-queries, the same candidate pool or the same reranker. Declare a second embeddings endpoint and both
-semantic arms are measured in one session, side by side with mean/p50/p95 latency:
+**Two embedding endpoints in one run.** Two manual runs diffed by hand cannot promise the same queries, the same
+candidate pool or the same reranker, so a second endpoint measures both semantic arms in one session with
+mean/p50/p95 latency ([how](bench/README.md#two-embedding-endpoints-in-one-run)):
 
 ```bash
 export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"   # rerank stays here
-python3 bench/run_benchmark.py --embed-base-url-b http://127.0.0.1:8000/v1 --embed-model-b qwen3-embedding
+python3 bench/run_benchmark.py --embed-base-url-b http://localhost:<port>/v1 --embed-model-b <model>
 ```
 
-Flags fall back to `NAN_EMBED_BASE_URL_B` / `NAN_EMBED_MODEL_B` / `NAN_EMBED_API_KEY_B`. Those variables
-are read by the benchmark, never by the provider, and without one declared the run is byte-for-byte the
-run above. See [bench/README.md](bench/README.md#two-embedding-endpoints-in-one-run).
+Those flags fall back to the benchmark-only variables in [Settings](#settings). They are read by the benchmark,
+never by the provider, and without one declared the run is byte-for-byte the run above.
 
 ![Retrieval ablation](bench/results/ablation.svg)
 
@@ -438,29 +445,11 @@ takes recall@10 instead. That is not a verdict against it: it ignores score magn
 magnitudes carry signal. On a corpus where the scores are poorly calibrated, the rank-based route is the
 sensible one — which is exactly why it stayed in the box.
 
-**Two corrections kept on the record.** An earlier build published RRF at 0.073 and called it catastrophic — that
-number was a bug in our rerank window, not in RRF, and the claim is retracted. The same bug had the keyword
-fallback returning candidates in arrival order instead of ranked; that one cost ~0.4 recall@1. Both now have
-regression tests.
-
 ### Read the numbers with their error bars
 
-- **Run-to-run variance is real.** The ranking depends on a remote reranker, so repeated identical runs of the
-  `semantic` arm gave recall@1 of 0.627, 0.640, 0.647, 0.653 and 0.660. The bootstrap interval covers query
-  sampling, **not** re-run variance; the figures above are one run, and per-class numbers move more than the
-  aggregates.
-- **Latency.** p50 ≈ 1.0 s for any semantic arm, p95 up to ~11 s under load (the provider retries 429/5xx rather
-  than silently degrading, which is what inflates the tail). Both remote calls are cached by content hash: a
-  warm query never re-embeds the corpus, and the same query over the same documents never re-reranks them. The
-  `keyword` and `engram` arms cost under a millisecond.
-- **Scope.** 70 synthetic-but-realistic memories, 75 queries, one machine, one language pair, ground truth
-  authored by the same person who wrote the corpus. Treat it as a proof of the mechanism, not a leaderboard.
-- **A first-stage filter can only lose at this size.** With 70 memories, "Engram's top-k unioned with our
-  full-corpus ranking" is just the full corpus, so the union arm is degenerate and is deliberately absent.
-  Filtering would earn its place only when the corpus is much larger than the rerank window; at 70 documents
-  the honest configuration is Engram as the store and our vectors ranking all of it.
-- **Ground truth is extended, not hidden.** `bench/results/latest.md` lists pooled ids that either arm retrieved
-  and nobody judged, so the next round can extend the labels instead of scoring discoveries as misses.
+One run, a remote reranker: aggregates are stable, per-class numbers are not. The run-to-run range, the latency
+tail, the scope, the degenerate union arm, the pooled ground truth and the two retracted numbers are in the record
+— [section 7](docs/benchmark.md#7-the-ablation-record-error-bars-cache-and-two-retractions).
 
 ## Design
 
@@ -478,9 +467,9 @@ Small composable pieces, each independently testable:
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db` |
 | MCP server | `tools/smart_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
 
-Deliberate non-goals, so the shape stays a library and not a platform: **no vector database, no ANN index, no
-daemon, no required dependency**. At 70–10 000 memories a linear cosine scan is exact and fast enough, and the
-`openai` SDK is optional because the fallback is pure standard library.
+Deliberate non-goals, so the shape stays a library and not a platform: the ones listed in [What it deliberately
+does not do](#what-it-deliberately-does-not-do), and no required dependency at any scale — the `openai` SDK is
+optional because the fallback is pure standard library.
 
 `SMART_THRESHOLD` / `SOFT_THRESHOLD` still exist as constructor arguments so existing callers keep working, but
 they are **deprecated and unused**: a fixed absolute cut is exactly the failure mode the per-query tiering
@@ -492,7 +481,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-Tests pass with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**253 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 
