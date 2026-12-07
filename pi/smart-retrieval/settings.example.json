@@ -7,6 +7,7 @@
   "rerankDepth": 20,
   "topK": 10,
   "cachePath": null,
+  "rerankCachePath": null,
   "engramDb": "~/.engram/engram.db",
   "useEngramCandidates": true,
   "telemetryPath": null,

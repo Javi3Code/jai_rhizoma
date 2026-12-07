@@ -97,6 +97,8 @@ Rerank scores are cached the same way, because the rerank is one request per que
 
 With `NAN_RERANK_CACHE_PATH` unset the cache is the embedding cache's sibling — `~/.engram/smart-retrieval/rerank.json` by default, in memory when `NAN_CACHE_PATH` is `-`/`off` or when the library was given an in-memory store; set `NAN_RERANK_CACHE_PATH=/some/scores.json` to put it elsewhere, or to `-` / `off` to disable the disk cache for scores only. It obeys the same contract as the embedding cache: one JSON file, content-addressed keys, atomic save, nothing raises, and an unreadable or corrupt file is an empty cache that costs one request instead of a failed search.
 
+The plugin setting `rerankCachePath` sets that variable, next to `cachePath` for the embeddings (`tools/settings_bridge.py` is the single mapping). `null` — what `settings.example.json` ships — emits nothing, so an untouched install behaves as if the variable were unset and the scores stay beside the embedding cache; a path emits `NAN_RERANK_CACHE_PATH=<path>` verbatim, and `-` / `off` still mean in memory. It is a filesystem path, so it is never put through the URL validator, and it is not a secret, so the credential detector leaves it alone.
+
 ## Verification
 Once registered, check it inside a Pi session using the `/mcp` command.
 

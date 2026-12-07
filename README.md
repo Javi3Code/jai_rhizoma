@@ -186,7 +186,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_RERANK_BASE_URL` | falls back to `NAN_BASE_URL` | rerank endpoint |
 | `NAN_RERANK_API_KEY` | falls back to `NAN_API_KEY` | credential for the rerank endpoint |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
-| `NAN_RERANK_CACHE_PATH` | beside the embedding cache | rerank score cache: scores are keyed by rerank endpoint, rerank model, query text and every document's content, so the same query over the same candidates costs no request and returns the same numbers. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/rerank.json` when `NAN_CACHE_PATH` is the default one), in memory when that cache is in memory; `-` or `off` disables the disk cache too |
+| `NAN_RERANK_CACHE_PATH` | beside the embedding cache | rerank score cache: scores are keyed by rerank endpoint, rerank model, query text and every document's content, so the same query over the same candidates costs no request and returns the same numbers. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/rerank.json` when `NAN_CACHE_PATH` is the default one), in memory when that cache is in memory; `-` or `off` disables the disk cache too. The plugin setting `rerankCachePath` sets this variable, so the cache is movable from a settings file, not only from the environment |
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
 | `NAN_TELEMETRY_MAX_BYTES` | `1048576` | rotate the live telemetry log to a dated sibling past this size |

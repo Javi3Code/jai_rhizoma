@@ -29,12 +29,17 @@ def run_bridge(settings_content: str) -> subprocess.CompletedProcess:
 
 def split_endpoint_lines(result: subprocess.CompletedProcess):
     """The lines that configure the per-capability endpoints, excluding the
-    pre-existing NAN_RERANK_DEPTH knob, which is a fusion parameter."""
+    pre-existing NAN_RERANK_DEPTH knob, which is a fusion parameter, and the
+    rerank cache path, which is a cache setting that happens to share the
+    NAN_RERANK_ prefix."""
     return [
         line
         for line in result.stdout.strip().split('\n')
         if line.startswith('NAN_EMBED_')
-        or (line.startswith('NAN_RERANK_') and not line.startswith('NAN_RERANK_DEPTH='))
+        or (
+            line.startswith('NAN_RERANK_')
+            and not line.startswith(('NAN_RERANK_DEPTH=', 'NAN_RERANK_CACHE_PATH='))
+        )
     ]
 
 class TestPluginSettings(unittest.TestCase):
@@ -247,6 +252,90 @@ class TestSplitEndpointSettings(unittest.TestCase):
             shipped = json.load(f)
         for key in self.NEW_KEYS:
             self.assertIn(key, shipped)
+
+
+class TestRerankCachePathSetting(unittest.TestCase):
+    """The rerank score cache must be reachable from a settings file.
+
+    ``NAN_RERANK_CACHE_PATH`` was environment-only, so a plugin user could move
+    the embedding cache (``cachePath``) but not the rerank cache that defaults
+    to that same directory. It follows ``cachePath``'s conventions: nullable,
+    ``null`` emits nothing, and the value is a path -- so it is never put
+    through the URL validator, and a path is not a secret, so the credential
+    refusal must not react to the name.
+    """
+
+    def test_setting_converts_to_its_variable(self):
+        result = run_bridge(json.dumps({"rerankCachePath": "/tmp/scores.json"}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip().split('\n'),
+            ["NAN_RERANK_CACHE_PATH=/tmp/scores.json"],
+        )
+
+    def test_absent_key_emits_nothing(self):
+        settings = {
+            "provider": "nan",
+            "cachePath": "/tmp/cache.json",
+            "rerankDepth": 20,
+        }
+        result = run_bridge(json.dumps(settings))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip().split('\n'),
+            [
+                "NAN_PROVIDER=nan",
+                "NAN_RERANK_DEPTH=20",
+                "NAN_CACHE_PATH=/tmp/cache.json",
+            ],
+        )
+        self.assertNotIn("NAN_RERANK_CACHE_PATH", result.stdout)
+
+    def test_null_emits_nothing(self):
+        result = run_bridge(json.dumps({"rerankCachePath": None}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_a_path_is_not_put_through_the_url_validator(self):
+        # Neither a home-relative path nor a value that would never parse as an
+        # http(s) URL is refused: this is a filesystem path, not an endpoint.
+        for value in ("~/.engram/smart-retrieval/scores.json", "relative/scores.json", "-", "off"):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"rerankCachePath": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.strip().split('\n'), [f"NAN_RERANK_CACHE_PATH={value}"]
+                )
+
+    def test_key_is_not_treated_as_a_credential(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import settings_bridge
+
+        self.assertIn("rerankCachePath", settings_bridge.SCHEMA)
+        self.assertFalse(settings_bridge.is_forbidden_key("rerankCachePath"))
+        self.assertEqual(
+            settings_bridge.MAPPING["rerankCachePath"], "NAN_RERANK_CACHE_PATH"
+        )
+
+    def test_invalid_type_is_refused(self):
+        result = run_bridge(json.dumps({"rerankCachePath": 42}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be a string", result.stderr)
+
+    def test_shipped_example_ships_it_as_null(self):
+        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        with open(example, "r", encoding="utf-8") as f:
+            shipped = json.load(f)
+        self.assertIn("rerankCachePath", shipped)
+        self.assertIsNone(shipped["rerankCachePath"])
+        result = subprocess.run(
+            ['python3', 'tools/settings_bridge.py', example],
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("NAN_RERANK_CACHE_PATH", result.stdout)
 
 
 class TestCredentialKeyShapes(unittest.TestCase):

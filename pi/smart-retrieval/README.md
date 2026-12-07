@@ -17,6 +17,7 @@ key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outr
 | `rerankDepth` | `20` | how many first-stage candidates reach the reranker |
 | `topK` | `10` | results returned |
 | `cachePath` | `null` | `null` keeps vectors in memory; a path persists them |
+| `rerankCachePath` | `null` | rerank score cache: `null` puts it beside the embedding cache (`NAN_RERANK_CACHE_PATH` unset), a path persists the scores there, `-` / `off` keeps them in memory |
 | `engramDb` | `"~/.engram/engram.db"` | read-only candidate source |
 | `useEngramCandidates` | `true` | `false` means only caller-supplied candidates are ranked |
 | `timeoutSeconds` | `30` | per-request timeout |
