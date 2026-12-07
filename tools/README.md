@@ -46,6 +46,7 @@ entry:
 | `NAN_EMBED_BASE_URL` | `NAN_BASE_URL` → `https://api.nan.builders/v1` | embeddings endpoint |
 | `NAN_EMBED_API_KEY` | `NAN_API_KEY` | embeddings credential |
 | `NAN_EMBED_MODEL` | `qwen3-embedding` | embeddings model |
+| `NAN_EMBED_INSTRUCTION` | unset → off | query-side task instruction: `Instruct: <instruction>` + `Query: <text>` on texts embedded as a query, never on documents. The plugin setting `embedInstruction` sets it |
 | `NAN_RERANK_BASE_URL` | `NAN_BASE_URL` → `https://api.nan.builders/v1` | rerank endpoint |
 | `NAN_RERANK_API_KEY` | `NAN_API_KEY` | rerank credential |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model |

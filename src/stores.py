@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,39 @@ CACHE_DISABLE_VALUES = ("-", "off")
 # The rerank cache has no filename of its own to guess: it is the embedding
 # cache's sibling, so it lands in whatever directory that one was put in.
 RERANK_CACHE_FILENAME = "rerank.json"
+
+# The role that means "call the provider exactly as it was called before roles
+# existed". A document is the default role, so naming it explicitly must not
+# change the call shape: the keyword is passed only when a caller states a
+# non-default role, and every existing caller and test double then sees exactly
+# the call it saw before.
+DEFAULT_EMBED_ROLE = "document"
+
+
+def _accepts_keyword_argument(func: Any, name: str) -> bool:
+    """Whether *func* declares the keyword *name* by name.
+
+    The role is a later addition to the provider interface, so a third-party
+    provider written against the historical signature -- ``embed(texts)`` /
+    ``embed_input(text)`` -- must keep working rather than raising ``TypeError``
+    in the middle of a search. When the provider did not declare the keyword, the
+    call is made exactly as it was before roles existed.
+
+    A ``**kwargs`` catch-all is deliberately *not* a declaration. That shape is
+    how a wrapper forwards arguments it does not know about to a vendor SDK, and a
+    role handed to an embeddings client that never asked for one is an error, not
+    an instruction. Only an explicit ``role`` parameter counts -- which also
+    leaves a ``MagicMock(spec=Provider)``, whose signature is ``(*args,
+    **kwargs)``, calling exactly the doubles it always called.
+
+    A callable whose signature cannot be read is treated the same way: calling the
+    historical shape is the safe side of that guess.
+    """
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters
 
 
 def resolve_rerank_cache_path(
@@ -166,43 +200,82 @@ class EmbeddingStore(_JsonFileCache):
         return hashlib.sha256(f"{model}:{text}".encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _embed_input(provider: Any, text: str) -> str:
+    def _embed_input(provider: Any, text: str, role: str) -> str:
         """The text the provider will actually send, used as the key's text.
 
-        The pre-embedding cap (``NAN_EMBED_MAX_CHARS``) is applied here, before
-        the hash and before the provider call, because a cached vector belongs
-        to the text the endpoint saw: keying on the caller's original text would
-        serve, for a truncated request, a vector computed from the whole one --
-        a wrong answer rather than a slow one. Turning the cap off therefore
-        re-embeds instead of reusing, and changing its limit is a miss.
+        Both knobs -- the cap and the query-side instruction -- are read here,
+        before the hash, because a cached vector belongs to the text the endpoint
+        saw: keying on the caller's original text would serve, for a truncated or
+        instruction-prefixed request, a vector computed from some other text -- a
+        wrong answer rather than a slow one. Turning either knob off therefore
+        re-embeds instead of reusing, and changing either one is a miss.
 
-        A provider with no ``embed_input`` (a third party implementing only the
-        abstract methods) sends its text unchanged, exactly as before, so every
-        existing cache key stays byte-identical.
+        *role* travels with the text because the instruction applies to queries
+        only: the cache must key on what that role made the text become.
+
+        This is the provider's own statement of what it sends, so it must agree
+        with ``embed()`` -- the request is built there, with the same call, and
+        the text handed to it is the caller's own so preparation happens once.
+
+        A provider with no ``embed_input`` -- or one that predates roles (a third
+        party implementing only the abstract methods) -- sends its text
+        unchanged, exactly as before, so every existing cache key stays
+        byte-identical.
         """
         prepare = getattr(provider, "embed_input", None)
         if callable(prepare):
-            sent = prepare(text)
+            if role != DEFAULT_EMBED_ROLE and _accepts_keyword_argument(prepare, "role"):
+                sent = prepare(text, role=role)
+            else:
+                sent = prepare(text)
             if isinstance(sent, str):
                 return sent
         return text
+
+    @staticmethod
+    def _embed(provider: Any, texts: List[str], role: str) -> List[List[float]]:
+        """Call the provider's ``embed()``, in its own shape.
+
+        *texts* are the caller's texts, unprepared: ``embed()`` prepares what it
+        sends, and preparing here as well would prefix an instruction twice while
+        the key stayed computed from one -- a request the cache would never match
+        again. The provider rebuilds exactly the text ``_embed_input()`` hashed.
+
+        The role keyword is passed only when the caller states a non-default one,
+        so a provider written against the historical signature -- or a test double
+        that records its arguments -- sees the call it always saw. A provider that
+        cannot take the keyword is called positionally for a query too: it applies
+        no instruction, and the key was computed from the text it really receives.
+        """
+        embed = provider.embed
+        if role != DEFAULT_EMBED_ROLE and _accepts_keyword_argument(embed, "role"):
+            return embed(texts, role=role)
+        return embed(texts)
 
     @staticmethod
     def _identity(provider: Any) -> str:
         """The part of the key that identifies the embedding function itself."""
         return _JsonFileCache._provider_identity(provider, "fingerprint")
 
-    def vectors(self, provider: Any, texts: List[str]) -> List[List[float]]:
+    def vectors(
+        self, provider: Any, texts: List[str], *, role: str = DEFAULT_EMBED_ROLE
+    ) -> List[List[float]]:
         """
         Returns vectors for given texts, using cache if available.
 
-        *texts* is never mutated. With the cap off, every key and request is
-        byte-identical to the historical behaviour.
+        *role* says what the texts are for -- ``"query"`` for a text the caller
+        searches with, ``"document"`` for content it searches over -- and is
+        passed through to the provider, which applies the query-side instruction
+        to queries only. The default is ``"document"``, so a caller that does
+        not state a role sends exactly what it always sent.
+
+        *texts* is never mutated. With both knobs off (and no role stated),
+        every key and request is byte-identical to the historical behaviour.
         """
         model_name = self._identity(provider)
-        # The cap bites here, before the hash: the key's text must be the text
+        # Both knobs bite here, before the hash: the key's text must be the text
         # the endpoint receives, never the text the caller passed in.
-        sent_texts = [self._embed_input(provider, text) for text in texts]
+        sent_texts = [self._embed_input(provider, text, role) for text in texts]
 
         results: List[List[float]] = []
         missing_indices: List[int] = []
@@ -218,13 +291,18 @@ class EmbeddingStore(_JsonFileCache):
             else:
                 results.append([]) # Placeholder
                 missing_indices.append(i)
-                missing_texts.append(text)
+                # The caller's own text, not the prepared one: the provider
+                # prepares what it sends (cap, then a query instruction) and
+                # preparing it twice would prefix the instruction twice. It
+                # reproduces exactly the text hashed above, which is what keeps
+                # the request and the key in agreement.
+                missing_texts.append(texts[i])
                 self.misses += 1
 
         if missing_indices:
-            # Call provider for missing ones
-            # Note: provider.embed(missing_texts)
-            new_vectors = provider.embed(missing_texts)
+            # Call provider for missing ones. The role travels with the batch:
+            # a query batch is instructed, a document batch is not.
+            new_vectors = self._embed(provider, missing_texts, role)
             
             for idx, vec in zip(missing_indices, new_vectors):
                 # The hash computed above is this exact text's key; recomputing

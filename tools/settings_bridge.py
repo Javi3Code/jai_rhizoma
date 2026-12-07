@@ -28,6 +28,11 @@ MAPPING = {
     # legacy keys emits exactly the lines it emitted before, in the same order.
     "embedBaseUrl": "NAN_EMBED_BASE_URL",
     "embedModel": "NAN_EMBED_MODEL",
+    # The query-side task instruction. It sits with the embed keys because that is
+    # where it acts, and placing it here moves no existing line: a key that is
+    # absent or null emits nothing, and the keys a settings file does set keep
+    # their order.
+    "embedInstruction": "NAN_EMBED_INSTRUCTION",
     "rerankBaseUrl": "NAN_RERANK_BASE_URL",
     "rerankModel": "NAN_RERANK_MODEL",
 }
@@ -55,6 +60,10 @@ SCHEMA = {
     # "format": "url" means an http(s) URL without embedded credentials.
     "embedBaseUrl": {"type": "string", "format": "url", "nullable": True},
     "embedModel": {"type": "string", "nullable": True},
+    # Free text -- an instruction sentence, not a path and not an endpoint -- so
+    # deliberately no "format": "url". `null` (what the shipped example holds)
+    # emits nothing and leaves the instruction off.
+    "embedInstruction": {"type": "string", "nullable": True},
     "rerankBaseUrl": {"type": "string", "format": "url", "nullable": True},
     "rerankModel": {"type": "string", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},

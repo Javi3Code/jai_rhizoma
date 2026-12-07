@@ -61,12 +61,68 @@ def truncate_for_embedding(text: str, limit: int) -> str:
     return text[:limit]
 
 
+# The query-side task instruction, in the ``NAN_EMBED_*`` family.
+#
+# Instruction-aware embedding models expect a task instruction on the **query**
+# side only. Measured on this corpus -- pure cosine ranking, the same 70
+# documents and 75 queries -- the 8B model scores recall@1 0.620, recall@5 0.893
+# and nDCG@5 0.805 with the instruction against 0.467 / 0.733 / 0.639 without it,
+# and the human chose the instructed arm. The code sent the raw query, so what
+# shipped was not what was chosen; this knob is the defect closed
+# (odd/tasks/rerank-cache-and-embed-variants.md, T3 outcome, S5-S6).
+#
+# It carries the *instruction*, never the scaffolding around it: the ``Instruct:``
+# and ``Query:`` lines are the format the model family documents and are not a
+# matter of taste. Unset or blank means off, so every existing caller, every
+# existing request body and every existing cache key is unchanged.
+EMBED_INSTRUCTION_ENV = "NAN_EMBED_INSTRUCTION"
+
+EMBED_QUERY_INSTRUCTION_FORMAT = "Instruct: {instruction}\nQuery: {text}"
+
+# A role says what a text is *for*: a query carries a task, a document carries
+# content. Nothing else is a role. Reading a typo as a document would silently
+# drop the instruction the human chose, which is exactly the failure being fixed.
+EMBED_ROLES = ("query", "document")
+
+
+def resolve_embed_instruction(value: Optional[str]) -> str:
+    """Parse the instruction: the text to prefix the queries with, or ``""``.
+
+    Blank and whitespace-only are off, not "an empty prefix": an empty prefix is
+    a different text for the same meaning, which would cost a re-embedding for
+    nothing. Nothing else is normalised -- an instruction is free text and its
+    own whitespace, punctuation and language are the caller's business.
+    """
+    return (value or "").strip()
+
+
+def apply_embed_instruction(text: str, instruction: str) -> str:
+    """The text sent for a query: the instruction line, then the query.
+
+    An empty *instruction* returns *text* untouched, which is what keeps an
+    unconfigured run -- and every request body and cache key it writes --
+    byte-identical to the run before this knob existed.
+    """
+    if not instruction:
+        return text
+    return EMBED_QUERY_INSTRUCTION_FORMAT.format(instruction=instruction, text=text)
+
+
 class Provider(ABC):
     """Base class — all providers implement these methods."""
 
     @abstractmethod
-    def embed(self, texts: List[str]) -> List[List[float]]:
-        """Embed multiple texts. Returns list of vectors."""
+    def embed(
+        self, texts: List[str], *, role: str = "document"
+    ) -> List[List[float]]:
+        """Embed multiple texts. Returns list of vectors.
+
+        *role* states what the texts are for: ``"query"`` is a task to search
+        with, ``"document"`` is content to be found. It defaults to
+        ``"document"`` so every existing caller sends exactly what it always
+        sent, and it is the only thing that decides whether the query-side
+        instruction (``NAN_EMBED_INSTRUCTION``) is applied.
+        """
         pass
 
     @abstractmethod
@@ -99,17 +155,46 @@ class Provider(ABC):
         """
         return resolve_embed_max_chars(os.environ.get(EMBED_MAX_CHARS_ENV))
 
-    def embed_input(self, text: str) -> str:
-        """The exact text this provider will send for *text*.
+    @property
+    def embed_instruction(self) -> str:
+        """The query-side instruction; ``""`` means off.
 
-        ``embed()`` applies this to every input, queries included, and a
-        content-addressed cache must key on the result rather than on the
-        caller's original text: a cached vector was computed from what the
-        endpoint saw, so keying on anything else serves a vector for text the
-        endpoint never received. Providers that preprocess text must override
-        this in step with ``embed()``.
+        Resolved from ``NAN_EMBED_INSTRUCTION`` on every call, for the same
+        reason the cap is: the cache key is derived from the text actually sent,
+        so a setting read once could disagree with what a later call sends.
+
+        Deliberately not part of ``fingerprint()``: the instruction reaches the
+        cache through the hashed text (a query with an instruction is a different
+        text), so it must not invalidate the vectors of documents, which never
+        carry one.
         """
-        return truncate_for_embedding(text, self.embed_text_limit)
+        return resolve_embed_instruction(os.environ.get(EMBED_INSTRUCTION_ENV))
+
+    def embed_input(self, text: str, *, role: str = "document") -> str:
+        """The exact text this provider will send for *text* in *role*.
+
+        ``embed()`` applies this to every input, and a content-addressed cache
+        must key on the result rather than on the caller's original text: a
+        cached vector was computed from what the endpoint saw, so keying on
+        anything else serves a vector for text the endpoint never received.
+        Providers that preprocess text must override this in step with
+        ``embed()``.
+
+        Two knobs meet here, in this order, and the order is load-bearing: the
+        truncation cap bounds the caller's text first, then a ``query`` gets the
+        instruction in front of it. Capping afterwards would send the first
+        characters of the instruction and drop the query -- a corrupted
+        instruction that still looks like configuration. A ``document`` never
+        gets the instruction, at any length.
+        """
+        if role not in EMBED_ROLES:
+            raise ValueError(
+                f"unknown embed role {role!r}; expected one of {', '.join(EMBED_ROLES)}"
+            )
+        prepared = truncate_for_embedding(text, self.embed_text_limit)
+        if role == "query":
+            return apply_embed_instruction(prepared, self.embed_instruction)
+        return prepared
 
     def fingerprint(self) -> str:
         """Identity of the embedding function, for content-addressed caching.
@@ -153,6 +238,12 @@ class NaNProvider(Provider):
     reach the embedder (see the module docstring and ``embed_input``). It is a
     measurement knob, off by default, and it applies to every text embedded --
     queries included -- never to the rerank texts and never to the batch total.
+
+    ``NAN_EMBED_INSTRUCTION`` optionally prefixes the instruction-aware model's
+    task instruction to the texts embedded as ``role="query"``. Documents never
+    receive it: the asymmetry is the point, because a document vector represents
+    content and a query vector represents a task. Neither the instruction nor
+    the cap touches the rerank texts.
     """
 
     DEFAULT_BASE_URL = "https://api.nan.builders/v1"
@@ -242,7 +333,9 @@ class NaNProvider(Provider):
                 time.sleep(min(delay, self.max_retry_wait))
                 attempt += 1
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(
+        self, texts: List[str], *, role: str = "document"
+    ) -> List[List[float]]:
         if not texts:
             return []
 
@@ -254,10 +347,11 @@ class NaNProvider(Provider):
             chunk = texts[i : i + 100]
             # Per text, never the batch: the cap bounds what one vector
             # represents, so a batch of three texts still sends three capped
-            # texts. ``embed_input`` is the same call the cache keys on.
+            # texts, and a query batch is three instructed queries.
+            # ``embed_input`` is the same call the cache keys on.
             body = {
                 "model": self.embed_model,
-                "input": [self.embed_input(text) for text in chunk],
+                "input": [self.embed_input(text, role=role) for text in chunk],
             }
             resp = self._request(
                 "POST",
@@ -363,7 +457,13 @@ class KeywordProvider(Provider):
         import re
         return set(re.findall(r"\w+", text.lower()))
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(
+        self, texts: List[str], *, role: str = "document"
+    ) -> List[List[float]]:
+        # The role is accepted and ignored: this provider produces no vectors, so
+        # there is no text to instruct. It stays in the signature so the two
+        # providers remain interchangeable.
+        #
         # KeywordProvider doesn't return dense vectors. 
         # Returning sparse-like representation or empty is tricky for cosine sim.
         # However, the SmartRetrieval class will handle the logic.
@@ -397,13 +497,17 @@ class OpenAIProvider(Provider):
         self.rerank_model = rerank_model
         self.timeout = float(os.environ.get("OPENAI_TIMEOUT", "30"))
 
-    def embed(self, texts: List[str]) -> List[List[float]]:
+    def embed(
+        self, texts: List[str], *, role: str = "document"
+    ) -> List[List[float]]:
         import openai
         client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=self.timeout)
-        # Same optional cap as NaNProvider: the rule belongs to the embedding
-        # path a caller can reason about, not to one vendor's provider class.
+        # Same optional cap and query-side instruction as NaNProvider: the rule
+        # belongs to the embedding path a caller can reason about, not to one
+        # vendor's provider class.
         resp = client.embeddings.create(
-            input=[self.embed_input(text) for text in texts], model=self.embed_model
+            input=[self.embed_input(text, role=role) for text in texts],
+            model=self.embed_model,
         )
         return [data.embedding for data in resp.data]
 

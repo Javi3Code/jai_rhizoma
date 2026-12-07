@@ -338,6 +338,75 @@ class TestRerankCachePathSetting(unittest.TestCase):
         self.assertNotIn("NAN_RERANK_CACHE_PATH", result.stdout)
 
 
+class TestEmbedInstructionSetting(unittest.TestCase):
+    """The query-side embedding instruction must be installable from a settings
+    file, because a human who can move `embedModel` cannot otherwise adopt the
+    instruction that made that model win the measured comparison.
+
+    It is free text -- an instruction, not a path and not an endpoint -- so it is
+    never put through the URL validator, and it carries no credential word.
+    """
+
+    INSTRUCTION = (
+        "Given a web search query, retrieve relevant passages that answer the query"
+    )
+
+    def test_setting_converts_to_its_variable(self):
+        result = run_bridge(json.dumps({"embedInstruction": self.INSTRUCTION}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip().split('\n'),
+            [f"NAN_EMBED_INSTRUCTION={self.INSTRUCTION}"],
+        )
+
+    def test_null_emits_nothing(self):
+        result = run_bridge(json.dumps({"embedInstruction": None}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_free_text_is_not_put_through_the_url_validator(self):
+        # An instruction is a sentence: it may contain spaces, punctuation, or
+        # text no URL parser accepts. None of that is an error.
+        for value in ("retrieve: the relevant passage", "ftp://not/a-url", "a=b c?d"):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"embedInstruction": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.strip().split('\n'),
+                    [f"NAN_EMBED_INSTRUCTION={value}"],
+                )
+
+    def test_invalid_type_is_refused(self):
+        result = run_bridge(json.dumps({"embedInstruction": 42}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be a string", result.stderr)
+
+    def test_key_is_not_treated_as_a_credential(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import settings_bridge
+
+        self.assertIn("embedInstruction", settings_bridge.SCHEMA)
+        self.assertFalse(settings_bridge.is_forbidden_key("embedInstruction"))
+        self.assertEqual(
+            settings_bridge.MAPPING["embedInstruction"], "NAN_EMBED_INSTRUCTION"
+        )
+
+    def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
+        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        with open(example, "r", encoding="utf-8") as f:
+            shipped = json.load(f)
+        self.assertIn("embedInstruction", shipped)
+        self.assertIsNone(shipped["embedInstruction"])
+        result = subprocess.run(
+            ['python3', 'tools/settings_bridge.py', example],
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("NAN_EMBED_INSTRUCTION", result.stdout)
+
+
 class TestCredentialKeyShapes(unittest.TestCase):
     """The settings file refuses a *credential-shaped name*, not every name that
     happens to contain the word.

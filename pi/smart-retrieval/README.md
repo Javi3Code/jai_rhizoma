@@ -24,6 +24,7 @@ key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outr
 | `maxRetries` | `2` | bounded retries on 429 / 5xx |
 | `embedBaseUrl` | `null` | embeddings endpoint; `null` falls back to the shared base URL, so both capabilities stay on one server |
 | `embedModel` | `null` | embeddings model id; `null` keeps the module's own default |
+| `embedInstruction` | `null` | query-side task instruction sent with every text embedded as a **query** (and never with a document); `null` or blank leaves it off, which is byte-identical to no instruction at all |
 | `rerankBaseUrl` | `null` | rerank endpoint; `null` falls back to the shared base URL |
 | `rerankModel` | `null` | rerank model id; `null` keeps the module's own default |
 | `reviewMode` | `null` | **ignored by design** — see below |

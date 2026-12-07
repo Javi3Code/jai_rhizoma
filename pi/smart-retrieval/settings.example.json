@@ -16,6 +16,7 @@
   "maxRetries": 2,
   "embedBaseUrl": null,
   "embedModel": null,
+  "embedInstruction": null,
   "rerankBaseUrl": null,
   "rerankModel": null,
   "reviewMode": null

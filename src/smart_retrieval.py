@@ -184,13 +184,17 @@ class SmartRetrieval:
             if not contents:
                 return [self._apply_contract_keys(r) for r in keyword_results]
 
-            # 1. Embed query and docs
-            query_vecs = self.store.vectors(self.provider, [query])
+            # 1. Embed query and docs. The roles are stated, not implied: the
+            # query carries the task (and therefore the query-side instruction
+            # when one is configured), the candidates carry content. Annotating
+            # the documents too would erase the asymmetry the instruction exists
+            # to create.
+            query_vecs = self.store.vectors(self.provider, [query], role="query")
             if not query_vecs:
                 return [self._apply_contract_keys(r) for r in keyword_results]
             query_vec = query_vecs[0]
 
-            doc_vecs = self.store.vectors(self.provider, contents)
+            doc_vecs = self.store.vectors(self.provider, contents, role="document")
             if not doc_vecs:
                 return [self._apply_contract_keys(r) for r in keyword_results]
 
@@ -344,7 +348,9 @@ class SmartRetrieval:
         try:
             # Past this point a provider call is attempted, successful or not.
             self.related_diagnostics["provider_called"] = True
-            target_vecs = self.store.vectors(self.provider, [content])
+            # What the caller is looking *for*: a query, so it gets the task
+            # instruction, while the corpus below stays documents.
+            target_vecs = self.store.vectors(self.provider, [content], role="query")
             if not target_vecs or not target_vecs[0]:
                 return self._empty("empty_target_embedding")
             target_vec = target_vecs[0]
@@ -355,7 +361,9 @@ class SmartRetrieval:
             if not any(corpus_contents):
                 return self._empty("no_corpus_content")
 
-            corpus_vecs = self.store.vectors(self.provider, corpus_contents)
+            corpus_vecs = self.store.vectors(
+                self.provider, corpus_contents, role="document"
+            )
             # An all-empty corpus embedding ranks nothing: reporting it as a
             # neighbourhood of 0.0 similarities would invent a result.
             if not corpus_vecs or all(not vec for vec in corpus_vecs):
