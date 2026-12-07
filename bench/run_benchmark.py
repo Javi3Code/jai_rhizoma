@@ -895,9 +895,12 @@ def get_pooling_report(rows: list[dict]) -> list[dict]:
     for r in rows:
         q = r["query"]
         if q not in query_to_relevant:
-            query_to_relevant[q] = set(r["relevant"])
+            # An arm that failed has no ranking: it contributes its ground truth
+            # but no retrieved ids, instead of crashing the report (a 429 row has
+            # neither key set by the error path).
+            query_to_relevant[q] = set(r.get("relevant") or [])
             query_to_retrieved_all[q] = set()
-        query_to_retrieved_all[q].update(r["retrieved"])
+        query_to_retrieved_all[q].update(r.get("retrieved") or [])
         
     pooling_report = []
     total_unjudged_count = 0
@@ -914,6 +917,30 @@ def get_pooling_report(rows: list[dict]) -> list[dict]:
                 "count": count
             })
     return pooling_report, total_unjudged_count
+
+
+def per_query_records(rows: list[dict]) -> list[dict]:
+    """One compact record per (arm, query): the ranking, not the documents.
+
+    Enough to recompute recall@k -- or any rank-based metric -- for every k up to
+    the run's ``top_k`` without spending the budget again, and enough to pair two
+    arms query by query (which queries improved, which regressed). Document
+    contents are deliberately absent: ``corpus.jsonl`` holds them and the ids are
+    the join key. A row whose arm raised keeps its record, with ``relevant`` and an
+    empty ``retrieved``: a failed query is a result, not a gap.
+    """
+    return [
+        {
+            "arm": row["arm"],
+            "query": row["query"],
+            "class": row.get("class"),
+            "relevant": row.get("relevant"),
+            "retrieved": list(row.get("retrieved") or []),
+            "latency_ms": row.get("latency_ms"),
+            "error": row.get("error"),
+        }
+        for row in rows
+    ]
 
 
 def summarize(rows: list[dict], arm_names: list[str], metric_names: list[str], class_names: list[str], engram_ceiling: float = None) -> dict:
@@ -972,6 +999,13 @@ def summarize(rows: list[dict], arm_names: list[str], metric_names: list[str], c
 
     if engram_ceiling is not None:
         out["engram_first_stage_reachability@40"] = engram_ceiling
+
+    # The full report carries every ranking this run produced. Aggregates cannot
+    # be un-aggregated, so a paired comparison between two arms -- which queries
+    # improved, which regressed -- needs the records themselves, and it has to be
+    # possible after the run, never only during it. ``summary.json`` drops this
+    # section on purpose: it stays small enough to commit.
+    out["per_query"] = per_query_records(rows)
 
     return out
 
@@ -1192,6 +1226,9 @@ def main() -> int:
                         "arm": arm_name,
                         "query": q["query"],
                         "class": q["class"],
+                        # The ground truth is known whether or not the arm answered,
+                        # so the failed row still joins to its targets in per_query.
+                        "relevant": q["relevant_ids"],
                         "error": f"{type(exc).__name__}: {exc}",
                     }
                 )
@@ -1307,8 +1344,10 @@ def main() -> int:
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     # Two artifacts on purpose:
-    #   latest.json  - full report including every per-query record. Regenerable and
-    #                  large, so it stays out of git (see .gitignore).
+    #   latest.json  - full report, including every per-query record (``per_query``:
+    #                  one entry per arm and query, with the ground truth, the
+    #                  retrieved ranking and any error). Regenerable and large, so it
+    #                  stays out of git (see .gitignore).
     #   summary.json - aggregates, bootstrap intervals, ablation ceiling and metadata.
     #                  Small enough to commit, and enough to re-derive every number
     #                  the README publishes without trusting the author.

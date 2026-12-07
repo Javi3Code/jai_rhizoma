@@ -3,6 +3,7 @@ import io
 import json
 import math
 import os
+import statistics
 import sys
 import tempfile
 from pathlib import Path
@@ -567,6 +568,33 @@ def test_aggregate_reports_median_and_spread_across_runs():
     assert "0.600" in table and "0.800" in table, table
     assert "3 runs" in table or "Runs: 3" in table, table
     print("  [PASS] repeated runs aggregate to median and min-max spread")
+
+
+@contextlib.contextmanager
+def frozen_metadata_clock():
+    """Freeze the one nondeterministic field of a run, so two runs can be compared.
+
+    ``metadata.generated_at`` is the only value in the artifacts that changes
+    between two identical runs; everything else a stub feeds is fixed. Freezing
+    it is what makes "the same run writes the same bytes" testable at all.
+    """
+    import run_benchmark as rb
+
+    saved = rb.time
+
+    class Frozen:
+        def __getattr__(self, name):
+            return getattr(saved, name)
+
+        @staticmethod
+        def strftime(fmt):
+            return "2026-01-01T00:00:00+0000"
+
+    rb.time = Frozen()
+    try:
+        yield
+    finally:
+        rb.time = saved
 
 
 @contextlib.contextmanager
@@ -1293,6 +1321,135 @@ def test_main_records_the_cost_and_publishes_only_a_clean_run():
     print("  [PASS] artifacts carry the cost; a throttled run publishes nothing")
 
 
+def _per_query_run(results_dir, fake_run_arm):
+    """One stubbed run: the full report and the summary bytes it wrote."""
+    with stubbed_main(results_dir, fake_run_arm) as stub:
+        stub.argv = ["run_benchmark.py", "--rpm", "0"]
+        with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://embed-a.invalid/v1"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert stub.result() == 0, "the stubbed run did not finish cleanly"
+    return (
+        json.loads((Path(results_dir) / "latest.json").read_text(encoding="utf-8")),
+        (Path(results_dir) / "summary.json").read_bytes(),
+    )
+
+
+def test_the_full_report_carries_a_per_query_record_for_every_arm_and_query():
+    """A ranking nobody stored cannot be paired against another arm afterwards.
+
+    The full report is the only place a per-query record may appear: the summary
+    is small enough to commit, and a paired test has to be possible from the run
+    that was already executed, without spending the budget again.
+    """
+    from run_benchmark import BENCH_DIR, load_jsonl, recall_at_k
+
+    queries = load_jsonl(BENCH_DIR / "queries.jsonl")
+    failing = {"arm": "semantic", "query": queries[0]["query"]}
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        # A deterministic ranking that differs per arm, so a paired comparison
+        # between two arms has something real to compare.
+        ids = [
+            c["id"]
+            for c in sorted(candidates, key=lambda c: (-c["keyword_score"], c["id"]))
+        ]
+        if arm != "keyword":
+            shift = max(1, len(ids) // 3)
+            ids = ids[shift:] + ids[:shift]
+        if (arm, query) == (failing["arm"], failing["query"]):
+            raise RuntimeError("provider exploded")
+        return ids[:top_k], 1.0
+
+    with frozen_metadata_clock():
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as again:
+            full, summary_bytes = _per_query_run(tmp, fake_run_arm)
+            repeat, repeat_summary = _per_query_run(again, fake_run_arm)
+
+    # 1. Every (arm, query) pair, in the full report only.
+    records = full["per_query"]
+    arms = list(full["arms"])
+    assert len(records) == len(arms) * len(queries), (
+        f"expected one record per (arm, query): {len(records)} != "
+        f"{len(arms)} x {len(queries)}"
+    )
+    assert {(r["arm"], r["query"]) for r in records} == {
+        (a, q["query"]) for a in arms for q in queries
+    }, "a query or an arm is missing from per_query"
+
+    # 2. The shape: ids and ranks, never document contents.
+    expected_keys = {"arm", "query", "class", "relevant", "retrieved", "latency_ms", "error"}
+    class_of = {q["query"]: q["class"] for q in queries}
+    relevant_of = {q["query"]: q["relevant_ids"] for q in queries}
+    top_k = full["metadata"]["top_k"]
+    for record in records:
+        assert set(record) == expected_keys, f"unexpected record shape: {sorted(record)}"
+        assert record["class"] == class_of[record["query"]], record
+        assert record["relevant"] == relevant_of[record["query"]], record
+        assert isinstance(record["retrieved"], list), record
+        assert len(record["retrieved"]) <= top_k, record
+        assert all(isinstance(i, int) for i in record["retrieved"]), record
+        assert not any("content" in key or "title" in key for key in record), record
+
+    # 3. The record is enough to recompute the aggregate, for any k, without
+    #    re-running -- and it excludes the rows the aggregate excludes (errors).
+    def recompute(arm, k):
+        values = [
+            recall_at_k(r["relevant"], r["retrieved"], k)
+            for r in records
+            if r["arm"] == arm and not r["error"]
+        ]
+        return statistics.fmean(values)
+
+    for arm in arms:
+        for k in (1, 5, 10):
+            metric = f"recall@{k}"
+            assert math.isclose(recompute(arm, k), full["arms"][arm][metric], abs_tol=1e-12), (
+                f"{arm} {metric}: recomputed {recompute(arm, k)} != aggregate "
+                f"{full['arms'][arm][metric]}"
+            )
+
+    # A failed arm/query keeps its record: a silently dropped row is a clean run
+    # that never happened.
+    failures = [r for r in records if r["error"]]
+    assert len(failures) == 1, f"the failed row vanished or multiplied: {failures}"
+    assert failures[0]["arm"] == failing["arm"]
+    assert failures[0]["query"] == failing["query"]
+    assert "provider exploded" in failures[0]["error"], failures[0]
+    assert failures[0]["retrieved"] == [], failures[0]
+
+    # 4. The pooling listing it sits next to still means what it did: the ids an
+    #    arm retrieved that the ground truth never judged (a failed row adds none).
+    pool_of = {}
+    for record in records:
+        pool_of.setdefault(record["query"], set()).update(record["retrieved"])
+    expected_pooling = {
+        query: {i for i in ids if i not in set(relevant_of[query])}
+        for query, ids in pool_of.items()
+    }
+    expected_pooling = {q: ids for q, ids in expected_pooling.items() if ids}
+    assert {
+        item["query"]: set(item["unjudged_ids"]) for item in full["pooling_report"]
+    } == expected_pooling, "the pooling report stopped being retrieved-minus-relevant"
+    assert full["total_unjudged_count"] == sum(
+        len(ids) for ids in expected_pooling.values()
+    ), full["total_unjudged_count"]
+
+    # 5. summary.json is unchanged by the new section: absent from it, and two
+    #    identical runs write it byte for byte.
+    summary = json.loads(summary_bytes)
+    assert "per_query" not in summary, "the summary grew a per-query listing"
+    assert b'"per_query"' not in summary_bytes
+    assert summary_bytes == repeat_summary, "the same run wrote two different summaries"
+    assert "per_query" in repeat, "the full report lost its per-query section"
+    expected_summary = {
+        k: v for k, v in full.items() if k not in ("per_query", "pooling_report")
+    }
+    assert (
+        json.dumps(expected_summary, indent=2, ensure_ascii=False).encode() == summary_bytes
+    ), "summary.json is no longer the full report minus per_query/pooling_report"
+    print("  [PASS] the full report carries a per-query record for every arm and query")
+
+
 def test_the_budget_halts_after_the_first_429():
     """Counting a violation while continuing to violate is not respect for a budget."""
     import urllib.error
@@ -1491,6 +1648,7 @@ if __name__ == "__main__":
         test_the_estimate_gates_a_run_that_exceeds_the_window()
         test_dry_run_prints_the_plan_and_spends_nothing()
         test_main_records_the_cost_and_publishes_only_a_clean_run()
+        test_the_full_report_carries_a_per_query_record_for_every_arm_and_query()
         test_the_budget_halts_after_the_first_429()
         test_main_aborts_the_run_on_the_first_429()
         test_continue_on_throttle_is_opt_in_and_still_not_a_measurement()

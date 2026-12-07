@@ -179,6 +179,39 @@ The embedding cache keys on the endpoint that produces the vectors, so one arm c
 other's embeddings. `--fusion keyword` replaces both providers with the keyword one, leaving nothing to
 compare, and the run says so rather than printing an empty table.
 
+## Per-query records: the data a paired test needs
+
+The **full** report — `results/latest.json`, and the `ab.json` / `scratch.json` variants — carries a
+`per_query` section: one record per (arm, query), in the order the run produced them.
+
+```json
+{
+  "arm": "semantic",
+  "query": "How to configure the NAN_API_KEY?",
+  "class": "lexical",
+  "relevant": [12, 34],
+  "retrieved": [12, 7, 34, 90],
+  "latency_ms": 4021.7,
+  "error": null
+}
+```
+
+`retrieved` is the ranking itself, in rank order, truncated at the run's `top_k`; `relevant` is that
+query's ground truth. Together they are enough to recompute `recall@k`, `mrr@k` or `ndcg@k` for every
+`k` up to `top_k`, and to compare two arms query by query — which queries improved, which regressed —
+**after** the run, without spending the budget a second time. Aggregates cannot be un-aggregated, which
+is why the records exist. Document contents are deliberately not repeated: `corpus.jsonl` holds them and
+the ids are the join key, so the section stays small.
+
+An arm that raised keeps its record, with `error` set and `retrieved` empty: a failed query is a result,
+and silently dropping it would leave a clean-looking run that never happened. Those records are the ones
+the arm aggregates already exclude.
+
+`summary.json` contains no `per_query` and no `pooling_report` (`per_query` and `pooling_report` are
+filtered out before it is written), so the committable artifact stays small and a clean run's
+`summary.json` is byte for byte what it was before this section existed. The section is data only: the
+harness reports rankings, it does not run the paired test.
+
 ## Structure
 
 - `run_benchmark.py`: The main benchmark runner.
@@ -187,3 +220,4 @@ compare, and the run says so rather than printing an empty table.
 - `queries.jsonl`: The benchmark queries with ground truth.
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.
   An A/B run writes `ab.md`, `ab-summary.json` and the git-ignored `ab.json` instead of overwriting them.
+  The full `*.json` reports carry the per-query records; `*-summary.json` never do.
