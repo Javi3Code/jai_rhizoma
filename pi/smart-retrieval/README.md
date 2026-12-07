@@ -25,6 +25,7 @@ key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outr
 | `embedBaseUrl` | `null` | embeddings endpoint; `null` falls back to the shared base URL, so both capabilities stay on one server |
 | `embedModel` | `null` | embeddings model id; `null` keeps the module's own default |
 | `embedInstruction` | `null` | query-side task instruction sent with every text embedded as a **query** (and never with a document); `null` or blank leaves it off, which is byte-identical to no instruction at all |
+| `embedMaxChars` | `null` | pre-embedding text cap in **characters**, applied per text — queries included, never the rerank texts; `null` leaves it off, and `0` or a negative value also mean off. It changes what a vector represents and therefore what the embedding cache stores, so it is a measurement knob rather than a default |
 | `rerankBaseUrl` | `null` | rerank endpoint; `null` falls back to the shared base URL |
 | `rerankModel` | `null` | rerank model id; `null` keeps the module's own default |
 | `reviewMode` | `null` | **ignored by design** — see below |

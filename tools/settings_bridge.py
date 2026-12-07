@@ -33,6 +33,10 @@ MAPPING = {
     # absent or null emits nothing, and the keys a settings file does set keep
     # their order.
     "embedInstruction": "NAN_EMBED_INSTRUCTION",
+    # The pre-embedding text cap. It sits beside the instruction because both act
+    # on the embedding path, and placing it here moves no existing line: a key
+    # that is absent or null emits nothing.
+    "embedMaxChars": "NAN_EMBED_MAX_CHARS",
     "rerankBaseUrl": "NAN_RERANK_BASE_URL",
     "rerankModel": "NAN_RERANK_MODEL",
 }
@@ -64,6 +68,13 @@ SCHEMA = {
     # deliberately no "format": "url". `null` (what the shipped example holds)
     # emits nothing and leaves the instruction off.
     "embedInstruction": {"type": "string", "nullable": True},
+    # An integer, deliberately with no "min": the provider reads any
+    # non-positive value as "cap off" (src/providers.py,
+    # resolve_embed_max_chars), so `0` and a negative number are legal ways to
+    # state off and only a positive integer turns the cap on. What the schema
+    # does enforce is the shape, because a quoted number would reach the
+    # environment as text the provider cannot parse and silently mean off.
+    "embedMaxChars": {"type": "integer", "nullable": True},
     "rerankBaseUrl": {"type": "string", "format": "url", "nullable": True},
     "rerankModel": {"type": "string", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},

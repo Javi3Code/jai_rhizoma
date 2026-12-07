@@ -407,6 +407,103 @@ class TestEmbedInstructionSetting(unittest.TestCase):
         self.assertNotIn("NAN_EMBED_INSTRUCTION", result.stdout)
 
 
+class TestEmbedMaxCharsSetting(unittest.TestCase):
+    """The pre-embedding text cap must be installable from a settings file.
+
+    ``NAN_EMBED_MAX_CHARS`` is a measurement knob, off unless configured
+    (odd/tasks/rerank-cache-and-embed-variants.md, S4). The provider parses it as
+    "a positive integer enables the cap; unset, blank, ``0``, a negative value
+    or non-numeric text all mean off" (``src/providers.py``,
+    ``resolve_embed_max_chars``), so the schema must accept ``0`` and negatives
+    instead of refusing them as out of range, and the value is an integer --
+    never a path, never an endpoint.
+    """
+
+    def test_setting_converts_to_its_variable(self):
+        result = run_bridge(json.dumps({"embedMaxChars": 512}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip().split('\n'),
+            ["NAN_EMBED_MAX_CHARS=512"],
+        )
+
+    def test_null_emits_nothing(self):
+        result = run_bridge(json.dumps({"embedMaxChars": None}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_absent_key_emits_nothing(self):
+        settings = {"provider": "nan", "embedModel": "qwen3-embedding"}
+        result = run_bridge(json.dumps(settings))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip().split('\n'),
+            ["NAN_PROVIDER=nan", "NAN_EMBED_MODEL=qwen3-embedding"],
+        )
+        self.assertNotIn("NAN_EMBED_MAX_CHARS", result.stdout)
+
+    def test_zero_is_accepted_and_means_off(self):
+        # `0` is meaningful -- the provider reads it as "cap off" -- so it must
+        # not be refused as falsy or as an out-of-range minimum.
+        result = run_bridge(json.dumps({"embedMaxChars": 0}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip().split('\n'),
+            ["NAN_EMBED_MAX_CHARS=0"],
+        )
+
+    def test_negative_is_accepted_because_the_provider_reads_it_as_off(self):
+        # `resolve_embed_max_chars` returns 0 for any non-positive integer, so a
+        # negative value is a legal statement of "off", not a mistake to reject.
+        for value in (-1, -4096):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"embedMaxChars": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.strip().split('\n'),
+                    [f"NAN_EMBED_MAX_CHARS={value}"],
+                )
+
+    def test_non_integer_is_refused(self):
+        # A quoted number and a fractional one are not integers: a settings file
+        # that says "512" or 12.5 is a mistake worth an error, not a value
+        # silently coerced into the environment.
+        for value in ("512", 12.5, ""):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"embedMaxChars": value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("embedMaxChars", result.stderr)
+                self.assertIn("must be an integer", result.stderr)
+                self.assertNotIn("not allowed in the settings file", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_key_is_not_treated_as_a_credential(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import settings_bridge
+
+        self.assertIn("embedMaxChars", settings_bridge.SCHEMA)
+        self.assertFalse(settings_bridge.is_forbidden_key("embedMaxChars"))
+        self.assertEqual(
+            settings_bridge.MAPPING["embedMaxChars"], "NAN_EMBED_MAX_CHARS"
+        )
+
+    def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
+        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        with open(example, "r", encoding="utf-8") as f:
+            shipped = json.load(f)
+        self.assertIn("embedMaxChars", shipped)
+        self.assertIsNone(shipped["embedMaxChars"])
+        result = subprocess.run(
+            ['python3', 'tools/settings_bridge.py', example],
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("NAN_EMBED_MAX_CHARS", result.stdout)
+
+
 class TestCredentialKeyShapes(unittest.TestCase):
     """The settings file refuses a *credential-shaped name*, not every name that
     happens to contain the word.

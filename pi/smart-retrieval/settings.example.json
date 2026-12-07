@@ -17,6 +17,7 @@
   "embedBaseUrl": null,
   "embedModel": null,
   "embedInstruction": null,
+  "embedMaxChars": null,
   "rerankBaseUrl": null,
   "rerankModel": null,
   "reviewMode": null

@@ -47,6 +47,7 @@ entry:
 | `NAN_EMBED_API_KEY` | `NAN_API_KEY` | embeddings credential |
 | `NAN_EMBED_MODEL` | `qwen3-embedding` | embeddings model |
 | `NAN_EMBED_INSTRUCTION` | unset → off | query-side task instruction: `Instruct: <instruction>` + `Query: <text>` on texts embedded as a query, never on documents. The plugin setting `embedInstruction` sets it |
+| `NAN_EMBED_MAX_CHARS` | unset → off | pre-embedding text cap, in **characters**, applied per text (queries included, never the rerank texts): a prefix of each text. Unset, blank, `0` or a negative value means off. It changes what a vector represents and therefore what the embedding cache stores, so it is a measurement knob, off unless configured. The plugin setting `embedMaxChars` sets it |
 | `NAN_RERANK_BASE_URL` | `NAN_BASE_URL` → `https://api.nan.builders/v1` | rerank endpoint |
 | `NAN_RERANK_API_KEY` | `NAN_API_KEY` | rerank credential |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model |
