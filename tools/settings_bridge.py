@@ -166,6 +166,32 @@ def validate_url(key: str, value: str) -> None:
         raise ValueError(f"Setting '{key}' must be an http(s) URL, got '{value}'")
 
 
+# The bridge prints one `KEY=value` line per variable, and the plugin builds the
+# child environment by splitting that output on newlines. A value that spans
+# lines therefore smuggles a whole variable past every name check -- including
+# `NAN_API_KEY`, the one thing this file refuses to hold -- and can override a
+# key (say `NAN_RERANK_DEPTH=true`) that was never validated as what it is. A
+# NUL is refused one step later for the same reason: no environment holds it.
+LINE_BREAKERS = ("\n", "\r", "\x00")
+
+
+def validate_single_line(key: str, value: str) -> None:
+    """Reject a value that would not stay inside its own output line.
+
+    Deliberately does not echo the value, which may be the credential this file
+    is not allowed to carry. `urlparse` strips line breaks before parsing, so the
+    URL keys need this too: `http://host/v1\\nNAN_API_KEY=...` used to pass the
+    URL validator and split the line it was printed on.
+    """
+    if any(character in value for character in LINE_BREAKERS):
+        raise ValueError(
+            f"Setting '{key}' must be a single line of text, got a value containing "
+            "a line break or a NUL character. Each setting is printed as one "
+            "KEY=value line and reaches the tool through the environment, so a "
+            "line break would silently inject another variable."
+        )
+
+
 def validate_setting(key: str, value: Any) -> None:
     if is_forbidden_key(key):
         raise ValueError(
@@ -192,10 +218,26 @@ def validate_setting(key: str, value: Any) -> None:
             raise ValueError(f"Setting '{key}' cannot be null")
 
     # Type check
-    if expected_type == "string" and not isinstance(value, str):
-        raise ValueError(f"Setting '{key}' must be a string, got {type(value).__name__}")
-    if expected_type == "integer" and not isinstance(value, int):
-        raise ValueError(f"Setting '{key}' must be an integer, got {type(value).__name__}")
+    if expected_type == "string":
+        if not isinstance(value, str):
+            raise ValueError(f"Setting '{key}' must be a string, got {type(value).__name__}")
+        validate_single_line(key, value)
+    if expected_type == "integer":
+        # `isinstance(True, int)` is True in Python, so this has to come before
+        # the plain `int` check: a JSON boolean used to pass every integer key
+        # and reach the environment as `NAN_RERANK_DEPTH=true`, which the MCP
+        # parses with `int()` and crashes on. Refused for every integer key, not
+        # only the one a review happened to notice, and with a message that says
+        # what to write instead. (`False` for a key with a `min` used to fail
+        # only by accident, on the comparison, complaining about the range.)
+        if isinstance(value, bool):
+            raise ValueError(
+                f"Setting '{key}' must be an integer, got a boolean "
+                f"({json.dumps(value)}). true/false is a switch, not a number: "
+                "write a whole number, e.g. 10."
+            )
+        if not isinstance(value, int):
+            raise ValueError(f"Setting '{key}' must be an integer, got {type(value).__name__}")
     if expected_type == "boolean" and not isinstance(value, bool):
         raise ValueError(f"Setting '{key}' must be a boolean, got {type(value).__name__}")
 

@@ -238,11 +238,17 @@ cannot embed, so it runs the keyword fallback instead of failing on every call.
 
 When the capability is reached through the plugin, the split is installed in its settings file instead of
 a shell profile. `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel` (camelCase, `null` =
-fall back to the shared endpoint and the module default) are converted by `tools/settings_bridge.py` to
-the four variables above, and only those four: the bridge is the single schema and the single conversion,
-so both routes cannot drift apart. An invalid endpoint — not `http(s)`, no host, or carrying user info
-as a credential — is refused at load time with a `Validation Error` naming the setting, and no credential
-belongs in the file at all: a credential-shaped key is rejected, keys come from the environment.
+fall back to the shared endpoint and the module default) are converted by `tools/settings_bridge.py`, one
+variable each: the embed pair becomes the two `NAN_EMBED_*` endpoint variables and the rerank pair the two
+`NAN_RERANK_*` ones, which is what makes the two capabilities move independently. Those four are no longer
+the whole file: the keys that act on those same two paths (`rerankCachePath`, `embedInstruction`,
+`embedMaxChars`) are converted beside them, each to its own variable, and `tools/README.md` lists the
+mapping. The bridge is the single schema and the single conversion, so both routes cannot drift apart. An
+invalid endpoint — not `http(s)`, no host, or carrying user info as a credential — is refused at load time
+with a `Validation Error` naming the setting, and so is a wrong type: a JSON `true`/`false` is not an
+integer for `rerankDepth` or `topK`, and a value that spans lines is refused because the bridge prints one
+`KEY=value` line per variable. No credential belongs in the file at all: a credential-shaped key is
+rejected, keys come from the environment.
 
 ### Loading the key from the OS keychain
 

@@ -67,9 +67,12 @@ key — the historical behaviour. `NAN_TIMEOUT`, `NAN_MAX_RETRIES` and `NAN_MAX_
 
 ### From a plugin settings file
 Nothing above has to be exported by hand when the capability is reached through the plugin: its settings
-file carries the same split as `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel`, and
-`tools/settings_bridge.py` converts exactly those four keys to the four variables above — the bridge is
-the single schema and the single conversion, so the two routes cannot drift. `null` means "emit nothing",
+file carries the same split, and `tools/settings_bridge.py` converts one key to one variable, so the two
+capabilities move independently. `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel` are the
+four endpoint variables in this table; the knobs that act on those same two paths — `rerankCachePath`,
+`embedInstruction`, `embedMaxChars` — are converted beside them, each to its own variable, and `cachePath`,
+`telemetryPath`, `engramDb` and the retrieval knobs have always been there. The bridge's `MAPPING` is the
+whole list and the single conversion, so the two routes cannot drift. `null` means "emit nothing",
 so the capability falls back exactly as if the variable were unset.
 
 The bridge refuses what does not belong in a settings file. A **credential-shaped name** is rejected, and the
@@ -90,6 +93,16 @@ a credential, on purpose, and `tools/test_plugin_settings.py` pins that.
 
 A URL must also be `http(s)` with a host and must not carry user info. Both refusals exit non-zero with a
 `Validation Error` naming the setting, which the plugin reports instead of loading on defaults.
+
+A value must also be the **type its key declares**. A JSON `true`/`false` is refused wherever an integer
+is expected — `rerankDepth`, `topK`, `telemetryMaxBytes`, `timeoutSeconds`, `maxRetries`,
+`embedMaxChars` — because `isinstance(True, int)` is true in Python: accepting it printed
+`NAN_RERANK_DEPTH=true`, and the MCP parses that line with `int()`, so a settings file advertised as valid
+crashed the tool on its first call. It now fails at load time with `must be an integer, got a boolean`.
+And a string value must stay on one line: the bridge prints one `KEY=value` line per variable and the
+plugin builds the child environment by splitting that output on newlines, so a value carrying a line break
+or a NUL would inject another variable — including a credential — past every name check. `urlparse` strips
+line breaks before parsing, so the endpoint keys are covered by the same rule.
 
 ## Embedding cache
 Embeddings are content-addressed (SHA-256 of the provider fingerprint + text) and persist across processes. The fingerprint covers everything that changes the vector space — provider, embed model and embed base URL — so changing `NAN_EMBED_MODEL` or `NAN_EMBED_BASE_URL` starts a fresh set of entries instead of reusing vectors from the old model, while changing the rerank endpoint or model leaves every stored vector valid, because rerank produces no vectors; nothing can go stale, and no TTL is needed. With `NAN_CACHE_PATH` unset the server keeps them at `~/.engram/smart-retrieval/embeddings.json` (the same state directory telemetry uses); set `NAN_CACHE_PATH=/some/file.json` to put them elsewhere, or to `-` / `off` to disable the disk cache entirely so the store is in-memory only for that process. Saves are atomic (written aside and renamed into place) and never raise, so a concurrent reader never sees a truncated file; a missing parent directory is created, and an unreadable or corrupt cache file is treated as empty, so a damaged cache costs one re-embedding instead of a failed search.

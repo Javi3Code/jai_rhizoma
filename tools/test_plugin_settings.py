@@ -27,6 +27,21 @@ def run_bridge(settings_content: str) -> subprocess.CompletedProcess:
             os.remove(temp_path)
 
 
+def schema():
+    """The bridge's own schema, so a test covers every key it declares instead
+    of a list written here that can fall behind it."""
+    tools_dir = os.path.join(REPO_ROOT, "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import settings_bridge
+
+    return settings_bridge.SCHEMA
+
+
+def keys_of_type(expected: str):
+    return sorted(key for key, spec in schema().items() if spec["type"] == expected)
+
+
 def split_endpoint_lines(result: subprocess.CompletedProcess):
     """The lines that configure the per-capability endpoints, excluding the
     pre-existing NAN_RERANK_DEPTH knob, which is a fusion parameter, and the
@@ -611,6 +626,239 @@ class TestCredentialKeyShapes(unittest.TestCase):
         for key in settings_bridge.SCHEMA:
             with self.subTest(key=key):
                 self.assertFalse(settings_bridge.is_forbidden_key(key))
+
+
+class TestBooleanIsNotAnInteger(unittest.TestCase):
+    """`isinstance(True, int)` is `True` in Python, so a JSON boolean used to
+    pass every integer key. The bridge then printed `NAN_RERANK_DEPTH=true`, and
+    `tools/smart_retrieval_mcp.py` parses that line with
+    `int(os.environ.get("NAN_RERANK_DEPTH", "20"))`, which raises. A settings
+    file the user was told was valid therefore crashed the tool on its first
+    call instead of being refused at load time.
+
+    The refusal belongs to the schema, not to one key: every integer key refuses
+    a boolean, with a message that says what to write instead.
+    """
+
+    BOOLEANS = (True, False)
+
+    def test_every_integer_key_refuses_a_json_boolean(self):
+        integer_keys = keys_of_type("integer")
+        # Guard the guard: an empty or stale sweep would pass silently.
+        self.assertIn("rerankDepth", integer_keys)
+        self.assertIn("embedMaxChars", integer_keys)
+        for key in integer_keys:
+            for value in self.BOOLEANS:
+                with self.subTest(key=key, value=json.dumps(value)):
+                    result = run_bridge(json.dumps({key: value}))
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("Validation Error", result.stderr)
+                    self.assertIn(key, result.stderr)
+                    self.assertIn("must be an integer", result.stderr)
+                    self.assertIn("boolean", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_the_message_says_what_an_integer_looks_like(self):
+        # A human reads this at load time; "got bool" is not actionable.
+        result = run_bridge(json.dumps({"rerankDepth": True}))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("got a boolean", result.stderr)
+        self.assertIn("whole number", result.stderr)
+
+    def test_other_wrong_types_keep_their_own_refusal(self):
+        # PRESERVE: only the boolean confusion is special-cased; a quoted number
+        # and a fractional one are still refused for not being integers.
+        for value in ("15", 15.5, [], {}):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"topK": value}))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("must be an integer, got", result.stderr)
+                self.assertNotIn("boolean", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_the_crashing_value_is_never_emitted(self):
+        # The round trip that matters: whatever the bridge prints for an integer
+        # key, the MCP parses with `int(<value>)`. A boolean file now prints
+        # nothing, while `int("true")` -- the exact call the MCP made on the
+        # line the old bridge printed -- is the crash that no longer happens.
+        result = run_bridge(json.dumps({"rerankDepth": True, "topK": True}))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("NAN_RERANK_DEPTH", result.stdout)
+        self.assertNotIn("NAN_TOP_K", result.stdout)
+        with self.assertRaises(ValueError):
+            int("true")
+
+    def test_every_integer_line_emitted_is_one_int_accepts(self):
+        # The other half of the same round trip: for a valid file the bridge
+        # prints a bare integer, so the MCP's int() cannot fail on it.
+        for key in keys_of_type("integer"):
+            with self.subTest(key=key):
+                value = max(7, schema()[key].get("min", 0))
+                result = run_bridge(json.dumps({key: value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = result.stdout.strip().split('\n')
+                self.assertEqual(len(lines), 1)
+                name, _, emitted = lines[0].partition('=')
+                self.assertTrue(name.startswith("NAN_"))
+                self.assertEqual(int(emitted), value)
+
+    def test_boolean_keys_still_take_true_and_false(self):
+        # PRESERVE: the boolean type itself is untouched -- rejecting a boolean
+        # where an integer belongs must not reject it where a boolean belongs.
+        result = run_bridge(
+            json.dumps(
+                {
+                    "useEngramCandidates": True,
+                    "reviewMode": False,
+                    "enabled": True,
+                }
+            )
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip().split('\n'), ["NAN_USE_ENGRAM_CANDIDATES=true"]
+        )
+
+
+class TestStringValuesStayOnOneLine(unittest.TestCase):
+    """The bridge's output is one `KEY=value` line per variable, and the plugin
+    builds the child environment by splitting it on newlines, so a string value
+    that carries a line break injects a variable: `embedModel: "m\\nNAN_TOP_K=1"`
+    validated and the second line reached the environment the tool runs with.
+    That also let a settings file put `NAN_API_KEY` in the environment -- the one
+    thing the schema refuses to hold -- and re-introduced the boolean-crash path
+    through an integer variable that had never been validated as one.
+
+    A value is one line, or it is refused. `urlparse` silently strips line
+    breaks, so the URL keys needed this check too: a newline-carrying URL passed
+    the URL validator and split the output line.
+    """
+
+    def _value_keys(self):
+        for key in keys_of_type("string"):
+            if schema()[key].get("format") == "url":
+                yield key, "http://127.0.0.1:8000/v1\nNAN_TOP_K=1"
+            else:
+                yield key, "x\nNAN_TOP_K=1"
+
+    def test_a_line_break_cannot_inject_a_variable(self):
+        for key, value in self._value_keys():
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: value}))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn(key, result.stderr)
+                self.assertIn("single line", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("NAN_TOP_K", result.stdout)
+
+    def test_a_carriage_return_is_refused(self):
+        result = run_bridge(json.dumps({"embedModel": "m\rNAN_TOP_K=1"}))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("single line", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_a_nul_is_refused(self):
+        # It would not break the line protocol, but no environment can hold it.
+        result = run_bridge(json.dumps({"embedModel": "m\u0000x"}))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("single line", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_a_credential_smuggled_through_a_line_break_is_refused(self):
+        result = run_bridge(
+            json.dumps({"embedInstruction": "hi\nNAN_API_KEY=sk-not-a-real-key"})
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("single line", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("NAN_API_KEY", result.stdout)
+        self.assertNotIn("sk-not-a-real-key", result.stderr)
+
+    def test_single_line_values_are_untouched(self):
+        # PRESERVE: punctuation and spaces are ordinary text, not a line break.
+        for value in ("retrieve: the relevant passage", "a=b c?d", "~/.engram/x.db"):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"embedInstruction": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.strip().split('\n'),
+                    [f"NAN_EMBED_INSTRUCTION={value}"],
+                )
+
+
+class TestValidFileOutputIsUnchanged(unittest.TestCase):
+    """PRESERVE: a settings file that validated before this change still
+    validates and still emits byte-identical output.
+
+    Every mapped key is set to a valid value and the whole stdout is pinned as a
+    literal: a change to any line, its order or its formatting fails here.
+    """
+
+    SETTINGS = {
+        "provider": "nan",
+        "fusion": "gated",
+        "rerankDepth": 15,
+        "topK": 5,
+        "cachePath": "/tmp/embeddings.json",
+        "rerankCachePath": "/tmp/scores.json",
+        "engramDb": "~/.engram/engram.db",
+        "useEngramCandidates": True,
+        "telemetryPath": "/tmp/telemetry.jsonl",
+        "telemetryMaxBytes": 1048576,
+        "timeoutSeconds": 45,
+        "maxRetries": 2,
+        "embedBaseUrl": "http://127.0.0.1:8000/v1",
+        "embedModel": "qwen3-embedding",
+        "embedInstruction": (
+            "Given a web search query, retrieve relevant passages that answer the query"
+        ),
+        "embedMaxChars": 512,
+        "rerankBaseUrl": "https://api.nan.builders/v1",
+        "rerankModel": "rerank",
+        "reviewMode": False,
+        "enabled": True,
+        "repoRoot": "/tmp/repo",
+        "transport": "native",
+    }
+
+    EXPECTED_STDOUT = (
+        "NAN_PROVIDER=nan\n"
+        "NAN_FUSION=gated\n"
+        "NAN_RERANK_DEPTH=15\n"
+        "NAN_TOP_K=5\n"
+        "NAN_CACHE_PATH=/tmp/embeddings.json\n"
+        "NAN_RERANK_CACHE_PATH=/tmp/scores.json\n"
+        "NAN_ENGRAM_DB=~/.engram/engram.db\n"
+        "NAN_USE_ENGRAM_CANDIDATES=true\n"
+        "NAN_TELEMETRY_PATH=/tmp/telemetry.jsonl\n"
+        "NAN_TELEMETRY_MAX_BYTES=1048576\n"
+        "NAN_TIMEOUT=45\n"
+        "NAN_MAX_RETRIES=2\n"
+        "NAN_EMBED_BASE_URL=http://127.0.0.1:8000/v1\n"
+        "NAN_EMBED_MODEL=qwen3-embedding\n"
+        "NAN_EMBED_INSTRUCTION=Given a web search query, retrieve relevant passages that answer the query\n"
+        "NAN_EMBED_MAX_CHARS=512\n"
+        "NAN_RERANK_BASE_URL=https://api.nan.builders/v1\n"
+        "NAN_RERANK_MODEL=rerank\n"
+    )
+
+    def test_the_whole_output_is_byte_identical(self):
+        result = run_bridge(json.dumps(self.SETTINGS))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(result.stdout, self.EXPECTED_STDOUT)
+
+    def test_every_mapped_key_is_covered_by_that_golden_file(self):
+        # The golden file is only evidence for the keys it sets.
+        tools_dir = os.path.join(REPO_ROOT, "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import settings_bridge
+
+        self.assertEqual(set(settings_bridge.MAPPING) - set(self.SETTINGS), set())
 
 
 if __name__ == "__main__":
