@@ -1,8 +1,12 @@
 # Research notes: current best practice for a retrieval system like this one
 
-External practice only. Nothing here is our own measurement: what this project measured itself — the ablation,
-the latency percentiles, the embedding-endpoint A/B and the run-to-run variance — lives in
-[Benchmarks](../README.md#benchmarks) and is not repeated in this document.
+Mostly external practice, with two sections that also record what this project measured itself. The
+standing rule is unchanged: a claim that came from a source carries that source, and a number that came
+from our own run carries `[measured]` and links its record. The sustained measurements — the ablation,
+the latency percentiles, the embedding-endpoint A/B and the run-to-run variance — live in
+[Benchmarks](../README.md#benchmarks) and in [the benchmark record](benchmark.md), and a measurement
+appears in this document only where the point being made is about the practice itself, and then it is
+always cross-referenced to its record.
 
 Every claim carries a label and a source, and the labels are deliberately unequal:
 
@@ -11,6 +15,7 @@ Every claim carries a label and a source, and the labels are deliberately unequa
 | `[documented <url>]` | The source states it. We have not re-verified it. |
 | `[documented but weak: <url>]`, `[documented-weak <url>]` | Published, but a single practitioner report, a self-published vendor card, or an unrefereed post. Kept weak on purpose. |
 | `[inferred]` | Our reasoning over documented claims. No source states it directly. |
+| `[measured]` | We ran it ourselves, this project, and the record is linked. Not a source, and never comparable to one. |
 | `[contested: <what>]` | Sources disagree, and the disagreement is not resolved here. |
 | `[thin evidence]` | A weak single source, or no source found at all. Treat as an open question. |
 
@@ -112,6 +117,95 @@ Vendor names are omitted from the prose so the claims stand on their sources, wh
   [pattern sound, sources weak: https://nalar.dev/version-embeddings-for-safe-semantic-search/ and
   https://dennisdarko.org/articles/serving-embeddings-in-production/].
 - Warm versus cold serving cost: no usable source was located [thin evidence].
+
+## 6. A measured surprise: batching, padding, and what was already fixed
+
+Section 5 records that the official efficiency guidance includes length sorting. This section records what
+that actually means inside one batched request, and then a measurement that went the wrong way because we
+assumed the server did not do it.
+
+The mechanism, from the maintainer of the reference embedding library, verbatim: "With smart batching,
+sentences are only padded to the longest sentence in a batch" and "Sentences are first sorted by length,
+and then only the minimal needed padding is applied". The same reply notes that a transformer's runtime is
+quadratic in sequence length, so padding waste does not merely add up, it compounds
+[documented https://github.com/huggingface/sentence-transformers/issues/454].
+
+- **Upstream already ships it.** The local serving stack in use groups an incoming batch by input length
+  and restores the caller's order before answering, and its own change description states the premise
+  plainly — "a batch of mixed lengths spends most of its compute on padding" — reporting 4.6x on a
+  4-billion-parameter embedding checkpoint converted to 4-bit
+  [documented https://github.com/jundot/omlx/pull/2370]. The installed version already contains that
+  change, so no client-side sorting is needed against this stack: the two batched shapes below land within
+  a second of each other, which is what a server-side sort predicts.
+- [measured] Three shapes over the same 38 documents and 17 509 words, method and full record in
+  [the benchmark record](benchmark.md#5-second-measurement-embedding-throughput):
+
+  | shape | wall clock |
+  | :--- | ---: |
+  | sorted into batches of 8 | 16.1 s |
+  | one batch of all 38 | 17.0 s |
+  | one document per request | 19.0 s |
+
+  Sorting client-side bought about 6% and one document per request cost about 3 s on a 17 s run — but the
+  two batched shapes also differ in batch size, so the 0.9 s between them is not attributable to sorting
+  alone. An earlier 10-document experiment had suggested a 2.25x penalty for not sorting; that number was
+  contaminated by server-side caching between the two calls and is withdrawn, in the record and here, not
+  explained away.
+- [measured] Steady state on the same stack is ~1 075 words per second, linear in tokens and independent
+  of how the inputs are grouped: 38 documents / 17 509 words in 16.3 s, 19 documents / 7 951 words in
+  7.1 s, and one 1 635-word document in 1.5 s — same record, same method, rounded numbers. A cost that
+  tracks total tokens is a cost whose batching has already been solved for it.
+- **The lesson, stated plainly:** before optimising batching, check whether the server already sorts. A
+  client-side sort on a sorting server measures noise, and the ~6% above is small enough that it needs its
+  own repeats before anyone calls it an improvement.
+- For the record, the better rule for a server that does **not** sort: sort by length first, then budget
+  the batch instead of counting it — a token budget, `--max-batch-tokens` being the de-facto standard
+  [documented https://github.com/huggingface/text-embeddings-inference], or a shape budget on
+  count x longest², because attention cost is quadratic in length
+  [documented https://dpolens.com/blog/cpu-embedding-5x-faster, 2026-11-07].
+- [inferred] A client-side sort is cheap and never wrong; what is wrong is claiming a win for it before
+  establishing that the server does not already do it.
+
+## 7. What the small-scale argument says, and why this project still runs a pipeline
+
+The best-argued case against a pipeline at this size, in the words of the practitioner making it: "I
+thought I had to reach for fancy RAG, but the LLM has been pretty good about auto-maintaining index files
+and brief summaries of all the documents and it reads all the important related data fairly easily at
+this ~small scale", over a corpus of roughly 100 articles and 400K words
+[documented https://threadreaderapp.com/thread/2039805659525644595.html, 2026-04-02].
+
+Two more, on the same side:
+
+- "don't get hung up on a need for vector databases and embedding. Full text search or even grep/rg are a
+  lot faster and cheaper to work with ... and turn out to work really well if you put them in some kind of
+  agentic tool loop" [documented https://news.ycombinator.com/item?id=46080364, 2025-11-28].
+- "simple bm25 > sota text emb models ... I'm not a vector search hater; they're great for long-tail
+  queries! But you'd be a fool to solely rely on it"
+  [documented https://www.linkedin.com/posts/eugeneyan_yet-another-data-point-where-simple-bm25-activity-7368004550085005312-3x16,
+  2025-08-31].
+- [inferred] These three agree about economics and disagree about nothing except what a query looks like:
+  index files and grep assume the reader can already name words that appear in the document. None of them
+  claims a lexical arm finds a paraphrase.
+
+Which is measurable rather than arguable. On this corpus — [measured], with the full table in the
+[benchmark record](benchmark.md#4-first-measurement-one-run) and the ablation in
+[Benchmarks](../README.md#benchmarks) — the lexical arm alone reached recall@1 0.420 while the semantic
+pipeline reached 0.640 overall, and lexical-class recall stayed at 0.980: the pipeline did not buy its win
+by giving up the queries keyword search already answered. The gap sits exactly where the argument above
+goes quiet — paraphrase recall@1 went from 0.000 on the lexical arm to 0.620 on the semantic arm.
+
+So the pipeline stays. The argument above is recorded because it would win at a different scale, not
+because it is wrong.
+
+What would change our mind, stated before it happens:
+
+- If the corpus stayed at tens of documents and the queries were mostly lexical, an index-file or
+  grep-first approach would be cheaper and equally good. The external claims above are about that regime,
+  and inside it they are right.
+- The measurement that decides it is recall on paraphrase queries, not overall recall: that is where the
+  pipeline earns its place, and a run in which the paraphrase delta collapsed into the noise band would
+  remove the reason to keep it. That number is already in the record and is cheap to re-take whenever the
+  query mix changes.
 
 ## What would change what we do
 

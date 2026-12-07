@@ -116,13 +116,76 @@ session, so the only intended difference between the columns is where the vector
   these numbers favour. It does not move the module's defaults: a local endpoint is a machine's
   configuration, not a library's.
 
-## 5. Reading the result
+## 5. Second measurement: embedding throughput
+
+A throughput measurement of the local embedding path, taken while establishing whether client-side
+batching was worth changing here. It answered the question by removing it — batching is already handled
+upstream — so the honest result is "no change warranted", and the numbers that showed it belong in a
+record rather than in a note.
+
+**Method.** Repeatable as stated, and no more precise than that: the same fixed set of documents each
+time; the same local embedding endpoint; every call issued through the module's own provider rather than
+a hand-rolled HTTP client; wall-clock taken around the whole call, not per document; words counted by
+splitting the document text on whitespace; all figures rounded. Because each figure is rounded
+independently, recomputing a words-per-second quotient from the tables gives small differences — the
+quotient is a derived number, not a second observation.
+
+**Steady state**, three shapes of the same endpoint:
+
+| shape | documents | words | wall clock | words/s |
+| :--- | ---: | ---: | ---: | ---: |
+| many short documents | 38 | 17 509 | 16.3 s | ~1 075 |
+| fewer documents | 19 | 7 951 | 7.1 s | ~1 117 |
+| one long document | 1 | 1 635 | 1.5 s | ~1 084 |
+
+Throughput is flat across document counts spanning 1 to 38 and document lengths spanning a short entry to
+a 1 635-word document, which is what linearity in tokens looks like and is the reason those three shapes
+were chosen.
+
+**Grouping**, the same 38 documents and 17 509 words, three request shapes:
+
+| shape | wall clock |
+| :--- | ---: |
+| one document per request | 19.0 s |
+| one batch of all 38 | 17.0 s |
+| sorted into batches of 8 | 16.1 s |
+
+The 38-document row of the steady-state table and the single-batch row here are separate runs of the
+same document set, which is why their wall clocks differ by under a second rather than agreeing.
+
+**Withdrawn figure.** An earlier experiment over ten documents suggested a 2.25x penalty for not sorting
+by length. It is withdrawn, not explained away: server-side caching carried between the two calls meant
+the second call was answering from a warm cache, so the comparison measured the cache instead of the
+ordering. The contaminated figure stays in this record on purpose — a record that deletes its own failed
+measurement invites the next person to re-run it.
+
+**What these numbers support, and nothing more.** On this stack, embedding cost is linear in tokens and
+independent of how the inputs are grouped into requests. That is consistent with a serving stack that
+already groups a batch by input length and restores caller order, so the padding penalty is already
+handled upstream and no client-side batching change is warranted. It is a decision not to change code,
+and it carries four limits:
+
+- Each shape ran once. None of the gaps carries a spread, so the 0.9 s between the sorted shape and the
+  single batch is not established, and the 2.9 s cost of one document per request is a direction rather
+  than a measured penalty.
+- The two batched shapes differ in batch size as well as in ordering, so the 0.9 s between them cannot
+  be attributed to sorting alone.
+- It says nothing about a stack that does **not** sort, where the batching rules are different ones.
+- It measures this endpoint on this machine, with the documents this corpus happens to contain.
+
+The external practice behind the mechanism — padding waste, and what a server that does not sort should
+budget instead — is recorded in [research-notes.md section
+6](research-notes.md#6-a-measured-surprise-batching-padding-and-what-was-already-fixed), which cites these
+figures back to this section.
+
+## 6. Reading the result
 
 - Report the spread, not the best run. A difference inside the observed run-to-run range is noise,
   and saying so is part of the result.
 - Keep the distinction between what was measured here and what a vendor documents: external practice
   lives in [research-notes.md](research-notes.md) and is labelled as documented, inferred or
-  contested; measured numbers live in this page (section 4 for the embedding A/B) and in
+  contested; measured numbers live in this page (section 4 for the embedding A/B, section 5 for
+  embedding throughput) and in
   `bench/results/` and the repository README for the ablation.
 - When a run cannot be made clean (the endpoint is busy, the checkpoint is missing), record the
   obstacle and the affected artifact instead of publishing a point estimate and a caveat in
