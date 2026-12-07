@@ -166,6 +166,28 @@ class EmbeddingStore(_JsonFileCache):
         return hashlib.sha256(f"{model}:{text}".encode("utf-8")).hexdigest()
 
     @staticmethod
+    def _embed_input(provider: Any, text: str) -> str:
+        """The text the provider will actually send, used as the key's text.
+
+        The pre-embedding cap (``NAN_EMBED_MAX_CHARS``) is applied here, before
+        the hash and before the provider call, because a cached vector belongs
+        to the text the endpoint saw: keying on the caller's original text would
+        serve, for a truncated request, a vector computed from the whole one --
+        a wrong answer rather than a slow one. Turning the cap off therefore
+        re-embeds instead of reusing, and changing its limit is a miss.
+
+        A provider with no ``embed_input`` (a third party implementing only the
+        abstract methods) sends its text unchanged, exactly as before, so every
+        existing cache key stays byte-identical.
+        """
+        prepare = getattr(provider, "embed_input", None)
+        if callable(prepare):
+            sent = prepare(text)
+            if isinstance(sent, str):
+                return sent
+        return text
+
+    @staticmethod
     def _identity(provider: Any) -> str:
         """The part of the key that identifies the embedding function itself."""
         return _JsonFileCache._provider_identity(provider, "fingerprint")
@@ -173,15 +195,23 @@ class EmbeddingStore(_JsonFileCache):
     def vectors(self, provider: Any, texts: List[str]) -> List[List[float]]:
         """
         Returns vectors for given texts, using cache if available.
+
+        *texts* is never mutated. With the cap off, every key and request is
+        byte-identical to the historical behaviour.
         """
         model_name = self._identity(provider)
+        # The cap bites here, before the hash: the key's text must be the text
+        # the endpoint receives, never the text the caller passed in.
+        sent_texts = [self._embed_input(provider, text) for text in texts]
 
         results: List[List[float]] = []
         missing_indices: List[int] = []
         missing_texts: List[str] = []
+        hashes: List[str] = []
 
-        for i, text in enumerate(texts):
+        for i, text in enumerate(sent_texts):
             h = self._compute_hash(model_name, text)
+            hashes.append(h)
             if h in self._cache:
                 results.append(self._cache[h])
                 self.hits += 1
@@ -197,11 +227,9 @@ class EmbeddingStore(_JsonFileCache):
             new_vectors = provider.embed(missing_texts)
             
             for idx, vec in zip(missing_indices, new_vectors):
-                # We need to know which hash this was to store it
-                # Let's recompute or store it.
-                # Since we are in a loop, it's easier to just recompute.
-                h_miss = self._compute_hash(model_name, texts[idx])
-                self._cache[h_miss] = vec
+                # The hash computed above is this exact text's key; recomputing
+                # it here was the only place the key could drift.
+                self._cache[hashes[idx]] = vec
                 results[idx] = vec
 
             self._save_cache()

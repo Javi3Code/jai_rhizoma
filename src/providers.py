@@ -11,6 +11,56 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 
 
+# The pre-embedding text cap: a measurement knob, off unless set.
+#
+# The remaining levers for embedding cost are a smaller model or fewer tokens
+# per document, and both change what a vector represents -- so neither may be
+# adopted on intuition (odd/tasks/rerank-cache-and-embed-variants.md, S4/S6).
+# This knob exists so the second one can be *measured* on the same queries with
+# the reranker held constant, and stays off unless someone asks for it.
+#
+# It is expressed in characters (Unicode code points) because a character is a
+# unit a human can reason about and a cut that needs no tokenizer: the same text
+# and the same limit always send the same bytes, on every machine, and the cut
+# never lands inside a code point. "Tokens" would mean trusting whichever
+# tokenizer this layer does not own.
+#
+# Unset, blank, unparsable, ``0`` and negative all mean *off*, never "empty".
+EMBED_MAX_CHARS_ENV = "NAN_EMBED_MAX_CHARS"
+
+
+def resolve_embed_max_chars(value: Optional[str]) -> int:
+    """Parse the cap: characters per text, or ``0`` for off.
+
+    Only a positive integer turns the cap on. Everything else -- unset, blank,
+    a negative number, or text that is not an integer -- is off, because a knob
+    typed at a shell prompt must never silently send empty strings instead of
+    the caller's text.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return 0
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return limit if limit > 0 else 0
+
+
+def truncate_for_embedding(text: str, limit: int) -> str:
+    """The text actually sent for *text*: a deterministic prefix, or all of it.
+
+    A prefix, in characters, from the start: no summarisation, no tokenizer, no
+    ellipsis, and nothing that depends on the text's content. A limit of ``0``
+    or less, or one longer than the text, returns *text* untouched -- which is
+    what keeps an unconfigured run byte-identical to the run before this knob
+    existed.
+    """
+    if limit <= 0 or len(text) <= limit:
+        return text
+    return text[:limit]
+
+
 class Provider(ABC):
     """Base class — all providers implement these methods."""
 
@@ -33,6 +83,33 @@ class Provider(ABC):
     def name(self) -> str:
         """Human-readable provider name."""
         pass
+
+    @property
+    def embed_text_limit(self) -> int:
+        """How many characters of each text may reach the embedder; 0 is off.
+
+        Resolved from ``NAN_EMBED_MAX_CHARS`` on every call rather than once in
+        ``__init__``, so the cap and the cache key derived from it can never
+        disagree: a measurement run may change the limit between calls, and
+        every key then reflects the text that call really sent.
+
+        Deliberately not part of ``fingerprint()``: the cache is keyed by the
+        sent text, so an unchanged text must keep its unchanged key, and the
+        limit is already expressed there whenever it bites.
+        """
+        return resolve_embed_max_chars(os.environ.get(EMBED_MAX_CHARS_ENV))
+
+    def embed_input(self, text: str) -> str:
+        """The exact text this provider will send for *text*.
+
+        ``embed()`` applies this to every input, queries included, and a
+        content-addressed cache must key on the result rather than on the
+        caller's original text: a cached vector was computed from what the
+        endpoint saw, so keying on anything else serves a vector for text the
+        endpoint never received. Providers that preprocess text must override
+        this in step with ``embed()``.
+        """
+        return truncate_for_embedding(text, self.embed_text_limit)
 
     def fingerprint(self) -> str:
         """Identity of the embedding function, for content-addressed caching.
@@ -71,6 +148,11 @@ class NaNProvider(Provider):
     Resolution is first-match-wins per capability; ``NAN_BASE_URL`` and
     ``NAN_API_KEY`` stay the shared fallback, so an environment that sets only
     those two behaves exactly as it always has.
+
+    ``NAN_EMBED_MAX_CHARS`` optionally caps how many characters of each text
+    reach the embedder (see the module docstring and ``embed_input``). It is a
+    measurement knob, off by default, and it applies to every text embedded --
+    queries included -- never to the rerank texts and never to the batch total.
     """
 
     DEFAULT_BASE_URL = "https://api.nan.builders/v1"
@@ -170,7 +252,13 @@ class NaNProvider(Provider):
         all_embeddings = []
         for i in range(0, len(texts), 100):
             chunk = texts[i : i + 100]
-            body = {"model": self.embed_model, "input": chunk}
+            # Per text, never the batch: the cap bounds what one vector
+            # represents, so a batch of three texts still sends three capped
+            # texts. ``embed_input`` is the same call the cache keys on.
+            body = {
+                "model": self.embed_model,
+                "input": [self.embed_input(text) for text in chunk],
+            }
             resp = self._request(
                 "POST",
                 "/embeddings",
@@ -312,7 +400,11 @@ class OpenAIProvider(Provider):
     def embed(self, texts: List[str]) -> List[List[float]]:
         import openai
         client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url, timeout=self.timeout)
-        resp = client.embeddings.create(input=texts, model=self.embed_model)
+        # Same optional cap as NaNProvider: the rule belongs to the embedding
+        # path a caller can reason about, not to one vendor's provider class.
+        resp = client.embeddings.create(
+            input=[self.embed_input(text) for text in texts], model=self.embed_model
+        )
         return [data.embedding for data in resp.data]
 
     def rerank(self, query: str, docs: List[str]) -> List[Dict[str, Any]]:
