@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import sys
+from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional, Union
 
 # Mapping of setting keys to environment variable names
@@ -17,6 +19,13 @@ MAPPING = {
     "telemetryMaxBytes": "NAN_TELEMETRY_MAX_BYTES",
     "timeoutSeconds": "NAN_TIMEOUT",
     "maxRetries": "NAN_MAX_RETRIES",
+    # Each retrieval capability can be served by a different OpenAI-compatible
+    # server. These are deliberately last: a settings file that only uses the
+    # legacy keys emits exactly the lines it emitted before, in the same order.
+    "embedBaseUrl": "NAN_EMBED_BASE_URL",
+    "embedModel": "NAN_EMBED_MODEL",
+    "rerankBaseUrl": "NAN_RERANK_BASE_URL",
+    "rerankModel": "NAN_RERANK_MODEL",
 }
 
 # Schema for validation
@@ -32,6 +41,13 @@ SCHEMA = {
     "telemetryMaxBytes": {"type": "integer", "min": 1024, "nullable": True},
     "timeoutSeconds": {"type": "integer", "min": 1},
     "maxRetries": {"type": "integer", "min": 0},
+    # Endpoint keys: nullable, so an untouched install keeps both capabilities
+    # on the shared fallback and only the server the user names moves.
+    # "format": "url" means an http(s) URL without embedded credentials.
+    "embedBaseUrl": {"type": "string", "format": "url", "nullable": True},
+    "embedModel": {"type": "string", "nullable": True},
+    "rerankBaseUrl": {"type": "string", "format": "url", "nullable": True},
+    "rerankModel": {"type": "string", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},
     # Plugin-level switches: they decide HOW the capability is registered, so
     # they intentionally have no environment mapping.
@@ -43,9 +59,86 @@ SCHEMA = {
 # A key belongs in the environment, never in a repo-adjacent settings file.
 FORBIDDEN_KEYS = {"apiKey", "apikey", "api_key", "NAN_API_KEY", "token", "secret"}
 
+# The explicit set cannot cover the prefixed variants a per-capability setting
+# invites, so the rule looks at the *shape* of the name instead of trying to
+# anticipate every prefix.
+#
+# Refused as a credential:
+#   - `apikey` squashed of case and separators, anywhere in the name: api_key,
+#     api-key, apikey, embedApiKey, embedApikey, embed-apikey, apikeyPrefix,
+#     NAN_EMBED_API_KEY;
+#   - `token`, `secret`, `password`, `passwd` as a whole snake/kebab segment
+#     (`embed_token`, `db_password`, `token`);
+#   - a camelCase name whose **trailing** word is one of those singular words
+#     (`embedApiKey`, `accessToken`, `dbPassword`).
+#
+# Deliberately NOT a credential: a name that only *carries* the word as a
+# prefix or an inflection -- `maxTokens`, `tokenBudget`, `tokensPerMinute`,
+# `max_tokens`, `keychainPath`, `monkey`, `tokenize`. Those fall through to the
+# ordinary unknown-setting error, which is the true reason.
+#
+# ONE documented residual: the singular compound `maxToken` ends in `Token`
+# exactly like `accessToken` does, and no shape separates a limit from a secret.
+# A list of quantity prefixes (max, min, num) would be an allow-list that never
+# ends (totalToken, chunkToken, ctxToken) and would still be guessing, so it is
+# refused as a credential on purpose. Both READMEs say so, and
+# test_singular_limit_name_is_a_documented_limitation pins it.
+CREDENTIAL_WORDS = frozenset({"token", "secret", "password", "passwd"})
+CREDENTIAL_TRAILING_WORDS = (
+    "Key",
+    "Token",
+    "Secret",
+    "Password",
+    "Passwd",
+)
+
+
+def is_forbidden_key(key: str) -> bool:
+    if key in FORBIDDEN_KEYS:
+        return True
+
+    # Squash case and separators first, so neither can hide a credential: one
+    # check covers api_key, api-key, apikey, embedApiKey, embedApikey,
+    # embed-apikey, apikeyPrefix and NAN_EMBED_API_KEY.
+    if "apikey" in re.sub(r"[^a-z0-9]", "", key.lower()):
+        return True
+
+    if re.search(r"[_\-]", key) or key.islower():
+        # snake_case, kebab-case or a single lowercase word: the credential word
+        # must be a whole segment, never a substring, so `max_tokens`, `monkey`
+        # and `tokenize` stay ordinary unknown keys.
+        segments = [s for s in re.split(r"[^a-z0-9]+", key.lower()) if s]
+        return any(segment in CREDENTIAL_WORDS for segment in segments)
+
+    # camelCase / PascalCase: only the trailing word names the credential.
+    return key.endswith(CREDENTIAL_TRAILING_WORDS)
+
+
+def validate_url(key: str, value: str) -> None:
+    """Reject anything the provider would turn into a malformed request.
+
+    Parsed rather than pattern-matched, so `ftp://host`, a bare `host:port`,
+    `http://` and a padded value are all refused at load time with a message
+    that names the key, instead of failing on the first retrieval call.
+    """
+    if value != value.strip():
+        raise ValueError(f"Setting '{key}' must be an http(s) URL, got '{value}'")
+
+    parsed = urlparse(value)
+    # A userinfo section is a credential in the settings file, which is the one
+    # thing this schema refuses to hold.
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(
+            f"Setting '{key}' must not carry a credential. "
+            "Put the key in the environment as NAN_API_KEY (or NAN_EMBED_API_KEY / "
+            f"NAN_RERANK_API_KEY) instead. Expected an http(s) URL without user info, got '{value}'"
+        )
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Setting '{key}' must be an http(s) URL, got '{value}'")
+
 
 def validate_setting(key: str, value: Any) -> None:
-    if key in FORBIDDEN_KEYS:
+    if is_forbidden_key(key):
         raise ValueError(
             f"Setting '{key}' is not allowed in the settings file. "
             "Put the key in the environment as NAN_API_KEY instead."
@@ -84,6 +177,10 @@ def validate_setting(key: str, value: Any) -> None:
     # Min check
     if "min" in spec and value < spec["min"]:
         raise ValueError(f"Setting '{key}' must be at least {spec['min']}, got {value}")
+
+    # Format check
+    if spec.get("format") == "url":
+        validate_url(key, value)
 
 def _apply_env(settings: dict) -> None:
     """Settings are the single source of truth; env is how the modules see them."""

@@ -1,8 +1,13 @@
 import subprocess
 import json
 import os
+import sys
 import tempfile
 import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BRIDGE = os.path.join(REPO_ROOT, "tools", "settings_bridge.py")
+
 
 def run_bridge(settings_content: str) -> subprocess.CompletedProcess:
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json', delete=False) as tf:
@@ -11,14 +16,26 @@ def run_bridge(settings_content: str) -> subprocess.CompletedProcess:
     
     try:
         result = subprocess.run(
-            ['python3', 'tools/settings_bridge.py', temp_path],
+            ['python3', BRIDGE, temp_path],
             capture_output=True,
-            text=True
+            text=True,
+            cwd=REPO_ROOT,
         )
         return result
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
+
+
+def split_endpoint_lines(result: subprocess.CompletedProcess):
+    """The lines that configure the per-capability endpoints, excluding the
+    pre-existing NAN_RERANK_DEPTH knob, which is a fusion parameter."""
+    return [
+        line
+        for line in result.stdout.strip().split('\n')
+        if line.startswith('NAN_EMBED_')
+        or (line.startswith('NAN_RERANK_') and not line.startswith('NAN_RERANK_DEPTH='))
+    ]
 
 class TestPluginSettings(unittest.TestCase):
 
@@ -94,6 +111,252 @@ class TestPluginSettings(unittest.TestCase):
         result_bad = run_bridge(json.dumps(settings_bad))
         self.assertNotEqual(result_bad.returncode, 0)
         self.assertIn("must be a boolean", result_bad.stderr)
+
+class TestSplitEndpointSettings(unittest.TestCase):
+    """Settings keys that move each retrieval capability to its own endpoint.
+
+    The plugin turns the bridge's KEY=value output into the child process
+    environment, so the settings file is the supported way to install the
+    per-capability split. Credentials stay out of it.
+    """
+
+    NEW_KEYS = {
+        "embedBaseUrl": "http://127.0.0.1:8000/v1",
+        "embedModel": "qwen3-embedding",
+        "rerankBaseUrl": "http://127.0.0.1:8001/v1",
+        "rerankModel": "rerank",
+    }
+
+    def test_each_new_key_converts_to_its_provider_variable(self):
+        expected = {
+            "embedBaseUrl": "NAN_EMBED_BASE_URL=http://127.0.0.1:8000/v1",
+            "embedModel": "NAN_EMBED_MODEL=qwen3-embedding",
+            "rerankBaseUrl": "NAN_RERANK_BASE_URL=http://127.0.0.1:8001/v1",
+            "rerankModel": "NAN_RERANK_MODEL=rerank",
+        }
+        for key, line in expected.items():
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: self.NEW_KEYS[key]}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip().split('\n'), [line])
+
+    def test_mapping_is_exactly_the_four_variables(self):
+        result = run_bridge(json.dumps(self.NEW_KEYS))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            sorted(split_endpoint_lines(result)),
+            sorted(
+                [
+                    "NAN_EMBED_BASE_URL=http://127.0.0.1:8000/v1",
+                    "NAN_EMBED_MODEL=qwen3-embedding",
+                    "NAN_RERANK_BASE_URL=http://127.0.0.1:8001/v1",
+                    "NAN_RERANK_MODEL=rerank",
+                ]
+            ),
+        )
+        # No fifth variable, and no credential variable invented: keys never
+        # reach the provider from a settings file.
+        self.assertEqual(len(split_endpoint_lines(result)), 4)
+        self.assertNotIn("API_KEY", result.stdout)
+
+    def test_absent_keys_emit_nothing_new(self):
+        settings = {
+            "provider": "nan",
+            "fusion": "weighted",
+            "rerankDepth": 20,
+            "topK": 10,
+            "maxRetries": 2,
+        }
+        result = run_bridge(json.dumps(settings))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(split_endpoint_lines(result), [])
+        self.assertEqual(
+            result.stdout.strip().split('\n'),
+            [
+                "NAN_PROVIDER=nan",
+                "NAN_FUSION=weighted",
+                "NAN_RERANK_DEPTH=20",
+                "NAN_TOP_K=10",
+                "NAN_MAX_RETRIES=2",
+            ],
+        )
+
+    def test_null_values_emit_nothing(self):
+        # What settings.example.json ships: an untouched install keeps today's
+        # behaviour, because both capabilities fall back to the shared URL.
+        result = run_bridge(json.dumps({key: None for key in self.NEW_KEYS}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_credential_through_a_new_key_is_refused(self):
+        for key in (
+            "embedApiKey",
+            "embed_api_key",
+            "NAN_EMBED_API_KEY",
+            "rerankApiKey",
+            "rerankToken",
+            "apiKey",
+        ):
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: "sk-not-a-real-key"}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("not allowed in the settings file", result.stderr)
+                self.assertIn("NAN_API_KEY", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_inline_credential_in_an_endpoint_url_is_refused(self):
+        result = run_bridge(
+            json.dumps({"embedBaseUrl": "http://user:sk-not-a-real-key@127.0.0.1:8000/v1"})
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Validation Error", result.stderr)
+        self.assertIn("embedBaseUrl", result.stderr)
+        self.assertIn("credential", result.stderr.lower())
+        self.assertEqual(result.stdout, "")
+
+    def test_invalid_endpoint_url_is_refused(self):
+        cases = (
+            ("embedBaseUrl", "ftp://127.0.0.1:8000/v1", "http(s) URL"),
+            ("embedBaseUrl", "127.0.0.1:8000/v1", "http(s) URL"),
+            ("embedBaseUrl", "", "http(s) URL"),
+            ("rerankBaseUrl", "http://", "http(s) URL"),
+            ("rerankBaseUrl", 8000, "must be a string"),
+        )
+        for key, value, expected in cases:
+            with self.subTest(key=key, value=value):
+                result = run_bridge(json.dumps({key: value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn(key, result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("Unknown setting", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_shipped_example_settings_validates_and_emits_nothing_new(self):
+        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        result = subprocess.run(
+            ['python3', 'tools/settings_bridge.py', example],
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(split_endpoint_lines(result), [])
+        with open(example, "r", encoding="utf-8") as f:
+            shipped = json.load(f)
+        for key in self.NEW_KEYS:
+            self.assertIn(key, shipped)
+
+
+class TestCredentialKeyShapes(unittest.TestCase):
+    """The settings file refuses a *credential-shaped name*, not every name that
+    happens to contain the word.
+
+    A false credential message is worse than an unknown-key message: it states a
+    reason that is not true and hides the real one (the key does not exist), and
+    it would permanently block any future legitimate limit whose name carries the
+    word `token`.
+    """
+
+    CREDENTIAL_SHAPED = (
+        # exact and snake/kebab segment matches
+        "apiKey",
+        "apikey",
+        "api_key",
+        "api-key",
+        "NAN_API_KEY",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "NAN_EMBED_API_KEY",
+        "embed_api_key",
+        "embed-api-key",
+        "embed_token",
+        "rerank_token",
+        "db_password",
+        # camelCase whose trailing word is the credential word
+        "embedApiKey",
+        "rerankApiKey",
+        "embedAccessKey",
+        "accessToken",
+        "rerankToken",
+        "embedSecret",
+        "dbPassword",
+        # `apikey` squashed of case and separators, anywhere in the name: a
+        # prefix or a suffix around the word cannot hide it from the detector.
+        "embed-apikey",
+        "embed_apikey",
+        "embedApikey",
+        "rerank-apikey",
+        "X-apikey",
+        "apikeyPrefix",
+    )
+
+    # A limit, not a secret: the credential word is a prefix or an inflection.
+    NON_CREDENTIAL = (
+        "maxTokens",
+        "tokenBudget",
+        "tokensPerMinute",
+        "max_tokens",
+        "tokensPerChunk",
+        "tokenBudgetMs",
+        "keychainPath",
+        "monkey",
+        "tokenize",
+    )
+
+    def test_credential_shaped_names_are_refused_as_credentials(self):
+        for key in self.CREDENTIAL_SHAPED:
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: "sk-not-a-real-key"}))
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("not allowed in the settings file", result.stderr)
+                self.assertIn("NAN_API_KEY", result.stderr)
+                self.assertNotIn("Unknown setting", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_non_credential_token_names_get_the_unknown_setting_error(self):
+        for key in self.NON_CREDENTIAL:
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: 512}))
+                # Still refused — the key does not exist — but for the true reason.
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("Unknown setting", result.stderr)
+                self.assertIn(key, result.stderr)
+                self.assertNotIn("not allowed in the settings file", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_singular_limit_name_is_a_documented_limitation(self):
+        """Deliberate, not accidental: the rule reads shape, not meaning.
+
+        `maxToken` ends in `Token` exactly like `accessToken` does, and no shape
+        separates a limit from a secret. A list of quantity prefixes (max, min,
+        num) would be an allow-list that never ends -- totalToken, chunkToken,
+        ctxToken -- and would still be guessing. So the singular compound is
+        refused as a credential and both READMEs state the residual; the
+        prefixed and inflected forms in NON_CREDENTIAL stay unknown keys.
+        """
+        result = run_bridge(json.dumps({"maxToken": 512}))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Validation Error", result.stderr)
+        self.assertIn("not allowed in the settings file", result.stderr)
+        self.assertNotIn("Unknown setting", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_every_key_in_the_schema_passes_credential_detection(self):
+        # The narrowing must not reject a supported key: the schema is the set of
+        # names the detector may never flag.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import settings_bridge
+
+        for key in settings_bridge.SCHEMA:
+            with self.subTest(key=key):
+                self.assertFalse(settings_bridge.is_forbidden_key(key))
+
 
 if __name__ == "__main__":
     unittest.main()

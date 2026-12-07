@@ -21,7 +21,50 @@ key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outr
 | `useEngramCandidates` | `true` | `false` means only caller-supplied candidates are ranked |
 | `timeoutSeconds` | `30` | per-request timeout |
 | `maxRetries` | `2` | bounded retries on 429 / 5xx |
+| `embedBaseUrl` | `null` | embeddings endpoint; `null` falls back to the shared base URL, so both capabilities stay on one server |
+| `embedModel` | `null` | embeddings model id; `null` keeps the module's own default |
+| `rerankBaseUrl` | `null` | rerank endpoint; `null` falls back to the shared base URL |
+| `rerankModel` | `null` | rerank model id; `null` keeps the module's own default |
 | `reviewMode` | `null` | **ignored by design** — see below |
+
+## Moving one capability
+
+`embedBaseUrl` / `rerankBaseUrl` and their models move the embeddings stage and the rerank stage
+independently, so one of them can run on a local OpenAI-compatible server while the other stays remote.
+The plugin converts these four settings to `NAN_EMBED_BASE_URL`, `NAN_EMBED_MODEL`, `NAN_RERANK_BASE_URL`
+and `NAN_RERANK_MODEL` in the child process environment: the settings file is what you install, the
+variables are the interface the Python module reads.
+
+```json
+{
+  "embedBaseUrl": "http://127.0.0.1:8000/v1",
+  "embedModel": "qwen3-embedding",
+  "rerankBaseUrl": null,
+  "rerankModel": null
+}
+```
+
+`null` emits nothing, so both capabilities fall back to the shared base URL and the module keeps its own
+model defaults: a settings file with these four keys set to `null` behaves exactly like one that omits
+them, which is why an untouched install keeps today's routing.
+
+Three rules the schema enforces, because a mistake here would cost a silent fallback instead of an error:
+
+- **No credential lives in the settings file.** There is no `embedApiKey` or `rerankApiKey`, and a
+  credential-shaped *name* is refused: `apikey` squashed of case and separators anywhere in the name
+  (`embedApiKey`, `embedApikey`, `embed_apikey`, `apikeyPrefix`), `token` / `secret` / `password` / `passwd`
+  as a whole snake or kebab segment, or a camelCase name whose trailing word is one of those
+  (`accessToken`, `dbPassword`). A limit that only *carries* the word is **not** treated as a credential —
+  `maxTokens` and `tokenBudget` fail as the unknown keys they are, which is the true reason. The one
+  documented residual is the singular compound: `maxToken` ends in `Token` like `accessToken` does, so it is
+  refused as a credential on purpose. Keys come from the environment: the shared key, or a per-capability
+  key for the half that needs a different one.
+- **A URL must be `http` or `https` with a host**, and must not carry user info —
+  `http://user:key@127.0.0.1:8000/v1` is a credential, so it is refused. Anything else (`ftp://`, a bare
+  `host:port`, an empty string) stops the extension from loading with a message naming the setting,
+  instead of surfacing later as a malformed retrieval request.
+- **Moving `embedBaseUrl` or `embedModel` starts a fresh set of cached embeddings**, while moving the
+  rerank endpoint invalidates nothing, because rerank produces no vectors.
 
 ## Why `transport` exists
 

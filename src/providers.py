@@ -51,27 +51,73 @@ class NaNProvider(Provider):
     """
     Default: NaN.builders embeddings + reranking (GRATIS, unlimited).
     Uses qwen3-embedding (4096 dims) and rerank (Qwen3-Reranker-8B).
+
+    Base URL, credential and model are resolved **per capability**, so one
+    instance can embed against a local OpenAI-compatible server while it
+    reranks on NaN, and either half can be moved again by configuration alone.
+    Resolution is first-match-wins per capability; ``NAN_BASE_URL`` and
+    ``NAN_API_KEY`` stay the shared fallback, so an environment that sets only
+    those two behaves exactly as it always has.
     """
 
+    DEFAULT_BASE_URL = "https://api.nan.builders/v1"
+
+    # The capability-specific credential variable, named in that capability's
+    # own error, because a missing key must say which one to set.
+    _CAPABILITY_KEY_VARS = {"embed": "NAN_EMBED_API_KEY", "rerank": "NAN_RERANK_API_KEY"}
+
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or os.environ.get("NAN_API_KEY")
-        self.base_url = os.environ.get("NAN_BASE_URL", "https://api.nan.builders/v1").rstrip("/")
+        # Shared fallback. The constructor argument keeps winning over
+        # NAN_API_KEY, as it always has; a capability-specific variable wins
+        # over both because it is the more specific statement of intent.
+        shared_key = api_key or os.environ.get("NAN_API_KEY")
+
+        self.embed_base_url = self._resolve_base_url("NAN_EMBED_BASE_URL")
+        self.rerank_base_url = self._resolve_base_url("NAN_RERANK_BASE_URL")
+        self.embed_api_key = os.environ.get("NAN_EMBED_API_KEY") or shared_key
+        self.rerank_api_key = os.environ.get("NAN_RERANK_API_KEY") or shared_key
+
         self.embed_model = os.environ.get("NAN_EMBED_MODEL", "qwen3-embedding")
         self.rerank_model = os.environ.get("NAN_RERANK_MODEL", "rerank")
+
+        # Shared knobs, deliberately not split: timeout and retry policy are
+        # properties of this client, not of one capability.
         self.timeout = float(os.environ.get("NAN_TIMEOUT", "30"))
         self.max_retries = int(os.environ.get("NAN_MAX_RETRIES", "2"))
         self.max_retry_wait = float(os.environ.get("NAN_MAX_RETRY_WAIT", "5"))
 
-    def _request(self, method: str, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
-        if not self.api_key:
-            raise ValueError("NAN_API_KEY is not set")
+    @classmethod
+    def _resolve_base_url(cls, capability_var: str) -> str:
+        """First match wins: the capability variable, NAN_BASE_URL, then NaN."""
+        value = (
+            os.environ.get(capability_var)
+            or os.environ.get("NAN_BASE_URL")
+            or cls.DEFAULT_BASE_URL
+        )
+        return value.rstrip("/")
 
-        url = f"{self.base_url}{path}"
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Dict[str, Any],
+        *,
+        base_url: str,
+        api_key: Optional[str],
+        capability: str,
+    ) -> Dict[str, Any]:
+        if not api_key:
+            raise ValueError(
+                f"no credential for {capability}: set "
+                f"{self._CAPABILITY_KEY_VARS[capability]} or NAN_API_KEY"
+            )
+
+        url = f"{base_url}{path}"
         req = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
             headers={
-                "Authorization": f"Bearer {self.api_key}",
+                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
             method=method,
@@ -112,7 +158,14 @@ class NaNProvider(Provider):
         for i in range(0, len(texts), 100):
             chunk = texts[i : i + 100]
             body = {"model": self.embed_model, "input": chunk}
-            resp = self._request("POST", "/embeddings", body)
+            resp = self._request(
+                "POST",
+                "/embeddings",
+                body,
+                base_url=self.embed_base_url,
+                api_key=self.embed_api_key,
+                capability="embed",
+            )
             
             # OpenAI-compatible response: {"data":[{"index":0,"embedding":[...]}]}
             # Order by `index` inside each chunk: if the service ever returns the
@@ -134,7 +187,14 @@ class NaNProvider(Provider):
             "query": query,
             "documents": docs,
         }
-        resp = self._request("POST", "/rerank", body)
+        resp = self._request(
+            "POST",
+            "/rerank",
+            body,
+            base_url=self.rerank_base_url,
+            api_key=self.rerank_api_key,
+            capability="rerank",
+        )
 
         # Parsing tolerance: accept 'results' or 'data', each item with 'index'/'document_index' 
         # and a score under 'relevance_score'/'score'.
@@ -161,15 +221,25 @@ class NaNProvider(Provider):
         because it runs on every ``SmartRetrieval()`` auto-selection. A wrong
         key, a dead endpoint or a rate limit surfaces on the first real call and
         degrades there -- which is where the fallback belongs.
+
+        The embed credential is the one that decides: both ``smart_search``
+        and ``find_related`` embed before they can rank anything, so a
+        rerank-only configuration would be selected and then fail on every
+        single call, hiding the failure instead of reporting it.
         """
-        return bool(self.api_key)
+        return bool(self.embed_api_key)
 
     def name(self) -> str:
         return "nan"
 
     def fingerprint(self) -> str:
-        """Model id and endpoint, because both change the vector space."""
-        return f"{self.name()}:{self.embed_model}:{self.base_url}"
+        """Provider, embed model and embed endpoint: the vector space itself.
+
+        The rerank endpoint and model are deliberately absent. They produce no
+        vectors, so moving rerank must not invalidate a cache of embeddings,
+        while moving the embed endpoint or model must.
+        """
+        return f"{self.name()}:{self.embed_model}:{self.embed_base_url}"
 
 
 class KeywordProvider(Provider):

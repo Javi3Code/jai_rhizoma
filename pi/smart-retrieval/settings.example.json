@@ -13,5 +13,9 @@
   "telemetryMaxBytes": null,
   "timeoutSeconds": 30,
   "maxRetries": 2,
+  "embedBaseUrl": null,
+  "embedModel": null,
+  "rerankBaseUrl": null,
+  "rerankModel": null,
   "reviewMode": null
 }

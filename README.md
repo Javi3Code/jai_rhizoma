@@ -175,9 +175,16 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 
 | Env variable | Default | Meaning |
 |---|---|---|
-| `NAN_API_KEY` | unset | NaN key (`sk-…`). Without it the module runs on the keyword fallback |
-| `NAN_BASE_URL` | `https://api.nan.builders/v1` | NaN OpenAI-compatible base URL |
+| `NAN_API_KEY` | unset | shared key (`sk-…`), used by whichever capability has no key of its own. Without an embed key the module runs on the keyword fallback |
+| `NAN_BASE_URL` | `https://api.nan.builders/v1` | shared OpenAI-compatible base URL, used by whichever capability has no URL of its own |
+| `NAN_EMBED_BASE_URL` | falls back to `NAN_BASE_URL` | embeddings endpoint — point it at any OpenAI-compatible server to move embeddings alone |
+| `NAN_EMBED_API_KEY` | falls back to `NAN_API_KEY` | credential for the embeddings endpoint |
 | `NAN_EMBED_MODEL` | `qwen3-embedding` | embeddings model (4096 dims, unmetered) |
+| `NAN_EMBED_BASE_URL_B` | unset | **benchmark only**: second embeddings endpoint for the A/B (`--embed-base-url-b`). The provider never reads it |
+| `NAN_EMBED_MODEL_B` | unset | **benchmark only**: embeddings model for that second endpoint (`--embed-model-b`) |
+| `NAN_EMBED_API_KEY_B` | falls back to the embed key | **benchmark only**: credential for that second endpoint |
+| `NAN_RERANK_BASE_URL` | falls back to `NAN_BASE_URL` | rerank endpoint |
+| `NAN_RERANK_API_KEY` | falls back to `NAN_API_KEY` | credential for the rerank endpoint |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
@@ -191,14 +198,48 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 
 > NaN's embeddings and rerank consume **zero credits** (unmetered) — the semantic layer is free to run.
 
+### Embeddings locally, rerank on NaN
+
+Each capability resolves its own endpoint, credential and model, first match wins, so embeddings can run
+on a local OpenAI-compatible server while rerank stays remote — no code change, and no default moves:
+
+```bash
+# Embeddings: the local server (any OpenAI-compatible /v1)
+export NAN_EMBED_BASE_URL="http://127.0.0.1:8000/v1"
+export NAN_EMBED_MODEL="qwen3-embedding"
+export NAN_EMBED_API_KEY="<whatever key your local server expects>"
+
+# Rerank: stays on NaN
+export NAN_RERANK_BASE_URL="https://api.nan.builders/v1"
+export NAN_RERANK_MODEL="rerank"
+export NAN_RERANK_API_KEY="$(security find-generic-password -s NAN_KEY -w)"
+```
+
+`NAN_TIMEOUT`, `NAN_MAX_RETRIES` and `NAN_MAX_RETRY_WAIT` stay shared by both. The embedding cache follows
+the endpoint that actually produces the vectors: changing `NAN_EMBED_BASE_URL` or `NAN_EMBED_MODEL` starts
+a fresh set of entries, while changing the rerank endpoint costs nothing — rerank produces no vectors. The
+embed credential is what makes the provider usable at all: a configuration with only a rerank key cannot
+embed, so it runs the keyword fallback instead of failing on every call.
+
+### The same move from the plugin settings file
+
+When the capability is reached through the plugin, the split is installed in its settings file instead of
+a shell profile. `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel` (camelCase, `null` =
+fall back to the shared endpoint and the module default) are converted by `tools/settings_bridge.py` to
+the four variables above, and only those four: the bridge is the single schema and the single conversion,
+so both routes cannot drift apart. An invalid endpoint — not `http(s)`, no host, or carrying user info
+as a credential — is refused at load time with a `Validation Error` naming the setting, and no credential
+belongs in the file at all: a credential-shaped key is rejected, keys come from the environment.
+
 ### Loading the key from the OS keychain
 
 ```bash
 export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"
 ```
 
-The module only ever reads `NAN_API_KEY`; it never touches the keychain itself. A timeout is always set,
-because a hang is not graceful degradation.
+The module only ever reads these variables from the environment; it never touches the keychain itself and
+never reads a credential from a settings file. A timeout is always set, because a hang is not graceful
+degradation.
 
 ## Graceful degradation
 
@@ -315,6 +356,19 @@ python3 bench/run_benchmark.py        # full run: publishes the evidence below
 python3 bench/make_charts.py          # rebuilds the SVGs from bench/results/summary.json
 python3 bench/audit_queries.py        # proves paraphrases share no content word
 ```
+
+**Local embeddings vs remote, in one run.** Two manual runs diffed by hand cannot promise the same
+queries, the same candidate pool or the same reranker. Declare a second embeddings endpoint and both
+semantic arms are measured in one session, side by side with mean/p50/p95 latency:
+
+```bash
+export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"   # rerank stays here
+python3 bench/run_benchmark.py --embed-base-url-b http://127.0.0.1:8000/v1 --embed-model-b qwen3-embedding
+```
+
+Flags fall back to `NAN_EMBED_BASE_URL_B` / `NAN_EMBED_MODEL_B` / `NAN_EMBED_API_KEY_B`. Those variables
+are read by the benchmark, never by the provider, and without one declared the run is byte-for-byte the
+run above. See [bench/README.md](bench/README.md#two-embedding-endpoints-in-one-run).
 
 ![Retrieval ablation](bench/results/ablation.svg)
 

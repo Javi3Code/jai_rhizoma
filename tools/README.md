@@ -36,12 +36,121 @@ environment by Pi — never paste a real key into the file.
 Alternatively, from a shell: `pi mcp add smart_retrieval -- python3 /absolute/path/to/tools/smart_retrieval_mcp.py`.
 Tools then appear to the model as `mcp__smart_retrieval__smart_search` and `mcp__smart_retrieval__find_related`.
 
+## Where each capability points
+`embed` and `rerank` are resolved independently — base URL, credential and model, first match wins — and
+the server reads them from the environment it inherits, so the registration above needs no new `env`
+entry:
+
+| Variable | Falls back to | Meaning |
+|---|---|---|
+| `NAN_EMBED_BASE_URL` | `NAN_BASE_URL` → `https://api.nan.builders/v1` | embeddings endpoint |
+| `NAN_EMBED_API_KEY` | `NAN_API_KEY` | embeddings credential |
+| `NAN_EMBED_MODEL` | `qwen3-embedding` | embeddings model |
+| `NAN_RERANK_BASE_URL` | `NAN_BASE_URL` → `https://api.nan.builders/v1` | rerank endpoint |
+| `NAN_RERANK_API_KEY` | `NAN_API_KEY` | rerank credential |
+| `NAN_RERANK_MODEL` | `rerank` | rerank model |
+
+Local embeddings, remote rerank:
+
+```bash
+export NAN_BASE_URL="https://api.nan.builders/v1"          # what rerank falls back to
+export NAN_EMBED_BASE_URL="http://127.0.0.1:8000/v1"        # embeddings: the local server
+export NAN_EMBED_MODEL="qwen3-embedding"
+export NAN_EMBED_API_KEY="<whatever key your local server expects>"
+export NAN_RERANK_API_KEY="$(security find-generic-password -s NAN_KEY -w)"
+```
+
+With only `NAN_BASE_URL` + `NAN_API_KEY` set, both capabilities use that single endpoint and that single
+key — the historical behaviour. `NAN_TIMEOUT`, `NAN_MAX_RETRIES` and `NAN_MAX_RETRY_WAIT` stay shared.
+
+### From a plugin settings file
+Nothing above has to be exported by hand when the capability is reached through the plugin: its settings
+file carries the same split as `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel`, and
+`tools/settings_bridge.py` converts exactly those four keys to the four variables above — the bridge is
+the single schema and the single conversion, so the two routes cannot drift. `null` means "emit nothing",
+so the capability falls back exactly as if the variable were unset.
+
+The bridge refuses what does not belong in a settings file. A **credential-shaped name** is rejected, and the
+test is shape, not meaning:
+
+- `apikey` squashed of case and separators, **anywhere** in the name: `api_key`, `api-key`, `apikey`,
+  `embedApiKey`, `embedApikey`, `embed-apikey`, `apikeyPrefix`, `NAN_EMBED_API_KEY`.
+- `token`, `secret`, `password` or `passwd` as a whole snake/kebab segment: `embed_token`, `db_password`.
+- a camelCase name whose **trailing** word is `Key`, `Token`, `Secret`, `Password` or `Passwd`:
+  `embedApiKey`, `accessToken`, `dbPassword`.
+
+A limit is not a secret, so a name that only *carries* the word — a prefix or an inflection — is not refused
+as a credential: `maxTokens`, `tokenBudget`, `tokensPerMinute`, `keychainPath`, `monkey` all fail as the
+unknown keys they are, which is the true reason. One residual is documented rather than hidden: the
+**singular** compound `maxToken` ends in `Token` exactly like `accessToken` does, no shape separates a limit
+from a secret, and a list of quantity prefixes would be an allow-list that never ends — so it is refused as
+a credential, on purpose, and `tools/test_plugin_settings.py` pins that.
+
+A URL must also be `http(s)` with a host and must not carry user info. Both refusals exit non-zero with a
+`Validation Error` naming the setting, which the plugin reports instead of loading on defaults.
+
 ## Embedding cache
-Embeddings are content-addressed (SHA-256 of the provider fingerprint + text) and persist across processes. The fingerprint covers everything that changes the vector space — provider, embedding model and base URL — so changing `NAN_EMBED_MODEL` or `NAN_BASE_URL` starts a fresh set of entries instead of reusing vectors from the old model; nothing can go stale, and no TTL is needed. With `NAN_CACHE_PATH` unset the server keeps them at `~/.engram/smart-retrieval/embeddings.json` (the same state directory telemetry uses); set `NAN_CACHE_PATH=/some/file.json` to put them elsewhere, or to `-` / `off` to disable the disk cache entirely so the store is in-memory only for that process. Saves are atomic (written aside and renamed into place) and never raise, so a concurrent reader never sees a truncated file; a missing parent directory is created, and an unreadable or corrupt cache file is treated as empty, so a damaged cache costs one re-embedding instead of a failed search.
+Embeddings are content-addressed (SHA-256 of the provider fingerprint + text) and persist across processes. The fingerprint covers everything that changes the vector space — provider, embed model and embed base URL — so changing `NAN_EMBED_MODEL` or `NAN_EMBED_BASE_URL` starts a fresh set of entries instead of reusing vectors from the old model, while changing the rerank endpoint invalidates nothing, because rerank produces no vectors; nothing can go stale, and no TTL is needed. With `NAN_CACHE_PATH` unset the server keeps them at `~/.engram/smart-retrieval/embeddings.json` (the same state directory telemetry uses); set `NAN_CACHE_PATH=/some/file.json` to put them elsewhere, or to `-` / `off` to disable the disk cache entirely so the store is in-memory only for that process. Saves are atomic (written aside and renamed into place) and never raise, so a concurrent reader never sees a truncated file; a missing parent directory is created, and an unreadable or corrupt cache file is treated as empty, so a damaged cache costs one re-embedding instead of a failed search.
 
 ## Verification
 Once registered, check it inside a Pi session using the `/mcp` command.
 
+## Agentic end-to-end check
+`tools/e2e_agentic.py` proves the retrieval stack works when an agent drives it, not only when a tool is called
+by hand. A tool-calling model is offered `smart_search` and `find_related` as function definitions, read from
+this server's own `tools/list` so the schemas cannot drift; whatever it chooses is executed over this same
+stdio server, spawned with the harness environment. The result is fed back and the loop continues until the
+model answers or the step bound is reached, so a pass means three things at once: the model chose a tool, the
+call succeeded, and the answer came after the model saw the result. Stdlib only, no optional dependency:
+
+```bash
+export AGENT_BASE_URL="http://127.0.0.1:8080/v1"   # any OpenAI-compatible chat endpoint
+export AGENT_MODEL="<tool-calling model id>"
+python3 tools/e2e_agentic.py
+```
+
+Everything is configuration, and nothing in the harness names an endpoint, a model or a host:
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_BASE_URL` | base URL of an OpenAI-compatible chat endpoint (required) |
+| `AGENT_MODEL` | model id that supports tool calling (required) |
+| `AGENT_API_KEY` | bearer token for that endpoint (optional; a local server may not need one) |
+| `AGENT_MAX_STEPS` | tool-calling rounds allowed (default 8) |
+| `AGENT_TIMEOUT` | per-request timeout in seconds (default 120) |
+| `AGENT_PROMPT` | the user turn handed to the model (an agnostic default exists) |
+| `AGENT_MCP_SERVER` | stdio MCP server script (default: this server, next to the harness) |
+
+The retrieval side needs no new variable: the server is spawned with the harness environment and resolves its
+own embed and rerank endpoint, credential and model exactly as it does under any client, so the configuration
+you already use is what the agent's tool calls exercise.
+
+Exit contract — the only thing a caller should branch on:
+
+| Code | Meaning |
+|---|---|
+| 0 | a tool was called, every call succeeded, and the answer followed |
+| 2 | missing or unusable configuration: skipped, nothing was attempted |
+| 3 | the model answered without choosing a tool |
+| 4 | a tool call failed (transport, JSON-RPC error or tool-level error) |
+| 5 | the model kept calling tools past `AGENT_MAX_STEPS` |
+| 6 | the chat endpoint failed, or the model produced no final answer |
+
+Add `--json` for the same outcome as one JSON document — status, exit code, per-step and per-call records, the
+retrieval providers the result rows named, and notes — instead of the human transcript. The harness also reports
+which retrieval path answered: rows that all name `keyword` mean the semantic layer never ran, usually a missing
+embed credential or an unreachable embed endpoint, and rows carrying a `degraded_reason` are reported the same
+way. A pass with that note is a pass of the loop, not of the composition.
+
+`tools/test_e2e_agentic.py` covers the harness offline: a local fake chat server scripts the model's turns, and
+the retrieval side runs with the keyword provider and the disk cache disabled, so no test reaches a network or
+needs a key.
+
+```bash
+python3 -m pytest tools/test_e2e_agentic.py -q
+```
+
 ## Fallback Story
-- If `NAN_API_KEY` is missing, it falls back to `KeywordProvider` automatically.
+- If no embed credential is available (`NAN_EMBED_API_KEY` or `NAN_API_KEY`), it falls back to `KeywordProvider` automatically.
+- An unreachable embed endpoint still returns keyword-ranked rows with a `degraded_reason`, and the server keeps serving.
 - If `src/sources.py` or the Engram DB is missing, `smart_search` returns an actionable error message instead of failing silently.
