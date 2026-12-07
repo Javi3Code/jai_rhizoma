@@ -178,15 +178,98 @@ budget instead — is recorded in [research-notes.md section
 6](research-notes.md#6-a-measured-surprise-batching-padding-and-what-was-already-fixed), which cites these
 figures back to this section.
 
-## 6. Reading the result
+## 6. Third measurement: embedding variants, and what the instruction buys
+
+The paced A/B against the remote reranker — both embedding variants over the same queries, one reranker held
+constant — aborted on its first `429` at query 11 of 75, after 21 requests in two minutes and with pacing set
+below the documented cap. That is the shared budget of section 1 already spent elsewhere, not a pace too fast
+for the endpoint, and the run was **not re-run**: the comparison needed the account idle and did not get it.
+The embedder question was answered instead without touching the rerank budget, because it needs no reranker.
+
+**Method.** Pure cosine ranking over the same 75 queries and 70 documents as the ablation, with no reranker, no
+fusion, no tiering and no first-stage filter. Each row is one embedding model, either sending the query-side task
+instruction on queries only (documents never carry it) or sending the raw query. Held that way, the table
+isolates what the embedder contributes and nothing else.
+
+| model | instruction | recall@1 | recall@5 | nDCG@5 |
+| --- | --- | ---: | ---: | ---: |
+| larger | without | 0.467 | 0.733 | 0.639 |
+| larger | with | **0.620** | **0.893** | **0.805** |
+| smaller | without | 0.580 | 0.827 | 0.758 |
+| smaller | with | 0.593 | 0.847 | 0.782 |
+
+**Throughput, same measurement.** Embedding 20 documents / 8 227 words took 1.4 s with the smaller model and
+7.9 s with the larger one: about **5.6x**. Same method as section 5 — the same fixed document set each time,
+every call through the module's own provider, wall clock around the whole call, words counted by splitting the
+text on whitespace, figures rounded. The larger model's figure agrees with the ~1 075 words per second measured
+there, which is the check that it is the same cost curve and not a different method.
+
+**The decision this records.** The shipped configuration enables the query instruction, because it recovers
+**0.153 recall@1 for the larger model at no cost** — no extra request, no extra latency, only the text actually
+sent changed. And it keeps the larger model, chosen for quality over the smaller one's **5.6x** latency
+advantage: with the instruction the larger model leads by +0.027 recall@1, +0.046 recall@5 and +0.023 nDCG@5.
+The instruction, not the parameter count, carries most of the gain; size is the smaller and paid-for part of it.
+The instruction is carried by local configuration rather than by a module default, so the library stays agnostic
+and any instruction-aware embedder is configured the same way.
+
+**Caveats.**
+
+- **Pure cosine, not the pipeline.** No reranker, no fusion, no first-stage filter: this table says what the
+  embedder contributes and nothing about the end-to-end ordering.
+- **The end-to-end effect is unmeasured.** The paced comparison against the remote reranker aborted at query 11 of
+  75 on the first rate-limit response and was not re-run, so no figure here stands for the full pipeline.
+- **One run, no spread.** These are point estimates under the rule in section 3; the margins inside the table are
+  what one run showed, and the +0.027-sized gaps are the ones to treat with the most suspicion.
+- **A defect, not a model property.** The uninstructed rows are the configuration we had been shipping. The
+  recovery came from sending the instruction the embedder documents, on the query side only.
+
+The same numbers head the [repository README](../README.md#at-a-glance), which links back here for the record.
+
+## 7. The ablation record: error bars, cache, and two retractions
+
+The ablation tables themselves stay in the [repository README](../README.md#benchmarks); this section holds the
+part of that record a newcomer should not have to hold in their head at once, so the front page can stay
+scannable.
+
+- **Run-to-run variance is real.** The ranking depends on a remote reranker, so repeated identical runs of the
+  `semantic` arm gave recall@1 of 0.627, 0.640, 0.647, 0.653 and 0.660. The bootstrap interval covers query
+  sampling, **not** re-run variance; the published figures are one run, and per-class numbers move more than the
+  aggregates.
+- **Latency.** p50 ≈ 1.0 s for any semantic arm, p95 up to ~11 s under load (the provider retries 429/5xx rather
+  than silently degrading, which is what inflates the tail). Both remote calls are cached by content hash: a warm
+  query never re-embeds the corpus, and the same query over the same documents never re-reranks them — the rerank
+  cache is keyed on the rerank endpoint, the rerank model, the query text and every document's content, so a hit
+  returns the stored scores and changes latency only. The `keyword` and `engram` arms cost under a millisecond.
+- **The cache exists because of one measured ask.** Live telemetry on a real corpus had one observation queried
+  eight times — the same query text against the same candidate contents, re-reranked every time, while
+  `find_related` ran at a median of 7 s and a maximum of 18.9 s in that period. Nothing about those answers could
+  change between asks, so the rerank score cache stores the numbers instead of paying a request: same endpoint,
+  same model, same query and same document contents is a hit, and a hit changes latency only. The telemetry log
+  itself is local and unpublished, so these two figures are a point estimate of the cost the cache removes, not a
+  distribution.
+- **Scope.** 70 synthetic-but-realistic memories, 75 queries, one machine, one language pair, ground truth
+  authored by the same person who wrote the corpus. Treat it as a proof of the mechanism, not a leaderboard.
+- **A first-stage filter can only lose at this size.** With 70 memories, "Engram's top-k unioned with our
+  full-corpus ranking" is just the full corpus, so the union arm is degenerate and is deliberately absent.
+  Filtering would earn its place only when the corpus is much larger than the rerank window; at 70 documents the
+  honest configuration is Engram as the store and our vectors ranking all of it.
+- **Ground truth is extended, not hidden.** `bench/results/latest.md` lists pooled ids that either arm retrieved
+  and nobody judged, so the next round can extend the labels instead of scoring discoveries as misses.
+- **Two corrections kept on the record.** An earlier build published RRF at 0.073 and called it catastrophic —
+  that number was a bug in our rerank window, not in RRF, and the claim is retracted. The same bug had the keyword
+  fallback returning candidates in arrival order instead of ranked; that one cost ~0.4 recall@1. Both now have
+  regression tests.
+
+## 8. Reading the result
 
 - Report the spread, not the best run. A difference inside the observed run-to-run range is noise,
   and saying so is part of the result.
 - Keep the distinction between what was measured here and what a vendor documents: external practice
   lives in [research-notes.md](research-notes.md) and is labelled as documented, inferred or
   contested; measured numbers live in this page (section 4 for the embedding A/B, section 5 for
-  embedding throughput) and in
-  `bench/results/` and the repository README for the ablation.
+  embedding throughput, section 6 for the embedding variants and the instruction, section 7 for the
+  ablation's error bars) and in [bench/results/](../bench/results/) and the [repository
+  README](../README.md#benchmarks) for the ablation.
 - When a run cannot be made clean (the endpoint is busy, the checkpoint is missing), record the
   obstacle and the affected artifact instead of publishing a point estimate and a caveat in
   different files.

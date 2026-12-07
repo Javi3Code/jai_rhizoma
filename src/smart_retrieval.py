@@ -3,10 +3,11 @@ Smart retrieval — surgical enhancement of Engram memory search.
 """
 
 import math
+import os
 from typing import Any, Dict, List, Optional
 
 from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
-from stores import EmbeddingStore
+from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
 from fusion import RRFFusion, WeightedFusion
 from tiering import tiers
 from memory import MemoryFactors
@@ -28,6 +29,7 @@ class SmartRetrieval:
         provider: Optional[Provider] = None,
         fusion: Optional[Any] = None,
         store: Optional[EmbeddingStore] = None,
+        rerank_store: Optional[RerankStore] = None,
         rerank_depth: int = 20,
         top_k: int = 10,
         memory_factors: Optional[MemoryFactors] = None,
@@ -43,6 +45,11 @@ class SmartRetrieval:
                 (recall@1 0.073 vs 0.507): it discards the score magnitudes that
                 carry the signal at 70 documents. See bench/results/fusion_comparison.md.
             store: EmbeddingStore for caching.
+            rerank_store: RerankStore for caching rerank scores. When omitted it
+                follows the embedding cache: ``NAN_RERANK_CACHE_PATH`` wins, and
+                otherwise the scores live next to the embeddings (in memory when
+                that store is in memory), so one configuration and the same ``-``
+                / ``off`` tokens govern both.
             rerank_depth: How many docs to send to reranker.
             top_k: Max number of results to return.
             memory_factors: For recency/trust boosting.
@@ -64,6 +71,16 @@ class SmartRetrieval:
         self.provider = provider or self._auto_select_provider()
         self.fusion = fusion or WeightedFusion()
         self.store = store or EmbeddingStore()
+        self.rerank_store = (
+            rerank_store
+            if rerank_store is not None
+            else RerankStore(
+                cache_path=resolve_rerank_cache_path(
+                    os.environ.get("NAN_RERANK_CACHE_PATH"),
+                    embedding_cache_path=getattr(self.store, "cache_path", None),
+                )
+            )
+        )
         self.rerank_depth = rerank_depth
         self.top_k = top_k
         self.memory_factors = memory_factors or MemoryFactors()
@@ -167,13 +184,17 @@ class SmartRetrieval:
             if not contents:
                 return [self._apply_contract_keys(r) for r in keyword_results]
 
-            # 1. Embed query and docs
-            query_vecs = self.store.vectors(self.provider, [query])
+            # 1. Embed query and docs. The roles are stated, not implied: the
+            # query carries the task (and therefore the query-side instruction
+            # when one is configured), the candidates carry content. Annotating
+            # the documents too would erase the asymmetry the instruction exists
+            # to create.
+            query_vecs = self.store.vectors(self.provider, [query], role="query")
             if not query_vecs:
                 return [self._apply_contract_keys(r) for r in keyword_results]
             query_vec = query_vecs[0]
 
-            doc_vecs = self.store.vectors(self.provider, contents)
+            doc_vecs = self.store.vectors(self.provider, contents, role="document")
             if not doc_vecs:
                 return [self._apply_contract_keys(r) for r in keyword_results]
 
@@ -197,7 +218,13 @@ class SmartRetrieval:
             rerank_map: Dict[int, float] = {}
             subset_contents = [contents[i] for i in subset_indices]
             if subset_contents:
-                rerank_results = self.provider.rerank(query, subset_contents)
+                # The one ranking rerank in the module. It goes through the
+                # score cache: the endpoint can only move a number by being
+                # asked a different question, and every such difference is in
+                # the key (endpoint, model, query, every document's content).
+                rerank_results = self.rerank_store.scores(
+                    self.provider, query, subset_contents
+                )
                 for item in rerank_results:
                     rerank_map[subset_indices[item["index"]]] = item["score"]
 
@@ -321,7 +348,9 @@ class SmartRetrieval:
         try:
             # Past this point a provider call is attempted, successful or not.
             self.related_diagnostics["provider_called"] = True
-            target_vecs = self.store.vectors(self.provider, [content])
+            # What the caller is looking *for*: a query, so it gets the task
+            # instruction, while the corpus below stays documents.
+            target_vecs = self.store.vectors(self.provider, [content], role="query")
             if not target_vecs or not target_vecs[0]:
                 return self._empty("empty_target_embedding")
             target_vec = target_vecs[0]
@@ -332,7 +361,9 @@ class SmartRetrieval:
             if not any(corpus_contents):
                 return self._empty("no_corpus_content")
 
-            corpus_vecs = self.store.vectors(self.provider, corpus_contents)
+            corpus_vecs = self.store.vectors(
+                self.provider, corpus_contents, role="document"
+            )
             # An all-empty corpus embedding ranks nothing: reporting it as a
             # neighbourhood of 0.0 similarities would invent a result.
             if not corpus_vecs or all(not vec for vec in corpus_vecs):

@@ -17,12 +17,14 @@ key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outr
 | `rerankDepth` | `20` | how many first-stage candidates reach the reranker |
 | `topK` | `10` | results returned |
 | `cachePath` | `null` | `null` keeps vectors in memory; a path persists them |
+| `rerankCachePath` | `null` | rerank score cache: `null` puts it beside the embedding cache (`NAN_RERANK_CACHE_PATH` unset), a path persists the scores there, `-` / `off` keeps them in memory |
 | `engramDb` | `"~/.engram/engram.db"` | read-only candidate source |
 | `useEngramCandidates` | `true` | `false` means only caller-supplied candidates are ranked |
 | `timeoutSeconds` | `30` | per-request timeout |
 | `maxRetries` | `2` | bounded retries on 429 / 5xx |
 | `embedBaseUrl` | `null` | embeddings endpoint; `null` falls back to the shared base URL, so both capabilities stay on one server |
 | `embedModel` | `null` | embeddings model id; `null` keeps the module's own default |
+| `embedInstruction` | `null` | query-side task instruction sent with every text embedded as a **query** (and never with a document); `null` or blank leaves it off, which is byte-identical to no instruction at all |
 | `rerankBaseUrl` | `null` | rerank endpoint; `null` falls back to the shared base URL |
 | `rerankModel` | `null` | rerank model id; `null` keeps the module's own default |
 | `reviewMode` | `null` | **ignored by design** — see below |

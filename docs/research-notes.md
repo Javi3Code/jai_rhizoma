@@ -3,7 +3,8 @@
 Mostly external practice, with two sections that also record what this project measured itself. The
 standing rule is unchanged: a claim that came from a source carries that source, and a number that came
 from our own run carries `[measured]` and links its record. The sustained measurements — the ablation,
-the latency percentiles, the embedding-endpoint A/B and the run-to-run variance — live in
+the latency percentiles, the embedding-endpoint A/B, the embedding variants and the query instruction, plus
+the run-to-run variance — live in
 [Benchmarks](../README.md#benchmarks) and in [the benchmark record](benchmark.md), and a measurement
 appears in this document only where the point being made is about the practice itself, and then it is
 always cross-referenced to its record.
@@ -68,6 +69,15 @@ Vendor names are omitted from the prose so the claims stand on their sources, wh
   degrades [documented https://huggingface.co/smarttasks/Qwen3-Embedding-0.6B-GGUF]. Quantized GGUF builds of that
   family are not tuned differently from their safetensors counterparts
   [documented https://github.com/QwenLM/Qwen3-Embedding/issues/102, 2025-07-12].
+- [measured] That requirement is not decoration on our own corpus. Sending the query-side instruction, and
+  changing nothing else, lifted recall@1 from 0.467 to 0.620 on the larger model over 75 queries and 70
+  documents, pure cosine and no reranker; the smaller model moved from 0.580 to 0.593. Before that we were
+  sending the raw query, which is exactly the failure the source above predicts. Record, method and caveats:
+  [benchmark record section 6](benchmark.md#6-third-measurement-embedding-variants-and-what-the-instruction-buys).
+- [measured] Model size was the smaller lever: with the instruction the larger model reached 0.620 recall@1
+  against 0.593 for the smaller one, costing about 5.6x the embedding time for 20 documents and 8 227 words. The
+  same section records the choice — quality first — and its two limits: that table is pure cosine, and the
+  end-to-end effect against the reranker is still unmeasured.
 - Quantization loss is real and task-dependent: 8-bit integer quantization is close to lossless on retrieval
   benchmarks, binary quantization costs a few points
   [documented https://huggingface.co/blog/embedding-quantization, 2024-03-22]. Quantization-aware training exists
@@ -187,10 +197,11 @@ Two more, on the same side:
   index files and grep assume the reader can already name words that appear in the document. None of them
   claims a lexical arm finds a paraphrase.
 
-Which is measurable rather than arguable. On this corpus — [measured], with the full table in the
-[benchmark record](benchmark.md#4-first-measurement-one-run) and the ablation in
-[Benchmarks](../README.md#benchmarks) — the lexical arm alone reached recall@1 0.420 while the semantic
-pipeline reached 0.640 overall, and lexical-class recall stayed at 0.980: the pipeline did not buy its win
+Which is measurable rather than arguable. On this corpus — [measured], with the full table in
+[Benchmarks](../README.md#benchmarks) and its error bars in the
+[benchmark record](benchmark.md#7-the-ablation-record-error-bars-cache-and-two-retractions) — the lexical arm
+alone reached recall@1 0.420 while the semantic pipeline reached 0.640 overall, and lexical-class recall stayed
+at 0.980: the pipeline did not buy its win
 by giving up the queries keyword search already answered. The gap sits exactly where the argument above
 goes quiet — paraphrase recall@1 went from 0.000 on the lexical arm to 0.620 on the semantic arm.
 
@@ -227,6 +238,12 @@ Each item is a change to our own setup, paired with the measurement that would d
 Our own numbers live in [Benchmarks](../README.md#benchmarks). On identical queries, candidate pool and reranker,
 moving embeddings from the shared remote endpoint to a local one was a quality wash — top of the ranking slightly
 better, depth slightly worse, both inside this harness's documented variance — with latency roughly halved at p50
-and about a quarter at p95. Most worth measuring next: rerank depth at 10/20/50 under a paired bootstrap, the one
-open knob whose cost is linear and whose saturation is documented but never localised at this corpus size; and
-4-bit top-1 agreement on a re-embed, since ranking depth is where the local arm moved and aggregate nDCG hides it.
+and about a quarter at p95 ([section 4](benchmark.md#4-first-measurement-one-run)). The query instruction was the
+largest single quality move so far, +0.153 recall@1 for the larger model at no cost, while choosing the larger
+model bought a modest +0.027 at 5.6x the embedding time
+([section 6](benchmark.md#6-third-measurement-embedding-variants-and-what-the-instruction-buys)); that table is
+pure cosine, so the end-to-end effect of either choice is still unmeasured. Most worth measuring next: that paced
+end-to-end run against the remote reranker when the account is idle; rerank depth at 10/20/50 under a paired
+bootstrap, the one open knob whose cost is linear and whose saturation is documented but never localised at this
+corpus size; and 4-bit top-1 agreement on a re-embed, since ranking depth is where the local arm moved and
+aggregate nDCG hides it.

@@ -13,6 +13,10 @@ MAPPING = {
     "rerankDepth": "NAN_RERANK_DEPTH",
     "topK": "NAN_TOP_K",
     "cachePath": "NAN_CACHE_PATH",
+    # The rerank cache is its own file with its own variable; a plugin user who can
+    # move `cachePath` must be able to move the scores it sits beside, instead of
+    # being stuck with the default next to the embedding cache.
+    "rerankCachePath": "NAN_RERANK_CACHE_PATH",
     "engramDb": "NAN_ENGRAM_DB",
     "useEngramCandidates": "NAN_USE_ENGRAM_CANDIDATES",
     "telemetryPath": "NAN_TELEMETRY_PATH",
@@ -24,6 +28,11 @@ MAPPING = {
     # legacy keys emits exactly the lines it emitted before, in the same order.
     "embedBaseUrl": "NAN_EMBED_BASE_URL",
     "embedModel": "NAN_EMBED_MODEL",
+    # The query-side task instruction. It sits with the embed keys because that is
+    # where it acts, and placing it here moves no existing line: a key that is
+    # absent or null emits nothing, and the keys a settings file does set keep
+    # their order.
+    "embedInstruction": "NAN_EMBED_INSTRUCTION",
     "rerankBaseUrl": "NAN_RERANK_BASE_URL",
     "rerankModel": "NAN_RERANK_MODEL",
 }
@@ -35,6 +44,11 @@ SCHEMA = {
     "rerankDepth": {"type": "integer", "min": 1},
     "topK": {"type": "integer", "min": 1},
     "cachePath": {"type": "string", "nullable": True},
+    # A filesystem path, not an endpoint: deliberately no "format": "url", so
+    # `-`, `off` and a relative path stay legal. A path is not a secret either, so
+    # the name must pass the credential detector untouched (it does: its trailing
+    # word is `Path`, not a credential word).
+    "rerankCachePath": {"type": "string", "nullable": True},
     "engramDb": {"type": "string", "nullable": True},
     "useEngramCandidates": {"type": "boolean"},
     "telemetryPath": {"type": "string", "nullable": True},
@@ -46,6 +60,10 @@ SCHEMA = {
     # "format": "url" means an http(s) URL without embedded credentials.
     "embedBaseUrl": {"type": "string", "format": "url", "nullable": True},
     "embedModel": {"type": "string", "nullable": True},
+    # Free text -- an instruction sentence, not a path and not an endpoint -- so
+    # deliberately no "format": "url". `null` (what the shipped example holds)
+    # emits nothing and leaves the instruction off.
+    "embedInstruction": {"type": "string", "nullable": True},
     "rerankBaseUrl": {"type": "string", "format": "url", "nullable": True},
     "rerankModel": {"type": "string", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},

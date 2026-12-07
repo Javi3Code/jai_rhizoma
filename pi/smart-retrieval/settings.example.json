@@ -7,6 +7,7 @@
   "rerankDepth": 20,
   "topK": 10,
   "cachePath": null,
+  "rerankCachePath": null,
   "engramDb": "~/.engram/engram.db",
   "useEngramCandidates": true,
   "telemetryPath": null,
@@ -15,6 +16,7 @@
   "maxRetries": 2,
   "embedBaseUrl": null,
   "embedModel": null,
+  "embedInstruction": null,
   "rerankBaseUrl": null,
   "rerankModel": null,
   "reviewMode": null
