@@ -2,8 +2,11 @@
 
 import math
 import time
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional, Union
+
+from sources import TEMPORAL_METADATA_PREFIX
 
 # A clock is any zero-argument callable returning POSIX seconds. It is injectable
 # so a search resolves one instant and a test can pin it.
@@ -14,13 +17,35 @@ DEFAULT_HALF_LIFE_DAYS = 30.0
 _SECONDS_PER_DAY = 24 * 3600.0
 
 
+def _effective_timestamp(temporal: Any) -> Any:
+    """The instant a projected temporal view carries, or ``None``.
+
+    Accepts the ``sources.TemporalFields`` projection and a plain mapping with
+    the same two names, so a caller that builds the view by hand is not forced
+    through one concrete type. Anything else carries no metadata.
+    """
+    if isinstance(temporal, Mapping):
+        updated = temporal.get("updated_at")
+        return updated if updated is not None else temporal.get("created_at")
+    effective = getattr(temporal, "effective", None)
+    if callable(effective):
+        return effective()
+    return None
+
+
 class MemoryFactors:
     """
     Adjusts scores based on recency and trust metadata.
 
     ``boost`` returns a multiplier in ``[0, 1]``: neutral (``1.0``) when the item
-    carries no usable ``timestamp`` and decaying towards ``0`` as it ages. With a
+    carries no usable instant and decaying towards ``0`` as it ages. With a
     half-life of 30 days, an item exactly 30 days old is worth ``0.5``.
+
+    The instant comes from the candidate's ``_temporal`` projection (``updated_at``
+    first, then ``created_at``) and falls back to the pre-existing bare
+    ``timestamp`` key, so an older caller keeps its numbers. Without any of them
+    the factor is neutral — which was the whole bug: the projection did not exist,
+    so every real candidate took that branch and the decay never ran.
 
     ``trust_weight`` in ``[0, 1]`` interpolates the *effective* half-life:
 
@@ -88,18 +113,35 @@ class MemoryFactors:
         """
         return self.half_life * (1.0 + self.trust_weight * (2.0 * trust - 1.0))
 
+    def _recency_value(self, item: Dict[str, Any]) -> Any:
+        """The one value that drives the decay, or ``None``.
+
+        The projected ``_temporal`` view wins because it is what the store
+        actually said (``updated_at`` before ``created_at``); a bare
+        ``timestamp`` is the pre-projection key and stays supported. Both being
+        absent is not an error: it is the neutral factor.
+        """
+        temporal = item.get(TEMPORAL_METADATA_PREFIX)
+        if temporal is not None:
+            value = _effective_timestamp(temporal)
+            if value is not None:
+                return value
+        return item.get("timestamp")
+
     def boost(self, item: Dict[str, Any], now: Optional[float] = None) -> float:
         """
         Returns the multiplier this item's score must be scaled by, in ``[0, 1]``.
 
         Args:
-            item: A candidate. ``timestamp`` (epoch seconds, numeric string or ISO
-                8601) drives the decay; ``trust`` in ``[0, 1]`` moves the effective
-                half-life when ``trust_weight`` is non-zero.
+            item: A candidate. Its ``_temporal`` view (``updated_at`` or
+                ``created_at``, epoch seconds or ISO 8601) drives the decay, with
+                the legacy bare ``timestamp`` as the fallback; ``trust`` in
+                ``[0, 1]`` moves the effective half-life when ``trust_weight`` is
+                non-zero.
             now: The instant to decay against. Omitted, the clock is read once
                 here; a search passes the single value it resolved beforehand.
         """
-        timestamp = item.get("timestamp")
+        timestamp = self._recency_value(item)
         if timestamp is None:
             return 1.0
 

@@ -20,7 +20,8 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Cache keys** | embed cache: endpoint + model; rerank cache adds the query and one document's own content, so editing one candidate invalidates one score, not the batch — moving either knob leaves the other valid | [Settings](#settings) |
 | **Embed cache writes** | one new vector costs one appended line — **820 bytes** at 200 stored vectors, **707 bytes** at 800 — instead of a whole-file rewrite of **290 KB** / **1.16 MB** | [The embedding cache file](#the-embedding-cache-file) |
 | **Candidate dedup** | opt-in, no dependency: **8 → 7** candidates on a synthetic pool, the paraphrase at Jaccard **0.875** collapsed while the pair at **0.762** stayed | [Semantic candidate deduplication](#semantic-candidate-deduplication) |
-| **Tests** | **340** in the suite; the fallback path needs no key | [Tests](#tests) |
+| **Temporal relevance** | the 30-day decay finally receives a date: boost **1.0 → 0.0315** on the stored rows, and a 400-day-old top match drops from first to last behind a 2-day-old one | [Temporal relevance](#temporal-relevance-from-the-stores-own-timestamps) |
+| **Tests** | **356** in the suite; the fallback path needs no key | [Tests](#tests) |
 
 ## Why
 
@@ -669,6 +670,49 @@ contract, and the keyword fallback path is untouched because it has no fusion st
 The one visible side effect is intended — tiers describe the surviving pool, so a losing duplicate's removal
 can lift a neighbour (`weak` → `soft` above).
 
+### Temporal relevance from the store's own timestamps
+
+`MemoryFactors` has always decayed scores with a 30-day half-life, and until this unit it could not run: the
+candidate read ordered by `created_at` but never selected it, no candidate carried a timestamp, and `boost`
+returned `1.0` for every row. A factor that is always `1.0` is invisible in a benchmark, so the recency path
+could not be measured at all. Two columns now reach the factor and nothing new reaches the result:
+
+1. `EngramSource.candidates` projects `created_at` and — only when the schema declares it — `updated_at` into a
+   frozen `TemporalFields` under the single key `_temporal`. The raw columns are not left on the row, so a
+   candidate dict gains that one prefixed key and no data column it never asked for.
+2. `MemoryFactors.boost` reads that view through the clock it already received (one instant per search) and
+   uses `updated_at or created_at`: an edited memory decays from its last edit. The pre-existing bare
+   `timestamp` key still works, so an older caller keeps its numbers.
+3. `SmartRetrieval._apply_contract_keys` drops every `_temporal`-prefixed key before the defaults are merged,
+   so the result contract is byte-identical — semantic path, keyword fallback and degraded path alike.
+
+`updated_at` is verified, not assumed: the read asks `PRAGMA table_info(observations)` once per instance and
+omits the column when it is absent, which is exactly the shape of the scratch store (`created_at`, `deleted_at`)
+and of any Engram build older than the column. `created_at` stays mandatory because the read has always ordered
+by it and the tool path reports its absence as diagnosable schema drift. A NULL, an absent `updated_at` or an
+unparseable value never becomes a date: the view carries `None`, and the factor is exactly `1.0`.
+
+Measured through `candidates` → `smart_search` with a fixed clock (`2025-06-01T00:00:00Z`), a constant in-process
+provider and no network, so the only thing that can move the ordering is the decay. **Before** is the code as
+committed, **after** is this build over the same fixtures; artifact `.scratch/evidence/T10/demo_output.json`:
+
+| Fixture | Before | After |
+| :--- | :--- | :--- |
+| Byte copy of the scratch store (`created_at`, no `updated_at`) | order `[4, 5, 3]`, boosts all `1.0` | order `[4, 5, 3]`, boosts `0.0315` / `0.0315` / `0.0315` — the factor runs, uniformly, because the fixture's rows were written minutes apart |
+| Same rows, `created_at` spread over stated ages | order `[4, 3, 5]` | order `[3, 5, 4]` — the 400-day-old top match (`keyword_score 3.0`) falls to last (`boost 9.7e-05`) behind the 2-day-old one (`0.9548`) |
+| Previous row plus `updated_at` (id `4` edited 2 days ago, id `3` 300 days ago) | order `[4, 3, 5]` | order `[4, 5, 3]` — `updated_at` moves id `4` back to first (`0.9548`) and sinks id `3` (`0.000977`) despite its fresher `created_at` |
+
+The third row is the precedence rule made observable: the same rows and the same `created_at` values give
+`[3, 5, 4]` with the created dates alone and `[4, 5, 3]` once the edits count. Every returned result carried
+exactly the ten contract keys in both arms.
+
+**What this does not claim.** No recall, Precision or nDCG number: the `temporal` judged scenario of
+`BENCHMARK_PLAN.md §3` is not in the harness, so “temporal scoring improves ranking” is measured as ordering
+only, not as retrieval quality. The card's own risk is visible in row two — aggressive decay can bury stable
+documentation (the 400-day-old row keeps its `keyword_score 3.0` and still scores last). That is a trade this
+unit makes observable, not a retrieval gain: whether the trade is right is what a judged `temporal` scenario has
+to answer, and until it does the half-life stays the documented 30 days rather than a tuned number.
+
 ## Design
 
 Small composable pieces, each independently testable:
@@ -682,8 +726,8 @@ Small composable pieces, each independently testable:
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
 | `SemanticDedup` | `src/dedup.py` | opt-in near-duplicate collapse after fusion: normalized-token shingles, `hashlib` MinHash, banded LSH and an explicit Jaccard cut; the highest `hybrid_score` survives |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
-| `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting |
-| `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db` |
+| `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
+| `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db`; projects `created_at`/`updated_at` into `TemporalFields` when the schema declares them |
 | MCP server | `tools/mcp/smart_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
 
 Deliberate non-goals, so the shape stays a library and not a platform: the ones listed in [What it deliberately
@@ -700,7 +744,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**340 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**356 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

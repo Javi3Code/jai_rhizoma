@@ -11,7 +11,7 @@ from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
 from fusion import RRFFusion, WeightedFusion
 from tiering import tiers
 from memory import MemoryFactors
-from sources import EngramSource
+from sources import TEMPORAL_METADATA_PREFIX, EngramSource
 
 __all__ = ["SmartRetrieval", "NaNProvider", "KeywordProvider", "OpenAIProvider", "Provider"]
 
@@ -138,8 +138,20 @@ class SmartRetrieval:
         return max(0.0, min(1.0, dot_product / (norm_a * norm_b)))
 
     def _apply_contract_keys(self, r: Dict[str, Any]) -> Dict[str, Any]:
-        """Ensures every result dict carries all required keys."""
-        new_r = r.copy()
+        """Ensures every result dict carries all required keys.
+
+        The temporal view is separated here, before the defaults are merged: a
+        candidate carries ``created_at``/``updated_at`` under
+        ``TEMPORAL_METADATA_PREFIX`` only so ``MemoryFactors.boost`` has a real
+        instant to decay against, and the result contract does not grow a key, so
+        the view must not survive into a returned dict. Dropping it in this one
+        funnel covers every exit path — semantic, keyword fallback, degraded —
+        including a caller that passes candidates in already projected.
+        """
+        new_r = {
+            k: v for k, v in r.items()
+            if not str(k).startswith(TEMPORAL_METADATA_PREFIX)
+        }
         
         defaults = {
             "id": None,
@@ -256,6 +268,9 @@ class SmartRetrieval:
             # One instant for the whole search, resolved before the loop: reading
             # the clock per item decayed two candidates of the same query against
             # two different times, so nothing about the ordering was reproducible.
+            # boost() reads the projected ``_temporal`` view (updated_at first,
+            # created_at second) that EngramSource put on the candidate; that view
+            # is stripped again by _apply_contract_keys below.
             now = self.memory_factors.now()
             boosted_scores = []
             for i, r in enumerate(keyword_results):
