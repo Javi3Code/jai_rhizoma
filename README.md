@@ -214,6 +214,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_CACHE_COMPACT_ENTRIES` | unset → four times the snapshot | how many journal lines may shadow the embedding cache's snapshot before it is folded back. Unset means the threshold scales with the cache — four times the snapshot's entry count, with a floor of 256 — which is what keeps the amortised cost of one stored vector flat; a positive integer pins the count instead, so a small cache folds back at a known size. Anything else means unset. See [the embedding cache file](#the-embedding-cache-file) |
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
 | `NAN_CANDIDATE_SOURCE` | `engram` | which candidate store the transport reads its pool from: `engram` (the shipped read of `~/.engram/engram.db`, or `NAN_ENGRAM_DB`), `memory` (an empty in-process store) or `caller` (a pool the caller supplies), plus any adapter registered with `register_candidate_source`. Unset, blank or an explicit `engram` leaves the tool output byte-identical; an unknown value raises `ValueError` instead of degrading into an empty result. `find_related` still resolves the observation itself from Engram, because a candidate store is not a row store. See [interchangeable candidate stores](#interchangeable-candidate-stores--a-seam-not-a-second-read) |
+| `NAN_PARALLEL_SOURCES` | `1` | how many candidate sources one fan-out (`parallel.parallel_search`) may query at once. `1` is the **sequential** path: one plain loop, no thread, and exactly the results a loop returns. Above `1` the sources run in threads and the returned list stays in **declaration order**, never completion order. Unset or blank means `1`; anything that is not a positive integer is a `RuntimeWarning` naming the variable, the value and the default, and then the sequential path — a typo must never look like the parallel arm. Nothing in the MCP transport calls it yet, so a stale value cannot change a tool result. See [parallel source fan-out](#parallel-source-fan-out--order-by-declaration-not-by-finish) |
 | `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
 | `NAN_ROUTER` | `off` | per-query routing: `on` analyzes each query (`src/query_features.py`, stdlib only) and lets the first true rule of `R0`..`R8` decide its strategy, `off` keeps the single plan `NAN_STRATEGY` defines. An explicit `NAN_STRATEGY`/`NAN_FUSION` always wins over an inferred rule, an unknown value raises `ValueError`, and the plan used is logged as `strategy`/`fusion_name`/`rule_id` ([runtime telemetry](#optional-quality-fields-schema-version-2)). See [routing per query](#routing-per-query-nan_router-off-by-default) |
 | `NAN_DEDUP_THRESHOLD` | `0.8` | Jaccard cut of the opt-in candidate dedup, in `(0, 1]`. Read **only** when a `dedup.SemanticDedup` is injected into the retriever, so with the default `dedup=None` a stale value in the environment changes nothing and cannot fail a search. A value outside the range, or one that is not a number, raises instead of falling back: this setting decides which candidates disappear from a result. Blank means unset. See [semantic candidate deduplication](#semantic-candidate-deduplication) |
@@ -1108,6 +1109,73 @@ store", not a benchmark — and the frozen baseline (`semantic` recall@1/5/10 `0
 for a later comparison, not a column this unit moves. `score` is a term-match count, not a similarity, and it is
 not comparable across stores with different term policies or across queries.
 
+### Parallel source fan-out — order by declaration, not by finish
+
+`src/parallel.py` fans the candidate sources of a `CandidateStore` seam out over threads and returns **one
+`SourceResult` per source, in the order the sources were declared**. `NAN_PARALLEL_SOURCES` (default `1`) sets the
+width, and `1` is the sequential path: a plain loop, no thread, no executor. The module is standard library only
+(`threading` / `concurrent.futures`), `dependencies` stays `[]`, and no result key, tool signature or MCP tool
+changes — the transport does not call it, so a stale value in the environment cannot move a tool result.
+
+```python
+from parallel import parallel_search, resolve_parallel_sources
+
+resolve_parallel_sources()                       # NAN_PARALLEL_SOURCES, else 1 (sequential)
+results = parallel_search([store_a, store_b], "worktree isolation", top_k=10, timeout=0.5)
+[(r.name, r.index, r.status, [c.id for c in r.candidates]) for r in results]
+```
+
+**What the adapter decides, and what it refuses to decide.** Order is identity, not timing: a fast source that
+finishes first does not move up, and a slow one does not move down, so two runs of the same sources return the same
+list. It does **not** merge: `candidate_store` states that a store's score is a local signal, not comparable across
+stores, so fusing two sources' rows here would invent a number the caller never asked for. Each result carries
+`name`, `index` (its declared position, so two sources sharing a name stay distinguishable), `status`, `candidates`
+and `error`; the caller fuses with the fusion it already chose.
+
+| `status` | Meaning |
+| :--- | :--- |
+| `ok` | the source answered; `candidates` is what it returned, possibly empty |
+| `error` | the source raised, or reported through `last_error`; its own rows survive in `candidates` |
+| `timeout` | it was still running when the fan-out's deadline expired; its rows are discarded, not waited for |
+| `cancelled` | the pool never started it before the deadline; it really was cancelled, and it never ran |
+
+**The deadline belongs to the fan-out, not to a source.** `timeout` bounds the whole call, so a slow source cannot
+multiply the wall time by the number of sources; sources still running when it expires are `timeout`, sources the
+pool never started are `cancelled`, and both verdicts are decided in declaration order so two runs agree. A Python
+thread cannot be interrupted, so an already-running source is *abandoned*: its result is thrown away, it cannot
+affect the returned order, and the store's own request timeout still governs it. `cancelled` is kept distinct from
+`timeout` precisely because one never ran. Adding a `timeout` sends even a one-source-at-a-time fan-out through the
+pool — a plain loop cannot abandon an overrun, and a `timeout` that silently did nothing would be a lie; default
+arguments (`max_workers=None`, `timeout=None`, `NAN_PARALLEL_SOURCES=1`) create no thread at all.
+
+**One failing source is one failing source.** A source that raises becomes `status="error"` with
+`"RuntimeError: …"` in `error`; a source that reports a failed read through `last_error` — the protocol's own
+way — becomes `error` too, **with the rows it did return**, because a partial read is not a swallowed one. Neither
+cancels, reorders nor empties the other sources. Empty stays empty and is not an error: no sources returns `[]`, a
+source with nothing to say returns `ok` with `candidates=()` and `error=None`, and the query and `top_k` are passed
+through untouched — what an empty query means is the store's business.
+
+**Measured: synthetic scheduling, and nothing else.** Fake sources with controlled sleeps in a temp-free in-process
+demo (`.scratch/evidence/T18/demo.py`, output `demo_output.json`, 3 runs per arm, medians; artifact
+`.scratch/evidence/T18/REPORT.md`). Three sources with sleeps `0.20 / 0.02 / 0.10 s`:
+
+| Arm | Completion order | Returned order | Median wall time |
+| :--- | :--- | :--- | ---: |
+| `max_workers=1` (the default) | `a, b, c` | `a, b, c` | `331.4 ms` |
+| `max_workers=2` | `b, c, a` | `a, b, c` | `202.8 ms` |
+| `max_workers=3` | `b, c, a` | `a, b, c` | `202.0 ms` |
+
+Two equal `0.12 s` sources: `245.4 ms` sequential vs `125.2 ms` with two workers — the `N`-equal-sources case, where
+the fan-out costs the slowest source instead of the sum. The deadline arm: two sources (`0.60 s` and `0.01 s`) with
+`timeout=0.15` returned in `155.3 ms` as `timeout` + `ok`; the same pair with one worker returned `timeout` +
+`cancelled`, and the second source's `search` was never called.
+
+Read those numbers as **scheduling only**. They are fake sources sleeping on purpose, in one process, with no
+provider, no endpoint and no Engram read: no retrieval-quality claim, no real-endpoint latency claim and no
+throughput claim follows from them. The card's own reason for keeping this at P2 stands — with `top_k=10` and one
+provider, p95 is dominated by the rerank, not by the wait between sources, so this adapter is preparation for a
+multi-source pool, not a measured speed-up of today's single-source path.
+
 ### Memory relations — one budgeted hop, no graph database
 
 `src/memory_graph.py` is a sidecar of *lightweight relations*: one `sqlite3` file of
@@ -1207,7 +1275,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**741 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**757 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 
