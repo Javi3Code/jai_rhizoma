@@ -3,11 +3,13 @@
 #
 #   ./install.sh              install (idempotent)
 #   ./install.sh --dry-run    show what would change, touch nothing
-#   ./install.sh --uninstall  remove the extension and installed skills, keep your settings file
+#   ./install.sh --uninstall  remove the extension, keep your settings file
 #
-# Nothing here needs root, and nothing outside ~/.pi/agent, this repository's
-# .agents/ directory (skills installed from skills/, which is local agent state)
-# is touched. An existing settings file is never overwritten.
+# The agent skills are committed in .agents/skills/ and load from there directly:
+# there is nothing to install and --uninstall never deletes a committed skill.
+#
+# Nothing here needs root, and nothing outside ~/.pi/agent is touched. An existing
+# settings file is never overwritten.
 
 set -euo pipefail
 
@@ -40,16 +42,7 @@ done
 if [ "$UNINSTALL" = 1 ]; then
   say "removing $EXT_DST"
   run rm -rf "$EXT_DST"
-  # Remove only the skill directories this installer created (those with a
-  # skills/<name>/ source). Any other directory under .agents/skills/ belongs
-  # to agent state this script does not own and is never touched.
-  if [ -d "$AGENTS_SKILLS" ]; then
-    for skill in "$REPO_ROOT"/skills/*/; do
-      name="$(basename "$skill")"
-      say "removing installed skill $AGENTS_SKILLS/$name"
-      run rm -rf "$AGENTS_SKILLS/$name"
-    done
-  fi
+  say "kept $AGENTS_SKILLS (the skills are committed there; never deleted)"
   say "kept $SETTINGS (delete it yourself if you want the settings gone)"
   exit 0
 fi
@@ -60,16 +53,11 @@ say "extension  : $EXT_DST"
 say "settings   : $SETTINGS"
 
 say ""
-say "1/5 installing the local agent skills (skills/ -> .agents/skills/)"
-if compgen -G "$REPO_ROOT/skills/*/" >/dev/null; then
-  for skill in "$REPO_ROOT"/skills/*/; do
-    name="$(basename "$skill")"
-    run mkdir -p "$AGENTS_SKILLS/$name"
-    run cp -R "$skill." "$AGENTS_SKILLS/$name/"
-  done
-else
-  say "  no skills/ directories found; nothing to install"
-fi
+say "1/5 agent skills are committed in .agents/skills/ (nothing to install)"
+for skill in "$REPO_ROOT"/.agents/skills/*/; do
+  [ -d "$skill" ] || continue
+  say "  committed: $(basename "$skill")"
+done
 
 say ""
 say "2/5 installing the extension files"

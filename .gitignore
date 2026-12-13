@@ -35,7 +35,10 @@ install.log
 # local config: NaN API key resolved from machine config
 scripts/nan_api_key.key
 
-# local agent state, installed from skills/ by ./install.sh — never committed
-.agents/
+# local agent state stays untracked, EXCEPT the skills: they are committed in
+# .agents/skills/ and are the single home every skill lives in (no install step).
+.agents/*
+!.agents/skills/
+!.agents/skills/**
 
 .DS_Store

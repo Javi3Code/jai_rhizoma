@@ -359,10 +359,11 @@ when you want it gone.
 evidence-driven loop: read `report`/`queries`, classify misses (corpus gap vs
 candidate generation vs ranking), then accept, maintain, or propose a change
 validated against the bench. Ask any session in this repo to "revisar telemetría"
-or "telemetry review" to run it. The canonical copy lives in the repository at
-`skills/telemetry-review/`; `./install.sh` installs it into the machine-local
-`.agents/skills/` (git-ignored agent state, so a worktree never drifts from the
-skill the agent actually loads).
+or "telemetry review" to run it. The skill is committed in the repository at
+`.agents/skills/telemetry-review/`, the single home of every skill here
+(`.agents/skills/smart-retrieval-master/` lives beside it); there is no install
+step — the agent loads the committed copy directly, so a worktree can never
+drift from the skill it runs.
 
 ## Benchmarks
 
