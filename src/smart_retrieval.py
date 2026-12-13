@@ -52,7 +52,8 @@ class SmartRetrieval:
                 / ``off`` tokens govern both.
             rerank_depth: How many docs to send to reranker.
             top_k: Max number of results to return.
-            memory_factors: For recency/trust boosting.
+            memory_factors: For recency/trust boosting. Its clock is read once
+                per search, before the boost loop.
             smart_threshold: DEPRECATED and unused. Kept only so existing callers keep
                 working. Tier assignment is now derived from the per-query score
                 distribution in ``tiering.tiers`` -- a fixed absolute cut was the
@@ -233,10 +234,14 @@ class SmartRetrieval:
             # 4. Fusion
             fusion_scores = self.fusion.fuse(keyword_scores, semantic_scores, rerank_scores)
 
-            # 5. Apply Memory Factors and compute boosted hybrid scores
+            # 5. Apply Memory Factors and compute boosted hybrid scores.
+            # One instant for the whole search, resolved before the loop: reading
+            # the clock per item decayed two candidates of the same query against
+            # two different times, so nothing about the ordering was reproducible.
+            now = self.memory_factors.now()
             boosted_scores = []
             for i, r in enumerate(keyword_results):
-                boost = self.memory_factors.boost(r)
+                boost = self.memory_factors.boost(r, now=now)
                 boosted_scores.append(fusion_scores[i] * boost)
 
             # 6. Tiers

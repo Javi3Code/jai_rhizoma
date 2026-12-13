@@ -78,7 +78,7 @@ def test_tiering_separation():
         assert label == "weak"
 
 def test_memory_factors():
-    mf = MemoryFactors(recency_half_life_days=30.0)
+    mf = MemoryFactors(half_life=30.0)
     
     # Neutral when missing
     assert mf.boost({}) == 1.0
@@ -504,3 +504,167 @@ def test_cache_path_resolution_explicit_path_wins(tmp_path):
 def test_cache_path_resolution_disable_value_means_in_memory():
     for value in ("-", "off", "OFF", " Off ", "OFF\n"):
         assert smart_retrieval_mcp.resolve_cache_path(value) is None, value
+
+
+# --- T3 / P0-2: MemoryFactors trust repair and an injectable clock ----------
+#
+# The pre-T3 `boost` read the clock inside itself, once per item, so two items
+# of one search decayed against different instants and no test could pin the
+# time. `trust` was read and discarded and `trust_weight` was inert. These tests
+# pin the repaired contract: one clock read per search, a boost in [0, 1] that
+# is neutral without a timestamp, a trust term that interpolates the effective
+# half-life monotonically, and byte-identical default numbers.
+
+_T3_NOW = 1_700_000_000.0
+_T3_DAY = 24 * 3600
+
+
+class _FixedClock:
+    """A clock the test owns, counting how often it was asked the time."""
+
+    def __init__(self, value: float):
+        self.value = value
+        self.calls = 0
+
+    def __call__(self) -> float:
+        self.calls += 1
+        return self.value
+
+
+def _at(days_ago: float) -> float:
+    return _T3_NOW - days_ago * _T3_DAY
+
+
+def test_memory_factors_fixed_clock_gives_a_deterministic_boost():
+    """Same item and same clock -> same number, computed from the stated formula."""
+    clock = _FixedClock(_T3_NOW)
+    mf = MemoryFactors(half_life=30.0, trust_weight=0.5, clock=clock)
+    item = {"timestamp": _at(10), "trust": 0.25}
+
+    first = mf.boost(item)
+    second = mf.boost(item)
+    assert first == second
+
+    # half_life * (1 + trust_weight * (2*trust - 1)) with half_life 30,
+    # trust_weight 0.5 and trust 0.25 -> 30 * 0.75 = 22.5 days.
+    expected = 0.5 ** (10 / 22.5)
+    assert math.isclose(first, expected, rel_tol=1e-12), (first, expected)
+
+    # An explicit `now` wins and never touches the clock.
+    assert mf.boost(item, now=_T3_NOW) == first
+    assert clock.calls == 2, "boost(item, now=...) must not read the clock"
+
+
+def test_memory_factors_default_reproduces_the_previous_numbers():
+    """trust_weight defaults to 0.0, which is exactly the pre-T3 decay."""
+    clock = _FixedClock(_T3_NOW)
+    mf = MemoryFactors(half_life=30.0, clock=clock)
+    assert mf.trust_weight == 0.0
+
+    for days_ago in (0.0, 1.0, 30.0, 45.0, 60.0, 365.0):
+        got = mf.boost({"timestamp": _at(days_ago)})
+        expected = 0.5 ** (days_ago / 30.0)
+        assert math.isclose(got, expected, rel_tol=1e-12), (days_ago, got, expected)
+
+    # A future timestamp clamps to zero age, as before.
+    assert mf.boost({"timestamp": _at(-5)}) == 1.0
+
+    # Default trust_weight also ignores trust entirely: the factor is 1.0.
+    assert mf.boost({"timestamp": _at(10), "trust": 0.0}) == mf.boost(
+        {"timestamp": _at(10), "trust": 1.0}
+    )
+
+
+def test_memory_factors_without_a_timestamp_is_neutral():
+    """No usable timestamp -> 1.0, whatever the trust says."""
+    clock = _FixedClock(_T3_NOW)
+    mf = MemoryFactors(half_life=30.0, trust_weight=1.0, clock=clock)
+    for item in (
+        {},
+        {"trust": 1.0},
+        {"timestamp": None},
+        {"timestamp": 0},
+        {"timestamp": ""},
+        {"timestamp": "not a date"},
+    ):
+        assert mf.boost(item) == 1.0, item
+
+
+def test_memory_factors_trust_is_monotonic_and_stays_in_unit_range():
+    """More trust -> slower decay, inside [0, 1], never inverted at the extremes."""
+    clock = _FixedClock(_T3_NOW)
+    boosts = []
+    for trust in (0.0, 0.25, 0.5, 0.75, 1.0):
+        mf = MemoryFactors(half_life=30.0, trust_weight=1.0, clock=clock)
+        value = mf.boost({"timestamp": _at(45), "trust": trust})
+        assert 0.0 <= value <= 1.0, (trust, value)
+        boosts.append(value)
+
+    assert boosts == sorted(boosts), boosts
+    assert boosts[0] < boosts[-1]
+    # trust 0.0 at trust_weight 1.0 collapses the half-life to zero: the
+    # documented factor of the formula, not a crash or a NaN.
+    assert boosts[0] == 0.0
+    assert math.isclose(boosts[-1], 0.5 ** (45 / 60.0), rel_tol=1e-12)
+
+    # Out-of-range trust metadata must never escape the invariant either.
+    for trust in (-3.0, 7.0):
+        value = MemoryFactors(30.0, 1.0, clock=clock).boost(
+            {"timestamp": _at(45), "trust": trust}
+        )
+        assert 0.0 <= value <= 1.0, (trust, value)
+
+
+def test_memory_factors_rejects_a_trust_weight_outside_the_unit_range():
+    """The interpolation is defined on [0, 1]; anything else is a caller bug."""
+    for bad in (-0.1, 1.1, 2.0):
+        with pytest.raises(ValueError):
+            MemoryFactors(half_life=30.0, trust_weight=bad)
+
+
+def test_smart_search_reads_the_clock_once_per_search():
+    """One instant per search: N candidates must not decay against N instants."""
+    clock = _FixedClock(_T3_NOW)
+    mf = MemoryFactors(half_life=30.0, trust_weight=0.5, clock=clock)
+
+    provider = MagicMock(spec=ProviderBase)
+    provider.is_available.return_value = True
+    provider.name.return_value = "mock"
+    provider.embed.side_effect = lambda texts: [[1.0, 0.0] for _ in texts]
+    provider.rerank.side_effect = lambda query, docs: [
+        {"index": i, "score": 0.5} for i in range(len(docs))
+    ]
+
+    candidates = [
+        {
+            "id": i,
+            "content": f"doc {i}",
+            "keyword_score": 0.9 - 0.1 * i,
+            # Distinct ages: a per-item clock read would give each its own instant.
+            "timestamp": _at(5 * i),
+            "trust": 0.5,
+        }
+        for i in range(4)
+    ]
+
+    retriever = SmartRetrieval(
+        provider=provider,
+        store=EmbeddingStore(cache_path=None),
+        memory_factors=mf,
+        rerank_depth=10,
+    )
+    results = retriever.smart_search("q", keyword_results=candidates, top_k=4)
+
+    assert len(results) == 4
+    assert clock.calls == 1, f"expected exactly one clock read, saw {clock.calls}"
+
+    # The single instant is the one the boosts were computed against.
+    item = candidates[1]
+    assert clock.value == _T3_NOW
+    assert 0.0 <= mf.boost(item, now=_T3_NOW) <= 1.0
+
+
+def test_boost_with_trust_is_gone():
+    """The dead delegating method the audit found must not survive the repair."""
+    assert not hasattr(MemoryFactors, "boost_with_trust")
+    assert not hasattr(MemoryFactors(30.0), "boost_with_trust")
