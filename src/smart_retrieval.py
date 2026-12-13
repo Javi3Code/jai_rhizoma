@@ -40,10 +40,16 @@ class SmartRetrieval:
         Args:
             provider: Provider instance. If None, tries NaNProvider first,
                      falls back to KeywordProvider automatically.
-            fusion: Fusion strategy. Defaults to WeightedFusion (0.6 cosine + 0.4 rerank).
-                RRF is available and measured, but it lost badly on this corpus
-                (recall@1 0.073 vs 0.507): it discards the score magnitudes that
-                carry the signal at 70 documents. See bench/results/fusion_comparison.md.
+            fusion: Fusion strategy. Defaults to ``WeightedFusion()``, whose
+                weights are the constants ``fusion.DEFAULT_W_KEYWORD`` /
+                ``DEFAULT_W_SEMANTIC`` / ``DEFAULT_W_RERANK`` (0.2 keyword + 0.5
+                semantic + 0.3 rerank). RRF is available and measured: on this
+                70-document corpus the default wins recall@1 (0.600 vs 0.473),
+                recall@5 (0.787 vs 0.647) and nDCG@5, and RRF takes only
+                recall@10 (0.887 vs 0.860). An earlier build measured RRF low
+                enough to look catastrophic, but that figure came from a
+                rerank-window bug and is retracted; see
+                bench/results/fusion_comparison.md.
             store: EmbeddingStore for caching.
             rerank_store: RerankStore for caching rerank scores. When omitted it
                 follows the embedding cache: ``NAN_RERANK_CACHE_PATH`` wins, and

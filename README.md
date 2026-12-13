@@ -456,6 +456,47 @@ takes recall@10 instead. That is not a verdict against it: it ignores score magn
 magnitudes carry signal. On a corpus where the scores are poorly calibrated, the rank-based route is the
 sensible one — which is exactly why it stayed in the box.
 
+#### Normalising the signals (`convex`, `logodds`) — library-only, not yet measured
+
+`WeightedFusion` adds `0.2 * keyword + 0.5 * semantic + 0.3 * rerank` over scores that do not share a scale:
+`keyword_score` is a count of `LIKE` matches (0–16), the cosine can be negative, and the rerank lives in
+`[0, 1]`. A count of 16 contributes `3.2` and beats any weight a cosine can earn. Two normalising twins put
+the three signals on one scale first and then delegate the weighted sum to `WeightedFusion`, so the combiner
+and the weights (`DEFAULT_W_KEYWORD` / `DEFAULT_W_SEMANTIC` / `DEFAULT_W_RERANK`) stay single-sourced:
+
+| Strategy | `name()` | Normaliser | Shape of the job |
+| :--- | :--- | :--- | :--- |
+| `WeightedFusion` (default) | `Weighted(k=…, s=…, r=…)` | none — raw scores | you trust the three scales as they arrive |
+| `ConvexFusion` | `Convex(Weighted(…))` | `normalize_convex`: min-max per query | cheap, but the pool defines the scale; one outlier compresses the rest |
+| `LogOddsFusion` | `LogOdds(Weighted(…))` | `normalize_logodds(scores, k=1.0)`: logistic of the pool-standardised score | bounded and outlier-resistant; a ranking helper, not a calibrated probability |
+
+Both normalisers keep the contract the rest of the pipeline relies on:
+
+```python
+from fusion import ConvexFusion, LogOddsFusion, normalize_convex, normalize_logodds
+
+normalize_convex([])                    # []            — empty in, empty out
+normalize_convex([7.0])                 # [0.5]         — one candidate is neutral, never NaN
+normalize_convex([3.0, 3.0])            # [0.5, 0.5]    — an all-equal pool is neutral
+normalize_logodds([0.0, 1.0, 2.0])      # [0.23, 0.5, 0.77]  — bounded, monotone, mean maps to 0.5
+
+retriever = SmartRetrieval(provider=provider, fusion=ConvexFusion())
+# or, for the outlier-resistant variant:
+retriever = SmartRetrieval(provider=provider, fusion=LogOddsFusion())
+```
+
+Every value stays inside `[0, 1]`, a monotone transform never invents an order, ties stay ties, the output is
+the same length as `keyword_scores` (a missing signal contributes the neutral `0.5` instead of truncating the
+result), `k <= 0` raises instead of inverting a ranking, and no dependency is added — it is `math` only.
+
+**The default is still the raw weighted one.** `convex` and `logodds` are not accepted by `--fusion`, the
+`fusion` setting or `NAN_FUSION`: those still take `weighted` / `rrf` / `gated`, and an unknown value fails
+loudly. Inject the instance through the library as above, or add the name to the harness when there is a
+measurement to justify it. **They carry no benchmark numbers and this table is not a claim about quality**: the
+ablation above measured `weighted`, `rrf`, `gated` and `keyword`, not normalisation. The falsifier is stated
+with the proposal — same recall@1 with and without normalisation — and until it is run, “normalising helps” is
+unmeasured, not established. Cost is O(n) over two passes, negligible next to the embedding round-trip.
+
 ### Read the numbers with their error bars
 
 One run, a remote reranker: aggregates are stable, per-class numbers are not. The run-to-run range, the latency
@@ -472,7 +513,7 @@ Small composable pieces, each independently testable:
 | `Provider` | `src/providers.py` | `embed()` / `rerank()` / `is_available()` / `name()`; NaN, Keyword, OpenAI |
 | `EmbeddingStore` | `src/stores.py` | content-hash vector cache; a warm store never re-embeds |
 | `RerankStore` | `src/stores.py` | content-hash score cache; a warm store never re-reranks |
-| `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion` |
+| `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db` |
