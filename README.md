@@ -18,7 +18,8 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Local embedder** | p50 **469 ms** vs **919 ms**, p95 **4.2 s** vs **11.1 s**; quality a wash | [§4](docs/benchmark.md#4-first-measurement-one-run) |
 | **Rerank cache** | a repeat ask over the same candidates costs **0** requests instead of 1, and the cold ask is the slow one — **7 s** median, **18.9 s** max | [§7](docs/benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions) |
 | **Cache keys** | embed cache: endpoint + model; rerank cache adds the query and one document's own content, so editing one candidate invalidates one score, not the batch — moving either knob leaves the other valid | [Settings](#settings) |
-| **Tests** | **253** in the suite; the fallback path needs no key | [Tests](#tests) |
+| **Embed cache writes** | one new vector costs one appended line — **820 bytes** at 200 stored vectors, **707 bytes** at 800 — instead of a whole-file rewrite of **290 KB** / **1.16 MB** | [The embedding cache file](#the-embedding-cache-file) |
+| **Tests** | **310** in the suite; the fallback path needs no key | [Tests](#tests) |
 
 ## Why
 
@@ -198,6 +199,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
 | `NAN_RERANK_CACHE_PATH` | beside the embedding cache | rerank score cache: one score per document, keyed by rerank endpoint, rerank model, query text and **that document's own content**, so the same query over the same candidates costs no request and returns the same numbers, and editing or adding one candidate re-scores only the candidates this query had never seen. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/rerank.json` when `NAN_CACHE_PATH` is the default one), in memory when that cache is in memory; `-` or `off` disables the disk cache too. The plugin setting `rerankCachePath` sets this variable, so the cache is movable from a settings file, not only from the environment. See [the rerank cache file](#the-rerank-cache-file) for its versioned format |
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
+| `NAN_CACHE_COMPACT_ENTRIES` | unset → four times the snapshot | how many journal lines may shadow the embedding cache's snapshot before it is folded back. Unset means the threshold scales with the cache — four times the snapshot's entry count, with a floor of 256 — which is what keeps the amortised cost of one stored vector flat; a positive integer pins the count instead, so a small cache folds back at a known size. Anything else means unset. See [the embedding cache file](#the-embedding-cache-file) |
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
 | `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
@@ -239,6 +241,44 @@ query has no score for are the only ones sent to the endpoint, and the answer st
 document, in the caller's positions. The embed credential is what makes the provider usable at all: a
 configuration with only a rerank key cannot embed, so it runs the keyword fallback instead of failing on
 every call.
+
+#### The embedding cache file
+
+A small cache is one flat JSON object, `{<key>: <vector>, …}`, written atomically (temporary file in
+the same directory, then a rename): one cheap write, and the shape anything else reading this file
+already expects. Past **64 stored vectors** the store stops re-serialising the whole dictionary and
+appends **one JSONL line per new vector** to a journal beside it, `embeddings.json.journal`:
+`{"k": <key>, "v": <vector>}`. The cost of storing a vector therefore stops depending on how many
+vectors are already stored: one 128-dimension vector costs **820 bytes** written against 200
+stored vectors and **707 bytes** against 800, where the whole-file rewrite cost **290 KB** and
+**1.16 MB** in the same run. Growing a cache to 800 vectors wrote **1 502 192** bytes instead of
+**48 947 221** — the same cache, the same answers. A cache file written by an earlier version is
+read unchanged: it already is the flat snapshot this code reads first, and it starts appending to a
+journal beside itself once it passes the threshold.
+
+On load the snapshot is read first and the journal is replayed over it **in order, last entry for
+a key wins**, so a journal that survives beside a snapshot already containing its entries replays
+to identical values. A line a killed process left half-written is not JSON and is skipped; a line
+that is not a usable record is skipped too. A journal that cannot be read at all is no journal —
+the cache is then exactly the snapshot, which is merely colder. The journal alone is a complete
+cache: a snapshot that is missing or unreadable still leaves every appended vector available.
+
+**Compaction** folds the journal back into the snapshot. It triggers when the journal holds more
+lines than the threshold — four times the snapshot's entry count, with a floor of 256, or the
+exact number in `NAN_CACHE_COMPACT_ENTRIES`. The order is the safety argument: the snapshot is
+replaced atomically **while the journal is still whole**, and only then is the journal discarded.
+A crash before the rename leaves the previous snapshot valid and every appended entry still in
+the journal; a crash between the rename and the discard leaves a snapshot that already holds those
+entries plus a journal that replays them to the same values, because the last entry wins. The
+reverse order is the only unrecoverable one, and it is the one the code does not do.
+
+Two costs, both deliberate: while both files exist the cache occupies up to five times the
+snapshot's bytes (the snapshot plus four times its entries in the journal) before the journal is
+folded away, and a cache below the 64-entry threshold pays one whole-file rewrite per miss, as it
+always did. Nothing in the cache can fail a search: an unreadable or wrongly shaped snapshot is an
+empty cache, an unwritable journal leaves the vectors served from memory, and `-`/`off` (or
+`cache_path=None`) still means no file at all. The **rerank** cache keeps its own single versioned
+file and writes no journal (see below).
 
 #### The rerank cache file
 
@@ -585,7 +625,7 @@ Small composable pieces, each independently testable:
 | :--- | :--- | :--- |
 | `SmartRetrieval` | `src/smart_retrieval.py` | public API; wires the pieces below |
 | `Provider` | `src/providers.py` | `embed()` / `rerank()` / `is_available()` / `name()`; NaN, Keyword, OpenAI |
-| `EmbeddingStore` | `src/stores.py` | content-hash vector cache; a warm store never re-embeds |
+| `EmbeddingStore` | `src/stores.py` | content-hash vector cache; a warm store never re-embeds, and a new vector is one appended journal line instead of a rewrite of everything already stored |
 | `RerankStore` | `src/stores.py` | content-hash score cache, per document; a warm store re-reranks only the documents a query has never seen |
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
@@ -607,7 +647,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**292 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**310 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

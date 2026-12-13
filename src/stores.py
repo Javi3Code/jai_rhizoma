@@ -3,7 +3,7 @@ import inspect
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Two values, case-insensitive and whitespace-tolerant, mean "in-memory only,
 # write no file at all". `tools/mcp/smart_retrieval_mcp.py` uses the same pair for the
@@ -28,6 +28,36 @@ RERANK_CACHE_VERSION = 2
 # non-default role, and every existing caller and test double then sees exactly
 # the call it saw before.
 DEFAULT_EMBED_ROLE = "document"
+
+# New vectors are appended to a JSONL journal beside the cache file instead of
+# being folded into a full re-serialisation of everything the cache knows. The
+# journal is the snapshot's sibling, not a second cache: on load its lines are
+# replayed in order over the snapshot, and the last entry for a key wins.
+EMBED_CACHE_JOURNAL_SUFFIX = ".journal"
+
+# Below this many stored entries the whole file is one cheap write, and a second
+# file would cost more than it saves, so a small cache keeps the flat single-file
+# shape it always had -- the shape anything else reading this cache expects.
+EMBED_CACHE_JOURNAL_FROM_ENTRIES = 64
+
+# How many journal lines may shadow the snapshot before it is folded back: four
+# times the snapshot's own entry count, so one O(n) rewrite is amortised over
+# four times n appends and the bytes one vector costs stay flat as the cache
+# grows. The floor keeps a small snapshot from being rewritten every few vectors.
+EMBED_CACHE_COMPACT_ENTRIES = 256
+EMBED_CACHE_COMPACT_RATIO = 4
+
+
+def _int_or_default(value: Any, default: int) -> int:
+    """An integer from a setting or an environment value, or *default*.
+
+    Anything unusable -- unset, blank, a word -- falls back instead of raising:
+    the cache is a pure optimisation and must not fail a search over a typo.
+    """
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
 
 
 def _accepts_keyword_argument(func: Any, name: str) -> bool:
@@ -92,13 +122,31 @@ class _JsonFileCache:
     stored answer must have.
     """
 
+    # Whether new entries are appended to a journal beside the snapshot. Off
+    # here: the rerank cache keeps its whole-file write, and a subclass that
+    # wants incremental writes opts in explicitly.
+    journal_enabled = False
+
+    # Journal settings, read only when ``journal_enabled`` is on. ``0`` for
+    # ``compact_entries`` means "not pinned": the threshold then scales with the
+    # snapshot (``EMBED_CACHE_COMPACT_RATIO``) under the module floor.
+    compact_entries = 0
+    journal_from_entries = 0
+
     def __init__(self, cache_path: Optional[str] = None):
         self.cache_path = Path(cache_path) if cache_path else None
 
         self.hits = 0
         self.misses = 0
         self._cache: Dict[str, Any] = {}
+        # Entries the snapshot file itself holds, and lines the journal holds:
+        # the two numbers compaction is decided on, and the reason the snapshot
+        # count is not ``len(self._cache)`` -- a journal-only cache has a size
+        # and no snapshot at all.
+        self._snapshot_entries = 0
+        self._journal_lines = 0
         self._load_cache()
+        self._load_journal()
 
     @staticmethod
     def _entry_is_usable(value: Any) -> bool:
@@ -130,6 +178,7 @@ class _JsonFileCache:
         shaped file is an empty cache, never an error in the retrieval path,
         and never a message on stdout (which carries the MCP protocol).
         """
+        self._snapshot_entries = 0
         if not self.cache_path:
             return
         try:
@@ -142,8 +191,9 @@ class _JsonFileCache:
             return
         restored = self._deserialize(loaded)
         self._cache = restored if restored is not None else {}
+        self._snapshot_entries = len(self._cache)
 
-    def _save_cache(self) -> None:
+    def _save_cache(self) -> bool:
         """Persist the cache atomically, tolerating any write failure.
 
         Keys are content-addressed by the provider's identity fingerprint, so
@@ -157,9 +207,12 @@ class _JsonFileCache:
           the previous cache or the new one, never a half-written file;
         * nothing raises. A failed write costs only a future recomputation, and
           an unserialisable value is a failed write like any other.
+
+        Returns whether the file was replaced, which is what lets a journal
+        compaction touch the journal only after its entries are durable.
         """
         if not self.cache_path:
-            return
+            return False
         # Same directory (a rename across filesystems is not atomic) and a name
         # no reader will mistake for the cache itself.
         temp_path = self.cache_path.with_name(f".{self.cache_path.name}.{os.getpid()}.tmp")
@@ -176,6 +229,156 @@ class _JsonFileCache:
                 os.unlink(temp_path)
             except OSError:
                 pass
+            return False
+        return True
+
+    # --- The journal: incremental writes beside the snapshot ----------------
+
+    @property
+    def journal_path(self) -> Optional[Path]:
+        """Where appended entries live, or ``None`` when this cache has none.
+
+        Only a cache that opts in (``journal_enabled``) *and* was given a path
+        has a journal: an in-memory cache writes no file at all, and the rerank
+        cache keeps its whole-file write.
+        """
+        if not self.cache_path or not self.journal_enabled:
+            return None
+        return self.cache_path.with_name(
+            self.cache_path.name + EMBED_CACHE_JOURNAL_SUFFIX
+        )
+
+    @staticmethod
+    def _parse_journal_line(line: str) -> Optional[Tuple[str, Any]]:
+        """One journal record as ``(key, value)``, or ``None`` when unusable."""
+        try:
+            record = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(record, dict):
+            return None
+        key = record.get("k")
+        if not isinstance(key, str) or not key or "v" not in record:
+            return None
+        return key, record["v"]
+
+    def _load_journal(self) -> None:
+        """Replay the journal over the snapshot: in order, the last entry wins.
+
+        Each line was written on its own, so a line a killed process left
+        half-written is simply not JSON: it is skipped, and the rest of the file
+        still applies. A journal that cannot be read at all is no journal, which
+        leaves exactly the snapshot -- a cache that is merely colder.
+
+        A line nobody can apply is still counted, because it is still a line
+        compaction has to fold away; otherwise a damaged journal would grow
+        forever without ever being rewritten.
+        """
+        path = self.journal_path
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return
+        for line in lines:
+            if not line.strip():
+                continue
+            self._journal_lines += 1
+            record = self._parse_journal_line(line)
+            if record is None:
+                continue
+            key, value = record
+            if not self._entry_is_usable(value):
+                continue
+            self._cache[key] = value
+
+    def _append(self, entries: List[Tuple[str, Any]]) -> bool:
+        """Append one JSONL line per entry; ``True`` when the journal took them.
+
+        The whole batch is serialised *before* the file is opened, so a value
+        JSON cannot encode writes nothing at all: it must not leave half a line
+        behind, and it must not disturb the snapshot -- exactly what a failed
+        whole-file write did before the journal existed. A process killed
+        mid-write leaves one truncated line, which ``_load_journal`` drops.
+        """
+        path = self.journal_path
+        if not path:
+            return False
+        payload: List[str] = []
+        for key, value in entries:
+            try:
+                payload.append(
+                    json.dumps({"k": key, "v": value}, separators=(",", ":"))
+                )
+            except (TypeError, ValueError):
+                return False
+        if not payload:
+            return False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n".join(payload) + "\n")
+        except OSError:
+            return False
+        return True
+
+    def _compaction_threshold(self) -> int:
+        """How many journal lines may shadow the snapshot before folding back.
+
+        Pinned when a caller or ``NAN_CACHE_COMPACT_ENTRIES`` names a count;
+        otherwise it scales with the snapshot, which is what keeps the amortised
+        cost of storing one vector flat instead of creeping up with the cache.
+        """
+        if self.compact_entries:
+            return self.compact_entries
+        return max(
+            EMBED_CACHE_COMPACT_ENTRIES,
+            EMBED_CACHE_COMPACT_RATIO * self._snapshot_entries,
+        )
+
+    def maybe_compact(self) -> None:
+        """Fold the journal back into the snapshot once it has outgrown it."""
+        if not self.journal_path or self._journal_lines <= 0:
+            return
+        if self._journal_lines < self._compaction_threshold():
+            return
+        self._compact()
+
+    def _compact(self) -> None:
+        """Write the merged cache as the snapshot, then discard the journal.
+
+        The order is the entire safety argument, and it is why an interrupted
+        compaction can never lose a vector:
+
+        * the snapshot is replaced atomically while the journal is still whole,
+          so a crash before the rename leaves the previous snapshot valid and
+          every appended entry still in the journal;
+        * a crash between the rename and the discard leaves a snapshot that
+          already holds the journal's entries plus a journal that replays them
+          again to the same values -- idempotent, because the last entry for a
+          key wins;
+        * the reverse order would drop the journal's entries into a snapshot
+          that never received them, the one unrecoverable case.
+        """
+        if not self._save_cache():
+            return
+        self._discard_journal()
+
+    def _discard_journal(self) -> None:
+        """Empty the journal now that its entries are durable in the snapshot."""
+        path = self.journal_path
+        self._journal_lines = 0
+        self._snapshot_entries = len(self._cache)
+        if not path:
+            return
+        try:
+            os.unlink(path)
+        except OSError:
+            # The volume refused the unlink: replaying the file is idempotent, so
+            # the cache is merely a little larger on disk than it needs to be.
+            return
 
     @staticmethod
     def _provider_identity(provider: Any, fingerprint_method: str) -> str:
@@ -206,7 +409,18 @@ class EmbeddingStore(_JsonFileCache):
     Caches embeddings using content hashes to avoid redundant API calls.
     """
 
-    def __init__(self, cache_path: Optional[str] = None):
+    # New vectors are appended to a journal beside the cache file rather than
+    # re-serialised with everything stored, which is what makes the bytes one
+    # vector costs stop depending on how many vectors are already there.
+    journal_enabled = True
+
+    def __init__(
+        self,
+        cache_path: Optional[str] = None,
+        *,
+        compact_entries: Optional[int] = None,
+        journal_from_entries: Optional[int] = None,
+    ):
         """
         Args:
             cache_path: Optional path to a JSON cache file for persistence across
@@ -214,8 +428,52 @@ class EmbeddingStore(_JsonFileCache):
                 not drop a surprise file in whatever directory the caller happens to
                 run from. In-memory still gives the win that matters -- the corpus is
                 embedded once and reused for every query in the process.
+            compact_entries: How many journal lines may shadow the snapshot before
+                it is folded back. Omitted (or unusable) means the default: four
+                times the snapshot's entry count, with a floor. ``NAN_CACHE_COMPACT_ENTRIES``
+                is read when the argument is omitted, so the threshold is tunable
+                without a code change; an explicit argument wins over it.
+            journal_from_entries: How many stored entries a cache needs before its
+                new vectors go to the journal instead of a whole-file rewrite.
+                Omitted means the module default; ``0`` journals from the first
+                vector.
         """
+        configured = compact_entries
+        if configured is None:
+            configured = os.environ.get("NAN_CACHE_COMPACT_ENTRIES")
+        pinned = _int_or_default(configured, 0)
+        self.compact_entries = pinned if pinned > 0 else 0
+
+        threshold = _int_or_default(journal_from_entries, EMBED_CACHE_JOURNAL_FROM_ENTRIES)
+        self.journal_from_entries = (
+            threshold if threshold >= 0 else EMBED_CACHE_JOURNAL_FROM_ENTRIES
+        )
         super().__init__(cache_path)
+
+    def _persist_new(self, entries: List[Tuple[str, Any]]) -> None:
+        """Persist the vectors this call paid for, incrementally once it pays.
+
+        Two regimes, chosen by how much the cache already holds. A small cache
+        keeps the flat single file and is rewritten whole, exactly as before: a
+        journal line for a two-entry cache would cost more file than it saves,
+        and the flat shape is what anything else reading this cache expects.
+        Past the threshold, each new vector is one appended line, so the bytes a
+        vector costs stop depending on the number already stored, and the
+        journal is folded back into the snapshot once it outgrows it.
+        """
+        if not self.cache_path or not entries:
+            return
+        if self._snapshot_entries < self.journal_from_entries and not self._journal_lines:
+            if self._save_cache():
+                self._snapshot_entries = len(self._cache)
+            return
+        if not self._append(entries):
+            # A value JSON cannot encode, or a journal that cannot be written:
+            # the vectors stay in the cache in memory and are served from there,
+            # exactly what a failed whole-file write used to do.
+            return
+        self._journal_lines += len(entries)
+        self.maybe_compact()
 
     def _compute_hash(self, model: str, text: str) -> str:
         return hashlib.sha256(f"{model}:{text}".encode("utf-8")).hexdigest()
@@ -324,14 +582,16 @@ class EmbeddingStore(_JsonFileCache):
             # Call provider for missing ones. The role travels with the batch:
             # a query batch is instructed, a document batch is not.
             new_vectors = self._embed(provider, missing_texts, role)
-            
+
+            paid_for: List[Tuple[str, Any]] = []
             for idx, vec in zip(missing_indices, new_vectors):
                 # The hash computed above is this exact text's key; recomputing
                 # it here was the only place the key could drift.
                 self._cache[hashes[idx]] = vec
                 results[idx] = vec
+                paid_for.append((hashes[idx], vec))
 
-            self._save_cache()
+            self._persist_new(paid_for)
 
         return results
 
