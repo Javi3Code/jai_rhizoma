@@ -210,14 +210,87 @@ the arm aggregates already exclude.
 `summary.json` contains no `per_query` and no `pooling_report` (`per_query` and `pooling_report` are
 filtered out before it is written), so the committable artifact stays small and a clean run's
 `summary.json` is byte for byte what it was before this section existed. The section is data only: the
-harness reports rankings, it does not run the paired test.
+harness reports rankings, it does not run the paired test — `paired_eval.py` does, below.
+
+## Offline paired evaluation: what the recorded pools can answer
+
+`bench/paired_eval.py` is the paired test those records were made for, and it runs offline: no
+provider, no network, no new candidate. Every number it prints is computed from one artifact.
+
+```bash
+python3 bench/paired_eval.py --artifact bench/results/scratch.json          # Markdown on stdout
+python3 bench/paired_eval.py --artifact bench/results/scratch.json --dry-run # plan only, nothing scored
+python3 bench/paired_eval.py --artifact bench/results/scratch.json \
+    --format json --out /tmp/paired                                          # paired_eval.json + .md
+```
+
+It reads `per_query`, rebuilds each query's candidate pool as the union of the recorded rankings, and
+replays that pool through one named fusion strategy:
+
+| strategy | fusion it builds | what it replays |
+| :--- | :--- | :--- |
+| `weighted` (default baseline) | `WeightedFusion()` | the shipped weights, 0.2 / 0.5 / 0.3 |
+| `rrf` | `RRFFusion()` | rank fusion, `k=60` |
+| `gated` | `GatedFusion(RRFFusion())` | the recipe `--fusion gated` runs |
+| `convex` | `ConvexFusion()` | min-max normalised weighted sum |
+| `logodds` | `LogOddsFusion()` | logistic-normalised weighted sum |
+| `keyword` | `KeywordOnlyFusion()` | the keyword arm's own order |
+
+The fusions are imported, never re-implemented: a replay builds the same objects `run_benchmark.py`
+builds, and it reuses the harness's metric table and paired bootstrap, so an offline delta and a
+published one are the same statistic.
+
+**What the signals are.** `SmartRetrieval` fuses three per-candidate signals and a recorded arm replays
+one of them, so an artifact may carry the `keyword` and the `semantic` arm and nothing else — an arm
+outside those two (`engram`, `semantic-b`) is refused rather than guessed into a slot it never filled.
+`retrieved` is a ranking, not a score, so a document's signal is its rank score `(n - rank + 1) / n`,
+with `0.0` for a pool document that arm did not rank. A record may instead carry an optional `scores`
+object covering exactly the ids it retrieved; those values are then used verbatim. No record carries a
+rerank score, so the rerank slot is `0.0` for every candidate: that weight is multiplied by zero and
+cannot change an order.
+
+**What the report contains.** Per strategy, the six quality metrics over the replayed queries; and per
+strategy, a paired bootstrap of `(strategy - baseline)` at 95 %, `--seed 42` and `--iterations 10000`
+(the published defaults), so a delta is a paired statement about *these* queries with the
+query-sampling noise attached. A query missing one of the two vectors — an arm that raised, an empty
+ranking — is excluded **and counted** in `queries.excluded`; it is never averaged in as a zero.
+
+**Output is deterministic and never touches published evidence.** No clock is read and the JSON is
+sorted, so the same command on the same artifact produces the same bytes; the report goes to stdout or
+into `--out`, and `latest.*` is never written.
+
+**What a replay proves.** That one fusion orders the *recorded* candidates better than another, by a
+delta you can compare with the run-to-run spread of `docs/benchmark.md` §8.7.
+
+**What it cannot prove.** Nothing about candidate generation (the pool is whatever the run already
+retrieved, so no recall change can be attributed to a candidate-stage change), nothing about live
+latency (no request is sent), and nothing about a fresh run: the run-to-run spread is a re-execution
+property and this tool does not re-execute. Two degenerate comparisons follow from the reconstruction
+and are worth knowing before reading a table. Over rank-derived signals that span `[0, 1]` with a `0.0`
+floor, `convex` is the identity and matches `weighted` exactly; and the gate in `gated` sees a
+saturated keyword signal (top score `1.0`, large margin), answers "keyword is conclusive" and
+reproduces the keyword arm. Neither is evidence about `ConvexFusion` or `GatedFusion` on real score
+scales — only about what a ranking-only artifact can distinguish.
+
+Exit codes: `0` report produced, `2` refused (malformed artifact, unknown strategy, baseline not among
+the replayed strategies). `--dry-run` validates the artifact, prints the
+`queries=/excluded=/top_k=/strategies=/seed=` plan and exits `0` without scoring or writing anything.
+
+Its tests are run explicitly, because the repository's `testpaths` covers `tests/` and `tools/`:
+
+```bash
+python3 -m pytest bench/test_paired_eval.py
+```
 
 ## Structure
 
 - `run_benchmark.py`: The main benchmark runner.
+- `paired_eval.py`: The offline paired evaluator — replays recorded rankings through a named fusion and
+  reports paired bootstrap deltas. No provider, no network, no new candidate.
 - `engram_engine.py`: A standalone SQLite FTS5 replica of Engram's engine.
 - `corpus.jsonl`: The benchmark corpus.
 - `queries.jsonl`: The benchmark queries with ground truth.
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.
   An A/B run writes `ab.md`, `ab-summary.json` and the git-ignored `ab.json` instead of overwriting them.
   The full `*.json` reports carry the per-query records; `*-summary.json` never do.
+- `test_bench.py`, `test_paired_eval.py`: The bench's own tests (see above and run them explicitly).
