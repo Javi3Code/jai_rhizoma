@@ -630,8 +630,9 @@ class TestContextModeSetting(unittest.TestCase):
 
         self.assertEqual(settings_bridge.MAPPING[self.KEY], self.VARIABLE)
         # Appended last, like the generic family and the tool switches, so a
-        # legacy settings file keeps its line order.
-        self.assertEqual(list(settings_bridge.MAPPING)[-1], self.KEY)
+        # legacy settings file keeps its line order. T4 appended the two write
+        # locations after it, so it is now the third from last.
+        self.assertEqual(list(settings_bridge.MAPPING)[-3], self.KEY)
         self.assertFalse(settings_bridge.is_forbidden_key(self.KEY))
 
     def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
@@ -648,6 +649,96 @@ class TestContextModeSetting(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(self.VARIABLE, result.stdout)
+
+
+class TestContextPathSettings(unittest.TestCase):
+    """The two files full mode owns, as settings keys (T4).
+
+    T3 shipped `JAI_CTX_WIKI_PATH` / `JAI_CTX_SIDECAR_PATH` as environment-only
+    names, which meant a settings-file user could switch the module to `full`
+    and could not move the write. The keys are appended **last** so a file that
+    never mentions them keeps emitting exactly the lines it emitted before, and
+    `null` (what the shipped example holds) emits nothing at all.
+    """
+
+    KEYS = {
+        "jaiWikiPath": "JAI_CTX_WIKI_PATH",
+        "jaiSidecarPath": "JAI_CTX_SIDECAR_PATH",
+    }
+
+    def test_each_path_converts_to_its_variable(self):
+        for key, variable in self.KEYS.items():
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: "/tmp/jai/wiki.json"}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.strip().split('\n'),
+                    [f"{variable}=/tmp/jai/wiki.json"],
+                )
+
+    def test_a_tilde_path_is_passed_through_untouched(self):
+        # The module expands `~` (`jai_context_retrieval.resolve_wiki_path`); a
+        # bridge that expanded it would put the writer's `$HOME` in the file.
+        result = run_bridge(json.dumps({"jaiSidecarPath": "~/notes/provenance.json"}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip(), "JAI_CTX_SIDECAR_PATH=~/notes/provenance.json"
+        )
+
+    def test_the_disable_value_and_a_relative_path_are_legal(self):
+        for value in ("-", "off", "notes/wiki.json"):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"jaiWikiPath": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f"JAI_CTX_WIKI_PATH={value}")
+
+    def test_absent_and_null_emit_nothing(self):
+        for settings in ({}, {key: None for key in self.KEYS}):
+            with self.subTest(settings=settings):
+                result = run_bridge(json.dumps(settings))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "")
+
+    def test_a_non_string_is_refused(self):
+        for value in (True, 1, ["/tmp/wiki.json"]):
+            with self.subTest(value=json.dumps(value)):
+                result = run_bridge(json.dumps({"jaiWikiPath": value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("jaiWikiPath", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_the_keys_are_mapped_last_and_are_not_credentials(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        import settings_bridge
+
+        for key, variable in self.KEYS.items():
+            with self.subTest(key=key):
+                self.assertEqual(settings_bridge.MAPPING[key], variable)
+                self.assertFalse(settings_bridge.is_forbidden_key(key))
+                self.assertEqual(
+                    settings_bridge.SCHEMA[key], {"type": "string", "nullable": True}
+                )
+        # Appended last, like every family before them: the line order of a
+        # settings file that never mentions them cannot move.
+        self.assertEqual(list(settings_bridge.MAPPING)[-2:], list(self.KEYS))
+
+    def test_shipped_example_ships_them_as_null_and_emits_nothing_new(self):
+        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        with open(example, "r", encoding="utf-8") as f:
+            shipped = json.load(f)
+        self.assertEqual(list(shipped)[-2:], list(self.KEYS))
+        for key in self.KEYS:
+            self.assertIsNone(shipped[key])
+        result = subprocess.run(
+            ['python3', 'tools/settings/settings_bridge.py', example],
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for variable in self.KEYS.values():
+            self.assertNotIn(variable, result.stdout)
 
 
 class TestCredentialKeyShapes(unittest.TestCase):
@@ -973,6 +1064,11 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         # same reason: an untouched install stays in `read` mode and emits no
         # line, so the golden stdout below cannot move.
         "jaiContextMode": None,
+        # The two write locations added by T4, null for the same reason: an
+        # untouched install keeps the default paths under `~/.engram/…` and
+        # emits no line.
+        "jaiWikiPath": None,
+        "jaiSidecarPath": None,
     }
 
     EXPECTED_STDOUT = (

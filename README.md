@@ -285,9 +285,15 @@ mismo repositorio (`pyproject.toml`, `py-modules`).
 
 | Variable | Ajuste (JSON) | Por defecto | Qué hace |
 |---|---|---|---|
-| `JAI_CTX_MODE` | `jaiContextMode` | `read` | `read` delega y no escribe nada; `full` puede escribir sus dos sidecars |
-| `JAI_CTX_WIKI_PATH` | — | `~/.engram/smart-retrieval/jai-context/wiki.json` | las filas de notas que `full` escribe |
-| `JAI_CTX_SIDECAR_PATH` | — | `~/.engram/smart-retrieval/jai-context/provenance.json` | el registro de procedencia que `full` escribe |
+| `JAI_CTX_MODE` | `jaiContextMode` | `read` | `read` delega y no escribe nada; `full` puede escribir sus sidecars |
+| `JAI_CTX_WIKI_PATH` | `jaiWikiPath` | `~/.engram/smart-retrieval/jai-context/wiki.json` | las filas de notas que `full` escribe |
+| `JAI_CTX_SIDECAR_PATH` | `jaiSidecarPath` | `~/.engram/smart-retrieval/jai-context/provenance.json` | el registro de procedencia que `full` escribe |
+
+Las dos rutas tienen clave de ajustes (`jaiWikiPath`, `jaiSidecarPath`) desde T4, **añadidas las últimas**
+y silenciosas cuando faltan o valen `null`: un fichero que no las menciona imprime exactamente las mismas
+líneas que antes. Dos ficheros más se derivan de esas rutas y no se configuran aparte: `links.json` junto a
+las notas e `invalidations.json` junto al registro de procedencia (o donde ya apunte
+`NAN_INVALIDATIONS_PATH`, que es el mismo lector).
 
 **`read` es el valor por defecto y el comportamiento de hoy**: la fachada delega y no hace nada más — ni
 una escritura, ni una caché, ni un sidecar, ni un directorio. Engram sigue siendo de solo lectura, así que
@@ -315,6 +321,58 @@ parezca ejecutado. En `read`, `ingest_note()` lanza `PermissionError` y no crea 
 
 No se reclama ninguna mejora de calidad: es el mismo recuperador detrás de un interruptor de modo, y el
 objetivo es que `read` no pueda haber cambiado.
+
+### Enlaces, procedencia e invalidación explícita (T4)
+
+Tres funciones de memoria/wiki, **todas de canal lateral**: ninguna añade una clave al resultado de
+`search` ni de `related`, y ninguna llama a un modelo.
+
+**`context_links(nota_o_consulta)`** devuelve los *backlinks* y las *menciones sin enlace* de una nota (por
+id o por título) o de una consulta:
+
+- un backlink es una nota cuyo enlace explícito `[[destino]]` resuelve al sujeto, por id o por título y sin
+distinguir mayúsculas; un destino que no resuelve **no** es un backlink;
+- una mención sin enlace es una nota que usa **todos** los términos de 3 o más caracteres del título del
+sujeto (o de la consulta) y no lo enlaza en ningún sitio. Dos caracteres no son un término, y las palabras
+función de la lista cerrada `LINK_STOPWORDS` tampoco;
+- el orden es por id de nota, así que el resultado no depende del orden del fichero.
+
+Se calcula **en memoria** en `read` —sin escribir nada, ni el sidecar ni el directorio— y en `full` se
+guarda en `links.json` junto a las notas, con una fila por sujeto y el hash del contenido derivado: la misma
+respuesta añade **0 filas** y no escribe ni un byte.
+
+**`provenance(query_o_id)`** amplía su diccionario con `source_path`, `created_at` y `updated_at` leídos de
+la fila de la wiki (`content_hash` ya estaba). Una fila escrita antes de esos campos se lee con
+`source_path` vacío y `updated_at` igual a su `created_at`, nunca en blanco.
+
+**`record_invalidations()`** es el **productor** del sidecar que `contradiction.InvalidationStage` ya lee
+(el hueco conocido: «el lector existe, el productor no»). Solo obedece una sintaxis explícita —una línea
+propia `supersedes: <id>` en el contenido de la nota— y escribe a través de `save_invalidations`:
+
+```text
+la nota nueva dice:
+    supersedes: 3
+
+→ entrada {id: 3, kind: temporal_change, relation: supersedes, superseded_by: <nota nueva>,
+           valid_at: created_at de la 3, invalid_at: created_at de la nueva}
+```
+
+Lo que **no** hace, por diseño: no llama a `decide()`, no busca contradicciones en prosa y no adivina. La
+prosa que menciona la palabra no registra nada; un marcador que nombra una nota inexistente se informa en
+`unresolved` y no escribe; una nota que se nombra a sí misma se rechaza. Desconocido sigue siendo
+desconocido. Es idempotente (misma terna `(id, superseded_by, kind)` → 0 filas, 0 bytes) y nunca reemplaza
+las entradas que escribió otro productor: el sidecar es una auditoría y se corrige añadiendo.
+
+```python
+retriever = ContextRetrieval(mode="full")
+retriever.ingest_note("Endpoint", "el endpoint es http://127.0.0.1:8000/v1")
+retriever.ingest_note("Endpoint nuevo", "el endpoint es http://127.0.0.1:9000/v1\nsupersedes: 1")
+retriever.context_links(1)["backlinks"]        # [] (nadie lo enlaza todavía)
+retriever.record_invalidations()["added"]      # 1
+retriever.record_invalidations()["added"]      # 0, y ni un byte escrito
+```
+
+En `read`, `record_invalidations()` lanza `PermissionError` y `context_links()` deriva sin tocar el disco.
 
 ### Provider-neutral names and strict mode (`JAI_CTX_*`)
 
@@ -1461,7 +1519,7 @@ Small composable pieces, each independently testable:
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db`; projects `created_at`/`updated_at` into `TemporalFields` when the schema declares them |
-| `ContextRetrieval` | `src/jai_context_retrieval.py` | the context memory/wiki facade: delegates both tools unchanged and adds `JAI_CTX_MODE=read` (default, writes nothing) / `full` (writes only its own wiki and provenance sidecars) |
+| `ContextRetrieval` | `src/jai_context_retrieval.py` | the context memory/wiki facade: delegates both tools unchanged and adds `JAI_CTX_MODE=read` (default, writes nothing) / `full` (writes only its own wiki and provenance sidecars), plus three side channels: `provenance()` (with `source_path` and both timestamps), `context_links()` (backlinks and 3+ term unlinked mentions) and `record_invalidations()` (`supersedes: <id>` markers → `invalidations.json`) |
 | MCP server | `tools/mcp/smart_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
 
 Deliberate non-goals, so the shape stays a library and not a platform: the ones listed in [What it deliberately

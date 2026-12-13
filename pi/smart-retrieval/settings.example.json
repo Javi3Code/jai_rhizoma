@@ -23,5 +23,7 @@
   "rerankBaseUrl": null,
   "rerankModel": null,
   "reviewMode": null,
-  "jaiContextMode": null
+  "jaiContextMode": null,
+  "jaiWikiPath": null,
+  "jaiSidecarPath": null
 }

@@ -1,12 +1,12 @@
 """JAI Context Retrieval — context memory/wiki, over the retrieval that exists.
 
-Spec: ``odd/tasks/jai-context-retrieval.md``, T3 (S0, S2, S5).
+Spec: ``odd/tasks/jai-context-retrieval.md``, T3 (S0, S2, S5) and T4 (S0, S1, S2).
 
 This is a **parallel module**, not a rewrite. ``ContextRetrieval`` composes a
 ``SmartRetrieval`` and delegates both tools to it, so the result dictionaries,
 the ordering and the numbers are the ones ``smart_retrieval`` already produced:
 no key is added, none is renamed and none is dropped. Everything this module
-adds lives beside that contract, in two side channels and one switch.
+adds lives beside that contract, in three side channels and one switch.
 
 The switch is ``JAI_CTX_MODE``:
 
@@ -21,35 +21,71 @@ The switch is ``JAI_CTX_MODE``:
     The facade may own its own state, and **only** under the two paths it is
     given: ``JAI_CTX_WIKI_PATH`` (the note rows) and ``JAI_CTX_SIDECAR_PATH``
     (the provenance ledger), both defaulting under
-    ``~/.engram/smart-retrieval/jai-context/``. ``engram.db`` is never opened
-    for writing by anything here — this module does not even import
+    ``~/.engram/smart-retrieval/jai-context/``. Two files are derived from
+    those, never configured separately: ``links.json`` beside the notes and
+    ``invalidations.json`` beside the provenance ledger (or wherever
+    ``NAN_INVALIDATIONS_PATH`` already points the reader). ``engram.db`` is
+    never opened for writing by anything here — this module does not even import
     ``sqlite3``. An unknown mode raises instead of falling back, like
     ``NAN_STRATEGY``: a typo that silently picks "read" makes the setting a lie.
 
-Two deliberate shapes:
+Three deliberate shapes (T4 adds the two after the first):
 
 * **Provenance is a side channel.** ``provenance()`` returns where a note or a
-  query came from as its own dictionary. No result ever carries provenance: the
-  result contract is frozen, and a side channel that moved it would be a new
-  contract.
+  query came from as its own dictionary — including the note's ``source_path``
+  and its ``created_at``/``updated_at``, read from the wiki row when one exists.
+  No result ever carries provenance: the result contract is frozen, and a side
+  channel that moved it would be a new contract.
+* **Links are derived, never generated.** ``context_links(note_or_query)``
+  answers the backlinks (notes whose ``[[target]]`` link resolves to the subject)
+  and the unlinked mentions (notes that use every one of the subject's 3+
+  character terms and link to it nowhere) with a deterministic scan of the note
+  rows: one tokeniser, one closed stopword list, no model, no network. It is
+  computed in memory in ``read`` mode and stored in a ``links.json`` sidecar in
+  ``full`` mode, keyed by a content hash so an unchanged answer writes no byte.
+* **The invalidation producer only obeys an explicit marker.**
+  ``record_invalidations()`` reads whole ``supersedes: <id>`` lines from the
+  notes and appends the matching entries through ``contradiction``'s own
+  ``save_invalidations`` — the writer whose reader ``InvalidationStage`` already
+  is. It never calls ``decide()`` and never guesses: prose that carries the word
+  records nothing, and a marker naming a note that does not exist is reported as
+  unresolved and writes nothing at all.
 * **Idempotent ingestion.** ``ingest_note(title, content)`` keys a note on its
   title and the SHA-256 of its content, so re-ingesting the same note adds 0
   rows and writes no bytes at all — not even a rewritten file with the same
-  count.
+  count. The two sidecars follow the same rule: an unchanged derivation and an
+  already-recorded invalidation each write nothing.
 
 No quality gain is claimed anywhere in this module: it is the same retriever
 behind a mode switch, and the point is that read mode cannot have changed it.
+Backlinks and unlinked mentions are a side channel too — a ``dict`` beside the
+result, not a scoring change — so no recall gain is claimed for them either.
 
-Stdlib only, and one import of the sibling module it wraps.
+Stdlib only, plus the two sibling modules it wraps or writes for:
+``smart_retrieval`` (the retriever it delegates to) and ``contradiction`` (the
+invalidation sidecar whose reader already exists), and ``dedup``'s one
+tokeniser.
 """
 
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
+from contradiction import (
+    NAN_INVALIDATIONS_PATH,
+    RELATION_FOR_VERDICT,
+    VERDICT_WEIGHTS,
+    EdgeDecision,
+    invalidations_from_decisions,
+    load_invalidations,
+    resolve_invalidations_path,
+    save_invalidations,
+)
+from dedup import normalize_tokens
 from smart_retrieval import SmartRetrieval
 
 __all__ = [
@@ -57,11 +93,20 @@ __all__ = [
     "resolve_mode",
     "resolve_wiki_path",
     "resolve_sidecar_path",
+    "resolve_links_path",
     "load_wiki",
     "save_wiki",
     "load_provenance",
     "save_provenance",
+    "load_links",
+    "save_links",
+    "derive_links",
+    "note_terms",
+    "extract_links",
+    "supersedes_targets",
     "content_hash",
+    "LINK_STOPWORDS",
+    "MIN_TERM_LENGTH",
     "MODE_ENV",
     "MODES",
     "MODE_READ",
@@ -72,8 +117,11 @@ __all__ = [
     "DEFAULT_SIDECAR_DIR",
     "WIKI_FILENAME",
     "SIDECAR_FILENAME",
+    "LINKS_FILENAME",
     "WIKI_VERSION",
     "PROVENANCE_VERSION",
+    "LINKS_VERSION",
+    "SUPERSEDES_MARKER",
     "NOTE_SOURCE",
 ]
 
@@ -97,16 +145,65 @@ SIDECAR_PATH_ENV = "JAI_CTX_SIDECAR_PATH"
 DEFAULT_SIDECAR_DIR = "~/.engram/smart-retrieval/jai-context"
 WIKI_FILENAME = "wiki.json"
 SIDECAR_FILENAME = "provenance.json"
+# The links sidecar is derived from the notes, so it lives beside them (the
+# same rule `contradiction.INVALIDATIONS_FILENAME` follows with the cache it
+# sits next to) and never lands anywhere the caller did not point at.
+LINKS_FILENAME = "links.json"
 
 # Shape markers, for the same reason the caches and the invalidation sidecar
 # carry one: a future shape change must be able to refuse an old file instead of
 # misreading it as the new one.
 WIKI_VERSION = 1
 PROVENANCE_VERSION = 1
+LINKS_VERSION = 1
 
 # What `ingest_note` records as the provenance of a note it created. A caller
 # may state its own source; the default names the function.
 NOTE_SOURCE = "ingest_note"
+
+# The one marker the invalidation producer obeys: a whole line naming the note
+# this one replaces. `RELATION_FOR_VERDICT` is the closed table the invalidation
+# stage already uses, so the marker and a decision cannot disagree about which
+# verdict the word `supersedes` is.
+SUPERSEDES_MARKER = "supersedes"
+_VERDICT_FOR_MARKER: Dict[str, str] = {
+    relation: verdict for verdict, relation in RELATION_FOR_VERDICT.items() if relation
+}
+
+# A term has to be 3 characters to name anything: below that, a scanner matches
+# prepositions and initials and every note mentions every other note.
+MIN_TERM_LENGTH = 3
+
+# Function words that survive the length rule. This is a closed list on purpose:
+# an open one would be a guess, and every entry here is a word that carries no
+# subject.
+LINK_STOPWORDS = frozenset(
+    {
+        "all", "also", "and", "any", "are", "but", "can", "com", "con",
+        "could", "del", "des", "desde", "does", "donde", "each", "entre",
+        "era", "esta", "este", "esto", "estos", "estas", "fue", "han",
+        "has", "hasta", "have", "hay", "her", "his", "into", "las", "los",
+        "mas", "más", "may", "muy", "not", "otra", "otro", "para", "per",
+        "pero", "por", "porque", "que", "qué", "según", "segun", "ser",
+        "she", "sin", "sobre", "son", "sus", "that", "the", "their",
+        "them", "then", "there", "these", "they", "this", "those", "todo",
+        "todos", "tras", "una", "unas", "uno", "unos", "was", "were",
+        "what", "when", "where", "which", "while", "who", "will", "with",
+        "would", "you", "your",
+    }
+)
+
+# `[[Target]]`: the explicit link syntax the scan reads. A target is a note id or
+# a note title, and nothing else resolves — an ambiguous or unknown target is not
+# a backlink, because guessing one is exactly what this module must not do.
+_LINK_RE = re.compile(r"\[\[([^\[\]]{1,200})\]\]")
+
+# `supersedes: <id>`, on a line of its own, case-insensitive, optionally
+# indented. Prose that carries the word in a sentence does not match: a marker is
+# a statement, not a mention.
+_SUPERSEDES_RE = re.compile(
+    r"(?im)^[ \t]*" + SUPERSEDES_MARKER + r"[ \t]*:[ \t]*(\d{1,9})[ \t\r]*$"
+)
 
 
 def _source(env: Optional[Mapping[str, str]] = None) -> Mapping[str, str]:
@@ -172,6 +269,17 @@ def resolve_wiki_path(env: Optional[Mapping[str, str]] = None) -> str:
 def resolve_sidecar_path(env: Optional[Mapping[str, str]] = None) -> str:
     """The provenance ledger: ``JAI_CTX_SIDECAR_PATH``, else ``provenance.json``."""
     return _resolve_path(env, SIDECAR_PATH_ENV, SIDECAR_FILENAME)
+
+
+def resolve_links_path(wiki_path: Optional[Any]) -> str:
+    """The links sidecar: beside the notes it is derived from.
+
+    Derived rather than configured, because it is not a third thing to move: the
+    notes are its only input and the resolved path is exactly
+    ``<dir of the wiki>/links.json``. An explicit ``links_path=`` argument on the
+    facade wins, for a caller that keeps its notes elsewhere.
+    """
+    return str(Path(str(wiki_path)).with_name(LINKS_FILENAME))
 
 
 def content_hash(content: Any) -> str:
@@ -260,6 +368,226 @@ def save_provenance(
     return _write_payload(path, "provenance", PROVENANCE_VERSION, entries)
 
 
+def load_links(path: Optional[Any]) -> List[Dict[str, Any]]:
+    """The links rows at *path*, in the order they were first derived."""
+    return _read_payload(path, "links", LINKS_VERSION)
+
+
+def save_links(path: Optional[Any], entries: Iterable[Mapping[str, Any]]) -> Optional[str]:
+    """Write the links rows at *path* and return the path written."""
+    return _write_payload(path, "links", LINKS_VERSION, entries)
+
+
+# -- the deterministic scan ------------------------------------------------
+
+
+def note_terms(text: Any) -> List[str]:
+    """The 3+ character terms of *text*, normalized, de-duplicated and sorted.
+
+    ``dedup.normalize_tokens`` is the project's one tokeniser (case, accents,
+    punctuation), reused so a term here and a shingle there cannot disagree. The
+    function words in ``LINK_STOPWORDS`` are dropped because every one of them is
+    3+ characters, and a term that matches every note names nothing.
+    """
+    return sorted(
+        {
+            token
+            for token in normalize_tokens(text)
+            if len(token) >= MIN_TERM_LENGTH and token not in LINK_STOPWORDS
+        }
+    )
+
+
+def extract_links(content: Any) -> List[str]:
+    """Every ``[[target]]`` in *content*, in reading order, trimmed."""
+    if not isinstance(content, str):
+        return []
+    return [
+        match.group(1).strip()
+        for match in _LINK_RE.finditer(content)
+        if match.group(1).strip()
+    ]
+
+
+def supersedes_targets(content: Any) -> List[int]:
+    """Every id named by its own ``supersedes: <id>`` line, in reading order.
+
+    A whole line, not a phrase: "the note supersedes 1", "supersedes: see
+    above" and "supersedes: one" name nothing and therefore record nothing.
+    Nothing here reads the text for a contradiction — the id is the statement.
+    """
+    if not isinstance(content, str):
+        return []
+    return [int(match.group(1)) for match in _SUPERSEDES_RE.finditer(content)]
+
+
+def _note_index(
+    notes: Iterable[Mapping[str, Any]],
+) -> Tuple[Dict[Any, Any], Dict[str, Any]]:
+    """``(id -> note, folded title -> id)``, first row winning a duplicate."""
+    by_id: Dict[Any, Any] = {}
+    for note in notes:
+        if note.get("id") is None:
+            continue
+        by_id[note["id"]] = note
+    by_title: Dict[str, Any] = {}
+    for note_id, note in by_id.items():
+        title = str(note.get("title", "")).strip().casefold()
+        if title and title not in by_title:
+            by_title[title] = note_id
+    return by_id, by_title
+
+
+def _resolve_link(
+    target: str, by_id: Mapping[Any, Any], by_title: Mapping[str, Any]
+) -> Optional[Any]:
+    """The note a ``[[target]]`` names: an id, a title, or nothing."""
+    text = target.strip()
+    if text.isdigit():
+        wanted = int(text)
+        return wanted if wanted in by_id else None
+    return by_title.get(text.casefold())
+
+
+def _incoming_links(
+    notes: Iterable[Mapping[str, Any]],
+    by_id: Mapping[Any, Any],
+    by_title: Mapping[str, Any],
+) -> Dict[Any, List[Tuple[Mapping[str, Any], str]]]:
+    """``target id -> [(source note, raw link)]``, in row order.
+
+    An unresolved target is dropped and a self-link names nothing new, so neither
+    can become a backlink.
+    """
+    incoming: Dict[Any, List[Tuple[Mapping[str, Any], str]]] = {}
+    for note in notes:
+        source_id = note.get("id")
+        if source_id is None:
+            continue
+        for raw in extract_links(note.get("content")):
+            target = _resolve_link(raw, by_id, by_title)
+            if target is None or target == source_id:
+                continue
+            incoming.setdefault(target, []).append((note, raw))
+    return incoming
+
+
+def _mentions(note: Mapping[str, Any], terms: List[str]) -> bool:
+    """Whether *note* uses **every** term, in its title or its content.
+
+    Every one, not any: a single shared word is a coincidence, and a mention that
+    is a coincidence is worse than no mention at all.
+    """
+    if not terms:
+        return False
+    found = set(
+        note_terms(
+            str(note.get("title", "")) + "\n" + str(note.get("content", ""))
+        )
+    )
+    return all(term in found for term in terms)
+
+
+def _mention_row(note: Mapping[str, Any], terms: List[str]) -> Dict[str, Any]:
+    """One unlinked-mention row: which note, its title, and the terms it uses."""
+    return {
+        "id": note.get("id"),
+        "title": str(note.get("title", "")),
+        "terms": list(terms),
+    }
+
+
+def derive_links(
+    notes: Iterable[Mapping[str, Any]], note_or_query: Union[int, str]
+) -> Dict[str, Any]:
+    """The links record for one subject, from the note rows and nothing else.
+
+    Pure: no file is read or written, so the same rows answer the same way in
+    both modes and a test can compare two derivations directly.
+
+    A subject that resolves to a note is ``kind: "note"`` and has backlinks. A
+    string that names no note is a ``kind: "query"``: nothing can link to it, so
+    its backlinks are empty and the notes that use all of its terms are its
+    unlinked mentions. An empty list is an answer here, never an exception.
+    """
+    rows = list(notes)
+    by_id, by_title = _note_index(rows)
+    if isinstance(note_or_query, int):
+        if note_or_query not in by_id:
+            # An id is an id: a caller that asked about note 99 asked about a
+            # note, not about a query. Nothing exists, so nothing is derived.
+            return {
+                "kind": "note",
+                "key": _note_key(note_or_query),
+                "note": note_or_query,
+                "title": "",
+                "terms": [],
+                "backlinks": [],
+                "unlinked_mentions": [],
+            }
+        subject_id: Optional[Any] = note_or_query
+    else:
+        subject_id = by_title.get(note_or_query.strip().casefold())
+
+    if subject_id is not None:
+        subject = by_id[subject_id]
+        title = str(subject.get("title", ""))
+        terms = note_terms(title)
+        backlinks = sorted(
+            (
+                {
+                    "id": source.get("id"),
+                    "title": str(source.get("title", "")),
+                    "link": raw,
+                }
+                for source, raw in _incoming_links(rows, by_id, by_title).get(
+                    subject_id, []
+                )
+            ),
+            key=lambda row: row["id"],
+        )
+        linked = {row["id"] for row in backlinks}
+        mentioned = sorted(
+            (
+                _mention_row(note, terms)
+                for note in rows
+                if note.get("id") is not None
+                and note.get("id") != subject_id
+                and note.get("id") not in linked
+                and _mentions(note, terms)
+            ),
+            key=lambda row: row["id"],
+        )
+        return {
+            "kind": "note",
+            "key": _note_key(subject_id),
+            "note": subject_id,
+            "title": title,
+            "terms": terms,
+            "backlinks": backlinks,
+            "unlinked_mentions": mentioned,
+        }
+
+    terms = note_terms(note_or_query)
+    mentioned = sorted(
+        (
+            _mention_row(note, terms)
+            for note in rows
+            if note.get("id") is not None and _mentions(note, terms)
+        ),
+        key=lambda row: row["id"],
+    )
+    return {
+        "kind": "query",
+        "key": "terms:" + "+".join(terms),
+        "note": None,
+        "title": "",
+        "terms": terms,
+        "backlinks": [],
+        "unlinked_mentions": mentioned,
+    }
+
+
 def _note_key(note_id: int) -> str:
     """The ledger key of a note: ids and queries are keyed apart on purpose."""
     return f"id:{int(note_id)}"
@@ -298,9 +626,16 @@ class ContextRetrieval:
         wiki_path / sidecar_path: The two files full mode may write. ``None``
             resolves ``JAI_CTX_WIKI_PATH`` / ``JAI_CTX_SIDECAR_PATH``, then the
             default under ``~/.engram/smart-retrieval/jai-context/``.
+        links_path: The links sidecar. ``None`` derives it beside the notes
+            (``resolve_links_path``), because the notes are its only input.
+        invalidation_path: The sidecar the invalidation producer appends to.
+            ``None`` resolves ``NAN_INVALIDATIONS_PATH`` and, unset, sits beside
+            the provenance ledger — the same rule
+            ``contradiction.resolve_invalidations_path`` follows with the cache,
+            so the reader and this writer cannot land in two different files.
 
     The facade is a seam, not a second retriever: it holds no cache, no corpus
-    and no state of its own beyond the two sidecars full mode owns.
+    and no state of its own beyond the sidecars full mode owns.
     """
 
     def __init__(
@@ -310,6 +645,8 @@ class ContextRetrieval:
         env: Optional[Mapping[str, str]] = None,
         wiki_path: Optional[Any] = None,
         sidecar_path: Optional[Any] = None,
+        links_path: Optional[Any] = None,
+        invalidation_path: Optional[Any] = None,
     ):
         self.env: Mapping[str, str] = (
             os.environ if env is None else env
@@ -326,6 +663,21 @@ class ContextRetrieval:
             os.path.expanduser(str(sidecar_path))
             if sidecar_path
             else resolve_sidecar_path(self.env)
+        )
+        self.links_path: str = (
+            os.path.expanduser(str(links_path))
+            if links_path
+            else resolve_links_path(self.wiki_path)
+        )
+        resolved_invalidations = (
+            os.path.expanduser(str(invalidation_path))
+            if invalidation_path
+            else resolve_invalidations_path(
+                self.env, embedding_cache_path=self.sidecar_path
+            )
+        )
+        self.invalidations_path: Optional[str] = (
+            str(resolved_invalidations) if resolved_invalidations else None
         )
         self.retrieval: SmartRetrieval = (
             SmartRetrieval() if retrieval is None else retrieval
@@ -403,9 +755,12 @@ class ContextRetrieval:
         """Where a note or a query came from: a lookup, never a result key.
 
         The returned dictionary always has the same keys, so a caller can read
-        ``found`` instead of branching on the shape. ``id``/``title``/
-        ``content_hash``/``source``/``recorded_at`` describe the recording when
-        one exists and are empty or ``None`` when it does not.
+        ``found`` instead of branching on the shape. ``source``/``recorded_at``
+        describe the recording in the provenance ledger; ``source_path``,
+        ``content_hash``, ``created_at``, ``updated_at``, ``title`` and ``id``
+        come from the wiki row when one exists, because the row is the note. A
+        row written before those two fields existed reads ``source_path`` as
+        empty and its ``updated_at`` as its ``created_at`` — never as a blank.
 
         This is a side channel by design: the result dictionaries of ``search``
         and ``related`` are a frozen contract and never carry provenance, so the
@@ -417,23 +772,45 @@ class ContextRetrieval:
             if candidate.get("kind") == kind and candidate.get("key") == key:
                 entry = candidate
                 break
-        found = entry is not None
+
+        note: Optional[Dict[str, Any]] = None
+        if kind == "note":
+            wanted = int(key.split(":", 1)[1])
+            for row in load_wiki(self.wiki_path):
+                if row.get("id") == wanted:
+                    note = row
+                    break
+
+        source = note if note is not None else entry
+        found = source is not None
+        created_at = source.get("created_at") if found else None
         return {
             "mode": self.mode,
             "kind": kind,
             "key": key,
             "found": found,
-            "id": entry.get("id") if found else None,
-            "title": str(entry.get("title", "")) if found else "",
-            "content_hash": str(entry.get("content_hash", "")) if found else "",
-            "source": str(entry.get("source", "")) if found else "",
-            "recorded_at": entry.get("recorded_at") if found else None,
+            "id": source.get("id") if found else None,
+            "title": str(source.get("title", "")) if found else "",
+            "content_hash": str(source.get("content_hash", "")) if found else "",
+            "source": str(entry.get("source", "")) if entry is not None else "",
+            "source_path": (
+                str(source.get("source_path", "") or "") if found else ""
+            ),
+            "created_at": created_at,
+            "updated_at": (
+                (source.get("updated_at") or created_at) if found else None
+            ),
+            "recorded_at": entry.get("recorded_at") if entry is not None else None,
         }
 
-    # -- the one write ----------------------------------------------------
+    # -- the writes --------------------------------------------------------
 
     def ingest_note(
-        self, title: str, content: Any, source: str = NOTE_SOURCE
+        self,
+        title: str,
+        content: Any,
+        source: str = NOTE_SOURCE,
+        source_path: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Record one note in the wiki, once.
 
@@ -442,6 +819,12 @@ class ContextRetrieval:
         not even a rewrite of an unchanged file. A note is the same note when
         its title and its content are the same; the same text under a different
         title is a different note, because the title is what an index shows.
+
+        ``source_path`` is the file the note came from, recorded on the row so
+        ``provenance()`` can report it without a second lookup. A row is
+        immutable once written, so its ``updated_at`` equals its ``created_at``;
+        nothing here rewrites a note's text in place, and a later version of the
+        same title is a new row with its own timestamps.
 
         Read mode refuses: it owns no state, so a write here would be a state
         the rest of read mode's contract says cannot exist. ``PermissionError``
@@ -471,7 +854,9 @@ class ContextRetrieval:
             "title": note_title,
             "content": text,
             "content_hash": digest,
+            "source_path": "" if source_path is None else str(source_path),
             "created_at": recorded_at,
+            "updated_at": recorded_at,
         }
         notes.append(note)
         save_wiki(self.wiki_path, notes)
@@ -507,4 +892,205 @@ class ContextRetrieval:
             "total": len(notes),
             "wiki_path": self.wiki_path,
             "sidecar_path": self.sidecar_path,
+        }
+
+    def context_links(self, note_or_query: Union[int, str]) -> Dict[str, Any]:
+        """Wiki backlinks and unlinked mentions of one note or query.
+
+        Three rules, all deterministic and all stated:
+
+        * a backlink is a note whose ``[[target]]`` link resolves to the subject
+          — by note id or by title, case-insensitively. An unresolved target is
+          not a backlink;
+        * an unlinked mention is a note that uses **every** 3+ character term of
+          the subject's title (or of the query) and links to the subject
+          nowhere. A word of two characters is not a term;
+        * neither list is ever a result key. This is a side channel: ``search``
+          and ``related`` keep their frozen ten and four keys.
+
+        ``read`` mode derives the record in memory and writes nothing — not the
+        sidecar, not a directory. ``full`` mode stores it in ``links.json``
+        beside the notes, keyed by the subject and stamped with a hash of the
+        derivation: an unchanged answer adds 0 rows and writes no byte. A
+        subject that derives nothing (an unknown id, a query with no term) is
+        never stored, because a row that says nothing is not state.
+        """
+        if isinstance(note_or_query, bool) or not isinstance(
+            note_or_query, (int, str)
+        ):
+            raise TypeError(
+                "context_links() takes a note id (int) or a query (str), got "
+                f"{type(note_or_query).__name__}"
+            )
+
+        record = derive_links(load_wiki(self.wiki_path), note_or_query)
+        result: Dict[str, Any] = {
+            "mode": self.mode,
+            "kind": record["kind"],
+            "key": record["key"],
+            "note": record["note"],
+            "title": record["title"],
+            "terms": record["terms"],
+            "backlinks": record["backlinks"],
+            "unlinked_mentions": record["unlinked_mentions"],
+            "links_path": self.links_path,
+            "written": False,
+            "added": 0,
+            "total": 0,
+        }
+        derivable = bool(
+            record["terms"] or record["backlinks"] or record["unlinked_mentions"]
+        )
+        if not self.full or not derivable:
+            return result
+
+        rows = load_links(self.links_path)
+        digest = content_hash(
+            json.dumps(
+                {
+                    field: record[field]
+                    for field in ("kind", "terms", "backlinks", "unlinked_mentions")
+                },
+                sort_keys=True,
+            )
+        )
+        index = next(
+            (
+                position
+                for position, row in enumerate(rows)
+                if row.get("key") == record["key"]
+            ),
+            None,
+        )
+        if index is not None and rows[index].get("content_hash") == digest:
+            result["total"] = len(rows)
+            return result
+
+        row = dict(record)
+        row["content_hash"] = digest
+        row["computed_at"] = _now()
+        if index is None:
+            rows.append(row)
+        else:
+            rows[index] = row
+        save_links(self.links_path, rows)
+        result["written"] = True
+        result["added"] = 1
+        result["total"] = len(rows)
+        return result
+
+    def record_invalidations(self) -> Dict[str, Any]:
+        """Append the invalidations the notes' own markers state, once each.
+
+        The reader exists (``contradiction.InvalidationStage`` reads
+        ``invalidations.json``); this is the producer for it, and it obeys one
+        explicit syntax and nothing else: a whole line ``supersedes: <id>`` in a
+        note's content. The note holding the marker is the newer fact, the id it
+        names is the older one whose window closes.
+
+        What it deliberately does not do: it never calls ``decide()``, never
+        reads prose for a contradiction and never guesses. Text that merely
+        mentions the word records nothing, a marker naming a note that does not
+        exist is reported as ``unresolved`` and writes nothing, and a note that
+        names itself is refused — unknown stays unknown.
+
+        Idempotent: an entry already recorded for the same ``(id,
+        superseded_by, kind)`` is not written again, so a second call adds 0 rows
+        and writes no byte. Entries another producer wrote are preserved, never
+        replaced, because the sidecar is an audit and appending a correction is
+        how it changes its reading.
+        """
+        if not self.full:
+            raise PermissionError(
+                "record_invalidations() writes the invalidation sidecar and this "
+                f"retriever is in {MODE_READ!r} mode, which owns no state; set "
+                f"{MODE_ENV}={MODE_FULL} to let it write under "
+                f"{SIDECAR_PATH_ENV}"
+            )
+        if not self.invalidations_path:
+            raise ValueError(
+                f"{NAN_INVALIDATIONS_PATH} disables the invalidation sidecar "
+                f"(-/{'off'}), so there is nowhere for record_invalidations() to "
+                "write; set a path to record one"
+            )
+
+        notes = load_wiki(self.wiki_path)
+        by_id, _ = _note_index(notes)
+        decisions: List[EdgeDecision] = []
+        unresolved: List[Dict[str, Any]] = []
+        invalidated: List[Any] = []
+        markers = 0
+        for note in notes:
+            note_id = note.get("id")
+            if note_id is None:
+                continue
+            for target in supersedes_targets(note.get("content")):
+                markers += 1
+                marker = f"{SUPERSEDES_MARKER}: {target}"
+                if target == note_id:
+                    unresolved.append(
+                        {
+                            "note": note_id,
+                            "marker": marker,
+                            "reason": "a note cannot supersede itself",
+                        }
+                    )
+                    continue
+                if target not in by_id:
+                    unresolved.append(
+                        {"note": note_id, "marker": marker, "reason": "unknown note id"}
+                    )
+                    continue
+                decisions.append(
+                    EdgeDecision(
+                        src_id=target,
+                        dst_id=note_id,
+                        verdict=_VERDICT_FOR_MARKER[SUPERSEDES_MARKER],
+                        relation=SUPERSEDES_MARKER,
+                        weight=VERDICT_WEIGHTS[
+                            _VERDICT_FOR_MARKER[SUPERSEDES_MARKER]
+                        ],
+                        # Valid time is read from the rows themselves: when the
+                        # older fact started, and when the newer one took over.
+                        valid_at=by_id[target].get("created_at"),
+                        invalid_at=note.get("created_at"),
+                    )
+                )
+                invalidated.append(target)
+
+        # The entry shape, the closed verdict check and the transaction instant
+        # all come from the module that owns them, so the producer and the
+        # decisions the contradiction stage records cannot disagree.
+        entries = invalidations_from_decisions(decisions)
+        existing = load_invalidations(self.invalidations_path)
+        seen = {
+            (entry.get("id"), entry.get("superseded_by"), entry.get("kind"))
+            for entry in existing
+        }
+        fresh: List[Dict[str, Any]] = []
+        for entry in entries:
+            identifier = (
+                entry.get("id"),
+                entry.get("superseded_by"),
+                entry.get("kind"),
+            )
+            if identifier in seen:
+                continue
+            seen.add(identifier)
+            fresh.append(entry)
+
+        written = bool(fresh)
+        if written:
+            save_invalidations(self.invalidations_path, list(existing) + fresh)
+        return {
+            "mode": self.mode,
+            "path": self.invalidations_path,
+            "markers": markers,
+            "added": len(fresh),
+            "written": written,
+            "rows_before": len(existing),
+            "rows_after": len(existing) + len(fresh),
+            "unresolved": unresolved,
+            "invalidated": sorted(set(invalidated)),
+            "entries": fresh,
         }

@@ -67,6 +67,14 @@ MAPPING = {
     # before, and `null` (what the shipped example holds) emits nothing, so the
     # untouched install stays in the shipped `read` mode.
     "jaiContextMode": "JAI_CTX_MODE",
+    # The two files full mode owns (T4). T3 shipped these two names as
+    # environment-only, so a settings-file user could switch the module to `full`
+    # and could not move the write; these keys close that. Appended last for the
+    # same reason as the three families above -- a settings file that never
+    # mentions them keeps emitting exactly the lines it emitted before, and
+    # `null` (what the shipped example holds) emits nothing.
+    "jaiWikiPath": "JAI_CTX_WIKI_PATH",
+    "jaiSidecarPath": "JAI_CTX_SIDECAR_PATH",
 }
 
 # Schema for validation
@@ -138,6 +146,12 @@ SCHEMA = {
         "enum": ["read", "full"],
         "nullable": True,
     },
+    # The two write locations (T4). A filesystem path, not an endpoint:
+    # deliberately no "format": "url", so `-`, `off`, a `~` path and a relative
+    # one stay legal, and the module expands `~` itself. `null` emits nothing and
+    # keeps the defaults under `~/.engram/smart-retrieval/jai-context/`.
+    "jaiWikiPath": {"type": "string", "nullable": True},
+    "jaiSidecarPath": {"type": "string", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},
     # Plugin-level switches: they decide HOW the capability is registered, so
     # they intentionally have no environment mapping.
