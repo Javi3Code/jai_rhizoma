@@ -11,6 +11,7 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 import telemetry
+import gating
 
 # Embeddings live next to telemetry, in the one state directory this project
 # owns. Without a disk cache every new MCP process re-embeds the whole corpus:
@@ -46,6 +47,30 @@ def log_error(msg: str):
     sys.stderr.write(f"ERROR: {msg}\n")
     sys.stderr.flush()
 
+def _fusion_for_plan(plan: "gating.RetrievalPlan"):
+    """Build the fusion the plan names. The plan is the only source of that name.
+
+    A plan carrying a fusion this transport cannot build is a programming error:
+    it fails loudly here instead of leaving the retriever on some other default,
+    because a silent fallback would make the logged plan false.
+    """
+    from fusion import GatedFusion, KeywordOnlyFusion, RRFFusion, WeightedFusion
+
+    builders = {
+        "weighted": WeightedFusion,
+        "rrf": RRFFusion,
+        "keyword": KeywordOnlyFusion,
+        "gated": lambda: GatedFusion(RRFFusion()),
+    }
+    strategy = plan.fusion_strategy
+    if strategy not in builders:
+        raise ValueError(
+            f"unknown plan fusion {strategy!r}; expected "
+            + " | ".join(sorted(builders))
+        )
+    return builders[strategy]()
+
+
 def get_smart_retrieval():
     # Add src to path
     current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -55,13 +80,11 @@ def get_smart_retrieval():
     
     import smart_retrieval
     from providers import NaNProvider, KeywordProvider, OpenAIProvider
-    from fusion import RRFFusion, WeightedFusion
     from stores import EmbeddingStore
     from memory import MemoryFactors
 
     # Load configuration from environment variables
     provider_name = os.environ.get("NAN_PROVIDER", "auto")
-    fusion_name = os.environ.get("NAN_FUSION", "weighted")
     rerank_depth = int(os.environ.get("NAN_RERANK_DEPTH", "20"))
     top_k = int(os.environ.get("NAN_TOP_K", "10"))
     cache_path = resolve_cache_path(os.environ.get("NAN_CACHE_PATH"))
@@ -77,21 +100,16 @@ def get_smart_retrieval():
         provider = OpenAIProvider()
     # "auto" is handled by SmartRetrieval's __init__ if provider is None
 
-    # Determine Fusion
-    # An unknown fusion name must fail loudly: silently falling back to the
-    # default would make the setting a lie and the run unreproducible.
-    fusion = None
-    if fusion_name == "rrf":
-        fusion = RRFFusion()
-    elif fusion_name == "weighted":
-        fusion = WeightedFusion()
-    elif fusion_name == "gated":
-        from fusion import GatedFusion
-        fusion = GatedFusion(RRFFusion())
-    else:
-        raise ValueError(
-            f"unknown NAN_FUSION={fusion_name!r}; expected weighted | rrf | gated"
-        )
+    # Determine Fusion from the strategy plan. The strategy is a decision, not a
+    # bare fusion name: the plan validates it loudly (an unknown value must fail
+    # instead of silently falling back, or the setting becomes a lie and the run
+    # unreproducible) and the transport builds the fusion the plan names.
+    plan = gating.plan_for_strategy(
+        gating.resolve_strategy(os.environ),
+        top_k=top_k,
+        rerank_depth=rerank_depth,
+    )
+    fusion = _fusion_for_plan(plan)
 
     # Determine Store
     store = EmbeddingStore(cache_path=cache_path)

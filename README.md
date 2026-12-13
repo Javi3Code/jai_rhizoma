@@ -169,7 +169,7 @@ At call time nothing raises. `find_related` degrades to `[]` on a failed Engram 
 and marked degraded in telemetry. `smart_search` reacts differently by failure: an unavailable store returns an
 error string; a failed read returns `[]` with the event marked degraded; a provider failure returns
 keyword-ordered rows plus `degraded_reason` — the full result contract still holds. Configuration errors are
-different and fail fast on purpose (`NAN_FUSION=bogus` exits with a `ValueError` instead of running on
+different and fail fast on purpose (`NAN_STRATEGY=bogus`, or the older `NAN_FUSION=bogus`, exits with a `ValueError` instead of running on
 defaults). And an empty `find_related` result is not proof that nothing related exists.
 
 To skip Engram plumbing entirely, `EngramSource` reads `~/.engram/engram.db` read-only:
@@ -199,6 +199,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_RERANK_CACHE_PATH` | beside the embedding cache | rerank score cache: scores are keyed by rerank endpoint, rerank model, query text and every document's content, so the same query over the same candidates costs no request and returns the same numbers. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/rerank.json` when `NAN_CACHE_PATH` is the default one), in memory when that cache is in memory; `-` or `off` disables the disk cache too. The plugin setting `rerankCachePath` sets this variable, so the cache is movable from a settings file, not only from the environment |
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
+| `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
 | `NAN_TELEMETRY_MAX_BYTES` | `1048576` | rotate the live telemetry log to a dated sibling past this size |
 | `NAN_MAX_RETRIES` | `2` | bounded retries on 429 / 5xx, honouring `Retry-After` |
@@ -456,6 +457,58 @@ takes recall@10 instead. That is not a verdict against it: it ignores score magn
 magnitudes carry signal. On a corpus where the scores are poorly calibrated, the rank-based route is the
 sensible one — which is exactly why it stayed in the box.
 
+#### The plan behind the strategy (`decide_plan`, `R0`..`R8`)
+
+`src/gating.py` has two layers. `should_use_semantics` is the pure gate it always was: keyword scores in,
+"is the lexical signal conclusive?" out, no state and no environment. On top of it sits the explicit plan, so a
+strategy is a decision with a name instead of a wrapper one fusion happened to be:
+
+```python
+import gating
+
+plan = gating.decide_plan({"has_identifier": True, "paraphrase_score": 0.0}, top_k=10)
+plan.rule_id          # 'R1'    — the first true rule of ROUTER_RULES
+plan.strategy         # 'KeywordOnly'
+plan.fusion_strategy  # 'keyword' — the name the transport turns into a fusion
+plan.fusion_name      # 'Keyword-Only' — what that fusion prints
+plan.top_k, plan.rerank_depth, plan.allow_candidate_expansion, plan.fallback_reason
+```
+
+`decide_plan(features, top_k, rerank_depth=20)` walks `ROUTER_RULES` in order and the **first true rule wins**;
+a later rule never reopens a decision. Features are the query analyser's signals (`has_provider`,
+`has_identifier`, `paraphrase_score`, `temporal_cues`, `has_timestamp`, `relational_cues`, `has_graph`,
+`breadth_cues`, `ambiguity`), read from a mapping or from an object's attributes; anything absent takes the
+conservative default, so an empty mapping is a decision too (`R8`). The table, its thresholds and its rules:
+
+| # | Decides when | Strategy | Threshold |
+| :--- | :--- | :--- | :--- |
+| R0 | no semantic provider | `KeywordOnly` | `has_provider` false |
+| R1 | identifier, no definition particle | `KeywordOnly` | `paraphrase_score < 0.3` |
+| R2 | temporal cue with timestamp metadata | `TemporalRerank` | ≥ 1 cue |
+| R3 | relational cue with a graph provider | `GraphExpansion` | ≥ 1 cue |
+| R4 | breadth cue | `CandidateExpansion` | ≥ 1 cue |
+| R5 | definition intent | `HybridWeighted` | `paraphrase_score ≥ 0.6` |
+| R6 | ambiguity | `HybridWeighted` | `ambiguity ≥ 0.5` |
+| R7 | wide window requested | `RRF` | `top_k ≥ 20` |
+| R8 | none of the above | `HybridWeighted` | — |
+
+The plan is deterministic and serialisable: same features and same `top_k` give the same plan
+(`dataclasses.asdict` round-trips through JSON). Where this build cannot execute a strategy it says so instead of
+pretending: `TemporalRerank` needs no fusion swap (the recency boost already runs on every path) and
+`GraphExpansion` degrades to the measured floor with `fallback_reason="graph_provider_unavailable"`, because there
+is no graph store in the tree. The cost fields (`estimated_calls`, `estimated_latency_ms`) are `None` on purpose:
+nothing here invents a number it did not measure.
+
+**`gated` is explicit only and the default did not move.** `NAN_STRATEGY` names the strategy the transport uses
+(`weighted` / `rrf` / `gated` / `keyword`); unset means `weighted`, an unknown value raises, and `NAN_FUSION`
+remains the pre-T6 spelling of the same knob. On the tool path the strategy is explicit — `decide_plan` is library
+API until the query analyser of a later unit feeds it, and nothing decides per query yet.
+
+**No rerank saving is claimed.** `SmartRetrieval.smart_search` always reranks the head of the pool, and a strategy
+only changes how the three signals are fused, so choosing `keyword` or `gated` here removes **zero** rerank
+requests. The measured comparison (same corpus, same queries, `gated` against `weighted`) is in
+`.scratch/evidence/T6/REPORT.md`; the card's hypothesis that gating saves rerank is not what the code does today.
+
 #### Normalising the signals (`convex`, `logodds`) — library-only, not yet measured
 
 `WeightedFusion` adds `0.2 * keyword + 0.5 * semantic + 0.3 * rerank` over scores that do not share a scale:
@@ -490,7 +543,7 @@ the same length as `keyword_scores` (a missing signal contributes the neutral `0
 result), `k <= 0` raises instead of inverting a ranking, and no dependency is added — it is `math` only.
 
 **The default is still the raw weighted one.** `convex` and `logodds` are not accepted by `--fusion`, the
-`fusion` setting or `NAN_FUSION`: those still take `weighted` / `rrf` / `gated`, and an unknown value fails
+`fusion` setting or `NAN_FUSION`: those still take `weighted` / `rrf` / `gated` / `keyword`, and an unknown value fails
 loudly. Inject the instance through the library as above, or add the name to the harness when there is a
 measurement to justify it. **They carry no benchmark numbers and this table is not a claim about quality**: the
 ablation above measured `weighted`, `rrf`, `gated` and `keyword`, not normalisation. The falsifier is stated
