@@ -3,6 +3,12 @@
 
 Spec: odd/tasks/jai-context-retrieval.md, T0 (S1, S5).
 
+It lives in `tools/settings/` with the rest of the settings surface because
+`tools/` tracks no loose files: every tracked tool sits in a context directory
+(`mcp/`, `settings/`, `e2e/`), which is what `tests/test_tools_layout.py` pins.
+The path is therefore part of the contract: `tests/test_installed_extension_sync.py`
+and any operator command name this file, never the old `tools/` location.
+
 Two hosts load this extension from an installed copy that drifts from the
 repository, so the tool a user already runs can be older than the code we ship:
 
@@ -28,8 +34,8 @@ a file that already matches or was just copied, `DRIFT <path>` for a file that
 differs under `--check`. No settings file and no credential is ever read.
 
 Usage:
-    python3 tools/sync_installed_extension.py           # copy, report OK
-    python3 tools/sync_installed_extension.py --check   # compare only
+    python3 tools/settings/sync_installed_extension.py           # copy, report OK
+    python3 tools/settings/sync_installed_extension.py --check   # compare only
 
 Exit codes:
     0   in sync (or, without --check, successfully synced)
@@ -44,7 +50,7 @@ import shutil
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SOURCE_DIR = REPO_ROOT / "pi" / "smart-retrieval"
 
 # The exact surface the extension loads; nothing else is synced.
@@ -75,7 +81,7 @@ def _matches(source: Path, target: Path) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="sync_installed_extension.py",
+        prog="tools/settings/sync_installed_extension.py",
         description=(
             "Copy pi/smart-retrieval/{index.ts,settings.example.json,README.md} "
             "into the installed extension copies; --check only compares."

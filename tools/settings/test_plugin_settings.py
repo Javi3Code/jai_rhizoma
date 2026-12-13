@@ -701,7 +701,7 @@ class TestBooleanIsNotAnInteger(unittest.TestCase):
                 lines = result.stdout.strip().split('\n')
                 self.assertEqual(len(lines), 1)
                 name, _, emitted = lines[0].partition('=')
-                self.assertTrue(name.startswith("NAN_"))
+                self.assertTrue(name.startswith(("NAN_", "JAI_CTX_")), name)
                 self.assertEqual(int(emitted), value)
 
     def test_boolean_keys_still_take_true_and_false(self):
@@ -822,6 +822,18 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         "enabled": True,
         "repoRoot": "/tmp/repo",
         "transport": "native",
+        # The generic family added by T1. Every one is null here on purpose: the
+        # golden stdout above is the byte-identical output of the legacy keys, and
+        # an absent-or-null generic key must add no line to it.
+        "jaiProvider": None,
+        "jaiEmbedBaseUrl": None,
+        "jaiEmbedModel": None,
+        "jaiRerankBaseUrl": None,
+        "jaiRerankModel": None,
+        "jaiTimeoutSeconds": None,
+        "jaiMaxRetries": None,
+        "jaiMaxRetryWaitSeconds": None,
+        "jaiStrict": None,
     }
 
     EXPECTED_STDOUT = (

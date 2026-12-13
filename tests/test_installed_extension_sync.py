@@ -10,7 +10,7 @@ exist only on a machine that installed the host, so each one skips when it is
 absent (clean-clone safety); a missing or stale *file* inside an existing
 directory is drift and must fail, never skip.
 
-The behavior half of the file drives `tools/sync_installed_extension.py`
+The behavior half of the file drives `tools/settings/sync_installed_extension.py`
 against a fake `$HOME` in a temp directory: `--check` reports drift without
 writing, a sync copies exactly the three source files and never creates a host
 directory that is not installed, never touches the live `settings.json` and
@@ -27,7 +27,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SOURCE_DIR = REPO_ROOT / "pi" / "smart-retrieval"
-SYNC_SCRIPT = REPO_ROOT / "tools" / "sync_installed_extension.py"
+SYNC_SCRIPT = REPO_ROOT / "tools" / "settings" / "sync_installed_extension.py"
 
 # The exact surface the extension loads; the script must sync nothing else.
 SOURCE_FILES = ("index.ts", "settings.example.json", "README.md")
@@ -137,11 +137,11 @@ def test_installed_copy_matches_repo_source(host, name):
     target = target_dir / name
     assert target.is_file(), (
         f"{target} is missing from the installed {host} copy; "
-        "run python3 tools/sync_installed_extension.py"
+        "run python3 tools/settings/sync_installed_extension.py"
     )
     assert target.read_bytes() == source.read_bytes(), (
         f"{target} drifted from {source}; "
-        "run python3 tools/sync_installed_extension.py"
+        "run python3 tools/settings/sync_installed_extension.py"
     )
 
 

@@ -97,6 +97,15 @@ DEFAULT_RERANK_DEPTH = 20
 # tell "throttled" from "failed" from "clean".
 EXIT_THROTTLED = 3
 
+# A run whose arm returned a degraded pool is not a measurement either, and its
+# own code so a script can tell it from a throttle. "The semantic layer found
+# nothing" and "the semantic layer was lost" produced the same order before this
+# guard, which let an arm that never ranked be published as a zero-gain result.
+# The same code covers the harsher form of the same fact: an arm that raised on
+# every query measured nothing at all. One query failing is a result (the rest of
+# the arm still measured); a whole arm failing is not.
+EXIT_DEGRADED = 4
+
 # Deliberately small: enough to stop "the/and/de/la" from carrying a match,
 # not a tuned IR pipeline. The baseline should be ordinary, not sabotaged or
 # secretly strong.
@@ -313,12 +322,87 @@ def build_candidates(corpus: list[dict], query: str) -> list[dict]:
     ]
 
 
-def run_arm(arm: str, retriever, query: str, candidates: list[dict], top_k: int) -> list[int]:
+def degraded_reason_of(results: list[dict]) -> Optional[str]:
+    """Why *results* is not a ranking, or ``None`` when it is one.
+
+    ``smart_search`` marks every row of a degraded pool with the same reason, so
+    the first one speaks for the pool. Read from the rows the retriever actually
+    returned rather than from the retriever's configuration: whether an arm
+    ranked is a fact about the answer, and a configuration that *should* have
+    ranked proves nothing about one that did not.
+    """
+    for row in results:
+        reason = row.get("degraded_reason")
+        if reason:
+            return str(reason)
+    return None
+
+
+def run_arm(arm: str, retriever, query: str, candidates: list[dict], top_k: int):
     started = time.perf_counter()
     ranked = retriever.smart_search(query, keyword_results=candidates, top_k=top_k)
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     ids = [r.get("id") for r in ranked if r.get("id") is not None]
-    return ids, elapsed_ms
+    return ids, elapsed_ms, degraded_reason_of(ranked)
+
+
+def unmeasured_arms(rows: list[dict], arm_names: list[str]) -> list[str]:
+    """Arms with no successful row at all: nothing in this run measured them.
+
+    Distinct from a single failed query, which leaves the arm measured over the
+    rest, and from a degraded pool, which is counted per row: this is the arm that
+    produced no number anyone can compare, so the run cannot call itself a
+    measurement of it.
+    """
+    measured = {r["arm"] for r in rows if r.get("error") is None}
+    return [arm for arm in arm_names if arm not in measured]
+
+
+def row_for_query(
+    arm: str, query_spec: dict, retriever, candidates: list[dict], top_k: int
+) -> dict:
+    """The one row an (arm, query) pair contributes to the run.
+
+    Three outcomes, and only one of them is a measurement:
+
+    * the arm raised -- an error row, with the ground truth kept so the pair
+      still joins to its targets;
+    * the arm returned a degraded pool -- an error row too, keeping the ids, the
+      latency and the reason for the diagnosis, because a pool ranked by keyword
+      overlap is not the semantic ranking the arm exists to measure;
+    * the arm ranked -- the metric row every aggregate is computed from.
+
+    ``summarize`` already leaves error rows out of the aggregates, so a degraded
+    arm reports ``status: no_data`` instead of a plausible-looking score.
+    """
+    base = {
+        "arm": arm,
+        "query": query_spec["query"],
+        "class": query_spec["class"],
+        "relevant": query_spec["relevant_ids"],
+    }
+    try:
+        ids, latency, degraded = run_arm(
+            arm, retriever, query_spec["query"], candidates, top_k
+        )
+    except Exception as exc:  # an arm failing is reported, never hidden
+        return {**base, "error": f"{type(exc).__name__}: {exc}"}
+
+    if degraded:
+        return {
+            **base,
+            "retrieved": ids,
+            "latency_ms": latency,
+            "degraded_reason": degraded,
+            "error": f"degraded: {degraded}",
+        }
+
+    row = {**base, "retrieved": ids, "latency_ms": latency, "error": None}
+    for name, fn in METRICS.items():
+        # (relevant, retrieved) -- order matters; swapped args silently divide by
+        # the corpus size instead of the target count.
+        row[name] = fn(query_spec["relevant_ids"], ids)
+    return row
 
 
 class PacedNaNProvider(NaNProvider):
@@ -466,22 +550,36 @@ def build_semantic_retriever(
     differently, the A/B would report the fusion as the difference. The rerank
     depth is shared for the same reason -- a depth experiment moves both sides
     together, so the endpoint stays the only difference in the A/B.
+
+    Every semantic arm is built **strict** (``strict=True``): an arm that cannot
+    rank must fail instead of returning the keyword-ordered pool, because a
+    comparison would otherwise record "the semantic layer was lost" as "the
+    semantic layer gained nothing". The flag is passed to the retriever and never
+    exported, so the caller's environment is untouched and an interactive caller
+    keeps the graceful degradation. The keyword-fusion arm is the one exception:
+    it *is* a keyword ranking, so it is built explicitly non-strict.
     """
     if fusion_name == "keyword":
-        return SmartRetrieval(provider=KeywordProvider())
+        return SmartRetrieval(provider=KeywordProvider(), strict=False)
     if fusion_name == "weighted":
         return SmartRetrieval(
-            provider=provider, fusion=WeightedFusion(), rerank_depth=rerank_depth
+            provider=provider,
+            fusion=WeightedFusion(),
+            rerank_depth=rerank_depth,
+            strict=True,
         )
     if fusion_name == "rrf":
         return SmartRetrieval(
-            provider=provider, fusion=RRFFusion(), rerank_depth=rerank_depth
+            provider=provider, fusion=RRFFusion(), rerank_depth=rerank_depth, strict=True
         )
     if fusion_name == "gated":
         return SmartRetrieval(
-            provider=provider, fusion=GatedFusion(RRFFusion()), rerank_depth=rerank_depth
+            provider=provider,
+            fusion=GatedFusion(RRFFusion()),
+            rerank_depth=rerank_depth,
+            strict=True,
         )
-    return SmartRetrieval(provider=provider, rerank_depth=rerank_depth)
+    return SmartRetrieval(provider=provider, rerank_depth=rerank_depth, strict=True)
 
 
 def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
@@ -508,7 +606,10 @@ def build_arm_configs(args: argparse.Namespace, engine: EngramEngine):
         return PacedNaNProvider(budget=new_budget())
 
     arm_configs: dict[str, object] = {
-        "keyword": {"retriever": SmartRetrieval(provider=KeywordProvider())}
+        # The keyword arm is a keyword ranking on purpose, so it is built
+        # non-strict: strict mode guards a semantic arm that lost its provider,
+        # and this arm never had one.
+        "keyword": {"retriever": SmartRetrieval(provider=KeywordProvider(), strict=False)}
     }
     provider: Optional[NaNProvider] = None
 
@@ -704,14 +805,57 @@ def throttle_notice(report: dict) -> str:
     )
 
 
+def degraded_notice(report: dict) -> str:
+    """The printed degraded/unmeasured line, empty when every arm ranked.
+
+    Same register as ``throttle_notice``: a run in which an arm did not rank is not
+    a measurement of that arm, and the line says which arms and why before the
+    artifacts are written.
+    """
+    block = report.get("degraded") or {}
+    total = block.get("total") or 0
+    unmeasured = list(block.get("unmeasured_arms") or [])
+    if not total and not unmeasured:
+        return ""
+    parts = []
+    if total:
+        reasons = ", ".join(block.get("reasons") or [])
+        parts.append(f"{total} (arm, query) rows returned a degraded pool ({reasons})")
+    if unmeasured:
+        parts.append("arms with no successful row: " + ", ".join(unmeasured))
+    return (
+        "degraded: "
+        + "; ".join(parts)
+        + " -- an arm that did not rank is not a measurement, so this run may not "
+        "overwrite the published ablation; only scratch artifacts were written"
+    )
+
+
+def is_measurement(report: dict) -> bool:
+    """Whether this run may be published at all.
+
+    One predicate for the two ways a run stops being a measurement, so the exit
+    code and the artifact destination cannot disagree: a throttled run, and a run
+    in which an arm returned a degraded pool or measured nothing at all. A run
+    that cannot be trusted to rank must not be able to overwrite evidence that can.
+    """
+    if (report.get("throttling") or {}).get("total"):
+        return False
+    degraded = report.get("degraded") or {}
+    return not (degraded.get("total") or degraded.get("unmeasured_arms"))
+
+
 def results_slug_for(report: dict, publish: bool) -> str:
     """Where this run's artifacts go.
 
     ``latest`` is the published ablation and ``ab`` is the committed A/B evidence,
-    so a throttled run may write neither: it goes to the git-ignored ``scratch``
-    and keeps its numbers for inspection without publishing a degraded run.
+    so a run that is not a measurement may write neither: it goes to the
+    git-ignored ``scratch`` and keeps its numbers for inspection. Throttled and
+    degraded runs share that rule deliberately -- both mean "this arm did not
+    rank", and letting either replace the published baseline would publish an
+    absence as a result.
     """
-    if (report.get("throttling") or {}).get("total"):
+    if not is_measurement(report):
         return "scratch"
     if publish:
         return "latest"
@@ -858,7 +1002,12 @@ class LegoRetriever:
         self.provider = provider
         self.fusion = fusion
         self.smart_retrieval = SmartRetrieval(
-            provider=provider, fusion=fusion, rerank_depth=rerank_depth
+            provider=provider,
+            fusion=fusion,
+            rerank_depth=rerank_depth,
+            # ``engram`` never reaches the pipeline at all, so it has nothing to
+            # guard; the two vectors modes do rank semantically and are strict.
+            strict=provider is not None,
         )
 
     def smart_search(self, query: str, keyword_results: Optional[List[Dict[str, Any]]] = None, top_k: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -1218,36 +1367,17 @@ def main() -> int:
         candidates = build_candidates(corpus, q["query"])
         for arm_name, config in arm_configs.items():
             retriever = config["retriever"]
-            try:
-                ids, latency = run_arm(arm_name, retriever, q["query"], candidates, args.top_k)
-            except Exception as exc:  # an arm failing is reported, never hidden
-                rows.append(
-                    {
-                        "arm": arm_name,
-                        "query": q["query"],
-                        "class": q["class"],
-                        # The ground truth is known whether or not the arm answered,
-                        # so the failed row still joins to its targets in per_query.
-                        "relevant": q["relevant_ids"],
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
+            row = row_for_query(
+                arm_name, q, retriever, candidates, args.top_k
+            )
+            rows.append(row)
+            if row.get("degraded_reason"):
+                print(
+                    f"  ! {arm_name}: degraded ({row['degraded_reason']}) "
+                    "-- this arm did not rank"
                 )
-                print(f"  ! {arm_name}: {type(exc).__name__}: {exc}")
-            else:
-                row = {
-                    "arm": arm_name,
-                    "query": q["query"],
-                    "class": q["class"],
-                    "relevant": q["relevant_ids"],
-                    "retrieved": ids,
-                    "latency_ms": latency,
-                    "error": None,
-                }
-                for name, fn in METRICS.items():
-                    # (relevant, retrieved) -- order matters; swapped args silently
-                    # divide by the corpus size instead of the target count.
-                    row[name] = fn(q["relevant_ids"], ids)
-                rows.append(row)
+            elif row.get("error"):
+                print(f"  ! {arm_name}: {row['error']}")
 
             # The first 429 ends the run. Counting a violation while continuing to
             # violate is not respect for a shared budget: no further request is
@@ -1299,6 +1429,17 @@ def main() -> int:
     # it fired nothing: a run whose pacing is not in the artifact cannot be
     # audited later.
     report["throttling"] = throttling_report(arm_configs, rpm)
+    # A degraded pool is not a ranking. Counted here so the artifact states it and
+    # the exit code below can refuse to call the run a success.
+    degraded_rows = [r for r in rows if r.get("degraded_reason")]
+    unmeasured = unmeasured_arms(rows, list(arm_configs))
+    report["degraded"] = {
+        "total": len(degraded_rows),
+        "reasons": sorted({r["degraded_reason"] for r in degraded_rows}),
+        "arms": sorted({r["arm"] for r in degraded_rows}),
+        "queries": sorted({r["query"] for r in degraded_rows}),
+        "unmeasured_arms": unmeasured,
+    }
     # Cost actually spent, next to the plan above, so a run that cost more than
     # estimated is visible instead of inferred.
     report["requests"] = requests_report(arm_configs, rpm)
@@ -1313,6 +1454,9 @@ def main() -> int:
     notice = throttle_notice(report)
     if notice:
         print(notice)
+    degraded_message = degraded_notice(report)
+    if degraded_message:
+        print(degraded_message)
     if aborted is not None:
         print(
             f"abort: the remote answered 429 during query {aborted['queries_attempted']} "
@@ -1370,14 +1514,25 @@ def main() -> int:
                 "note: throttled run -> wrote scratch.*; every committed artifact "
                 "(latest.*, ab.*) was left untouched"
             )
+        elif degraded_message:
+            print(
+                "note: degraded run -> wrote scratch.*; every committed artifact "
+                "(latest.*, ab.*) was left untouched"
+            )
         elif "ab_comparison" in report:
             print("note: A/B run -> committed evidence in latest.*/summary.json was left untouched")
         else:
             print("note: subset run -> committed evidence in latest.*/summary.json was left untouched")
     print(render_markdown(report))
     # Throttled, forced or aborted, the run is not a measurement: its exit code
-    # must not read as success either.
-    return EXIT_THROTTLED if report["throttling"]["total"] else 0
+    # must not read as success either. The same goes for a run in which an arm
+    # returned a degraded pool or measured nothing at all: that arm ranked nothing,
+    # so a comparison built on it would report an absence as a zero gain.
+    if report["throttling"]["total"]:
+        return EXIT_THROTTLED
+    if report["degraded"]["total"] or report["degraded"]["unmeasured_arms"]:
+        return EXIT_DEGRADED
+    return 0
 
 
 def render_ab_comparison(ab: dict) -> list[str]:
@@ -1481,6 +1636,31 @@ def render_markdown(report: dict) -> str:
             if counts:
                 detail = ", ".join(f"{cap}={n}" for cap, n in sorted(counts.items()))
                 out.append(f"- `{arm}`: {detail} (429)")
+        out.append("")
+
+    # A run whose arm returned a degraded pool: the arm ranked nothing, so the
+    # artifact says it in words a reader cannot mistake for a zero gain.
+    degraded = report.get("degraded") or {}
+    if degraded.get("unmeasured_arms"):
+        out.append("## Arms that measured nothing")
+        out.append("")
+        out.append(
+            "These arms produced no successful row, so the run says nothing about "
+            "them: "
+            + ", ".join(f"`{a}`" for a in degraded["unmeasured_arms"])
+            + ". A missing measurement is not a zero gain."
+        )
+        out.append("")
+    if degraded.get("total"):
+        out.append("## Degraded arms")
+        out.append("")
+        out.append(
+            f"**{degraded['total']}** (arm, query) rows were ranked by no semantic "
+            "provider; they are counted as errors and excluded from every metric "
+            f"below. Reasons: {', '.join(f'`{r}`' for r in degraded.get('reasons') or [])}. "
+            "An arm that lost the semantic layer did not measure a zero gain -- it "
+            "measured nothing, and this run is not a measurement of it."
+        )
         out.append("")
 
     # Engram Stage Ceiling

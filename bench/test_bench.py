@@ -36,6 +36,20 @@ _ENDPOINT_ENV_VARS = (
     "NAN_EMBED_MODEL_B",
     "NAN_BENCH_RPM",
     "NAN_BENCH_MAX_MINUTES",
+    # The generic family the provider resolves first: a leftover JAI_CTX_EMBED_API_KEY
+    # or JAI_CTX_STRICT in the caller's shell would silently decide what these tests
+    # build, and one of them asserts the bench never exports the strict flag.
+    "JAI_CTX_PROVIDER",
+    "JAI_CTX_STRICT",
+    "JAI_CTX_EMBED_BASE_URL",
+    "JAI_CTX_EMBED_API_KEY",
+    "JAI_CTX_EMBED_MODEL",
+    "JAI_CTX_RERANK_BASE_URL",
+    "JAI_CTX_RERANK_API_KEY",
+    "JAI_CTX_RERANK_MODEL",
+    "JAI_CTX_TIMEOUT",
+    "JAI_CTX_MAX_RETRIES",
+    "JAI_CTX_MAX_RETRY_WAIT",
 )
 
 
@@ -1269,7 +1283,7 @@ def test_main_records_the_cost_and_publishes_only_a_clean_run():
             budget.note_request("rerank", paced=True)
             if arm == throttle_arm["name"]:
                 budget.note_throttle("rerank")
-        return [1], 1.0
+        return [1], 1.0, None
 
     saved = (sys.argv, rb.run_arm, rb.EngramEngine, rb.RESULTS_DIR, rb.bootstrap_metrics)
     rb.EngramEngine = StubEngine
@@ -1358,7 +1372,7 @@ def test_the_full_report_carries_a_per_query_record_for_every_arm_and_query():
             ids = ids[shift:] + ids[:shift]
         if (arm, query) == (failing["arm"], failing["query"]):
             raise RuntimeError("provider exploded")
-        return ids[:top_k], 1.0
+        return ids[:top_k], 1.0, None
 
     with frozen_metadata_clock():
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as again:
@@ -1526,7 +1540,7 @@ def test_main_aborts_the_run_on_the_first_429():
             budget.note_request("rerank", paced=True)
             if arm == "semantic":
                 budget.note_throttle("rerank")
-        return [1], 1.0
+        return [1], 1.0, None
 
     with tempfile.TemporaryDirectory() as tmp:
         with stubbed_main(tmp, fake_run_arm) as stub:
@@ -1567,7 +1581,7 @@ def test_continue_on_throttle_is_opt_in_and_still_not_a_measurement():
             budget.note_request("rerank", paced=True)
             if arm == "semantic":
                 budget.note_throttle("rerank")
-        return [1], 1.0
+        return [1], 1.0, None
 
     with tempfile.TemporaryDirectory() as tmp:
         with stubbed_main(tmp, fake_run_arm) as stub:
@@ -1657,3 +1671,274 @@ if __name__ == "__main__":
         import traceback
         traceback.print_exc()
         sys.exit(1)
+
+
+def test_every_semantic_arm_is_strict_and_the_keyword_arm_is_not():
+    """A bench arm that cannot rank must fail; an interactive caller must not.
+
+    The strict flag is the whole point of a measurement run: with graceful
+    degradation a lost provider produced the keyword order, which scored as a
+    plausible zero gain instead of as "this arm did not run". It is passed to the
+    retriever, never exported, so building the arms cannot change what the shell
+    around the run sees.
+    """
+    from providers import KeywordProvider
+    from run_benchmark import build_arm_configs, build_parser, build_semantic_retriever
+
+    with scoped_env(NAN_API_KEY="sk-test"):
+        for fusion in (None, "weighted", "rrf", "gated"):
+            retriever = build_semantic_retriever(object(), fusion)
+            assert retriever.strict is True, f"the {fusion} semantic arm is not strict"
+
+        keyword_fusion = build_semantic_retriever(object(), "keyword")
+        assert isinstance(keyword_fusion.provider, KeywordProvider)
+        assert keyword_fusion.strict is False, "the keyword recipe must not raise"
+
+        arms, _ = build_arm_configs(build_parser().parse_args([]), _engine())
+        assert arms["keyword"]["retriever"].strict is False
+        assert arms["semantic"]["retriever"].strict is True
+        assert arms["engram"]["retriever"].smart_retrieval.strict is False
+        assert arms["engram+vectors"]["retriever"].smart_retrieval.strict is True
+        assert arms["engram+pipeline"]["retriever"].smart_retrieval.strict is True
+
+        # The caller's environment is untouched: no flag was exported on its behalf.
+        assert "JAI_CTX_STRICT" not in os.environ
+        assert "NAN_STRICT" not in os.environ
+
+
+def _degraded_retriever():
+    """A semantic retriever whose provider fails: it returns the keyword pool."""
+
+    from providers import NaNProvider
+    from smart_retrieval import SmartRetrieval
+    from stores import EmbeddingStore
+
+    provider = NaNProvider(api_key="sk-test-not-used")
+
+    def boom(*args, **kwargs):
+        raise ConnectionError("endpoint refused")
+
+    provider._request = boom
+    return SmartRetrieval(
+        provider=provider, store=EmbeddingStore(cache_path=None), strict=False
+    )
+
+
+def _spec(relevant=(1,)):
+    return {"query": "worktree", "class": "lexical", "relevant_ids": list(relevant)}
+
+
+def _candidates():
+    return [
+        {"id": 1, "title": "a", "content": "worktree cleanup notes", "keyword_score": 3.0},
+        {"id": 2, "title": "b", "content": "release checklist", "keyword_score": 1.0},
+    ]
+
+
+def test_a_degraded_pool_is_an_error_row_and_not_a_measurement():
+    """`run_arm` reports the reason, and the row it produces is an error row."""
+    import run_benchmark as rb
+    from run_benchmark import (
+        METRICS,
+        degraded_reason_of,
+        row_for_query,
+        run_arm,
+        summarize,
+    )
+
+    retriever = _degraded_retriever()
+
+    ids, latency, degraded = run_arm(
+        "semantic", retriever, "worktree", _candidates(), 10
+    )
+    assert ids == [1, 2], "the caller's pool still comes back"
+    assert latency >= 0.0
+    assert degraded == "ConnectionError", "the reason the arm did not rank is lost"
+    assert degraded_reason_of([{"id": 1}]) is None
+
+    row = row_for_query("semantic", _spec(), retriever, _candidates(), 10)
+    assert row["error"] == "degraded: ConnectionError", row
+    assert row["degraded_reason"] == "ConnectionError"
+    assert row["retrieved"] == [1, 2], "the ids are kept for the diagnosis"
+    assert not [name for name in METRICS if name in row], "a degraded row carried metrics"
+
+    # `summarize` excludes error rows, so the arm reports no data instead of a
+    # number a comparison could mistake for a real zero.
+    saved = rb.bootstrap_metrics
+    rb.bootstrap_metrics = lambda *args, **kwargs: {}
+    try:
+        report = summarize([row], ["semantic"], list(METRICS), ["lexical"])
+    finally:
+        rb.bootstrap_metrics = saved
+    assert report["arms"]["semantic"] == {"status": "no_data"}
+    assert report["errors"] == [row]
+
+
+def test_a_degraded_arm_cannot_pass_with_exit_zero(tmp_path):
+    """The whole run: the artifact states it, and the exit code refuses it."""
+    import run_benchmark as rb
+    from run_benchmark import BENCH_DIR, load_jsonl
+
+    query_count = len(load_jsonl(BENCH_DIR / "queries.jsonl"))
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        ids = [c["id"] for c in candidates][:top_k]
+        if arm == "semantic":
+            return ids, 1.0, "no_semantic_provider"
+        return ids, 1.0, None
+
+    with stubbed_main(tmp_path, fake_run_arm) as stub:
+        stub.argv = ["run_benchmark.py", "--rpm", "0", "--arms", "keyword,semantic"]
+        with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://api.nan.builders/v1"):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = stub.result()
+
+    text = out.getvalue()
+    assert rc == rb.EXIT_DEGRADED == 4, f"a degraded run reported success: {rc}"
+    assert "degraded (no_semantic_provider)" in text, text
+
+    # A subset run writes scratch artifacts: the committed evidence is untouched.
+    summary = json.loads((Path(tmp_path) / "scratch-summary.json").read_text(encoding="utf-8"))
+    assert summary["degraded"]["total"] == query_count, summary["degraded"]
+    assert summary["degraded"]["reasons"] == ["no_semantic_provider"]
+    assert summary["degraded"]["arms"] == ["semantic"]
+    assert summary["arms"]["semantic"] == {"status": "no_data"}, summary["arms"]["semantic"]
+    assert "queries" in summary["arms"]["keyword"], "the keyword arm lost its numbers"
+    assert "status" not in summary["arms"]["keyword"]
+    assert len(summary["errors"]) == query_count
+
+    markdown = (Path(tmp_path) / "scratch.md").read_text(encoding="utf-8")
+    assert "## Degraded arms" in markdown
+    assert "no_semantic_provider" in markdown
+    assert not (Path(tmp_path) / "summary.json").exists(), "a subset run published"
+
+
+def test_a_ranking_run_still_exits_zero(tmp_path):
+    """PRESERVE: the guard is inert when every arm ranked."""
+    import run_benchmark as rb
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        return [1], 1.0, None
+
+    with stubbed_main(tmp_path, fake_run_arm) as stub:
+        stub.argv = ["run_benchmark.py", "--rpm", "0", "--arms", "keyword,semantic"]
+        with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://api.nan.builders/v1"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = stub.result()
+
+    assert rc == 0
+    summary = json.loads((Path(tmp_path) / "scratch-summary.json").read_text(encoding="utf-8"))
+    assert summary["degraded"] == {
+        "total": 0,
+        "reasons": [],
+        "arms": [],
+        "queries": [],
+        "unmeasured_arms": [],
+    }
+    assert "## Degraded arms" not in (Path(tmp_path) / "scratch.md").read_text(encoding="utf-8")
+
+
+def test_an_arm_that_measured_nothing_cannot_pass_with_exit_zero(tmp_path):
+    """The stricter case: every query of one arm raised, so it measured nothing.
+
+    Strict mode turns a lost provider into a raise rather than a degraded pool, so
+    without this rule the harshest failure would be the quietest: error rows only,
+    no metric, and an exit code that reads as success. One failed query among
+    seventy-five still leaves the arm measured and still exits 0 (pinned by the
+    per-query-record test); a whole arm failing does not.
+    """
+    import run_benchmark as rb
+    from run_benchmark import BENCH_DIR, load_jsonl
+
+    query_count = len(load_jsonl(BENCH_DIR / "queries.jsonl"))
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        if arm == "semantic":
+            raise ConnectionError("endpoint refused")
+        return [1], 1.0, None
+
+    with stubbed_main(tmp_path, fake_run_arm) as stub:
+        stub.argv = ["run_benchmark.py", "--rpm", "0", "--arms", "keyword,semantic"]
+        with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://api.nan.builders/v1"):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = stub.result()
+
+    assert rc == rb.EXIT_DEGRADED, f"an unmeasured arm reported success: {rc}"
+    summary = json.loads((Path(tmp_path) / "scratch-summary.json").read_text(encoding="utf-8"))
+    assert summary["degraded"]["unmeasured_arms"] == ["semantic"], summary["degraded"]
+    assert summary["degraded"]["total"] == 0, "a raise is not a degraded row"
+    assert len(summary["errors"]) == query_count
+    assert summary["arms"]["semantic"] == {"status": "no_data"}
+    markdown = (Path(tmp_path) / "scratch.md").read_text(encoding="utf-8")
+    assert "## Arms that measured nothing" in markdown
+    assert "`semantic`" in markdown
+
+
+def test_a_degraded_full_run_cannot_overwrite_the_published_ablation(tmp_path):
+    """A run that did not rank is not evidence, so it writes only scratch.
+
+    The rule is the throttled run's, for the same reason: `latest.*` is the
+    published ablation another decision cites, and a run whose semantic arm
+    returned the keyword pool measured nothing about ranking. A clean full run in
+    the same directory must still publish, or the guard would silently freeze the
+    baseline for everyone else.
+
+    Both halves are one test on purpose: "does not write" alone would also pass if
+    publishing were broken outright.
+    """
+    import run_benchmark as rb
+    from run_benchmark import BENCH_DIR, load_jsonl
+
+    latest = [Path(tmp_path) / name for name in ("latest.json", "summary.json", "latest.md")]
+    published = b'{"sentinel": "the published ablation a decision cites"}\n'
+    for path in latest:
+        path.write_bytes(published)
+    before = [path.read_bytes() for path in latest]
+    query_count = len(load_jsonl(BENCH_DIR / "queries.jsonl"))
+
+    def degraded_semantic_arm(arm, retriever, query, candidates, top_k):
+        if arm == "semantic":
+            return [1], 1.0, "no_semantic_provider"
+        return [1], 1.0, None
+
+    # A full, unflagged invocation: this is exactly the recipe that publishes.
+    with stubbed_main(tmp_path, degraded_semantic_arm) as stub:
+        stub.argv = ["run_benchmark.py", "--rpm", "0"]
+        with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://api.nan.builders/v1"):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = stub.result()
+
+    degraded_text = out.getvalue()
+    assert rc == rb.EXIT_DEGRADED == 4, f"a degraded run reported success: {rc}"
+    assert [path.read_bytes() for path in latest] == before, (
+        "a degraded full run overwrote latest.*/summary.json"
+    )
+    assert "degraded: " in degraded_text and "not a measurement" in degraded_text, degraded_text
+    assert "note: degraded run -> wrote scratch.*" in degraded_text, degraded_text
+
+    # The diagnosis is still written, under the labelled scratch name.
+    scratch = json.loads((Path(tmp_path) / "scratch-summary.json").read_text(encoding="utf-8"))
+    assert scratch["degraded"]["total"] == query_count
+    assert scratch["degraded"]["reasons"] == ["no_semantic_provider"]
+    # An arm that degraded on every query also measured nothing: both facts are
+    # true, so both are reported, and either one alone blocks publication.
+    assert scratch["degraded"]["unmeasured_arms"] == ["semantic"]
+    assert (Path(tmp_path) / "scratch.md").exists()
+
+    # A clean full run in the same directory publishes, exit 0.
+    def clean(arm, retriever, query, candidates, top_k):
+        return [1], 1.0, None
+
+    with stubbed_main(tmp_path, clean) as stub:
+        stub.argv = ["run_benchmark.py", "--rpm", "0"]
+        with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://api.nan.builders/v1"):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                assert stub.result() == 0, "a clean full run no longer publishes"
+
+    assert "wrote" in out.getvalue() and "latest.md" in out.getvalue(), out.getvalue()
+    published_after = json.loads(
+        (Path(tmp_path) / "summary.json").read_text(encoding="utf-8")
+    )
+    assert published_after["degraded"]["total"] == 0
+    assert published_after["degraded"]["unmeasured_arms"] == []
+    assert (Path(tmp_path) / "latest.json").read_bytes() != before[0]

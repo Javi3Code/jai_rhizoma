@@ -8,6 +8,11 @@ import warnings
 from typing import Any, Dict, List, Optional
 
 from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
+from provider_config import (
+    PROVIDER_REGISTRY,
+    missing_semantic_provider_message,
+    resolve_strict_mode,
+)
 from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
 from fusion import RRFFusion, WeightedFusion
 from tiering import tiers
@@ -102,7 +107,8 @@ class SmartRetrieval:
         reranker: Optional[str] = None,
         explain: Optional[bool] = None,
         smart_threshold: float = 0.6,
-        soft_threshold: float = 0.3
+        soft_threshold: float = 0.3,
+        strict: Optional[bool] = None
     ):
         """
         Args:
@@ -207,7 +213,27 @@ class SmartRetrieval:
                 distribution in ``tiering.tiers`` -- a fixed absolute cut was the
                 documented failure mode this replaced.
             soft_threshold: DEPRECATED and unused, for the same reason.
+            strict: Whether losing the semantic provider is an error instead of a
+                degradation (T1). ``None`` (the default) resolves
+                ``JAI_CTX_STRICT``, then the legacy ``NAN_STRICT``, and only the
+                literal ``1`` turns it on; an explicit argument wins over both.
+                Off -- which is what an interactive or MCP caller gets -- nothing
+                moves: an unavailable provider still falls back to
+                ``KeywordProvider`` with
+                ``_auto_fallback_reason="no_semantic_provider"``, and a provider
+                failure mid-search still returns the keyword-ordered pool with
+                ``degraded_reason``. On, ``_auto_select_provider`` raises instead
+                of settling for keyword ranking and ``smart_search`` re-raises a
+                failed stage, because a measurement run must not record a
+                non-ranking arm as a result. ``find_related`` keeps its own
+                contract either way: it returns ``[]`` with a recorded reason,
+                which is an answer, not a ranking.
         """
+        # Whether a lost semantic provider is an error (T1). Resolved before the
+        # provider so auto-selection can honour it.
+        self.strict: bool = (
+            resolve_strict_mode() if strict is None else bool(strict)
+        )
         # Set by _auto_select_provider() when it could not get a semantic
         # provider and had to settle for keyword ranking. Explicitly requested
         # providers (NAN_PROVIDER=keyword) are a choice, not a degradation.
@@ -288,11 +314,19 @@ class SmartRetrieval:
         instead of passing silently: without it a keyword-only run looked
         identical to a healthy semantic run (0 ms latency, ``tier: keyword``,
         ``degraded: 0.0%``) while reporting raw term counts as ``top_score``.
-        The project rule is NaN always, so losing it must be visible.
+        Losing the semantic layer must stay visible.
+
+        With ``strict`` on it raises instead, naming the variables to set: the
+        keyword pool is a legitimate answer for a human and a poison for a
+        measurement, because an arm that never ranked would be published as a
+        zero-gain result.
         """
-        nan = NaNProvider()
-        if nan.is_available():
-            return nan
+        factory = PROVIDER_REGISTRY.get("nan", NaNProvider)
+        semantic = factory()
+        if semantic.is_available():
+            return semantic
+        if self.strict:
+            raise RuntimeError(missing_semantic_provider_message())
         self._auto_fallback_reason = "no_semantic_provider"
         return KeywordProvider()
 
@@ -560,6 +594,13 @@ class SmartRetrieval:
             return enhanced_results[:k_top]
 
         except Exception as e:
+            if self.strict:
+                # Strict mode: the caller must learn that nothing ranked. The
+                # original exception is re-raised untouched, so the message that
+                # names the missing variable (``missing_credential_message``)
+                # reaches whoever has to fix it instead of being flattened into a
+                # ``degraded_reason`` type name.
+                raise
             self._degraded_count += 1
             degraded = []
             for r in keyword_results:

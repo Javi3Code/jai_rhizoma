@@ -1,5 +1,11 @@
 """
 Provider abstraction for embedding and reranking.
+
+Two capabilities, one interface: an embedding function that produces vectors and
+a rerank function that scores documents against a query. Neither is tied to a
+vendor -- the endpoint, credential and model of each come from
+``provider_config``, and the models are whatever the configured endpoint serves
+-- while the names in this module stay what callers already ask for.
 """
 
 import os
@@ -8,6 +14,15 @@ import time
 import urllib.request
 import urllib.error
 from abc import ABC, abstractmethod
+
+from provider_config import (
+    DEFAULT_BASE_URL as _DEFAULT_BASE_URL,
+    SHARED_API_KEY_FIELD,
+    ProviderConfig,
+    missing_credential_message,
+    register_provider,
+    resolve_provider_config,
+)
 from typing import Any, Dict, List, Optional
 
 
@@ -224,15 +239,22 @@ class Provider(ABC):
 
 class NaNProvider(Provider):
     """
-    Default: NaN.builders embeddings + reranking (GRATIS, unlimited).
-    Uses qwen3-embedding (4096 dims) and rerank (Qwen3-Reranker-8B).
+    The default semantic provider: embeddings + reranking on any
+    OpenAI-compatible endpoint.
+
+    The name is historical -- it is what callers and the settings enum ask for --
+    and no behaviour depends on it: the endpoint, the credential and the model id
+    of each capability come from ``resolve_provider_config()``, so a local server,
+    a metered cluster or a hosted API all serve this class. Any model id the
+    endpoint serves is a legal value; nothing here knows which models exist.
 
     Base URL, credential and model are resolved **per capability**, so one
     instance can embed against a local OpenAI-compatible server while it
-    reranks on NaN, and either half can be moved again by configuration alone.
-    Resolution is first-match-wins per capability; ``NAN_BASE_URL`` and
-    ``NAN_API_KEY`` stay the shared fallback, so an environment that sets only
-    those two behaves exactly as it always has.
+    reranks elsewhere, and either half can be moved again by configuration alone.
+    Resolution is first-match-wins per capability -- an explicit constructor
+    argument, then ``JAI_CTX_*``, then the legacy ``NAN_*`` names, then the
+    default -- and ``NAN_BASE_URL`` / ``NAN_API_KEY`` stay the shared fallback, so
+    an environment that sets only those two behaves exactly as it always has.
 
     ``NAN_EMBED_MAX_CHARS`` optionally caps how many characters of each text
     reach the embedder (see the module docstring and ``embed_input``). It is a
@@ -246,41 +268,38 @@ class NaNProvider(Provider):
     the cap touches the rerank texts.
     """
 
-    DEFAULT_BASE_URL = "https://api.nan.builders/v1"
+    DEFAULT_BASE_URL = _DEFAULT_BASE_URL
 
-    # The capability-specific credential variable, named in that capability's
-    # own error, because a missing key must say which one to set.
-    _CAPABILITY_KEY_VARS = {"embed": "NAN_EMBED_API_KEY", "rerank": "NAN_RERANK_API_KEY"}
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        config: Optional[ProviderConfig] = None,
+    ):
+        """Build the provider, resolving both capabilities from one configuration.
 
-    def __init__(self, api_key: Optional[str] = None):
-        # Shared fallback. The constructor argument keeps winning over
-        # NAN_API_KEY, as it always has; a capability-specific variable wins
-        # over both because it is the more specific statement of intent.
-        shared_key = api_key or os.environ.get("NAN_API_KEY")
-
-        self.embed_base_url = self._resolve_base_url("NAN_EMBED_BASE_URL")
-        self.rerank_base_url = self._resolve_base_url("NAN_RERANK_BASE_URL")
-        self.embed_api_key = os.environ.get("NAN_EMBED_API_KEY") or shared_key
-        self.rerank_api_key = os.environ.get("NAN_RERANK_API_KEY") or shared_key
-
-        self.embed_model = os.environ.get("NAN_EMBED_MODEL", "qwen3-embedding")
-        self.rerank_model = os.environ.get("NAN_RERANK_MODEL", "rerank")
+        *api_key* is the **shared** credential: it feeds the embed and the rerank
+        side alike, which is what a caller passing one key has always meant. A
+        per-capability key stated through *config* (or through
+        ``provider_config.resolve_provider_config(explicit=...)``) wins on its own
+        side. ``None``, ``""`` and whitespace-only are "not stated" and leave the
+        environment to decide, so ``NaNProvider(api_key=os.environ.get(...))``
+        keeps working when the variable is unset.
+        """
+        self.config = config or resolve_provider_config(
+            explicit={SHARED_API_KEY_FIELD: api_key}
+        )
+        self.embed_base_url = self.config.embed_base_url
+        self.rerank_base_url = self.config.rerank_base_url
+        self.embed_api_key = self.config.embed_api_key
+        self.rerank_api_key = self.config.rerank_api_key
+        self.embed_model = self.config.embed_model
+        self.rerank_model = self.config.rerank_model
 
         # Shared knobs, deliberately not split: timeout and retry policy are
         # properties of this client, not of one capability.
-        self.timeout = float(os.environ.get("NAN_TIMEOUT", "30"))
-        self.max_retries = int(os.environ.get("NAN_MAX_RETRIES", "2"))
-        self.max_retry_wait = float(os.environ.get("NAN_MAX_RETRY_WAIT", "5"))
-
-    @classmethod
-    def _resolve_base_url(cls, capability_var: str) -> str:
-        """First match wins: the capability variable, NAN_BASE_URL, then NaN."""
-        value = (
-            os.environ.get(capability_var)
-            or os.environ.get("NAN_BASE_URL")
-            or cls.DEFAULT_BASE_URL
-        )
-        return value.rstrip("/")
+        self.timeout = self.config.timeout
+        self.max_retries = self.config.max_retries
+        self.max_retry_wait = self.config.max_retry_wait
 
     def _request(
         self,
@@ -293,10 +312,7 @@ class NaNProvider(Provider):
         capability: str,
     ) -> Dict[str, Any]:
         if not api_key:
-            raise ValueError(
-                f"no credential for {capability}: set "
-                f"{self._CAPABILITY_KEY_VARS[capability]} or NAN_API_KEY"
-            )
+            raise ValueError(missing_credential_message(capability))
 
         url = f"{base_url}{path}"
         req = urllib.request.Request(
@@ -554,3 +570,12 @@ class OpenAIProvider(Provider):
     def rerank_fingerprint(self) -> str:
         """Provider, rerank model and base URL: the scoring function."""
         return f"{self.name()}:{self.rerank_model}:{self.base_url}"
+
+
+# The three shipped factories, registered under the names callers already ask
+# for. ``replace=True`` because a module imported under a second path must not
+# raise on its own canonical registration: these are this module's factories, not
+# a second occupant of the name.
+register_provider("nan", NaNProvider, replace=True)
+register_provider("keyword", KeywordProvider, replace=True)
+register_provider("openai", OpenAIProvider, replace=True)

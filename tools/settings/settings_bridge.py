@@ -39,6 +39,22 @@ MAPPING = {
     "embedMaxChars": "NAN_EMBED_MAX_CHARS",
     "rerankBaseUrl": "NAN_RERANK_BASE_URL",
     "rerankModel": "NAN_RERANK_MODEL",
+    # The generic, vendor-neutral family (T1). Appended deliberately last: a
+    # settings file that only sets legacy keys emits exactly the lines it emitted
+    # before, in the same order, and each generic key is silent when absent or
+    # null. When a file sets both spellings both lines are printed, and the
+    # generic one wins -- `src/provider_config.py` resolves `JAI_CTX_*` first.
+    "jaiProvider": "JAI_CTX_PROVIDER",
+    "jaiEmbedBaseUrl": "JAI_CTX_EMBED_BASE_URL",
+    "jaiEmbedModel": "JAI_CTX_EMBED_MODEL",
+    "jaiRerankBaseUrl": "JAI_CTX_RERANK_BASE_URL",
+    "jaiRerankModel": "JAI_CTX_RERANK_MODEL",
+    "jaiTimeoutSeconds": "JAI_CTX_TIMEOUT",
+    "jaiMaxRetries": "JAI_CTX_MAX_RETRIES",
+    # Whole seconds, like `timeoutSeconds`: the environment accepts a fraction,
+    # the settings surface asks for a number a human can verify at a glance.
+    "jaiMaxRetryWaitSeconds": "JAI_CTX_MAX_RETRY_WAIT",
+    "jaiStrict": "JAI_CTX_STRICT",
 }
 
 # Schema for validation
@@ -77,6 +93,24 @@ SCHEMA = {
     "embedMaxChars": {"type": "integer", "nullable": True},
     "rerankBaseUrl": {"type": "string", "format": "url", "nullable": True},
     "rerankModel": {"type": "string", "nullable": True},
+    # The generic family mirrors the legacy keys' shapes exactly. An endpoint is
+    # still an http(s) URL without embedded credentials; a model id is free text;
+    # the shared policy numbers are the same integers.
+    "jaiProvider": {
+        "type": "string",
+        "enum": ["auto", "nan", "keyword", "openai"],
+        "nullable": True,
+    },
+    "jaiEmbedBaseUrl": {"type": "string", "format": "url", "nullable": True},
+    "jaiEmbedModel": {"type": "string", "nullable": True},
+    "jaiRerankBaseUrl": {"type": "string", "format": "url", "nullable": True},
+    "jaiRerankModel": {"type": "string", "nullable": True},
+    "jaiTimeoutSeconds": {"type": "integer", "min": 1, "nullable": True},
+    "jaiMaxRetries": {"type": "integer", "min": 0, "nullable": True},
+    "jaiMaxRetryWaitSeconds": {"type": "integer", "min": 0, "nullable": True},
+    # A switch, and the only key whose printed text is not `true`/`false`: see
+    # `env_value`, because the resolver reads the literal `1` and nothing else.
+    "jaiStrict": {"type": "boolean", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},
     # Plugin-level switches: they decide HOW the capability is registered, so
     # they intentionally have no environment mapping.
@@ -253,13 +287,32 @@ def validate_setting(key: str, value: Any) -> None:
     if spec.get("format") == "url":
         validate_url(key, value)
 
+# The settings whose printed text is not a plain `str(value)`: strict mode is
+# read as the literal `1`, never as `true`.
+STRICT_SETTINGS = frozenset({"jaiStrict"})
+
+
+def env_value(key: str, value: Any) -> str:
+    """The exact text a setting becomes in the environment.
+
+    A boolean is `true`/`false`, the spelling every existing switch already
+    prints, with one documented exception: ``JAI_CTX_STRICT`` is read as the
+    literal ``1`` (``provider_config.resolve_strict_mode``), so printing `true`
+    would be a silent no-op -- a switch that looks set and does nothing. One
+    function so the print path and `_apply_env` cannot disagree.
+    """
+    if key in STRICT_SETTINGS:
+        return "1" if value else "0"
+    return str(value).lower() if isinstance(value, bool) else str(value)
+
+
 def _apply_env(settings: dict) -> None:
     """Settings are the single source of truth; env is how the modules see them."""
     for key, env_var in MAPPING.items():
         value = settings.get(key)
         if value is None:
             continue
-        os.environ[env_var] = str(value).lower() if isinstance(value, bool) else str(value)
+        os.environ[env_var] = env_value(key, value)
 
 
 def _call(settings: dict, tool: str, args_json: str) -> int:
@@ -336,13 +389,8 @@ def main():
             value = settings[key]
             if value is None:
                 continue
-            
-            if isinstance(value, bool):
-                value_str = str(value).lower()
-            else:
-                value_str = str(value)
-            
-            print(f"{env_var}={value_str}")
+
+            print(f"{env_var}={env_value(key, value)}")
 
 if __name__ == "__main__":
     main()

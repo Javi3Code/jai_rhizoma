@@ -155,7 +155,7 @@ No mandatory dependencies. The fallback path is pure standard library.
 ```python
 from smart_retrieval import SmartRetrieval
 
-retriever = SmartRetrieval()          # NaN if NAN_API_KEY is set, else keyword — no network on construction
+retriever = SmartRetrieval()          # semantic if an embed credential is set (JAI_CTX_* or NAN_*), else keyword — no network on construction
 
 # 1. Rank candidates you already have (from Engram or anywhere else).
 results = retriever.smart_search(
@@ -231,6 +231,54 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `OPENAI_TIMEOUT` | `30` | OpenAIProvider per-request timeout |
 
 > NaN's embeddings and rerank consume **zero credits** (unmetered) — the semantic layer is free to run.
+
+### Provider-neutral names and strict mode (`JAI_CTX_*`)
+
+The layer is not tied to one vendor. Embeddings and rerank are two capabilities that each resolve
+their own endpoint, credential and model, so either half may be served by **any** OpenAI-compatible
+endpoint and **any** model id that endpoint serves: nothing in `src/` knows which models exist. The
+generic names are `JAI_CTX_*` (`src/provider_config.py`, stdlib only) and the legacy `NAN_*` names keep
+working, field by field. First match wins:
+
+**explicit constructor argument → `JAI_CTX_*` → legacy `NAN_*` → default**
+
+| Setting | Generic | Legacy chain | Default |
+|---|---|---|---|
+| embed endpoint | `JAI_CTX_EMBED_BASE_URL` | `NAN_EMBED_BASE_URL` → `NAN_BASE_URL` | `https://api.nan.builders/v1` |
+| embed credential | `JAI_CTX_EMBED_API_KEY` | `NAN_EMBED_API_KEY` → `NAN_API_KEY` | unset → keyword fallback |
+| embed model | `JAI_CTX_EMBED_MODEL` | `NAN_EMBED_MODEL` | `qwen3-embedding` |
+| rerank endpoint | `JAI_CTX_RERANK_BASE_URL` | `NAN_RERANK_BASE_URL` → `NAN_BASE_URL` | `https://api.nan.builders/v1` |
+| rerank credential | `JAI_CTX_RERANK_API_KEY` | `NAN_RERANK_API_KEY` → `NAN_API_KEY` | unset |
+| rerank model | `JAI_CTX_RERANK_MODEL` | `NAN_RERANK_MODEL` | `rerank` |
+| timeout (s) | `JAI_CTX_TIMEOUT` | `NAN_TIMEOUT` | `30` |
+| retries | `JAI_CTX_MAX_RETRIES` | `NAN_MAX_RETRIES` | `2` |
+| retry wait cap (s) | `JAI_CTX_MAX_RETRY_WAIT` | `NAN_MAX_RETRY_WAIT` | `5` |
+| provider | `JAI_CTX_PROVIDER` | `NAN_PROVIDER` | `auto` |
+| strict | `JAI_CTX_STRICT` | `NAN_STRICT` | off |
+
+An empty or blank variable means "not set" and falls through to the next link, never "set to
+nothing". A non-numeric policy value raises a `ValueError` that names the variable to fix. An unknown
+provider name raises too, instead of silently meaning `auto`. The plugin settings surface carries the
+same family as `jaiProvider`, `jaiEmbedBaseUrl`, `jaiEmbedModel`, `jaiRerankBaseUrl`, `jaiRerankModel`,
+`jaiTimeoutSeconds`, `jaiMaxRetries`, `jaiMaxRetryWaitSeconds` and `jaiStrict`, appended at the end of
+the mapping so a legacy settings file still emits byte-identical output.
+
+`ProviderConfig` is the resolved object, and every rendering of it (`repr`, `str`, `redacted()`) masks
+both credentials with `***`: it is safe to log, and "unset" stays distinguishable from "set". Neither
+`fingerprint()` nor `rerank_fingerprint()` contains a credential — they carry the provider name, the
+model and the endpoint, and nothing else, which is why moving a key never invalidates a cache and
+moving an endpoint always does. `PROVIDER_REGISTRY` / `register_provider(name, factory)` is where the
+provider names live; `nan`, `keyword` and `openai` are registered as they were, and a registered name
+reaches telemetry unchanged through each result's `provider` field.
+
+**Strict mode** (`JAI_CTX_STRICT=1`, legacy `NAN_STRICT=1`) turns a lost semantic provider into an
+error instead of a degradation: `SmartRetrieval()` raises instead of selecting `KeywordProvider`, and a
+failure mid-search re-raises instead of returning the keyword-ordered pool. Off — the default, and what
+every interactive/MCP caller gets — behaviour is unchanged: keyword order, `tier: keyword` and
+`degraded_reason="no_semantic_provider"`. Only the literal `1` enables it; `true`, `yes`, `0` and a typo
+are off, because this guard must never break the interactive path it exists to protect. `find_related`
+keeps its own contract under strict mode: an empty list with a recorded reason is an answer, not a
+ranking.
 
 ### Embeddings locally, rerank on NaN
 
@@ -355,8 +403,15 @@ degradation.
 | Engram read fails (schema drift, corrupted store) | `[]` plus `degraded_reason="engram_read_failed"` and one logged line | `[]` plus `degraded_reason="engram_read_failed"` and one logged line |
 
 Getting keyword results because no semantic provider could be reached is a **degradation and says so**.
-Asking for them on purpose (`NAN_PROVIDER=keyword`) is a choice and is not marked degraded. An empty
-`find_related` result, for any of the reasons above, is not proof that nothing related exists.
+Asking for them on purpose (`JAI_CTX_PROVIDER=keyword` / `NAN_PROVIDER=keyword`) is a choice and is not
+marked degraded. An empty `find_related` result, for any of the reasons above, is not proof that nothing
+related exists.
+
+This table is the interactive contract and it does not depend on the provider: `nan` in the first column
+means "an embed credential is configured for whatever endpoint you named". A measurement run can turn the
+first two rows into errors with `JAI_CTX_STRICT=1` (legacy `NAN_STRICT=1`), so an arm that never ranked
+cannot be recorded as a result — see
+[provider-neutral names and strict mode](#provider-neutral-names-and-strict-mode-jai_ctx_).
 
 `.stats()` reports `total_calls`, `degraded_count` and `degradation_rate`, so silence is measurable.
 

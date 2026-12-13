@@ -85,28 +85,38 @@ def resolve_rerank_depth(env: Optional[Mapping[str, str]] = None) -> int:
 def semantic_provider_available(env: Optional[Mapping[str, str]] = None) -> bool:
     """Whether a semantic provider can rank right now, using the offline check.
 
-    Same selection order as ``get_smart_retrieval`` and the same cheap rule the
-    providers already expose — a credential is present, no network probe. The
-    credential precedence is the providers' own (``NAN_EMBED_API_KEY``, then the
-    shared ``NAN_API_KEY`` for NaN; ``OPENAI_API_KEY`` for OpenAI) and exists here
-    only because a mapping was handed in; with the process environment, which is
-    what production passes, ``semantic_provider_available()`` answers exactly what
-    ``NaNProvider().is_available()`` / ``OpenAIProvider().is_available()``
-    answer, and a test pins that.
+    Derived from ``provider_config`` rather than restated here: detection and
+    selection must not drift, because the router treats this answer as a fact and
+    a transport that selects a different provider than the one this predicted
+    makes every logged plan false. The credential precedence is the config's own
+    (``JAI_CTX_EMBED_API_KEY``, then the legacy ``NAN_EMBED_API_KEY``, then the
+    shared ``NAN_API_KEY`` for the default provider; ``OPENAI_API_KEY`` for the
+    OpenAI client) and the rule stays the cheap one the providers already expose
+    -- a credential is present, no network probe. With the process environment,
+    which is what production passes, it answers exactly what
+    ``NaNProvider().is_available()`` / ``OpenAIProvider().is_available()`` answer,
+    and a test pins that.
     """
-    source: Mapping[str, str] = os.environ if env is None else env
-    name = (source.get("NAN_PROVIDER") or "auto").strip()
+    import provider_config
 
-    def _present(*names: str) -> bool:
-        return any((source.get(candidate) or "").strip() for candidate in names)
+    source: Mapping[str, str] = os.environ if env is None else env
+    name = provider_config.resolve_provider_name(source)
 
     if name == "keyword":
         return False
+    openai_present = bool((source.get("OPENAI_API_KEY") or "").strip())
     if name == "openai":
-        return _present("OPENAI_API_KEY")
-    if name == "nan":
-        return _present("NAN_EMBED_API_KEY", "NAN_API_KEY")
-    return _present("NAN_EMBED_API_KEY", "NAN_API_KEY", "OPENAI_API_KEY")
+        return openai_present
+
+    # ``nan`` and ``auto`` are served by the same recipe, so the answer is the
+    # config's own embed credential: both entry points embed before they can rank
+    # anything, so a rerank-only configuration is not a semantic provider.
+    config = provider_config.resolve_provider_config(environ=source)
+    if (config.embed_api_key or "").strip():
+        return True
+    # ``auto`` alone may fall through to the generic client. An explicitly named
+    # provider is a choice, not an availability answer.
+    return name == provider_config.AUTO_PROVIDER and openai_present
 
 
 def _has_timestamp_metadata(items: Optional[List[Dict[str, Any]]]) -> bool:
@@ -166,13 +176,17 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
     if src_path not in sys.path:
         sys.path.insert(0, src_path)
     
+    import provider_config
+    import providers  # noqa: F401 -- importing registers the shipped factories
     import smart_retrieval
-    from providers import NaNProvider, KeywordProvider, OpenAIProvider
     from stores import EmbeddingStore
     from memory import MemoryFactors
 
-    # Load configuration from environment variables
-    provider_name = os.environ.get("NAN_PROVIDER", "auto")
+    # Load configuration from environment variables. The provider name is resolved
+    # by the config layer, so a typo raises there instead of silently meaning
+    # ``auto``, and the factory comes from the registry: one place decides which
+    # names exist.
+    provider_name = provider_config.resolve_provider_name(os.environ)
     rerank_depth = resolve_rerank_depth()
     top_k = int(os.environ.get("NAN_TOP_K", "10"))
     cache_path = resolve_cache_path(os.environ.get("NAN_CACHE_PATH"))
@@ -180,12 +194,8 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
     
     # Determine Provider
     provider = None
-    if provider_name == "nan":
-        provider = NaNProvider()
-    elif provider_name == "keyword":
-        provider = KeywordProvider()
-    elif provider_name == "openai":
-        provider = OpenAIProvider()
+    if provider_name != provider_config.AUTO_PROVIDER:
+        provider = provider_config.PROVIDER_REGISTRY[provider_name]()
     # "auto" is handled by SmartRetrieval's __init__ if provider is None
 
     # Determine Fusion from the strategy plan. The strategy is a decision, not a
