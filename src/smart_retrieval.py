@@ -4,6 +4,7 @@ Smart retrieval — surgical enhancement of Engram memory search.
 
 import math
 import os
+import warnings
 from typing import Any, Dict, List, Optional
 
 from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
@@ -12,6 +13,13 @@ from fusion import RRFFusion, WeightedFusion
 from tiering import tiers
 from memory import MemoryFactors
 from sources import TEMPORAL_METADATA_PREFIX, EngramSource
+from late_interaction import (
+    RERANKER_ENV,
+    LateInteractionReranker,
+    normalize_reranker,
+    resolve_reranker,
+    supports_token_vectors,
+)
 
 __all__ = ["SmartRetrieval", "NaNProvider", "KeywordProvider", "OpenAIProvider", "Provider"]
 
@@ -35,6 +43,7 @@ class SmartRetrieval:
         memory_factors: Optional[MemoryFactors] = None,
         dedup: Optional[Any] = None,
         invalidations: Optional[Any] = None,
+        reranker: Optional[str] = None,
         smart_threshold: float = 0.6,
         soft_threshold: float = 0.3
     ):
@@ -87,6 +96,20 @@ class SmartRetrieval:
                 one method (``factors``), so a caller can supply its own rule. It
                 applies to the semantic path only: the keyword fallback has no
                 fusion score for it to scale.
+            reranker: Which engine produces ``rerank_score``: ``"provider"``
+                (the shipped path, and the default when ``NAN_RERANKER`` is
+                unset or blank) or ``"maxsim"`` (the optional late-interaction
+                reranker in ``late_interaction.py``). An explicit argument wins
+                over the environment. With ``"provider"`` the engine *is* the
+                provider, so the rerank call, its cache key and every score are
+                byte-identical to what they were before this parameter existed.
+                With ``"maxsim"`` the scores come from per-token vectors through
+                ``LateInteractionReranker``, which is only used when the provider
+                declares ``token_vectors``; a provider that embeds whole texts
+                cannot support it, so the selection degrades to ``"provider"``
+                with a ``RuntimeWarning`` that names the variable and the missing
+                capability -- never silently, and never as a change to a result
+                key. An unknown value raises, like ``NAN_STRATEGY``.
             smart_threshold: DEPRECATED and unused. Kept only so existing callers keep
                 working. Tier assignment is now derived from the per-query score
                 distribution in ``tiering.tiers`` -- a fixed absolute cut was the
@@ -120,6 +143,35 @@ class SmartRetrieval:
         self.memory_factors = memory_factors or MemoryFactors()
         self.dedup = dedup
         self.invalidations = invalidations
+        # Which engine produces rerank_score (T15 / P2-14). ``provider`` keeps the
+        # engine identical to the provider, so the one rerank call below, its
+        # cache identity and every score are exactly what they were; ``maxsim``
+        # is taken only when the provider declares the capability it needs.
+        requested_reranker = (
+            normalize_reranker(reranker)
+            if str(reranker or "").strip()
+            else resolve_reranker(os.environ)
+        )
+        self.reranker_fallback_reason: Optional[str] = None
+        self.rerank_engine: Any = self.provider
+        if requested_reranker == "maxsim":
+            if supports_token_vectors(self.provider):
+                self.rerank_engine = LateInteractionReranker(provider=self.provider)
+            else:
+                # Loud and explicit, and still a degradation rather than a
+                # failure: the provider rerank is the shipped path, so a search
+                # keeps working, and the reason is readable on the instance.
+                requested_reranker = "provider"
+                self.reranker_fallback_reason = "provider_without_token_vectors"
+                warnings.warn(
+                    f"{RERANKER_ENV}=maxsim needs a provider that declares "
+                    f"token_vectors, and provider {self.provider.name()!r} does "
+                    "not; the provider's own rerank stays in place and no score "
+                    f"moves. Set {RERANKER_ENV}=provider to silence this.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        self.reranker = requested_reranker
         self.smart_threshold = smart_threshold
         self.soft_threshold = soft_threshold
         
@@ -270,8 +322,13 @@ class SmartRetrieval:
                 # score cache: the endpoint can only move a number by being
                 # asked a different question, and every such difference is in
                 # the key (endpoint, model, query, every document's content).
+                # The cache is asked with the *engine*, never with the provider
+                # directly: with reranker="provider" the two are the same object,
+                # so nothing changes; with "maxsim" the engine states its own
+                # rerank_fingerprint() and a provider's cached score can never be
+                # replayed as a MaxSim score.
                 rerank_results = self.rerank_store.scores(
-                    self.provider, query, subset_contents
+                    self.rerank_engine, query, subset_contents
                 )
                 for item in rerank_results:
                     rerank_map[subset_indices[item["index"]]] = item["score"]

@@ -125,6 +125,8 @@ On 75 queries, and without the lexical class regressing: numbers, intervals and 
   OpenAI-compatible endpoint works.
 - **A place to land later.** Engram's schema already reserves `observations.embedding`; when its own vector
   search ships, these pieces plug into that column instead of a side cache.
+- **Opt into per-token scoring if you ever have token vectors.** `late_interaction.maxsim` is four lines of
+  standard-library arithmetic behind an extra that installs nothing; it is never on the default path.
 
 ### What it deliberately does not do
 
@@ -139,6 +141,7 @@ cd smart-retrieval             # this repository
 pip install -e .              # core module — the keyword fallback needs nothing else
 pip install -e ".[nan]"       # optional: the openai SDK, only if you want OpenAIProvider
 pip install -e ".[dev]"       # optional: pytest, to run the suite
+pip install -e ".[late-interaction]"   # declares MaxSim; the extra is empty on purpose (no torch/faiss/colbert-ai)
 ```
 
 No mandatory dependencies. The fallback path is pure standard library.
@@ -914,6 +917,103 @@ documentation (the 400-day-old row keeps its `keyword_score 3.0` and still score
 unit makes observable, not a retrieval gain: whether the trade is right is what a judged `temporal` scenario has
 to answer, and until it does the half-life stays the documented 30 days rather than a tuned number.
 
+### Late interaction (MaxSim) — an optional extra that installs nothing
+
+Off by default, modelled on MaxSim/ColBERT, and **not** the core path. `src/late_interaction.py` implements the
+RAGatouille `_colbert_score` formula in the standard library: every (query token, document token) pair gets a dot
+product, `max` over the document's tokens, `sum` over the query's tokens. Nothing is loaded, trained, fetched or
+read out of a vector database — the token vectors arrive from the caller, because a bi-encoder cannot produce
+them: `Provider.embed` returns one vector per *text*, while late interaction scores per *token*.
+
+```python
+maxsim(Q, D) = Σ_{q ∈ Q} max_{d ∈ D} (q · d)
+```
+
+```python
+from late_interaction import LateInteractionReranker, maxsim      # no optional import, no install
+
+maxsim([[1.0, 0.0], [0.0, 1.0]], [[0.5, 0.5], [1.0, 0.0]])        # 1.5, hand-computable
+LateInteractionReranker().rerank_tokens(query_tokens, documents)  # [{"index": 1, "score": 1.8}, ...]
+LateInteractionReranker(provider=provider).rerank(query, docs)     # only if provider.token_vectors exists
+```
+
+**The contract, and its degenerate cases.** `rerank_tokens` returns the provider contract — exactly `index` and
+`score`, best first, ties broken by index — so it drops into the same slot a `Provider.rerank` answer does. An
+empty side scores `0.0` instead of raising or producing a `NaN`; a document that produced no tokens stays in the
+output at `0.0` rather than vanishing, because hiding a candidate is `top_k`'s job. A dimension mismatch, a
+ragged token block or a non-finite coordinate is rejected with a `ValueError` that names the two dimensions: a dot
+product between two vector spaces is a wrong answer, and trimming it to the common prefix would return a number
+nobody can compare. `name()` is `LateInteraction(maxsim)` and `rerank_fingerprint()` is
+`LateInteraction(maxsim):maxsim`, the two identities a cache key and a telemetry row already distinguish.
+
+**Capability decides activation.** `NAN_RERANKER` is `provider` (the shipped default) or `maxsim`, and an unknown
+value raises instead of quietly rerunning the default. `LateInteractionReranker` only scores with MaxSim when the
+provider in hand declares `token_vectors`; a provider that embeds whole texts keeps its own `rerank`, so a
+provider without the capability leaves the shipped path exactly as it was. The `late-interaction` extra in
+`pyproject.toml` is declared and **empty** — `colbert-ai`, `torch` and `faiss` are what the original needs and
+what this deliberately does not.
+
+**How it is selected.** `SmartRetrieval(reranker="maxsim")` or `NAN_RERANKER=maxsim`; the constructor argument
+wins over the environment, and unset, blank or `provider` leave the engine identical to the provider — same one
+rerank call, same cache key, same scores. With `maxsim` requested from a provider without `token_vectors` the
+selection degrades to `provider` and says so both ways: a `RuntimeWarning` naming the variable, the provider and
+the missing capability, and `retriever.reranker_fallback_reason == "provider_without_token_vectors"`. No result
+key is added or removed, and no score moves. The score cache is asked with the *engine* rather than the provider,
+so MaxSim scores are cached under `LateInteraction(maxsim):maxsim:<provider fingerprint>` and a provider's cached
+score can never be replayed as a MaxSim one.
+
+```python
+SmartRetrieval(provider=nan)                      # shipped path: NAN_RERANKER unset -> provider
+SmartRetrieval(provider=nan, reranker="maxsim")   # needs provider.token_vectors, else warns and degrades
+```
+
+**Measured through `smart_search`.** Same query, same three candidates, same keyword and semantic signals; only
+the reranker arm moves. Fake in-process provider, in-memory stores, no network — artifact
+`.scratch/evidence/T15/wiring_output.json`. The provider's canned rerank is `0.25`, `0.75`, `1.25` by position;
+MaxSim's are per-token coverage:
+
+| Content | keyword | semantic | rerank (`provider`) | hybrid (`provider`) | rerank (`maxsim`) | hybrid (`maxsim`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `doc a` | `0.500` | `1.000` | `0.250` | `0.675` | `1.400` | `1.020` |
+| `doc b` | `0.500` | `1.000` | `0.750` | `0.825` | `1.800` | `1.140` |
+| `doc c` | `0.500` | `1.000` | `1.250` | `0.975` | `1.000` | `0.900` |
+
+Order `provider`: `doc c > doc b > doc a`; order `maxsim`: `doc b > doc a > doc c`. The provider arm made one
+whole-text rerank call and asked for no token vectors; the MaxSim arm made no rerank call and asked for token
+vectors twice, once with `role="query"` and once with `role="document"`. The keyword fallback is untouched by
+both (`tier: keyword`, `rerank_score 0.0`). With the engine defaulted instead of selected, `smart_search`,
+`find_related` and the rerank cache file are byte-identical to the code before this seam existed — the
+differential in `.scratch/evidence/T15/differential_stdout.diff` is the three new attributes and nothing else.
+
+**Measured: MaxSim is not pooled cosine.** Synthetic unit vectors, a 2-token query (`[1,0]`, `[0,1]`) and three
+documents, scored by `maxsim` and by the single-vector baseline (mean the tokens, cosine the means) — artifact
+`.scratch/evidence/T15/demo_output.json`:
+
+| Document | Token vectors | Pooled cosine | MaxSim |
+| :--- | :--- | ---: | ---: |
+| A: one topic, repeated | `[0.8, 0.6]`, `[0.8, 0.6]` | `0.989949` | `1.400000` |
+| B: both topics, one per token | `[1.0, 0.0]`, `[0.6, 0.8]` | `0.948683` | `1.800000` |
+| C: one query token only | `[1.0, 0.0]`, `[1.0, 0.0]` | `0.707107` | `1.000000` |
+
+Pooled cosine ranks `A > B > C`; MaxSim and `rerank_tokens` rank `B > A > C`. The reversal is the point: A's mean
+vector *is* one topic, so a single-vector score loves it, while B answers each query token with a different
+document token and only a per-token score can see that. Empty query tokens, empty document tokens and both empty
+measure `0.0`; five repeat runs returned the same list; the process loaded no `torch`, `faiss` or `colbert_ai`.
+
+**What this does not claim.** No retrieval-quality number of any kind. `maxsim` is four lines of arithmetic here
+and there is **no trained late-interaction model and no late-interaction benchmark in this repository**, so the
+table above is an ordering of three synthetic documents, not a result: nothing says MaxSim ranks real memories
+better, and the synthetic fixture was built to make the disagreement visible, which is exactly why it cannot
+measure one. The frozen baseline (`semantic` recall@1/5/10 `0.660/0.840/0.920` at T1) is context for a later
+comparison, not a column this unit touches — with the engine defaulted the search path is byte-identical, as the
+differential above shows. Nor is it cheap: O(query tokens × document tokens) per document in pure Python, tens of
+thousands of multiplications for a 200-word document, declared before anyone adopts it. The card lists this unit
+last for that reason. One more consequence of the formula, stated rather than discovered: `maxsim` returns a sum of
+dot products, so it is **unbounded** and lives on a different scale than a provider's rerank score; under the
+shipped `weighted-raw` fusion its `0.3` weight is therefore not comparable to the provider's — a reason to keep the
+default, and a reason the normalising fusions exist. The two synthetic tables in this README disagree about which
+document is best, which is exactly why neither is evidence: they show the mechanism, not a ranking quality.
+
 ## Design
 
 Small composable pieces, each independently testable:
@@ -927,6 +1027,7 @@ Small composable pieces, each independently testable:
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
 | `SemanticDedup` | `src/dedup.py` | opt-in near-duplicate collapse after fusion: normalized-token shingles, `hashlib` MinHash, banded LSH and an explicit Jaccard cut; the highest `hybrid_score` survives |
 | `contradiction` | `src/contradiction.py` | opt-in bi-temporal invalidation: closed `VERDICTS`, a `(subject_key, slot)` predicate key over four functional slots, the `invalidations.json` sidecar and a stage that scores an invalidated memory `0.0` |
+| `LateInteractionReranker` | `src/late_interaction.py` | optional MaxSim rerank over caller-supplied token vectors: stdlib arithmetic only, `NAN_RERANKER=provider` by default, activated only when a provider declares `token_vectors` |
 | `QueryFeatures` / `RuleRouter` | `src/query_features.py` | opt-in per-query routing (`NAN_ROUTER`): stdlib regex and word counting turn a query into the signals the `R0`..`R8` table reads, so one query carries one `rule_id` and one strategy |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
@@ -947,7 +1048,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**518 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**651 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

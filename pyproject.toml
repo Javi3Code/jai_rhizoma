@@ -22,6 +22,10 @@ dependencies = []
 [project.optional-dependencies]
 nan = ["openai>=1.0"]
 dev = ["pytest>=8.0"]
+# P2-14: the late-interaction reranker is an extra that installs nothing. ColBERT
+# needs colbert-ai, torch and faiss; this repository needs neither, so the extra
+# exists to name the capability and to keep it out of the required set.
+late-interaction = []
 
 [tool.setuptools]
 package-dir = { "" = "src" }
@@ -38,6 +42,7 @@ py-modules = [
   "telemetry",
   "contradiction",
   "query_features",
+  "late_interaction",
 ]
 
 [tool.pytest.ini_options]
