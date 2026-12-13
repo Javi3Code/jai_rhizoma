@@ -88,15 +88,49 @@ def test_tracked_tools_files_live_only_in_context_directories():
 
 
 def test_telemetry_context_is_local_only():
-    """tools/telemetry/ survives on disk, stays ignored, never tracked."""
+    """tools/telemetry/ stays git-ignored and never tracked — unconditionally.
+
+    The on-disk half (the two local files existing) only holds on a machine
+    that carries the local material; on a clean clone it is absent by design
+    (S5: a clean clone must still install and pass its suite), so that half
+    skips instead of failing. The ignore/tracked invariants hold on any clone.
+    Nothing here imports or execs the telemetry CLI.
+    """
     require_git()
-    for name in ("telemetry_tool.py", "test_telemetry_tool.py"):
+    names = ("telemetry_tool.py", "test_telemetry_tool.py")
+    # Unconditional half: never tracked, always ignored — true with or without
+    # the local material on disk (check-ignore evaluates patterns, not files).
+    for name in names:
         rel = f"tools/telemetry/{name}"
-        assert (REPO_ROOT / rel).is_file(), f"{rel} must stay on disk as local material"
         assert not is_tracked(rel), f"{rel} must not be git-tracked"
         result = git("check-ignore", "-v", "--", rel)
         assert result.returncode == 0, f"{rel} is not git-ignored"
         assert "/tools/telemetry/" in result.stdout
+    # On-disk half: local material present only on this machine.
+    if not (REPO_ROOT / "tools" / "telemetry").is_dir():
+        pytest.skip(
+            "tools/telemetry/ is not on disk (clean clone: the local material "
+            "is absent by design, S5); the ignore/tracked invariants above "
+            "were still verified"
+        )
+    for name in names:
+        rel = f"tools/telemetry/{name}"
+        assert (REPO_ROOT / rel).is_file(), f"{rel} must stay on disk as local material"
+
+
+def test_install_sh_is_bash_syntax_valid():
+    """install.sh must pass `bash -n`.
+
+    The path-tracked assertions only prove the referenced paths exist; they
+    cannot catch a broken script. Skips cleanly when bash is unavailable.
+    """
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not available on PATH")
+    result = subprocess.run(
+        [bash, "-n", str(INSTALL_SH)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, f"bash -n install.sh failed:\n{result.stderr}"
 
 
 def test_gitignore_declares_the_telemetry_context():

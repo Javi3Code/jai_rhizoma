@@ -90,11 +90,11 @@ def test_every_referenced_doc_exists_in_the_committed_tree():
 def test_committed_skills_are_not_git_ignored():
     """The `.agents/` ignore rule must never swallow a committed skill path.
 
-    Observed invariant: `git check-ignore` exits 1 with no output when nothing
-    matches, and exits 0 printing the matching rules — including a `!`
-    negation rule, which means the path is NOT ignored (the last matching rule
-    wins, as Git resolves it). Skipped cleanly when Git is unavailable or the
-    tree is not a repository.
+    Directly observable fact: `git check-ignore --no-index <path>` exits
+    non-zero when the path is NOT ignored and 0 when it IS. `--no-index` is
+    load-bearing: git skips tracked paths by default, so without it the
+    ignore rules are never exercised and this guard passes vacuously. Skipped
+    cleanly when Git is unavailable or the tree is not a repository.
     """
     if shutil.which("git") is None:
         pytest.skip("git is not installed")
@@ -111,23 +111,24 @@ def test_committed_skills_are_not_git_ignored():
     for name in sorted(EXPECTED_SKILLS):
         rel = f".agents/skills/{name}/SKILL.md"
         result = subprocess.run(
-            ["git", "check-ignore", "-v", rel],
+            ["git", "check-ignore", "--no-index", "--", rel],
             cwd=REPO, capture_output=True, text=True,
         )
-        # A `-v` line looks like `<source>:<line>:<rule>\t<path>`: the rule is
-        # the last colon-separated field of the prefix. A `!` rule means "not
-        # ignored"; any plain rule match means Git ignores the path.
-        plain_match = []
-        for line in result.stdout.splitlines():
-            if "\t" not in line:
-                continue
-            source = line.split("\t", 1)[0]
-            rule = source.rsplit(":", 1)[-1]
-            if not rule.startswith("!"):
-                plain_match.append(line)
-        assert not plain_match, (
-            f"{rel} is ignored by Git ({result.stdout.strip()!r}); "
-            "the skills subtree must stay versioned"
+        # Non-zero exit = not ignored. Exit 0 = Git would ignore the path
+        # (the `!` negation rules re-include it, so a healthy tree exits 1).
+        if result.returncode != 0:
+            continue
+        # Only on failure: fetch the matching rule for the message. `-v`
+        # prints `<source>:<line>:<rule>\t<path>`; with `--no-index` a plain
+        # (non-`!`) rule here means the skills subtree became git-ignored.
+        detail = subprocess.run(
+            ["git", "check-ignore", "-v", "--no-index", "--", rel],
+            cwd=REPO, capture_output=True, text=True,
+        )
+        assert False, (
+            f"{rel} is ignored by Git (matching rule: {detail.stdout.strip()!r}); "
+            "the skills subtree must stay versioned — the `!.agents/skills/` "
+            "negation rules in .gitignore must keep committing every skill"
         )
 
 
