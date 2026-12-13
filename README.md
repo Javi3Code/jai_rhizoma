@@ -21,7 +21,8 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Embed cache writes** | one new vector costs one appended line — **820 bytes** at 200 stored vectors, **707 bytes** at 800 — instead of a whole-file rewrite of **290 KB** / **1.16 MB** | [The embedding cache file](#the-embedding-cache-file) |
 | **Candidate dedup** | opt-in, no dependency: **8 → 7** candidates on a synthetic pool, the paraphrase at Jaccard **0.875** collapsed while the pair at **0.762** stayed | [Semantic candidate deduplication](#semantic-candidate-deduplication) |
 | **Temporal relevance** | the 30-day decay finally receives a date: boost **1.0 → 0.0315** on the stored rows, and a 400-day-old top match drops from first to last behind a 2-day-old one | [Temporal relevance](#temporal-relevance-from-the-stores-own-timestamps) |
-| **Tests** | **356** in the suite; the fallback path needs no key | [Tests](#tests) |
+| **Contradiction detection** | opt-in, no dependency, no graph DB: the reference pair `trabaja con Python` / `ha migrado … a TypeScript` is a **temporal change**, not a contradiction, and an invalidated memory scores **0.0** instead of being deleted | [Contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
+| **Tests** | **400** in the suite; the fallback path needs no key | [Tests](#tests) |
 
 ## Why
 
@@ -205,6 +206,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
 | `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
 | `NAN_DEDUP_THRESHOLD` | `0.8` | Jaccard cut of the opt-in candidate dedup, in `(0, 1]`. Read **only** when a `dedup.SemanticDedup` is injected into the retriever, so with the default `dedup=None` a stale value in the environment changes nothing and cannot fail a search. A value outside the range, or one that is not a number, raises instead of falling back: this setting decides which candidates disappear from a result. Blank means unset. See [semantic candidate deduplication](#semantic-candidate-deduplication) |
+| `NAN_INVALIDATIONS_PATH` | beside the embedding cache | the invalidation sidecar (`invalidations.json`) the opt-in contradiction stage reads. A single JSON file with a `version` and one entry per closed memory — never a row in `engram.db`, which stays read-only. Read **only** when a `contradiction.InvalidationStage` is constructed, so with the default `invalidations=None` a stale value changes nothing. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/invalidations.json` when `NAN_CACHE_PATH` is the default one) and leaves it unread when that cache is in memory; `-` or `off` disables it. A missing, corrupt or wrong-shaped file is an empty sidecar, never a failed search. See [contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
 | `NAN_TELEMETRY_MAX_BYTES` | `1048576` | rotate the live telemetry log to a dated sibling past this size |
 | `NAN_MAX_RETRIES` | `2` | bounded retries on 429 / 5xx, honouring `Retry-After` |
@@ -670,6 +672,88 @@ contract, and the keyword fallback path is untouched because it has no fusion st
 The one visible side effect is intended — tiers describe the surviving pool, so a losing duplicate's removal
 can lift a neighbour (`weak` → `soft` above).
 
+### Contradiction detection by bi-temporal invalidation
+
+Off by default (`invalidations=None`), deterministic, and no dependency: `json`, `os`, `re`, `time` and the token
+normalisation the dedup stage already has. Two memories that disagree used to be returned side by side with no
+hierarchy, no validity window and no record of why one stopped leading. `src/contradiction.py` adds the reading,
+and it is a reading: nothing is deleted, and a search never records state.
+
+**A closed vocabulary, not a score.** `VERDICTS` is exactly five names — `complementary`, `contradiction`,
+`duplicate`, `temporal_change`, `unknown` — and each one maps to one relation (`related_to`, `contradicts`,
+`duplicate_of`, `supersedes`, none). The weight is `1.0` exactly when the verdict may close an old memory's
+window and `0.0` otherwise; it is not a calibrated confidence.
+
+**A predicate key instead of a graph.** The key is `(subject_key, slot)`: `subject_key` is the token phrase before
+the predicate verb (function words, negations, exclusive quantifiers and change markers removed) and `slot` is one
+of four functional predicates where two values cannot both hold — `endpoint`, `language`, `path`, `version` — read
+from the text itself (a URL, a filesystem path, a version literal, a language name). A pair whose predicate does
+not normalise is `unknown`, never guessed.
+
+| # | Signal | Verdict |
+| :--- | :--- | :--- |
+| C3 | different subject, or two different slots | `complementary` |
+| C4 | same subject, same predicate, same value | `duplicate` (delegates to the dedup stage) |
+| C1 | a negated predicate over the same subject and object, or an exclusive quantifier asserting another value | `contradiction` |
+| C2 | a change marker in the later memory (`migrado`, `ahora`, `ya no`), or a later `created_at` | `temporal_change` |
+| C5 | no predicate, no entity, no id, or a bare value difference with no marker and no dates | `unknown` |
+
+**The reference pair of `MEMORY_INTELLIGENCE.md` §5.2, resolved.** *Memory A: “El usuario trabaja con Python.”*
+/ *Memory B: “El usuario ha migrado su proyecto a TypeScript.”* → **`temporal_change`**, relation `supersedes`,
+weight `1.0`, with the secondary `complementary` reading the design names (A stays citable for the earlier
+period). A carries no negation and no exclusive quantifier, so it never claims Python was the only language;
+B's `ha migrado` is a completed transition over the same subject and the same `language` slot. It is not a
+contradiction, and dating the pair does not turn it into one — §5.2's falsifier does not fire.
+
+**Bi-temporal, and read-only toward the store.** `valid_at` / `invalid_at` are valid time (when the old fact
+started, when the new one took over) and `expired_at` is transaction time (when the reading was taken), so a
+retroactive correction stays distinguishable from a real change. The state lives in `invalidations.json` beside
+the caches — never in `engram.db`, which is opened `mode=ro` — and an entry is in force only when its
+`invalid_at` has arrived: a superseding window that has not opened yet leaves the older memory leading. The
+sidecar is read **once per search**; `smart_search` never writes it, and a missing, corrupt or wrong-shaped file
+is an empty sidecar, never a failed search.
+
+```python
+from contradiction import InvalidationStage
+from smart_retrieval import SmartRetrieval
+
+SmartRetrieval(provider=provider)                       # default: no stage, output unchanged
+SmartRetrieval(provider=provider, invalidations=InvalidationStage())   # sidecar from NAN_INVALIDATIONS_PATH
+SmartRetrieval(provider=provider, invalidations=InvalidationStage(path="/srv/invalidations.json"))
+```
+
+Measured through `smart_search` on synthetic pairs (fake in-process provider, in-memory stores, no network, no
+Engram; artifact `.scratch/evidence/T11/demo_output.json`). `top_k=1` is the column that says which memory is
+suppressed *from the ranking* — the invalidated one is still returned, at `0.0`, whenever the width allows:
+
+| Pair | Verdict | Default (`invalidations=None`) | Stage injected | `top_k=1` |
+| :--- | :--- | :--- | :--- | :--- |
+| reference pair, no dates | `temporal_change` | `1` `1.716` → `2` `1.335` | `2` `1.335` → `1` **`0.0`** | `1` → `2` |
+| reference pair, dated 20 d / 2 d | `temporal_change` | `4` `1.275` → `3` `1.081` | `4` `1.275` → `3` **`0.0`** | `4` → `4` |
+| reference pair, superseding date still in the future | `temporal_change` | `5` `1.639` → `6` `1.335` | unchanged — **window not open** | `5` → `5` |
+| negation of the same predicate | `contradiction` | `7` `1.974` → `8` `1.265` | `8` `1.265` → `7` **`0.0`** | `7` → `8` |
+| exclusive predicate, different value | `contradiction` | `9` `1.650` → `10` `1.016` | `10` `1.016` → `9` **`0.0`** | `9` → `10` |
+| same value, same predicate | `duplicate` | `12` `0.970` → `11` `0.858` | unchanged | `12` → `12` |
+| different subject (`proyecto Alpha` / `Beta`) | `complementary` | `13` `1.350` → `14` `0.778` | unchanged | `13` → `13` |
+| different slot (language vs endpoint) | `complementary` | `15` `1.716` → `16` `0.475` | unchanged | `15` → `15` |
+| bare value difference, no dates | `unknown` | `17` `1.716` → `18` `1.016` | unchanged | `17` → `17` |
+| no predicate at all | `unknown` | `19` `1.454` → `20` `0.754` | unchanged | `19` → `19` |
+
+Only the two binding verdicts move anything, and they move exactly one number: the earlier memory's
+`hybrid_score` becomes `0.0`. Its raw `keyword_score` stays readable, the result contract keeps its ten keys, the
+ordering key is still `hybrid_score`, and the keyword fallback path is untouched because it has no fusion score
+for the stage to scale. Five repeat runs over the same pool returned the same list, and a passthrough `factors`
+returning `1.0` reproduces the default output exactly. One measured consequence is intended: `tiers()` is a
+per-query distribution, so the zeroed memory joins it and can lift a neighbour (`soft` → `smart` in the test
+fixture).
+
+**What this does not claim.** No recall, Precision or nDCG number: the `contradictorias` judged scenario does not
+exist in `bench/queries.jsonl` (the harness holds `lexical` 25 / `paraphrase` 25 / `conceptual` 25), so “the
+verdict improves ranking” stays a hypothesis. The rules are closed English/Spanish lexical patterns over four
+slots: a pair outside them is `unknown`, and how often that happens on a real corpus is unmeasured. Without
+dates the pair is ordered by the call, so a decision is asymmetric when the change verb sits in only one of the
+two memories — the reason `unknown` is the default and not a forced verdict.
+
 ### Temporal relevance from the store's own timestamps
 
 `MemoryFactors` has always decayed scores with a 30-day half-life, and until this unit it could not run: the
@@ -725,6 +809,7 @@ Small composable pieces, each independently testable:
 | `RerankStore` | `src/stores.py` | content-hash score cache, per document; a warm store re-reranks only the documents a query has never seen |
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
 | `SemanticDedup` | `src/dedup.py` | opt-in near-duplicate collapse after fusion: normalized-token shingles, `hashlib` MinHash, banded LSH and an explicit Jaccard cut; the highest `hybrid_score` survives |
+| `contradiction` | `src/contradiction.py` | opt-in bi-temporal invalidation: closed `VERDICTS`, a `(subject_key, slot)` predicate key over four functional slots, the `invalidations.json` sidecar and a stage that scores an invalidated memory `0.0` |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db`; projects `created_at`/`updated_at` into `TemporalFields` when the schema declares them |
@@ -744,7 +829,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**356 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**400 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

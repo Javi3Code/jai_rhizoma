@@ -34,6 +34,7 @@ class SmartRetrieval:
         top_k: int = 10,
         memory_factors: Optional[MemoryFactors] = None,
         dedup: Optional[Any] = None,
+        invalidations: Optional[Any] = None,
         smart_threshold: float = 0.6,
         soft_threshold: float = 0.3
     ):
@@ -71,6 +72,21 @@ class SmartRetrieval:
                 (``keep_indices``), so a caller can supply its own rule. It applies
                 to the semantic path only: the keyword fallback has no fusion stage
                 to sit behind and is left untouched.
+            invalidations: Bi-temporal invalidation stage, applied inside the boost
+                loop so an invalidated memory scores ``0.0`` instead of being
+                deleted. ``None`` (the default) runs no such stage: with it, the
+                output of a default search is exactly what it was before the
+                stage existed. Inject ``contradiction.InvalidationStage()`` to
+                read the ``invalidations.json`` sidecar once per search; the
+                stage filters entries by id and by whether the superseding window
+                has opened, and never writes the file (``smart_search`` must not
+                create state). Because the factor multiplies ``hybrid_score``
+                before dedup and before tiers, an invalidated memory sinks to the
+                end of the pool and drops out of a narrow ``top_k`` by scoring,
+                not by removal. Like ``fusion`` and ``dedup`` it is an object with
+                one method (``factors``), so a caller can supply its own rule. It
+                applies to the semantic path only: the keyword fallback has no
+                fusion score for it to scale.
             smart_threshold: DEPRECATED and unused. Kept only so existing callers keep
                 working. Tier assignment is now derived from the per-query score
                 distribution in ``tiering.tiers`` -- a fixed absolute cut was the
@@ -103,6 +119,7 @@ class SmartRetrieval:
         self.top_k = top_k
         self.memory_factors = memory_factors or MemoryFactors()
         self.dedup = dedup
+        self.invalidations = invalidations
         self.smart_threshold = smart_threshold
         self.soft_threshold = soft_threshold
         
@@ -272,10 +289,28 @@ class SmartRetrieval:
             # created_at second) that EngramSource put on the candidate; that view
             # is stripped again by _apply_contract_keys below.
             now = self.memory_factors.now()
+            # Bi-temporal invalidation (opt-in): one sidecar read for the whole
+            # search, resolved here and multiplied into the same score the boost
+            # already scales. An invalidated memory scores 0.0 and stays in the
+            # pool — the card's rule, and the reason nothing grows a result key.
+            # With invalidations=None the multiplier is 1.0 for every candidate
+            # and this step moves nothing.
+            invalidation_factors = [1.0] * len(keyword_results)
+            if self.invalidations is not None:
+                invalidation_factors = list(
+                    self.invalidations.factors(
+                        [
+                            {"id": r.get("id"), "content": r.get("content", "")}
+                            for r in keyword_results
+                        ]
+                    )
+                )
             boosted_scores = []
             for i, r in enumerate(keyword_results):
                 boost = self.memory_factors.boost(r, now=now)
-                boosted_scores.append(fusion_scores[i] * boost)
+                boosted_scores.append(
+                    fusion_scores[i] * boost * invalidation_factors[i]
+                )
 
             # 6. Candidate deduplication (opt-in), after fusion and before tiers:
             # two paraphrases of one memory must not occupy two slots of top_k,
