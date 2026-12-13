@@ -9,6 +9,10 @@ Design contract:
   dated sibling so the log can never grow unbounded.
 - Query text is stored truncated to 200 chars: enough to audit misses and
   mine real queries, small enough to keep files compact.
+- The schema is additive and versioned. An event carries ``schema_version`` and
+  the optional quality fields only when a caller supplies them, so an event
+  written without them keeps exactly the line shape it had before and an old
+  reader keeps working; see ``EXTRA_FIELDS`` and ``event_fields(extra=...)``.
 """
 
 import json
@@ -16,15 +20,61 @@ import os
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 __all__ = ["Telemetry", "NullTelemetry", "get_telemetry", "is_test_mode",
            "event_fields", "report_stats", "compact_jsonl", "prune_events",
-           "write_compact_archive"]
+           "write_compact_archive", "EVENT_SCHEMA_VERSION", "EXTRA_FIELDS",
+           "STRATEGY_VOCABULARY", "RULE_ID_VOCABULARY", "OUTCOME_VOCABULARY"]
 
 QUERY_MAX_LEN = 200
 DEFAULT_MAX_BYTES = 1 * 1024 * 1024  # 1 MiB live log before rotation
 TEST_MODE_ENV = "NAN_TELEMETRY_MODE"
+
+# Version of the event schema. It is stamped only on an event that actually
+# carries one of the optional fields below, so a call that supplies none is
+# byte-compatible with the lines written before the schema was versioned.
+EVENT_SCHEMA_VERSION = 2
+
+# The strategy vocabulary, copied literally from ``gating`` (which imports this
+# module's callers, never this one): telemetry keeps zero dependencies and a
+# test pins the copy against the plan's own vocabulary so the two cannot drift.
+STRATEGY_VOCABULARY: Tuple[str, ...] = (
+    "KeywordOnly",
+    "HybridWeighted",
+    "RRF",
+    "TemporalRerank",
+    "GraphExpansion",
+    "CandidateExpansion",
+    "Gated",
+)
+RULE_ID_VOCABULARY: Tuple[str, ...] = (
+    "R0", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "explicit",
+)
+OUTCOME_VOCABULARY: Tuple[str, ...] = ("ok", "empty", "degraded")
+
+# The closed vocabulary of optional field names. A name outside this tuple is
+# never written, which is what keeps an arbitrary value — a credential, a raw
+# query, free text — out of the log no matter what a caller hands in.
+EXTRA_FIELDS: Tuple[str, ...] = (
+    "strategy",
+    "fusion_name",
+    "rule_id",
+    "outcome",
+    "rerank_calls",
+    "cache_hits",
+    "tokens_in",
+    "tokens_out",
+    "n_candidates",
+)
+
+# ``fusion_name`` is a closed shape, not a closed set: it prints the fusion's
+# own weights (``Weighted(k=0.2, s=0.5, r=0.3)``), so it is bounded to one short
+# printable line instead of being enumerated.
+FUSION_NAME_MAX_LEN = 80
+
+# The bucket an event written before the schema carried a strategy falls into.
+UNKNOWN_STRATEGY = "unknown"
 
 
 def _utcnow_iso() -> str:
@@ -124,6 +174,65 @@ def _truncate(text: Optional[str], limit: int = QUERY_MAX_LEN) -> Optional[str]:
     return text if len(text) <= limit else text[:limit]
 
 
+def _closed(vocabulary: Tuple[str, ...]):
+    """A validator that keeps a value only when it is in *vocabulary*."""
+    def validate(value: Any) -> Optional[str]:
+        return value if isinstance(value, str) and value in vocabulary else None
+    return validate
+
+
+def _bounded_line(value: Any) -> Optional[str]:
+    """One short printable line, or None. ``fusion_name``'s shape, not its set."""
+    if not isinstance(value, str) or not value or len(value) > FUSION_NAME_MAX_LEN:
+        return None
+    return value if value.isprintable() else None
+
+
+def _count(value: Any) -> Optional[int]:
+    """A provider-reported count: a non-negative integer, never a guess.
+
+    ``bool`` is rejected on purpose — ``True`` is not a measurement of calls —
+    and so is a float or a numeric string, which would be an estimate wearing
+    an integer's clothes.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+_EXTRA_VALIDATORS: Dict[str, Any] = {
+    "strategy": _closed(STRATEGY_VOCABULARY),
+    "rule_id": _closed(RULE_ID_VOCABULARY),
+    "outcome": _closed(OUTCOME_VOCABULARY),
+    "fusion_name": _bounded_line,
+    "rerank_calls": _count,
+    "cache_hits": _count,
+    "tokens_in": _count,
+    "tokens_out": _count,
+    "n_candidates": _count,
+}
+
+
+def _clean_extras(extra: Any) -> Dict[str, Any]:
+    """Keep only known names carrying a valid value; drop everything else.
+
+    Iterating ``EXTRA_FIELDS`` (never ``extra``) is the whole guarantee: an
+    unknown name is not merely rejected, it is never looked at. A malformed
+    value drops that one field and leaves the rest of the event intact, because
+    telemetry is best-effort and a bad field must not cost a measurement.
+    """
+    cleaned: Dict[str, Any] = {}
+    if not isinstance(extra, Mapping):
+        return cleaned
+    for name in EXTRA_FIELDS:
+        if name not in extra:
+            continue
+        value = _EXTRA_VALIDATORS[name](extra.get(name))
+        if value is not None:
+            cleaned[name] = value
+    return cleaned
+
+
 def _score_of(result: Dict[str, Any]) -> Optional[float]:
     for key in ("hybrid_score", "fusion_score", "similarity"):
         value = result.get(key)
@@ -145,8 +254,16 @@ def event_fields(
     degraded: bool = False,
     degraded_reason: Optional[str] = None,
     empty_reason: Optional[str] = None,
+    extra: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build the canonical event payload for one tool invocation."""
+    """Build the canonical event payload for one tool invocation.
+
+    ``extra`` carries the optional, versioned quality fields (``EXTRA_FIELDS``):
+    the strategy, rule and outcome a call decided, plus any count the provider
+    reported. It is validated field by field, a base field always wins over an
+    extra of the same name (a caller cannot overwrite a measured value), and an
+    event with no surviving extra keeps its pre-versioning key set exactly.
+    """
     event: Dict[str, Any] = {
         "tool": tool,
         "provider": provider,
@@ -181,6 +298,14 @@ def event_fields(
                 tiers[tier] += 1
         if tiers:
             event["tiers"] = dict(tiers)
+    written = {
+        name: value
+        for name, value in _clean_extras(extra).items()
+        if event.get(name) is None
+    }
+    if written:
+        event.update(written)
+        event["schema_version"] = EVENT_SCHEMA_VERSION
     return event
 
 
@@ -217,6 +342,19 @@ def _day_of(event: Dict[str, Any]) -> str:
     return ts[:10] if isinstance(ts, str) and ts[:2] == "20" else "unknown"
 
 
+def _strategy_of(event: Dict[str, Any]) -> str:
+    """The strategy an event names, or ``unknown`` when it names none.
+
+    A value outside the vocabulary (an event from a newer build than this
+    reader) is bucketed as unknown rather than trusted: one unqueryable name
+    would make the whole breakdown unusable.
+    """
+    strategy = event.get("strategy")
+    if isinstance(strategy, str) and strategy in STRATEGY_VOCABULARY:
+        return strategy
+    return UNKNOWN_STRATEGY
+
+
 def _split_test(events: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Old events without a ``test`` field are treated as real (additive schema)."""
     real = [e for e in events if not e.get("test")]
@@ -246,6 +384,7 @@ def compact_jsonl(log_path: Any, include_test: bool = False,
             "tool": key[0], "group": key[1], "calls": 0, "n_results_total": 0,
             "empty": 0, "degraded": 0, "latency_total_ms": 0.0,
             "top_scores": [], "sources": set(), "degraded_reasons": set(),
+            "strategies": set(),
         })
         g["calls"] += 1
         g["n_results_total"] += int(e.get("n_results", 0) or 0)
@@ -258,6 +397,9 @@ def compact_jsonl(log_path: Any, include_test: bool = False,
             g["sources"].add(e["source"])
         if e.get("degraded_reason"):
             g["degraded_reasons"].add(e["degraded_reason"])
+        strategy = _strategy_of(e)
+        if strategy != UNKNOWN_STRATEGY:
+            g["strategies"].add(strategy)
     out_groups = {}
     for key, g in groups.items():
         out_groups[key] = {
@@ -269,6 +411,9 @@ def compact_jsonl(log_path: Any, include_test: bool = False,
                               if g["top_scores"] else None),
             "sources": sorted(g["sources"]),
             "degraded_reasons": sorted(g["degraded_reasons"]),
+            # Additive: which strategies this group was produced by. Empty for
+            # events written before the schema carried a strategy.
+            "strategies": sorted(g["strategies"]),
         }
     return {"days": len(days), "day_range": sorted(days), "groups": out_groups}
 
@@ -287,7 +432,7 @@ def report_stats(log_path: Any, include_test: bool = False) -> Dict[str, Any]:
     if not calls:
         return {"total_calls": 0, "days": 0,
                 "real_calls": len(real), "test_calls": len(test),
-                "per_tool": {}}
+                "per_tool": {}, "by_strategy": {}}
     degraded = sum(1 for e in selected if e.get("degraded"))
     empty = sum(1 for e in selected if not e.get("n_results"))
     latencies = [float(e.get("latency_ms", 0) or 0) for e in selected]
@@ -315,6 +460,30 @@ def report_stats(log_path: Any, include_test: bool = False) -> Dict[str, Any]:
             "avg_latency_ms": int(round(sum(tool_lat) / len(tool_lat))),
             "p95_latency_ms": int(round(tool_lat[max(0, int(0.95 * len(tool_lat)) - 1)])),
         }
+    # Additive per-strategy breakdown over the same selection, the same shape as
+    # ``per_tool``: pooled numbers cannot say whether a difference came from the
+    # strategy or from spending less, which is the reason these fields exist.
+    # Events written before the field existed land in ``unknown``, so the calls
+    # of every bucket still add up to ``total_calls``.
+    by_strategy: Dict[str, Dict[str, Any]] = {}
+    for strategy in sorted({_strategy_of(e) for e in selected}):
+        strategy_events = [e for e in selected if _strategy_of(e) == strategy]
+        strategy_lat = [float(e.get("latency_ms", 0) or 0) for e in strategy_events]
+        strategy_scores = [
+            float(e["top_score"])
+            for e in strategy_events
+            if e.get("top_score") is not None
+        ]
+        strategy_empty = sum(1 for e in strategy_events if not e.get("n_results"))
+        by_strategy[strategy] = {
+            "calls": len(strategy_events),
+            "empty": strategy_empty,
+            "degraded": sum(1 for e in strategy_events if e.get("degraded")),
+            "empty_rate": round(strategy_empty / len(strategy_events), 4),
+            "avg_latency_ms": round(sum(strategy_lat) / len(strategy_lat), 1),
+            "avg_top_score": (round(sum(strategy_scores) / len(strategy_scores), 4)
+                              if strategy_scores else None),
+        }
     return {
         "total_calls": calls,
         "real_calls": len(real),
@@ -322,6 +491,7 @@ def report_stats(log_path: Any, include_test: bool = False) -> Dict[str, Any]:
         "days": len(days),
         "by_tool": dict(by_tool),
         "per_tool": per_tool,
+        "by_strategy": by_strategy,
         "degraded_rate": round(degraded / calls, 4),
         "empty_rate": round(empty / calls, 4),
         "avg_latency_ms": round(sum(latencies) / len(latencies), 1),

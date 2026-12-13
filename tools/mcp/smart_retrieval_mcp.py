@@ -207,7 +207,7 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
     # Determine MemoryFactors
     memory_factors = MemoryFactors()
 
-    return smart_retrieval.SmartRetrieval(
+    retriever = smart_retrieval.SmartRetrieval(
         provider=provider,
         fusion=fusion,
         store=store,
@@ -215,6 +215,11 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
         top_k=top_k,
         memory_factors=memory_factors
     )
+    # The plan the retriever was built from travels with it. Telemetry reads the
+    # decision from here instead of recomputing it, so a logged strategy can
+    # never disagree with the fusion that actually ranked the results.
+    retriever.plan = plan
+    return retriever
 
 def get_engram_source():
     # Add src to path
@@ -229,6 +234,61 @@ def get_engram_source():
 def get_telemetry() -> telemetry.NullTelemetry:
     """Telemetry is opt-in: only a NAN_TELEMETRY_PATH setting turns it on."""
     return telemetry.get_telemetry(os.environ.get("NAN_TELEMETRY_PATH"))
+
+
+def _quality_fields(
+    plan: Optional[Any],
+    results: List[Dict[str, Any]],
+    degraded_reason: Optional[str] = None,
+    retriever: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """The optional T13 fields one call can state without inventing anything.
+
+    Three groups, each with its own rule:
+
+    * ``strategy`` / ``fusion_name`` / ``rule_id`` come from the plan the
+      retriever was built from, so they describe the decision that produced
+      these results rather than the setting someone meant to use. Omitted when
+      no plan is known.
+    * ``outcome`` is derived from what the call itself measured — a degradation
+      it recorded, an empty result, or neither — and is always present.
+    * the counters exist only when something measured them, which today means a
+      retriever exposing ``last_stats``. Nothing is derived from result counts,
+      because an estimate in a counter is worse than an absent counter.
+    """
+    fields: Dict[str, Any] = {}
+    if plan is not None:
+        fields["strategy"] = getattr(plan, "strategy", None)
+        fields["fusion_name"] = getattr(plan, "fusion_name", None)
+        fields["rule_id"] = getattr(plan, "rule_id", None)
+    if degraded_reason:
+        fields["outcome"] = "degraded"
+    elif not results:
+        fields["outcome"] = "empty"
+    else:
+        fields["outcome"] = "ok"
+    fields.update(_reported_counters(retriever))
+    return fields
+
+
+# The counters a retriever may report on ``last_stats``. Only these names are
+# read, so a provider cannot introduce an unqueryable field through the back
+# door, and only a real measurement is kept.
+REPORTED_COUNTERS = ("rerank_calls", "cache_hits", "tokens_in", "tokens_out")
+
+
+def _reported_counters(retriever: Optional[Any]) -> Dict[str, int]:
+    """Counter fields the retriever/provider reported, validated, or nothing."""
+    stats = getattr(retriever, "last_stats", None)
+    if not isinstance(stats, Mapping):
+        return {}
+    reported: Dict[str, int] = {}
+    for name in REPORTED_COUNTERS:
+        value = stats.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            continue
+        reported[name] = value
+    return reported
 
 
 def _provider_name(retriever, results: List[Dict[str, Any]]) -> str:
@@ -364,6 +424,9 @@ def run_smart_search(
             degraded=degraded_reason is not None,
             degraded_reason=degraded_reason,
             latency_ms=latency_ms,
+            extra=_quality_fields(
+                getattr(retriever, "plan", None), results, degraded_reason, retriever
+            ),
         )
     )
     return results, None

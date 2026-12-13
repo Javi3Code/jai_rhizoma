@@ -23,7 +23,8 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Temporal relevance** | the 30-day decay finally receives a date: boost **1.0 → 0.0315** on the stored rows, and a 400-day-old top match drops from first to last behind a 2-day-old one | [Temporal relevance](#temporal-relevance-from-the-stores-own-timestamps) |
 | **Contradiction detection** | opt-in, no dependency, no graph DB: the reference pair `trabaja con Python` / `ha migrado … a TypeScript` is a **temporal change**, not a contradiction, and an invalidated memory scores **0.0** instead of being deleted | [Contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
 | **Query routing** | off by default, no dependency, no model: **5/5** reference queries decide the strategy the design document freezes, and the chosen fusion moves the order on a fixed pool | [Routing per query](#routing-per-query-nan_router-off-by-default) |
-| **Tests** | **443** in the suite; the fallback path needs no key | [Tests](#tests) |
+| **Quality telemetry** | opt-in, zero dependencies: an event now names the plan that produced it — `strategy`, `fusion_name`, `rule_id`, `outcome` — while a call that names none writes exactly its old key set | [Optional quality fields](#optional-quality-fields-schema-version-2) |
+| **Tests** | **518** in the suite; the fallback path needs no key | [Tests](#tests) |
 
 ## Why
 
@@ -206,7 +207,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_CACHE_COMPACT_ENTRIES` | unset → four times the snapshot | how many journal lines may shadow the embedding cache's snapshot before it is folded back. Unset means the threshold scales with the cache — four times the snapshot's entry count, with a floor of 256 — which is what keeps the amortised cost of one stored vector flat; a positive integer pins the count instead, so a small cache folds back at a known size. Anything else means unset. See [the embedding cache file](#the-embedding-cache-file) |
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
 | `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
-| `NAN_ROUTER` | `off` | per-query routing: `on` analyzes each query (`src/query_features.py`, stdlib only) and lets the first true rule of `R0`..`R8` decide its strategy, `off` keeps the single plan `NAN_STRATEGY` defines. An explicit `NAN_STRATEGY`/`NAN_FUSION` always wins over an inferred rule, an unknown value raises `ValueError`, and the decision is not in the telemetry schema yet. See [routing per query](#routing-per-query-nan_router-off-by-default) |
+| `NAN_ROUTER` | `off` | per-query routing: `on` analyzes each query (`src/query_features.py`, stdlib only) and lets the first true rule of `R0`..`R8` decide its strategy, `off` keeps the single plan `NAN_STRATEGY` defines. An explicit `NAN_STRATEGY`/`NAN_FUSION` always wins over an inferred rule, an unknown value raises `ValueError`, and the plan used is logged as `strategy`/`fusion_name`/`rule_id` ([runtime telemetry](#optional-quality-fields-schema-version-2)). See [routing per query](#routing-per-query-nan_router-off-by-default) |
 | `NAN_DEDUP_THRESHOLD` | `0.8` | Jaccard cut of the opt-in candidate dedup, in `(0, 1]`. Read **only** when a `dedup.SemanticDedup` is injected into the retriever, so with the default `dedup=None` a stale value in the environment changes nothing and cannot fail a search. A value outside the range, or one that is not a number, raises instead of falling back: this setting decides which candidates disappear from a result. Blank means unset. See [semantic candidate deduplication](#semantic-candidate-deduplication) |
 | `NAN_INVALIDATIONS_PATH` | beside the embedding cache | the invalidation sidecar (`invalidations.json`) the opt-in contradiction stage reads. A single JSON file with a `version` and one entry per closed memory — never a row in `engram.db`, which stays read-only. Read **only** when a `contradiction.InvalidationStage` is constructed, so with the default `invalidations=None` a stale value changes nothing. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/invalidations.json` when `NAN_CACHE_PATH` is the default one) and leaves it unread when that cache is in memory; `-` or `off` disables it. A missing, corrupt or wrong-shaped file is an empty sidecar, never a failed search. See [contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
@@ -369,6 +370,43 @@ truncated to 200 characters (enough to mine misses, small enough to stay
 compact). Both transports — native bridge and MCP server — run through one
 shared execution path, so events cannot drift between them.
 
+### Optional quality fields (schema version 2)
+
+An event may also carry the decision that produced it, which is what lets a
+difference in recall or latency be attributed to a strategy without reading the
+code. These fields are **optional and versioned**: a call that supplies none
+writes exactly the key set shown above, an old event stays readable, and a
+reader that ignores the new keys keeps working unchanged.
+
+| Field | Accepted values | Where it comes from |
+| --- | --- | --- |
+| `schema_version` | `2` | stamped only when another field in this table is written |
+| `strategy` | `KeywordOnly`, `HybridWeighted`, `RRF`, `TemporalRerank`, `GraphExpansion`, `CandidateExpansion`, `Gated` | the plan the retriever was built from |
+| `fusion_name` | one printable line, ≤ 80 chars | the fusion object's own `name()` |
+| `rule_id` | `R0`..`R8`, `explicit` | the rule table (`src/gating.py`); `explicit` when the environment named the strategy |
+| `outcome` | `ok`, `empty`, `degraded` | measured on that call |
+| `rerank_calls`, `cache_hits`, `tokens_in`, `tokens_out` | non-negative integers | only when the provider reports them — never estimated |
+
+The names above are the closed vocabulary (`EXTRA_FIELDS` in
+`src/telemetry.py`): a name outside it is never written, so no caller can push
+free text, a raw query or a credential into the log through this channel. A
+value outside its vocabulary drops that one field and leaves the rest of the
+event intact — telemetry is best-effort and never raises. A measured base field
+always wins over an extra of the same name (`n_candidates`), and query
+truncation is untouched: the query channel is not part of the vocabulary.
+
+Only `smart_search` supplies them today, because it is the one tool with a
+plan: a `find_related` event keeps exactly its previous key set. And a counter
+appears only when something measured it — no provider on this build reports
+usage, so `tokens_in` / `tokens_out` stay absent instead of being estimated
+from the query length.
+
+A routed event therefore carries, next to the legacy fields:
+
+```json
+{"schema_version":2,"strategy":"RRF","fusion_name":"RRF(k=60)","rule_id":"R3","outcome":"ok"}
+```
+
 ### Test vs real calls
 
 Every event carries a `test` boolean. The source of truth is the environment
@@ -402,7 +440,16 @@ python3 tools/telemetry/telemetry_tool.py purge --yes               # remove eve
 
 `report` ends with one line per tool — calls, empty rate, degraded rate and
 p95 latency — so a healthy `smart_search` cannot mask a `find_related` that
-returns nothing. `queries` lists the groups of **every** tool, not just
+returns nothing. `telemetry.report_stats` (the shape any JSON consumer reads)
+also groups the same selection by `strategy` in `by_strategy`: calls, empty and
+degraded counts, average latency and average top score per strategy, with
+events written before the field existed landing in an `unknown` bucket, so the
+buckets still add up to `total_calls`. That bucket also collects a tool that
+names no strategy at all (`find_related`), which is the honest reading: the log
+cannot attribute a call it never labelled. The CLI's `report` prints the per-tool
+lines; it does not print the strategy breakdown yet. `compact` archives carry
+the per-group `strategies` list. `queries` lists the groups of
+**every** tool, not just
 `smart_search`: the columns are `tool`, `calls`, `empty`, `degr`, `avg_ms`,
 and the group text (the query for `smart_search`, `obs:<id>` for
 `find_related`).
@@ -634,9 +681,11 @@ Three facts the table does not hide:
 value raises `ValueError` instead of being ignored, and `NAN_STRATEGY` / `NAN_FUSION` still outrank any inferred
 rule, so an operator can always reproduce a run. The result contract and the tool list do not grow a key or a tool.
 
-**Not in telemetry yet.** The decision is *not* logged: the event schema has no `strategy`, `rule_id` or
-`fusion_name` field (that is a later unit's card), so a routed run and an unrouted one look identical in
-`NAN_TELEMETRY_PATH`.
+**In telemetry.** A routed call now records the decision: `strategy`, `fusion_name`, `rule_id` and
+`outcome`, validated against a closed vocabulary (see [runtime telemetry](#optional-quality-fields-schema-version-2)).
+That is attribution, not quality: it separates a routed run from an unrouted one in the log, while a token or a
+price is still never written unless the provider reports it — so `tokens_in`/`tokens_out` stay absent on this
+build, and any claim about which strategy is *better* still needs judged recall, not a log line.
 
 **No recall claim.** The measured evidence is a routing table plus the fact that the chosen fusion changes the
 order on a fixed pool (query 2: `[4, 3, 2, 1]` under `weighted`, `[1, 2, 3, 4]` under `keyword`); whether that
@@ -898,7 +947,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**443 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**518 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 
