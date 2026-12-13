@@ -30,6 +30,7 @@ py-modules = [
   "providers",
   "stores",
   "fusion",
+  "dedup",
   "gating",
   "tiering",
   "memory",

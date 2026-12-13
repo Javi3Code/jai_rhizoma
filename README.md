@@ -19,7 +19,8 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Rerank cache** | a repeat ask over the same candidates costs **0** requests instead of 1, and the cold ask is the slow one — **7 s** median, **18.9 s** max | [§7](docs/benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions) |
 | **Cache keys** | embed cache: endpoint + model; rerank cache adds the query and one document's own content, so editing one candidate invalidates one score, not the batch — moving either knob leaves the other valid | [Settings](#settings) |
 | **Embed cache writes** | one new vector costs one appended line — **820 bytes** at 200 stored vectors, **707 bytes** at 800 — instead of a whole-file rewrite of **290 KB** / **1.16 MB** | [The embedding cache file](#the-embedding-cache-file) |
-| **Tests** | **310** in the suite; the fallback path needs no key | [Tests](#tests) |
+| **Candidate dedup** | opt-in, no dependency: **8 → 7** candidates on a synthetic pool, the paraphrase at Jaccard **0.875** collapsed while the pair at **0.762** stayed | [Semantic candidate deduplication](#semantic-candidate-deduplication) |
+| **Tests** | **340** in the suite; the fallback path needs no key | [Tests](#tests) |
 
 ## Why
 
@@ -202,6 +203,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_CACHE_COMPACT_ENTRIES` | unset → four times the snapshot | how many journal lines may shadow the embedding cache's snapshot before it is folded back. Unset means the threshold scales with the cache — four times the snapshot's entry count, with a floor of 256 — which is what keeps the amortised cost of one stored vector flat; a positive integer pins the count instead, so a small cache folds back at a known size. Anything else means unset. See [the embedding cache file](#the-embedding-cache-file) |
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
 | `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
+| `NAN_DEDUP_THRESHOLD` | `0.8` | Jaccard cut of the opt-in candidate dedup, in `(0, 1]`. Read **only** when a `dedup.SemanticDedup` is injected into the retriever, so with the default `dedup=None` a stale value in the environment changes nothing and cannot fail a search. A value outside the range, or one that is not a number, raises instead of falling back: this setting decides which candidates disappear from a result. Blank means unset. See [semantic candidate deduplication](#semantic-candidate-deduplication) |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
 | `NAN_TELEMETRY_MAX_BYTES` | `1048576` | rotate the live telemetry log to a dated sibling past this size |
 | `NAN_MAX_RETRIES` | `2` | bounded retries on 429 / 5xx, honouring `Retry-After` |
@@ -617,6 +619,56 @@ One run, a remote reranker: aggregates are stable, per-class numbers are not. Th
 tail, the scope, the degenerate union arm, the pooled ground truth and the two retracted numbers are in the record
 — [section 8](docs/benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions).
 
+### Semantic candidate deduplication
+
+Off by default (the card keeps it off until the `duplicadas` benchmark accepts it), and measured here as candidate
+counts, not as ranking quality. Nothing in the pipeline asked whether two candidates were the same memory
+reworded, so two paraphrases of one fact took two slots of `top_k`, inflated recall and pushed different evidence
+out. The only dedup elsewhere is a content hash at write time, and a hash cannot see a paraphrase.
+
+`src/dedup.py` adds the stage, after fusion and before tiers:
+
+1. `normalize_tokens` folds case, accents and punctuation — `Configuración` and `configuracion` are the same
+token before anything is compared.
+2. `shingles` turns the token list into overlapping 3-token windows, so shared words are not enough: two sentences
+built from the same vocabulary in a different order stay apart.
+3. `minhash` gives a 64-integer signature per candidate from `hashlib`. Builtin `hash()` is salted per process,
+so a duplicate set would collapse differently on every run; the signature is stable across `PYTHONHASHSEED`.
+4. Banded LSH proposes the pairs and an explicit `jaccard` on the shingle sets decides them. The rule is the
+cut, `jaccard >= threshold`; the signature saves comparisons and never votes. The band layout is derived from the
+threshold (`rows = floor(log 0.5 / log threshold)`, so 3 rows / 21 bands at `0.8`) to keep false negatives
+negligible, and it errs towards extra comparisons rather than missed duplicates.
+5. Groups close transitively (A~B plus B~C put A and C together even when A~C is below the cut) and the highest
+`hybrid_score` survives. An exact tie goes to the earlier candidate, so two runs over one pool cannot disagree.
+
+```python
+from dedup import SemanticDedup
+from smart_retrieval import SmartRetrieval
+
+SmartRetrieval(provider=provider)                                  # default: no dedup stage at all
+SmartRetrieval(provider=provider, dedup=SemanticDedup())            # threshold from NAN_DEDUP_THRESHOLD or 0.8
+SmartRetrieval(provider=provider, dedup=SemanticDedup(threshold=0.9))
+```
+
+Measured through `smart_search` on a synthetic 8-candidate pool with two paraphrase pairs (a fake in-process
+provider, no network, no key; artifact `.scratch/evidence/T9/demo_output.json`):
+
+| Cut | Candidates returned | Survivors |
+| :--- | :--- | :--- |
+| `dedup=None` (default) | **8** | all, duplicates included |
+| `1.0` / `0.9` | 8 | nothing collapses |
+| **`0.8` (default)** | **7** | paraphrase pair at Jaccard `0.875` collapses (id `2` suppressed, higher-score id `1` kept, `2.995` vs `2.961`); pair at `0.762` stays |
+| `0.7` / `0.6` / `0.5` | 6 | also collapses the `0.762` pair — the documented risk of a low cut |
+
+Five repeat runs returned the same survivor list, and a passthrough `keep_indices` that keeps everything
+reproduces the `dedup=None` output exactly. Suppression, never rewriting: no key is added to the result
+contract, and the keyword fallback path is untouched because it has no fusion stage to sit behind.
+
+**What this does not claim.** No recall, Precision or nDCG number: the `duplicadas` judged scenario of
+`BENCHMARK_PLAN.md §3` is not in the harness yet, so “dedup improves ranking” is unmeasured, not established.
+The one visible side effect is intended — tiers describe the surviving pool, so a losing duplicate's removal
+can lift a neighbour (`weak` → `soft` above).
+
 ## Design
 
 Small composable pieces, each independently testable:
@@ -628,6 +680,7 @@ Small composable pieces, each independently testable:
 | `EmbeddingStore` | `src/stores.py` | content-hash vector cache; a warm store never re-embeds, and a new vector is one appended journal line instead of a rewrite of everything already stored |
 | `RerankStore` | `src/stores.py` | content-hash score cache, per document; a warm store re-reranks only the documents a query has never seen |
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
+| `SemanticDedup` | `src/dedup.py` | opt-in near-duplicate collapse after fusion: normalized-token shingles, `hashlib` MinHash, banded LSH and an explicit Jaccard cut; the highest `hybrid_score` survives |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db` |
@@ -647,7 +700,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**310 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**340 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

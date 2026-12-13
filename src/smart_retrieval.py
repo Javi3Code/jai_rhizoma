@@ -33,6 +33,7 @@ class SmartRetrieval:
         rerank_depth: int = 20,
         top_k: int = 10,
         memory_factors: Optional[MemoryFactors] = None,
+        dedup: Optional[Any] = None,
         smart_threshold: float = 0.6,
         soft_threshold: float = 0.3
     ):
@@ -60,6 +61,16 @@ class SmartRetrieval:
             top_k: Max number of results to return.
             memory_factors: For recency/trust boosting. Its clock is read once
                 per search, before the boost loop.
+            dedup: Candidate deduplication stage, applied after fusion and before
+                tiers, so the tier distribution is computed over the pool that is
+                actually returned. ``None`` (the default) runs no such stage: the
+                output of a default search is exactly what it was before
+                ``dedup`` existed. Inject ``dedup.SemanticDedup()`` to collapse
+                near-duplicate candidates, keeping the highest ``hybrid_score`` of
+                each group. Like ``fusion`` it is an object with one method
+                (``keep_indices``), so a caller can supply its own rule. It applies
+                to the semantic path only: the keyword fallback has no fusion stage
+                to sit behind and is left untouched.
             smart_threshold: DEPRECATED and unused. Kept only so existing callers keep
                 working. Tier assignment is now derived from the per-query score
                 distribution in ``tiering.tiers`` -- a fixed absolute cut was the
@@ -91,6 +102,7 @@ class SmartRetrieval:
         self.rerank_depth = rerank_depth
         self.top_k = top_k
         self.memory_factors = memory_factors or MemoryFactors()
+        self.dedup = dedup
         self.smart_threshold = smart_threshold
         self.soft_threshold = soft_threshold
         
@@ -250,12 +262,30 @@ class SmartRetrieval:
                 boost = self.memory_factors.boost(r, now=now)
                 boosted_scores.append(fusion_scores[i] * boost)
 
-            # 6. Tiers
-            all_tiers = tiers(boosted_scores)
+            # 6. Candidate deduplication (opt-in), after fusion and before tiers:
+            # two paraphrases of one memory must not occupy two slots of top_k,
+            # and the tier distribution must describe the pool that is returned.
+            # With dedup=None the survivor list is the whole pool, so this step
+            # moves nothing on the default path.
+            survivor_indices = list(range(len(keyword_results)))
+            if self.dedup is not None:
+                views = [
+                    {
+                        "id": r.get("id"),
+                        "content": r.get("content", ""),
+                        "hybrid_score": boosted_scores[i],
+                    }
+                    for i, r in enumerate(keyword_results)
+                ]
+                survivor_indices = list(self.dedup.keep_indices(views))
 
-            # 7. Construct final results
+            # 7. Tiers, over the surviving pool only.
+            survivor_tiers = tiers([boosted_scores[i] for i in survivor_indices])
+
+            # 8. Construct final results
             enhanced_results = []
-            for i, r in enumerate(keyword_results):
+            for position, i in enumerate(survivor_indices):
+                r = keyword_results[i]
                 new_r = self._apply_contract_keys(r)
                 new_r["provider"] = self.provider.name()
                 new_r["semantic_score"] = semantic_scores[i]
@@ -265,7 +295,7 @@ class SmartRetrieval:
                 # MemoryFactors applied a boost.
                 new_r["fusion_score"] = boosted_scores[i]
                 new_r["hybrid_score"] = boosted_scores[i]
-                new_r["tier"] = all_tiers[i]
+                new_r["tier"] = survivor_tiers[position]
                 enhanced_results.append(new_r)
 
             enhanced_results.sort(key=lambda x: x["hybrid_score"], reverse=True)
