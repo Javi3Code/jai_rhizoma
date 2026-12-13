@@ -71,7 +71,95 @@ def _fusion_for_plan(plan: "gating.RetrievalPlan"):
     return builders[strategy]()
 
 
-def get_smart_retrieval():
+def resolve_rerank_depth(env: Optional[Mapping[str, str]] = None) -> int:
+    """How many candidates the reranker sees (``NAN_RERANK_DEPTH``, default 20).
+
+    Read once per retriever construction and once per routed query, from the same
+    place, so a plan and the retriever it builds cannot disagree about the depth
+    they were decided for.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    return int(source.get("NAN_RERANK_DEPTH", "20"))
+
+
+def semantic_provider_available(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether a semantic provider can rank right now, using the offline check.
+
+    Same selection order as ``get_smart_retrieval`` and the same cheap rule the
+    providers already expose — a credential is present, no network probe. The
+    credential precedence is the providers' own (``NAN_EMBED_API_KEY``, then the
+    shared ``NAN_API_KEY`` for NaN; ``OPENAI_API_KEY`` for OpenAI) and exists here
+    only because a mapping was handed in; with the process environment, which is
+    what production passes, ``semantic_provider_available()`` answers exactly what
+    ``NaNProvider().is_available()`` / ``OpenAIProvider().is_available()``
+    answer, and a test pins that.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    name = (source.get("NAN_PROVIDER") or "auto").strip()
+
+    def _present(*names: str) -> bool:
+        return any((source.get(candidate) or "").strip() for candidate in names)
+
+    if name == "keyword":
+        return False
+    if name == "openai":
+        return _present("OPENAI_API_KEY")
+    if name == "nan":
+        return _present("NAN_EMBED_API_KEY", "NAN_API_KEY")
+    return _present("NAN_EMBED_API_KEY", "NAN_API_KEY", "OPENAI_API_KEY")
+
+
+def _has_timestamp_metadata(items: Optional[List[Dict[str, Any]]]) -> bool:
+    """Whether any candidate carries a real instant under the temporal view.
+
+    ``R2`` is the one rule the text of a query cannot decide: the temporal cue is
+    in the query, the date is in the pool. Reading it here — from the candidates
+    already fetched — is why routing adds no request. A ``None``/``NULL`` value is
+    no metadata, so the rule stays inert exactly as the document describes.
+    """
+    from sources import TEMPORAL_METADATA_PREFIX, TemporalFields
+
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        view = item.get(TEMPORAL_METADATA_PREFIX)
+        if isinstance(view, TemporalFields) and view.effective() is not None:
+            return True
+        if isinstance(view, Mapping) and (
+            view.get("updated_at") is not None or view.get("created_at") is not None
+        ):
+            return True
+        if item.get("updated_at") is not None or item.get("created_at") is not None:
+            return True
+    return False
+
+
+def query_plan(
+    query: str,
+    keyword_results: Optional[List[Dict[str, Any]]] = None,
+    top_k: int = 10,
+    env: Optional[Mapping[str, str]] = None,
+) -> "gating.RetrievalPlan":
+    """The retrieval plan for *query*, as the tool path will decide it.
+
+    One function so the transport, a test and an evidence table cannot disagree:
+    ``NAN_STRATEGY`` / ``NAN_FUSION`` win, ``NAN_ROUTER=off`` (the default) keeps
+    today's plan, and ``NAN_ROUTER=on`` lets the query decide. The two facts the
+    query cannot know are supplied here — the offline provider probe and the
+    candidates' own temporal metadata — and no extra read is made for either.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    return gating.plan_for_query(
+        query,
+        top_k=top_k,
+        rerank_depth=resolve_rerank_depth(source),
+        env=source,
+        has_provider=semantic_provider_available(source),
+        has_timestamp=_has_timestamp_metadata(keyword_results),
+    )
+
+
+def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
     # Add src to path
     current_dir = os.path.dirname(os.path.abspath(__file__))
     src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
@@ -85,7 +173,7 @@ def get_smart_retrieval():
 
     # Load configuration from environment variables
     provider_name = os.environ.get("NAN_PROVIDER", "auto")
-    rerank_depth = int(os.environ.get("NAN_RERANK_DEPTH", "20"))
+    rerank_depth = resolve_rerank_depth()
     top_k = int(os.environ.get("NAN_TOP_K", "10"))
     cache_path = resolve_cache_path(os.environ.get("NAN_CACHE_PATH"))
     engram_db = os.environ.get("NAN_ENGRAM_DB")
@@ -103,12 +191,14 @@ def get_smart_retrieval():
     # Determine Fusion from the strategy plan. The strategy is a decision, not a
     # bare fusion name: the plan validates it loudly (an unknown value must fail
     # instead of silently falling back, or the setting becomes a lie and the run
-    # unreproducible) and the transport builds the fusion the plan names.
-    plan = gating.plan_for_strategy(
-        gating.resolve_strategy(os.environ),
-        top_k=top_k,
-        rerank_depth=rerank_depth,
-    )
+    # unreproducible) and the transport builds the fusion the plan names. A
+    # per-query plan arrives from ``query_plan`` (NAN_ROUTER=on) instead.
+    if plan is None:
+        plan = gating.plan_for_strategy(
+            gating.resolve_strategy(os.environ),
+            top_k=top_k,
+            rerank_depth=rerank_depth,
+        )
     fusion = _fusion_for_plan(plan)
 
     # Determine Store
@@ -196,7 +286,15 @@ def run_smart_search(
     the Engram-candidate fallback cannot drift between them.
     Returns (results, error); exactly one is None.
     """
-    retriever = get_smart_retrieval()
+    # Routing is a per-query decision, so when it is on the retriever is built
+    # after the pool is known: R2 needs the candidates' own timestamp metadata.
+    # Off (the default) — or with an explicit NAN_STRATEGY/NAN_FUSION — the whole
+    # call is exactly what it was, including when the retriever is constructed.
+    route_per_query = (
+        gating.resolve_router(os.environ) == "on"
+        and gating.explicit_strategy(os.environ) is None
+    )
+    retriever = None if route_per_query else get_smart_retrieval()
     pool_width = resolve_pool_width(top_k)
     source = "candidates" if keyword_results is not None else None
     use_engram_candidates = os.environ.get("NAN_USE_ENGRAM_CANDIDATES", "true").lower() == "true"
@@ -233,6 +331,11 @@ def run_smart_search(
     if keyword_results is None:
         keyword_results = []
         source = "none"
+
+    if retriever is None:
+        retriever = get_smart_retrieval(
+            plan=query_plan(query, keyword_results=keyword_results, top_k=top_k)
+        )
 
     started = time.monotonic()
     results = retriever.smart_search(query, keyword_results=keyword_results, top_k=top_k)

@@ -22,7 +22,8 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Candidate dedup** | opt-in, no dependency: **8 → 7** candidates on a synthetic pool, the paraphrase at Jaccard **0.875** collapsed while the pair at **0.762** stayed | [Semantic candidate deduplication](#semantic-candidate-deduplication) |
 | **Temporal relevance** | the 30-day decay finally receives a date: boost **1.0 → 0.0315** on the stored rows, and a 400-day-old top match drops from first to last behind a 2-day-old one | [Temporal relevance](#temporal-relevance-from-the-stores-own-timestamps) |
 | **Contradiction detection** | opt-in, no dependency, no graph DB: the reference pair `trabaja con Python` / `ha migrado … a TypeScript` is a **temporal change**, not a contradiction, and an invalidated memory scores **0.0** instead of being deleted | [Contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
-| **Tests** | **400** in the suite; the fallback path needs no key | [Tests](#tests) |
+| **Query routing** | off by default, no dependency, no model: **5/5** reference queries decide the strategy the design document freezes, and the chosen fusion moves the order on a fixed pool | [Routing per query](#routing-per-query-nan_router-off-by-default) |
+| **Tests** | **443** in the suite; the fallback path needs no key | [Tests](#tests) |
 
 ## Why
 
@@ -205,6 +206,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_CACHE_COMPACT_ENTRIES` | unset → four times the snapshot | how many journal lines may shadow the embedding cache's snapshot before it is folded back. Unset means the threshold scales with the cache — four times the snapshot's entry count, with a floor of 256 — which is what keeps the amortised cost of one stored vector flat; a positive integer pins the count instead, so a small cache folds back at a known size. Anything else means unset. See [the embedding cache file](#the-embedding-cache-file) |
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
 | `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
+| `NAN_ROUTER` | `off` | per-query routing: `on` analyzes each query (`src/query_features.py`, stdlib only) and lets the first true rule of `R0`..`R8` decide its strategy, `off` keeps the single plan `NAN_STRATEGY` defines. An explicit `NAN_STRATEGY`/`NAN_FUSION` always wins over an inferred rule, an unknown value raises `ValueError`, and the decision is not in the telemetry schema yet. See [routing per query](#routing-per-query-nan_router-off-by-default) |
 | `NAN_DEDUP_THRESHOLD` | `0.8` | Jaccard cut of the opt-in candidate dedup, in `(0, 1]`. Read **only** when a `dedup.SemanticDedup` is injected into the retriever, so with the default `dedup=None` a stale value in the environment changes nothing and cannot fail a search. A value outside the range, or one that is not a number, raises instead of falling back: this setting decides which candidates disappear from a result. Blank means unset. See [semantic candidate deduplication](#semantic-candidate-deduplication) |
 | `NAN_INVALIDATIONS_PATH` | beside the embedding cache | the invalidation sidecar (`invalidations.json`) the opt-in contradiction stage reads. A single JSON file with a `version` and one entry per closed memory — never a row in `engram.db`, which stays read-only. Read **only** when a `contradiction.InvalidationStage` is constructed, so with the default `invalidations=None` a stale value changes nothing. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/invalidations.json` when `NAN_CACHE_PATH` is the default one) and leaves it unread when that cache is in memory; `-` or `off` disables it. A missing, corrupt or wrong-shaped file is an empty sidecar, never a failed search. See [contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
@@ -568,12 +570,78 @@ nothing here invents a number it did not measure.
 **`gated` is explicit only and the default did not move.** `NAN_STRATEGY` names the strategy the transport uses
 (`weighted` / `rrf` / `gated` / `keyword`); unset means `weighted`, an unknown value raises, and `NAN_FUSION`
 remains the pre-T6 spelling of the same knob. On the tool path the strategy is explicit — `decide_plan` is library
-API until the query analyser of a later unit feeds it, and nothing decides per query yet.
+API until `NAN_ROUTER` turns per-query routing on, and with it off nothing decides per query (see the next
+subsection).
 
 **No rerank saving is claimed.** `SmartRetrieval.smart_search` always reranks the head of the pool, and a strategy
 only changes how the three signals are fused, so choosing `keyword` or `gated` here removes **zero** rerank
 requests. The measured comparison (same corpus, same queries, `gated` against `weighted`) is in
 `.scratch/evidence/T6/REPORT.md`; the card's hypothesis that gating saves rerank is not what the code does today.
+
+#### Routing per query (`NAN_ROUTER`, off by default)
+
+`src/query_features.py` extracts the query's own signals with regex and word counting — no network, no model, no
+cache, no clock, no environment — and `gating.RuleRouter` feeds them to the same `R0`..`R8` table, so one query
+carries one `rule_id` and one strategy instead of the whole process sharing a single variable:
+
+```python
+import gating, query_features
+
+features = query_features.analyze("¿Dónde está definida NAN_API_KEY?")
+features.has_identifier             # True
+features.identifiers                # ('NAN_API_KEY',)
+features.n_terms                    # 3
+features.query_class                # 'lexical'
+features.expected_candidate_count   # 'low'
+
+gating.plan_for_query("¿Dónde está definida NAN_API_KEY?", top_k=10,
+                      env={"NAN_ROUTER": "on"}).rule_id   # 'R1'
+```
+
+| Signal | Extractor | Feeds |
+| :--- | :--- | :--- |
+| `has_identifier`, `identifiers` | `SCREAMING_SNAKE`, `snake_case`, `dotted.path`, `--flag` | `R1` |
+| `has_quoted_term`, `quoted_terms` | `"…"`, `` `…` `` | the candidate band (no rule keys on quotes) |
+| `paraphrase_score` | definition particles and relational verbs, 0.0 without a cue | `R1`, `R5` |
+| `temporal_cues` | "desde", "antes de", "últim\*", months, years | `R2` |
+| `relational_cues` | "utilizan", "comparten", "relacionad\*", "mismo" | `R3` |
+| `breadth_cues` | "todos", "cada", "enumera", "lista" | `R4` |
+| `ambiguity` | no usable term (1.0) or a code token inside a definition question (0.5) | `R6` |
+| `expected_candidate_count` | `low` / `medium` / `high` from the query's shape | nothing yet — a band, not a promise |
+
+The five reference queries of `ADAPTIVE_RETRIEVAL.md` §3, measured per query (`.scratch/evidence/T12/routing.json`):
+
+| Query (verbatim) | `rule_id` | Strategy | `fusion_strategy` |
+| :--- | :--- | :--- | :--- |
+| "¿Qué significa configurar la API key?" | `R5` | `HybridWeighted` | `weighted` |
+| "¿Dónde está definida NAN_API_KEY?" | `R1` | `KeywordOnly` | `keyword` |
+| "¿Qué cambió en la configuración desde octubre?" | `R2` | `TemporalRerank` | `weighted` |
+| "¿Qué proyectos utilizan el mismo proveedor?" | `R5` | `HybridWeighted` | `weighted` |
+| "Encuentra todos los recuerdos relacionados con este proyecto." | `R4` | `CandidateExpansion` | `weighted` |
+
+Three facts the table does not hide:
+
+- **A plain acronym is prose, not an identifier.** `API` does not set `has_identifier`; `NAN_API_KEY` does. Only
+  separator-bearing forms count, which is exactly what makes row 1 decide `R5` and row 2 decide `R1`.
+- **`R3` has nothing to expand over.** There is no graph store in the tree, so a relational query continues to
+  `R5` — that is row 4. With `has_graph=True` the plan does pick `R3` and reports
+  `fallback_reason="graph_provider_unavailable"`.
+- **`R2` needs the pool's dates, not just the words.** On the tool path the transport reads the temporal view the
+  candidates already carry, so the same query decides `R2` with metadata and `R8` without it — the documented
+  inert case.
+
+`NAN_ROUTER` is `off` by default: unset (or blank) means today's single plan, `on` routes each query, an unknown
+value raises `ValueError` instead of being ignored, and `NAN_STRATEGY` / `NAN_FUSION` still outrank any inferred
+rule, so an operator can always reproduce a run. The result contract and the tool list do not grow a key or a tool.
+
+**Not in telemetry yet.** The decision is *not* logged: the event schema has no `strategy`, `rule_id` or
+`fusion_name` field (that is a later unit's card), so a routed run and an unrouted one look identical in
+`NAN_TELEMETRY_PATH`.
+
+**No recall claim.** The measured evidence is a routing table plus the fact that the chosen fusion changes the
+order on a fixed pool (query 2: `[4, 3, 2, 1]` under `weighted`, `[1, 2, 3, 4]` under `keyword`); whether that
+helps judged recall is unmeasured here. Cost is microseconds of regex per query, no extra request, no LLM, and
+nothing new to install.
 
 #### Normalising the signals (`convex`, `logodds`) — library-only, not yet measured
 
@@ -810,6 +878,7 @@ Small composable pieces, each independently testable:
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
 | `SemanticDedup` | `src/dedup.py` | opt-in near-duplicate collapse after fusion: normalized-token shingles, `hashlib` MinHash, banded LSH and an explicit Jaccard cut; the highest `hybrid_score` survives |
 | `contradiction` | `src/contradiction.py` | opt-in bi-temporal invalidation: closed `VERDICTS`, a `(subject_key, slot)` predicate key over four functional slots, the `invalidations.json` sidecar and a stage that scores an invalidated memory `0.0` |
+| `QueryFeatures` / `RuleRouter` | `src/query_features.py` | opt-in per-query routing (`NAN_ROUTER`): stdlib regex and word counting turn a query into the signals the `R0`..`R8` table reads, so one query carries one `rule_id` and one strategy |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db`; projects `created_at`/`updated_at` into `TemporalFields` when the schema declares them |
@@ -829,7 +898,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**400 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**443 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

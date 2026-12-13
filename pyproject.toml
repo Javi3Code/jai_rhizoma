@@ -37,6 +37,7 @@ py-modules = [
   "sources",
   "telemetry",
   "contradiction",
+  "query_features",
 ]
 
 [tool.pytest.ini_options]

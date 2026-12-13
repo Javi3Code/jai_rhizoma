@@ -15,13 +15,24 @@ Two layers, deliberately separate:
 The default is unchanged: no setting means ``weighted``, and ``gated`` is a
 strategy this module can name (T6 / P0-4) rather than a hidden default.
 
+A third layer arrived with T12 (P1-11): ``RuleRouter`` analyzes the query itself
+(``src/query_features.py``) and feeds those features to the same rule table, so
+one query carries one ``rule_id`` and one strategy instead of the whole process
+sharing a single environment variable. It is off by default (``NAN_ROUTER``) and
+the explicit ``NAN_STRATEGY`` / ``NAN_FUSION`` setting always wins over it, so the
+shipped behaviour is a subset of what it was: same default plan, same fusion, no
+new key in a result and no new tool.
+
 Rule table: docs/architecture-evolution/ADAPTIVE_RETRIEVAL.md §3, ``R0``..``R8``,
 first true rule wins and a later rule never reopens an earlier decision. The
 thresholds are the document's initial values, not measured truths.
 """
 
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+import os
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+
+from query_features import QueryFeatures, analyze as analyze_query
 
 # The gate's thresholds. Public because a caller may want the same numbers the
 # gate uses, and because a threshold in a function body is not auditable.
@@ -382,13 +393,27 @@ def resolve_strategy(env: Mapping[str, str]) -> str:
     pre-T6 spelling and stays honoured, so an existing deployment keeps its exact
     behaviour; unset means the shipped default, ``weighted``.
     """
-    requested = (env.get("NAN_STRATEGY") or "").strip()
-    if requested:
-        return normalize_strategy(requested, "NAN_STRATEGY")
-    legacy = (env.get("NAN_FUSION") or "").strip()
-    if legacy:
-        return normalize_strategy(legacy, "NAN_FUSION")
+    requested = explicit_strategy(env)
+    if requested is not None:
+        return normalize_strategy(
+            requested,
+            "NAN_STRATEGY" if (env.get("NAN_STRATEGY") or "").strip() else "NAN_FUSION",
+        )
     return DEFAULT_STRATEGY
+
+
+def explicit_strategy(env: Mapping[str, str]) -> Optional[str]:
+    """The strategy an operator named, or ``None`` when nobody named one.
+
+    The distinction matters once a router exists: ``resolve_strategy`` answers
+    "what should run", this one answers "was it asked for", and only the second
+    can tell an explicit override from the default it happens to reproduce.
+    """
+    for name in ("NAN_STRATEGY", "NAN_FUSION"):
+        value = (env.get(name) or "").strip()
+        if value:
+            return value
+    return None
 
 
 def plan_for_strategy(
@@ -403,3 +428,209 @@ def plan_for_strategy(
     """
     name = normalize_strategy(strategy, "NAN_STRATEGY")
     return _plan(_EXPLICIT_STRATEGIES[name], top_k, rerank_depth, EXPLICIT_RULE_ID)
+
+
+# --- per-query routing (T12 / P1-11) ---------------------------------------
+# Everything below decides *per query* from the query's own text. The setting is
+# off by default, so an unset environment keeps T6's single plan for the whole
+# process, and an explicit NAN_STRATEGY / NAN_FUSION still outranks any rule.
+
+ROUTER_ENV: str = "NAN_ROUTER"
+DEFAULT_ROUTER: str = "off"
+ROUTER_CHOICES: Tuple[str, ...] = ("off", "on")
+
+# The router's own version. A rule, a threshold or an analysis change is a
+# different router: a decision recorded under one must not be pooled with one
+# recorded under the other, the same way the analyser carries its version.
+ROUTER_VERSION: str = "1"
+
+
+@dataclass(frozen=True)
+class RouterDecision:
+    """One query, its features, and the plan they produced.
+
+    ``plan`` is the decision itself; ``rule_id`` and ``strategy`` are repeated
+    here so a log line or an evidence table does not have to know the plan's
+    shape. The features travel with the decision on purpose: without them a
+    recorded ``rule_id`` cannot be audited, only believed.
+    """
+
+    plan: RetrievalPlan
+    features: QueryFeatures
+    rule_id: str
+    strategy: str
+    router_version: str
+
+    def as_dict(self) -> Dict[str, Any]:
+        """A JSON-serialisable view, for a log line or an evidence table."""
+        return {
+            "rule_id": self.rule_id,
+            "strategy": self.strategy,
+            "router_version": self.router_version,
+            "plan": asdict(self.plan),
+            "features": asdict(self.features),
+        }
+
+
+class AdaptiveRouter(Protocol):
+    """The shape a router has to have. Two pure steps, no retrieval.
+
+    ``analyze`` describes the query, ``plan`` turns a description into the
+    decision ``decide_plan`` already owns. A router that fetched, ranked or
+    called a model would not satisfy this protocol: routing must not cost a
+    request, and that is the point of the rule table.
+    """
+
+    def analyze(self, query: str) -> QueryFeatures:
+        ...
+
+    def plan(
+        self,
+        features: QueryFeatures,
+        top_k: int,
+        rerank_depth: int = DEFAULT_RERANK_DEPTH,
+    ) -> RetrievalPlan:
+        ...
+
+
+class RuleRouter:
+    """The deterministic router: ``analyze`` then the ``R0``..``R8`` table.
+
+    No state, no clock, no environment and no model: the same query and the same
+    signals give the same decision in this process and in the next one. The
+    signals the query itself cannot know — whether a provider is available,
+    whether the pool carries timestamp metadata, whether a graph store exists —
+    are passed in by the caller that does know, and their defaults are the
+    conservative ones (a provider, no timestamps, no graph).
+    """
+
+    def analyze(self, query: str) -> QueryFeatures:
+        return analyze_query(query)
+
+    def plan(
+        self,
+        features: QueryFeatures,
+        top_k: int,
+        rerank_depth: int = DEFAULT_RERANK_DEPTH,
+        *,
+        has_provider: bool = True,
+        has_timestamp: bool = False,
+        has_graph: bool = False,
+    ) -> RetrievalPlan:
+        return decide_plan(
+            _routing_signals(
+                features,
+                has_provider=has_provider,
+                has_timestamp=has_timestamp,
+                has_graph=has_graph,
+            ),
+            top_k,
+            rerank_depth,
+        )
+
+    def decide(
+        self,
+        query: str,
+        top_k: int,
+        rerank_depth: int = DEFAULT_RERANK_DEPTH,
+        *,
+        has_provider: bool = True,
+        has_timestamp: bool = False,
+        has_graph: bool = False,
+    ) -> RouterDecision:
+        """The whole decision: features, plan, rule id and strategy."""
+        features = self.analyze(query)
+        plan = self.plan(
+            features,
+            top_k,
+            rerank_depth,
+            has_provider=has_provider,
+            has_timestamp=has_timestamp,
+            has_graph=has_graph,
+        )
+        return RouterDecision(
+            plan=plan,
+            features=features,
+            rule_id=plan.rule_id,
+            strategy=plan.strategy,
+            router_version=ROUTER_VERSION,
+        )
+
+
+def _routing_signals(
+    features: QueryFeatures,
+    *,
+    has_provider: bool,
+    has_timestamp: bool,
+    has_graph: bool,
+) -> Dict[str, Any]:
+    """The analysed features plus the caller's facts, as one mapping for the table.
+
+    Written out rather than splatted from ``dataclasses.asdict`` so a new field in
+    ``QueryFeatures`` cannot silently become a rule input: the mapping below is
+    exactly what ``decide_plan`` documents, and nothing else.
+    """
+    return {
+        "has_identifier": features.has_identifier,
+        "paraphrase_score": features.paraphrase_score,
+        "temporal_cues": features.temporal_cues,
+        "relational_cues": features.relational_cues,
+        "breadth_cues": features.breadth_cues,
+        "ambiguity": features.ambiguity,
+        "has_provider": has_provider,
+        "has_timestamp": has_timestamp,
+        "has_graph": has_graph,
+    }
+
+
+def resolve_router(env: Mapping[str, str]) -> str:
+    """Whether the query routes per query (``on``) or once (``off``, the default).
+
+    Loud on an unknown value, like ``NAN_STRATEGY``: a router setting that was
+    silently ignored would make a run look routed when it was not, and the whole
+    point of the setting is to be able to say which one ran.
+    """
+    value = (env.get(ROUTER_ENV) or "").strip().lower()
+    if not value:
+        return DEFAULT_ROUTER
+    if value not in ROUTER_CHOICES:
+        raise ValueError(
+            f"unknown {ROUTER_ENV}={value!r}; expected " + " | ".join(ROUTER_CHOICES)
+        )
+    return value
+
+
+def plan_for_query(
+    query: str,
+    top_k: int,
+    rerank_depth: int = DEFAULT_RERANK_DEPTH,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    has_provider: bool = True,
+    has_timestamp: bool = False,
+    has_graph: bool = False,
+) -> RetrievalPlan:
+    """The plan for one query: the explicit setting wins, else the router decides.
+
+    Three cases, in this order:
+
+    1. ``NAN_STRATEGY`` (or the older ``NAN_FUSION``) names a strategy — that plan
+       is used and the query's features are not consulted at all, so an operator
+       can always reproduce a run.
+    2. ``NAN_ROUTER`` is ``off`` (the default) — today's plan: ``weighted``.
+    3. ``NAN_ROUTER`` is ``on`` — the first true rule for this query decides.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    explicit = explicit_strategy(source)
+    if explicit is not None:
+        return plan_for_strategy(explicit, top_k, rerank_depth)
+    if resolve_router(source) == DEFAULT_ROUTER:
+        return plan_for_strategy(DEFAULT_STRATEGY, top_k, rerank_depth)
+    return RuleRouter().decide(
+        query,
+        top_k,
+        rerank_depth,
+        has_provider=has_provider,
+        has_timestamp=has_timestamp,
+        has_graph=has_graph,
+    ).plan
