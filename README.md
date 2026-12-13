@@ -22,6 +22,7 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Candidate dedup** | opt-in, no dependency: **8 → 7** candidates on a synthetic pool, the paraphrase at Jaccard **0.875** collapsed while the pair at **0.762** stayed | [Semantic candidate deduplication](#semantic-candidate-deduplication) |
 | **Temporal relevance** | the 30-day decay finally receives a date: boost **1.0 → 0.0315** on the stored rows, and a 400-day-old top match drops from first to last behind a 2-day-old one | [Temporal relevance](#temporal-relevance-from-the-stores-own-timestamps) |
 | **Contradiction detection** | opt-in, no dependency, no graph DB: the reference pair `trabaja con Python` / `ha migrado … a TypeScript` is a **temporal change**, not a contradiction, and an invalidated memory scores **0.0** instead of being deleted | [Contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
+| **Memory relations** | opt-in, no dependency, no graph DB: one budgeted hop adds **+1** / **+2** items to `find_related` (`2` / `6` relations read, `+0.080 ms` median in-process), the direct prefix and the four result keys unchanged | [Memory relations](#memory-relations--one-budgeted-hop-no-graph-database) |
 | **Query routing** | off by default, no dependency, no model: **5/5** reference queries decide the strategy the design document freezes, and the chosen fusion moves the order on a fixed pool | [Routing per query](#routing-per-query-nan_router-off-by-default) |
 | **Quality telemetry** | opt-in, zero dependencies: an event now names the plan that produced it — `strategy`, `fusion_name`, `rule_id`, `outcome` — while a call that names none writes exactly its old key set | [Optional quality fields](#optional-quality-fields-schema-version-2) |
 | **Tests** | **518** in the suite; the fallback path needs no key | [Tests](#tests) |
@@ -217,6 +218,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_ROUTER` | `off` | per-query routing: `on` analyzes each query (`src/query_features.py`, stdlib only) and lets the first true rule of `R0`..`R8` decide its strategy, `off` keeps the single plan `NAN_STRATEGY` defines. An explicit `NAN_STRATEGY`/`NAN_FUSION` always wins over an inferred rule, an unknown value raises `ValueError`, and the plan used is logged as `strategy`/`fusion_name`/`rule_id` ([runtime telemetry](#optional-quality-fields-schema-version-2)). See [routing per query](#routing-per-query-nan_router-off-by-default) |
 | `NAN_DEDUP_THRESHOLD` | `0.8` | Jaccard cut of the opt-in candidate dedup, in `(0, 1]`. Read **only** when a `dedup.SemanticDedup` is injected into the retriever, so with the default `dedup=None` a stale value in the environment changes nothing and cannot fail a search. A value outside the range, or one that is not a number, raises instead of falling back: this setting decides which candidates disappear from a result. Blank means unset. See [semantic candidate deduplication](#semantic-candidate-deduplication) |
 | `NAN_INVALIDATIONS_PATH` | beside the embedding cache | the invalidation sidecar (`invalidations.json`) the opt-in contradiction stage reads. A single JSON file with a `version` and one entry per closed memory — never a row in `engram.db`, which stays read-only. Read **only** when a `contradiction.InvalidationStage` is constructed, so with the default `invalidations=None` a stale value changes nothing. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/invalidations.json` when `NAN_CACHE_PATH` is the default one) and leaves it unread when that cache is in memory; `-` or `off` disables it. A missing, corrupt or wrong-shaped file is an empty sidecar, never a failed search. See [contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
+| `NAN_MEMORY_GRAPH_PATH` | beside the embedding cache | the relationship sidecar (`memory_graph.sqlite3`, one `relations` table) the opt-in expansion hop reads. Opened **read-only and never created**, so the file's absence is the shipped behaviour: `find_related` returns its direct neighbourhood exactly as before and no search writes state. Unset looks for it in the embedding cache's directory (`~/.engram/smart-retrieval/memory_graph.sqlite3` when `NAN_CACHE_PATH` is the default one) and finds nothing when that cache is in memory; `-` or `off` disables it whatever else is set; an explicit path reads that file. See [memory relations](#memory-relations--one-budgeted-hop-no-graph-database) |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
 | `NAN_TELEMETRY_MAX_BYTES` | `1048576` | rotate the live telemetry log to a dated sibling past this size |
 | `NAN_MAX_RETRIES` | `2` | bounded retries on 429 / 5xx, honouring `Retry-After` |
@@ -1106,6 +1108,69 @@ store", not a benchmark — and the frozen baseline (`semantic` recall@1/5/10 `0
 for a later comparison, not a column this unit moves. `score` is a term-match count, not a similarity, and it is
 not comparable across stores with different term policies or across queries.
 
+### Memory relations — one budgeted hop, no graph database
+
+`src/memory_graph.py` is a sidecar of *lightweight relations*: one `sqlite3` file of
+`relations(src_id, dst_id, kind, weight, valid_from, invalid_at)` beside the caches, indexed by `src_id` and by
+`dst_id`, so an adjacency read is two indexed `IN (...)` queries. Two closed vocabularies, both from
+`MEMORY_INTELLIGENCE.md` §5.5/§5.7: the seven **kinds of thing** (`person`, `project`, `experience`, `event`,
+`decision`, `concept`, `fact` — the label of *why* two memories are connected, not a node type) and the seven
+expected **relation kinds** (`mentions`, `about_person`, `in_project`, `precedes`, `supersedes`, `contradicts`,
+`consolidated_into`). A name outside either list raises, like `RELATED_REASONS`.
+
+`find_related` gains exactly one option. `relationships=None` — the default — reads nothing. Inject a
+`MemoryGraph` and the direct neighbourhood is followed by **one** hop, budgeted by §5.5: `weight >= 0.5`, at most
+`3` additions per direct fact and `2·top_k` in total, in the rank order of the direct results and
+highest-weight-first inside one fact — so an opted-in result set is the `top_k` direct items followed by at most
+`2·top_k` more, and nothing the first stage returned is dropped or reordered. The hop reads the adjacency of the
+*direct* ids only, so a second hop is impossible by construction, a cycle cannot duplicate or loop, and a
+neighbour missing from the pool cannot be invented — `find_related` has no row store. Every read is sorted by
+`(-weight, kind, src_id, dst_id)`, so two graphs built in different insertion orders expand identically.
+
+**The result dictionary does not grow a key.** An expanded item carries the same four keys (`id`, `title`,
+`content`, `similarity`) as a direct one, and its `similarity` is the one the stage already computed for it. §5.5
+suggests an `expansion_source` marker; §5.8 freezes the dictionary this repository returns, so the attribution
+travels in `related_diagnostics["expansion"]` (`facts`, `candidates` read, `added`, `per_fact`, `total`,
+`min_weight`) instead. A failing graph is recorded there and swallowed (§5.9): the direct neighbourhood is still a
+complete answer, and the `KeywordProvider` path returns before any graph is touched, exactly as before.
+
+**Measured, through the public interface.** `.scratch/evidence/T17/` — the scratch Engram fixture
+(`.scratch/engram.db`, read-only, six live observations) as the pool, a deterministic in-process hashing embedder
+so the latency is the hop and not an endpoint, `top_k=3`, `25` timed runs after a warm-up:
+
+| Arm | Result ids | Added | Relations read | Allowed by budget | Median |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| before (`relationships=None`) | `2, 3, 6` | — | — | — | **0.019 ms** |
+| after, sparse graph | `2, 3, 6, 4` | **+1** | `2` | `4, 1` | **0.099 ms** |
+| after, dense graph | `2, 3, 6, 4, 5` | **+2** | `6` | `4, 5, 1` | **0.103 ms** |
+
+The dense arm reads six relations, the per-fact budget lets three through (`2 → 4`, `2 → 5`, `2 → 1`) and the
+pool keeps two: `1` is the observation being expanded from, and no corpus row exists for it. The sparse arm proves
+the hop is single: `4` was added, `4 → 5` is recorded, and `5` never appears, because an added fact is never
+read again. Both arms leave the direct prefix identical, the key set identical, the sidecar's bytes unchanged and
+`engram.db` untouched.
+
+**What this does not claim.** No recall number and no ranking change: this is *contextual expansion* — items the
+first stage could not reach — measured as added items, read budget and latency, not a benchmark. The frozen
+baseline (`semantic` recall@1/5/10 `0.660/0.840/0.920` at T1) is the frame a later comparison uses, not a column
+this unit moves. Relations are *recorded*, never inferred here: nothing in this module decides that two memories
+share a person or a project — that is the curation step's job, and an empty sidecar expands nothing.
+
+```python
+import os
+
+from memory_graph import MemoryGraph
+from smart_retrieval import SmartRetrieval
+
+path = os.path.expanduser("~/.engram/smart-retrieval/memory_graph.sqlite3")
+graph = MemoryGraph(path)
+graph.add(1, 6, "in_project", weight=0.9)      # curation: this records, it never infers
+graph.close()
+
+retriever = SmartRetrieval(provider=provider, relationships=MemoryGraph(path, read_only=True))
+retriever.find_related(1, top_k=5)             # direct neighbours + one budgeted hop
+```
+
 ## Design
 
 Small composable pieces, each independently testable:
@@ -1119,6 +1184,7 @@ Small composable pieces, each independently testable:
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
 | `SemanticDedup` | `src/dedup.py` | opt-in near-duplicate collapse after fusion: normalized-token shingles, `hashlib` MinHash, banded LSH and an explicit Jaccard cut; the highest `hybrid_score` survives |
 | `contradiction` | `src/contradiction.py` | opt-in bi-temporal invalidation: closed `VERDICTS`, a `(subject_key, slot)` predicate key over four functional slots, the `invalidations.json` sidecar and a stage that scores an invalidated memory `0.0` |
+| `MemoryGraph` | `src/memory_graph.py` | opt-in relationship sidecar: one `sqlite3` `relations` table indexed by both ends, closed entity and relation vocabularies, and one budgeted expansion hop (`weight >= 0.5`, `3` per fact, `2·top_k` total) that `find_related` appends after its direct neighbours; no graph database, no dependency |
 | `LateInteractionReranker` | `src/late_interaction.py` | optional MaxSim rerank over caller-supplied token vectors: stdlib arithmetic only, `NAN_RERANKER=provider` by default, activated only when a provider declares `token_vectors` |
 | `QueryFeatures` / `RuleRouter` | `src/query_features.py` | opt-in per-query routing (`NAN_ROUTER`): stdlib regex and word counting turn a query into the signals the `R0`..`R8` table reads, so one query carries one `rule_id` and one strategy |
 | `Candidate` / `CandidateStore` | `src/candidate_store.py` | the candidate-source seam: `engram` (delegates to `EngramSource`, read-only), `memory` and `caller`, selected by `NAN_CANDIDATE_SOURCE` with `engram` by default; no vector DB, nothing optional imported at load |
@@ -1141,7 +1207,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**708 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**741 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

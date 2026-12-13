@@ -12,6 +12,11 @@ from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
 from fusion import RRFFusion, WeightedFusion
 from tiering import tiers
 from memory import MemoryFactors
+from memory_graph import (
+    EXPANSION_MIN_WEIGHT,
+    EXPANSION_PER_FACT,
+    EXPANSION_TOTAL_FACTOR,
+)
 from sources import TEMPORAL_METADATA_PREFIX, EngramSource
 from late_interaction import (
     RERANKER_ENV,
@@ -43,6 +48,7 @@ class SmartRetrieval:
         memory_factors: Optional[MemoryFactors] = None,
         dedup: Optional[Any] = None,
         invalidations: Optional[Any] = None,
+        relationships: Optional[Any] = None,
         reranker: Optional[str] = None,
         smart_threshold: float = 0.6,
         soft_threshold: float = 0.3
@@ -96,6 +102,20 @@ class SmartRetrieval:
                 one method (``factors``), so a caller can supply its own rule. It
                 applies to the semantic path only: the keyword fallback has no
                 fusion score for it to scale.
+            relationships: Lightweight relationship sidecar (T17 / P2-15),
+                extending ``find_related`` with **one** budgeted expansion hop.
+                ``None`` (the default) runs no expansion: every result is a direct
+                neighbour, in the same order, with the same keys as before.
+                Inject ``memory_graph.MemoryGraph`` to read the recorded relations
+                of the direct neighbours and append the ones the budget allows —
+                ``weight >= 0.5``, at most ``3`` per fact and ``2·top_k`` in
+                total, never a second hop. An expanded item keeps the four result
+                keys (``id``, ``title``, ``content``, ``similarity``) because
+                ``expansion_source`` would change the contract §5.8 freezes;
+                attribution travels in ``related_diagnostics["expansion"]``
+                instead. Like ``fusion``, ``dedup`` and ``invalidations`` it is an
+                object with one method (``expand``), so a caller can supply its
+                own rule, and it applies to the semantic path only.
             reranker: Which engine produces ``rerank_score``: ``"provider"``
                 (the shipped path, and the default when ``NAN_RERANKER`` is
                 unset or blank) or ``"maxsim"`` (the optional late-interaction
@@ -143,6 +163,11 @@ class SmartRetrieval:
         self.memory_factors = memory_factors or MemoryFactors()
         self.dedup = dedup
         self.invalidations = invalidations
+        # The relationship sidecar (T17 / P2-15): ``None`` runs no expansion at
+        # all, so the output of a default search is exactly what it was before
+        # the feature existed. Inject ``memory_graph.MemoryGraph`` to extend
+        # ``find_related`` with one budgeted hop over recorded relations.
+        self.relationships = relationships
         # Which engine produces rerank_score (T15 / P2-14). ``provider`` keeps the
         # engine identical to the provider, so the one rerank call below, its
         # cache identity and every score are exactly what they were; ``maxsim``
@@ -535,10 +560,71 @@ class SmartRetrieval:
                 return self._empty("only_self")
 
             related.sort(key=lambda x: x["similarity"], reverse=True)
-            return related[:top_k]
+            direct = related[:top_k]
+            # One budgeted hop from the direct neighbours (T17 / P2-15). With
+            # ``relationships=None`` this returns [] and the result is exactly
+            # the direct neighbourhood, key for key.
+            return direct + self._expand_related(direct, related)
 
         except Exception as e:
             return self._empty("provider_error", type(e).__name__)
+
+    def _expand_related(
+        self, direct: List[Dict[str, Any]], pool: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """The additions one relationship hop allows, appended after *direct*.
+
+        The budget is §5.5's: ``weight >= 0.5``, ``EXPANSION_PER_FACT`` additions
+        per direct fact, ``EXPANSION_TOTAL_FACTOR * len(direct)`` in total and a
+        single hop — the adjacency read is asked for the direct ids only, so what
+        it adds is never expanded again. An addition keeps the four keys
+        ``find_related`` already returns: its ``similarity`` is the one the stage
+        above computed for it, nothing is invented, and the attribution the design
+        would attach as ``expansion_source`` travels in
+        ``related_diagnostics["expansion"]`` instead, because the result dictionary
+        is a frozen contract (§5.8).
+
+        A neighbour missing from *pool* is skipped — ``find_related`` has no row
+        store, so a relation to a memory it was not given cannot be followed.
+        Every failure of the layer is recorded and swallowed (§5.9): the direct
+        neighbourhood is still a complete answer.
+        """
+        if self.relationships is None or not direct:
+            return []
+
+        facts = [item.get("id") for item in direct if item.get("id") is not None]
+        try:
+            expansion = self.relationships.expand(facts)
+        except Exception as e:
+            # A damaged sidecar costs an expansion, never the query.
+            self.related_diagnostics["expansion"] = {
+                "facts": len(facts),
+                "candidates": 0,
+                "added": 0,
+                "error_type": type(e).__name__,
+            }
+            return []
+
+        direct_ids = set(facts)
+        by_id = {item.get("id"): item for item in pool}
+        added: List[Dict[str, Any]] = []
+        for relation in getattr(expansion, "added", ()) or ():
+            if relation.dst_id in direct_ids:
+                continue
+            item = by_id.get(relation.dst_id)
+            if item is None:
+                continue
+            added.append(item)
+
+        self.related_diagnostics["expansion"] = {
+            "facts": len(facts),
+            "candidates": len(getattr(expansion, "candidates", ()) or ()),
+            "added": len(added),
+            "per_fact": EXPANSION_PER_FACT,
+            "total": EXPANSION_TOTAL_FACTOR * len(facts),
+            "min_weight": EXPANSION_MIN_WEIGHT,
+        }
+        return added
 
     def stats(self) -> Dict[str, Any]:
         return {

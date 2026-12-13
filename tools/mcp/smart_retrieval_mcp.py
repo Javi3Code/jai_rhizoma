@@ -221,6 +221,36 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
     retriever.plan = plan
     return retriever
 
+def get_memory_graph(retriever=None):
+    """The opt-in relationship sidecar behind ``find_related``, or ``None``.
+
+    ``NAN_MEMORY_GRAPH_PATH`` names the sidecar; unset, it is looked for beside
+    the embedding cache (``memory_graph.sqlite3``), and ``-``/``off`` or an
+    in-memory cache mean no graph at all. It is opened **read-only and is never
+    created**, so the absence of the file is exactly the shipped behaviour: an
+    expansion nobody configured cannot appear out of an unset variable, and no
+    search ever writes state.
+    """
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+
+    import memory_graph
+
+    store = getattr(retriever, "store", None)
+    path = memory_graph.resolve_memory_graph_path(
+        os.environ, embedding_cache_path=getattr(store, "cache_path", None)
+    )
+    if not path:
+        return None
+    graph = memory_graph.MemoryGraph(path, read_only=True)
+    if not graph.is_available():
+        graph.close()
+        return None
+    return graph
+
+
 def get_engram_source():
     """The read-only ``EngramSource`` the ``engram`` candidate store wraps.
 
@@ -505,6 +535,11 @@ def run_find_related(
     the only place that fetches, so both transports cannot drift apart.
     """
     retriever = get_smart_retrieval()
+    # T17 / P2-15: the relationship sidecar is read here and nowhere else, and
+    # only when one exists. With no sidecar (or NAN_MEMORY_GRAPH_PATH=-) the
+    # retriever keeps relationships=None and find_related returns exactly what it
+    # returned before this feature existed.
+    retriever.relationships = get_memory_graph(retriever)
     source = "candidates" if corpus else "none"
     degraded_reason: Optional[str] = None
 

@@ -38,6 +38,7 @@ py-modules = [
   "gating",
   "tiering",
   "memory",
+  "memory_graph",
   "sources",
   "telemetry",
   "contradiction",
