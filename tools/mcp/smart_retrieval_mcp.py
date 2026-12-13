@@ -3,7 +3,7 @@ import json
 import os
 import time
 import traceback
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 # Make src/ importable from this module regardless of the caller's cwd.
 _SRC = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src'))
@@ -134,6 +134,39 @@ def _provider_name(retriever, results: List[Dict[str, Any]]) -> str:
         return ""
 
 
+# Candidate generation is the ceiling of the whole pipeline: asking the lexical
+# first stage for exactly top_k candidates left the semantic, rerank and fusion
+# stages reordering those k memories, so no ordering improvement could ever beat
+# that permutation. The transport over-fetches instead and the retriever keeps
+# trimming to top_k.
+DEFAULT_POOL_MULTIPLIER = 4
+DEFAULT_POOL_FLOOR = 60
+
+
+def resolve_pool_width(top_k: int, env: Optional[Mapping[str, str]] = None) -> int:
+    """How many candidates the first stage is asked for, for *top_k* results.
+
+    default        -> max(4 * top_k, 60)
+    NAN_POOL_WIDTH -> that positive integer, verbatim
+    anything else  -> the default: a malformed setting must not fail or shrink
+                      a query, it just stops overriding
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    try:
+        requested = int(top_k or 0)
+    except (TypeError, ValueError):
+        requested = 0
+    default = max(DEFAULT_POOL_MULTIPLIER * requested, DEFAULT_POOL_FLOOR)
+    raw = source.get("NAN_POOL_WIDTH")
+    if raw is None:
+        return default
+    try:
+        width = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return width if width > 0 else default
+
+
 def run_smart_search(
     query: str,
     keyword_results: Optional[List[Dict[str, Any]]] = None,
@@ -146,6 +179,7 @@ def run_smart_search(
     Returns (results, error); exactly one is None.
     """
     retriever = get_smart_retrieval()
+    pool_width = resolve_pool_width(top_k)
     source = "candidates" if keyword_results is not None else None
     use_engram_candidates = os.environ.get("NAN_USE_ENGRAM_CANDIDATES", "true").lower() == "true"
     degraded_reason: Optional[str] = None
@@ -156,7 +190,10 @@ def run_smart_search(
             source_obj = get_engram_source()
             if not source_obj.is_available():
                 return [], "Engram DB is unavailable. Please ensure Engram is running and ~/.engram/engram.db is accessible."
-            keyword_results = source_obj.candidates(query, top_k=top_k)
+            # Wider than top_k: the first stage is a LIKE over at most eight
+            # OR-joined terms, so the requested count is a ceiling on the pool
+            # only after the semantic stages have ranked a real neighbourhood.
+            keyword_results = source_obj.candidates(query, top_k=pool_width)
             source = "engram_db"
             if source_obj.last_error:
                 # The read never raises; it records what went wrong instead.
@@ -182,6 +219,12 @@ def run_smart_search(
     started = time.monotonic()
     results = retriever.smart_search(query, keyword_results=keyword_results, top_k=top_k)
     latency_ms = (time.monotonic() - started) * 1000.0
+    # The retriever already trims to top_k on its ranked paths, but its
+    # degraded fallback returns the whole pool. The widened pool must not
+    # become a widened answer, so the ceiling is enforced here too. top_k == 0
+    # keeps its old meaning (the retriever's own default), so it is not sliced.
+    if top_k and len(results) > top_k:
+        results = results[:top_k]
 
     rank_degraded_reason = next(
         (r["degraded_reason"] for r in results if r.get("degraded_reason")), None

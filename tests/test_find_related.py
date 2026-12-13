@@ -493,7 +493,8 @@ def test_successful_read_is_not_marked_degraded(mcp_with_semantic, tmp_path):
 
 def test_pool_is_shared_with_smart_search(mcp_with_semantic, monkeypatch):
     """Both tools resolve their pool through the same EngramSource.candidates
-    call at the documented width, find_related excludes the observation
+    call, at their own documented width (the transport over-fetches,
+    find_related keeps max(top_k, 20)), find_related excludes the observation
     itself, and similarities come back non-increasing."""
     mcp, _ = mcp_with_semantic
     calls = []
@@ -511,7 +512,10 @@ def test_pool_is_shared_with_smart_search(mcp_with_semantic, monkeypatch):
     fr_results, fr_error = mcp.run_find_related(obs_id=1, top_k=20)
     assert ss_error is None and fr_error is None
     assert len(calls) == 2, f"both resolvers must read the pool once each: {calls}"
-    assert {width for _, width in calls} == {20}, calls
+    # Same function, two deliberate widths: over-fetching is the transport's
+    # business (P0-1), so smart_search asks for the wide pool while
+    # find_related keeps its own max(top_k, 20).
+    assert [width for _, width in calls] == [mcp.resolve_pool_width(20), 20], calls
     ids = [r["id"] for r in fr_results]
     assert 1 not in ids, "the observation itself must be excluded"
     sims = [r["similarity"] for r in fr_results]
