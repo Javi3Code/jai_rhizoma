@@ -182,8 +182,15 @@ def test_changed_document_content_is_a_miss(server, tmp_path):
     second = _rerank(store, provider, docs=["doc a", "doc b", "doc c changed"])
 
     assert server.count == 2, "one changed document is a different rerank"
-    assert second == server.responses[1]
-    assert second != first
+    assert server.bodies[1]["documents"] == ["doc c changed"], (
+        "only the document whose content changed is sent again"
+    )
+    assert len(second) == 3, "the answer still holds one entry per document"
+    assert sorted(item["index"] for item in second) == [0, 1, 2]
+    by_index = {item["index"]: item["score"] for item in second}
+    assert by_index[0] == first[0]["score"]
+    assert by_index[1] == first[1]["score"]
+    assert by_index[2] != first[2]["score"], "the changed document gets a new score"
 
 
 def test_changed_rerank_model_is_a_miss(server, tmp_path, monkeypatch):

@@ -15,6 +15,13 @@ CACHE_DISABLE_VALUES = ("-", "off")
 # cache's sibling, so it lands in whatever directory that one was put in.
 RERANK_CACHE_FILENAME = "rerank.json"
 
+# The rerank cache stores per-document scores inside a per-query index, so its
+# file needs a shape marker of its own: an older file keyed whole batches and
+# carries no per-document identity to migrate, and reading it as an empty cache
+# is the only honest option. Bumping this version is how a future change to the
+# stored shape invalidates a file instead of misreading it.
+RERANK_CACHE_VERSION = 2
+
 # The role that means "call the provider exactly as it was called before roles
 # existed". A document is the default role, so naming it explicitly must not
 # change the call shape: the keyword is passed only when a caller states a
@@ -98,6 +105,24 @@ class _JsonFileCache:
         """Whether a loaded value may be served as a cached answer."""
         return True
 
+    def _serialize(self) -> Any:
+        """The value written to disk."""
+        return self._cache
+
+    def _deserialize(self, loaded: Any) -> Optional[Dict[str, Any]]:
+        """The cache to keep from a loaded file, or ``None`` when unusable.
+
+        Hooks around the two storage decisions a subclass may narrow: the
+        embedding cache stores one answer per key at the top level, while the
+        rerank cache wraps its entries in a versioned envelope. Neither hook may
+        raise: a file this subclass does not understand is an empty cache.
+        """
+        if isinstance(loaded, dict) and all(
+            self._entry_is_usable(value) for value in loaded.values()
+        ):
+            return loaded
+        return None
+
     def _load_cache(self) -> None:
         """Load the cache, or start empty when it cannot be read.
 
@@ -115,12 +140,8 @@ class _JsonFileCache:
             # way; ValueError covers JSONDecodeError and undecodable bytes.
             self._cache = {}
             return
-        if isinstance(loaded, dict) and all(
-            self._entry_is_usable(value) for value in loaded.values()
-        ):
-            self._cache = loaded
-        else:
-            self._cache = {}
+        restored = self._deserialize(loaded)
+        self._cache = restored if restored is not None else {}
 
     def _save_cache(self) -> None:
         """Persist the cache atomically, tolerating any write failure.
@@ -145,7 +166,7 @@ class _JsonFileCache:
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(self._cache, f, indent=2)
+                json.dump(self._serialize(), f, indent=2)
             os.replace(temp_path, self.cache_path)
         except (OSError, TypeError, ValueError):
             # Read-only volume, path blocked by a file, disk full, or a value
@@ -316,18 +337,24 @@ class EmbeddingStore(_JsonFileCache):
 
 
 class RerankStore(_JsonFileCache):
-    """Caches rerank scores so the same query over the same documents is free.
+    """Caches rerank scores per document, so an edit costs one score, not a batch.
 
     The rerank is one request per query and used to be paid on every call:
     telemetry showed one observation queried eight times, re-reranked each time,
-    at a median of 7 s. The key covers everything that can change a score --
-    the provider's rerank fingerprint (endpoint and model) plus the query text
-    and every document's content -- so the cache is quality-neutral by
-    construction: a hit can only remove the latency, never move a number.
+    at a median of 7 s. The key covers everything that can change a score -- the
+    provider's rerank fingerprint (endpoint and model), the query text, and each
+    document's own content -- but it is composed at document granularity: one
+    query's index holds one score per document hash, so adding, editing or
+    dropping a document re-scores only the documents this query has never seen.
+    Keying the whole batch instead threw every score away on a single edit, and
+    a wider candidate pool pays that block invalidation on every edit.
 
-    Scores are stored and returned exactly as the endpoint produced them, in
-    the order it produced them: the caller maps them back onto its own
-    candidate list by position and by index.
+    The cache stays quality-neutral by construction: a hit can only remove the
+    latency, never move a number, because a cached score belongs to exactly the
+    text that produced it. Each entry carries its document's *position in the
+    caller's list*, recomputed on the way out -- never a position from whatever
+    subset happened to be sent -- because the caller maps the answer back onto
+    its own candidate list by index.
     """
 
     def __init__(self, cache_path: Optional[str] = None):
@@ -339,12 +366,73 @@ class RerankStore(_JsonFileCache):
         """
         super().__init__(cache_path)
 
+    def _serialize(self) -> Dict[str, Any]:
+        """The versioned envelope: ``{"version": n, "entries": {...}}``.
+
+        The marker is what lets a later change to the stored shape invalidate a
+        file instead of misreading it, and what makes an older whole-batch file
+        recognisably not this one.
+        """
+        return {"version": RERANK_CACHE_VERSION, "entries": self._cache}
+
+    def _deserialize(self, loaded: Any) -> Optional[Dict[str, Any]]:
+        """Keep the per-query index of a file written by this version, or nothing.
+
+        A file from another version is an empty cache, and this read is
+        read-only: it is never rewritten just to change its shape, only on the
+        next miss that has something new to store.
+        """
+        if not isinstance(loaded, dict):
+            return None
+        version = loaded.get("version")
+        if not isinstance(version, int) or isinstance(version, bool):
+            return None
+        if version != RERANK_CACHE_VERSION:
+            return None
+        entries = loaded.get("entries")
+        if not isinstance(entries, dict):
+            return None
+        if not all(self._entry_is_usable(value) for value in entries.values()):
+            return None
+        return entries
+
     @staticmethod
     def _entry_is_usable(value: Any) -> bool:
-        """A stored answer is a list of ``{"index": int, "score": float}``."""
-        if not isinstance(value, list):
+        """A stored query entry is per-document scores plus the order they came in.
+
+        ``{"scores": {doc_hash: number}, "order": [doc_hash, ...]}``: the
+        numbers are served as they were produced, so anything that is not a
+        real number -- a bool, a string, a nested structure -- makes the whole
+        file unusable rather than half-trusted.
+        """
+        if not isinstance(value, dict):
             return False
-        for item in value:
+        scores = value.get("scores")
+        if not isinstance(scores, dict) or not scores:
+            return False
+        for key, score in scores.items():
+            if not isinstance(key, str) or not key:
+                return False
+            if not isinstance(score, (int, float)) or isinstance(score, bool):
+                return False
+        order = value.get("order", [])
+        if not isinstance(order, list) or not all(isinstance(key, str) for key in order):
+            return False
+        return True
+
+    @staticmethod
+    def _answer_is_usable(results: Any) -> bool:
+        """Whether the provider answered with one scored item per document.
+
+        The endpoint's shape, validated before anything is stored: a list of
+        ``{"index": int, "score": number}`` with no repeated index. Attribution
+        additionally requires the indices to address exactly the documents that
+        were sent, which is checked where the answer is mapped onto them.
+        """
+        if not isinstance(results, list):
+            return False
+        seen = set()
+        for item in results:
             if not isinstance(item, dict):
                 return False
             index = item.get("index")
@@ -353,6 +441,9 @@ class RerankStore(_JsonFileCache):
                 return False
             if not isinstance(score, (int, float)) or isinstance(score, bool):
                 return False
+            if index in seen:
+                return False
+            seen.add(index)
         return True
 
     @staticmethod
@@ -366,43 +457,110 @@ class RerankStore(_JsonFileCache):
         """
         return _JsonFileCache._provider_identity(provider, "rerank_fingerprint")
 
-    def _compute_hash(self, identity: str, query: str, documents: List[str]) -> str:
-        # JSON, not string concatenation: the boundary between the query and
-        # each document must not be forgeable (["ab", "c"] vs ["a", "bc"]).
+    @staticmethod
+    def _entry_key(identity: str, query: str) -> str:
+        """The per-query index: which rerank function, asked which question.
+
+        JSON, not string concatenation: the boundary between the identity and
+        the query must not be forgeable (``["ab", "c"]`` vs ``["a", "bc"]``).
+        """
         payload = json.dumps(
-            [identity, query, list(documents)], ensure_ascii=False, separators=(",", ":")
+            [identity, query], ensure_ascii=False, separators=(",", ":")
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _copy(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Hand the caller its own dicts, so a mutation cannot rewrite the cache."""
-        return [dict(item) for item in entries]
+    def _doc_key(document: str) -> str:
+        """One document's identity inside a query entry: its content hash.
+
+        Content, not position or id: a score belongs to the text the endpoint
+        read, so editing or reordering the pool leaves the other scores valid.
+        """
+        return hashlib.sha256(document.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _assemble(entry: Dict[str, Any], doc_keys: List[str]) -> List[Dict[str, Any]]:
+        """The cached answer for one exact document list.
+
+        Positions are recomputed from *doc_keys*, so the same documents passed
+        in a different order get their own scores at their own positions, and a
+        document repeated in the list gets one entry per occurrence. The stored
+        order replays what the endpoint returned for the batch those scores came
+        from; that order is otherwise irrelevant, because the caller maps by
+        ``index``, but reproducing it is what keeps a warm cache answering
+        exactly like the cold call it replaces.
+        """
+        scores = entry.get("scores") or {}
+        positions: Dict[str, List[int]] = {}
+        for index, key in enumerate(doc_keys):
+            positions.setdefault(key, []).append(index)
+
+        answer: List[Dict[str, Any]] = []
+        emitted = set()
+        for key in entry.get("order") or []:
+            if key in positions and key in scores and key not in emitted:
+                emitted.add(key)
+                answer.extend({"index": i, "score": scores[key]} for i in positions[key])
+        for key, places in positions.items():
+            if key not in emitted and key in scores:
+                answer.extend({"index": i, "score": scores[key]} for i in places)
+        return answer
 
     def scores(
         self, provider: Any, query: str, documents: List[str]
     ) -> List[Dict[str, Any]]:
         """The endpoint's ranking of *documents* for *query*, from cache if warm.
 
-        A miss delegates to ``provider.rerank()``; a hit returns the stored
-        scores untouched. Provider failures propagate, exactly as they did
-        before the cache existed: the retrieval path already degrades there.
+        Only the documents this query has no score for are sent to
+        ``provider.rerank()``, in one request; a document whose content did not
+        change keeps its score no matter what happened to its neighbours. The
+        answer always holds one entry per document, in the caller's positions,
+        so a partial hit ranks exactly like the cold call it replaces.
+
+        Provider failures propagate, exactly as they did before the cache
+        existed: the retrieval path already degrades there.
         """
         if not documents:
             return []
 
-        key = self._compute_hash(self._identity(provider), query, documents)
-        cached = self._cache.get(key)
-        if cached is not None:
+        entry_key = self._entry_key(self._identity(provider), query)
+        doc_keys = [self._doc_key(document) for document in documents]
+        entry = self._cache.get(entry_key)
+        stored = dict(entry["scores"]) if entry else {}
+
+        missing = [i for i, key in enumerate(doc_keys) if key not in stored]
+        if not missing:
             self.hits += 1
-            return self._copy(cached)
+            return self._assemble(entry, doc_keys)
 
         self.misses += 1
-        results = provider.rerank(query, list(documents))
-        if not isinstance(results, list) or not self._entry_is_usable(results):
-            # Nothing safe to store: hand back what the provider said, exactly
-            # as an uncached caller would have received it.
+        # The documents the endpoint has never seen for this query, in the
+        # caller's order: the batch is what a warm cache would have skipped.
+        sent = [documents[i] for i in missing]
+        results = provider.rerank(query, sent)
+        if not self._answer_is_usable(results) or sorted(
+            item["index"] for item in results
+        ) != list(range(len(sent))):
+            # Nothing safely attributable to a document: hand back what the
+            # provider said, exactly as an uncached caller would have received
+            # it, and store nothing rather than guess an attribution.
             return results
-        self._cache[key] = results
+
+        scores = dict(stored)
+        for item in results:
+            scores[doc_keys[missing[item["index"]]]] = item["score"]
+
+        # Documents already cached keep their place; the ones this call paid for
+        # follow in the order the endpoint returned them. A removal therefore
+        # narrows the replay without renumbering or asking anything.
+        new_keys = [doc_keys[missing[item["index"]]] for item in results]
+        order = list(dict.fromkeys(entry["order"])) if entry else []
+        for key in new_keys:
+            if key not in order:
+                order.append(key)
+        order = [key for key in order if key in scores]
+
+        entry = {"scores": scores, "order": order}
+        self._cache[entry_key] = entry
         self._save_cache()
-        return self._copy(results)
+        return self._assemble(entry, doc_keys)

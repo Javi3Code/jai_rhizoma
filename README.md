@@ -17,7 +17,7 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Paraphrase recall@5** | keyword **0.040** → **0.840**, overall recall@1 **0.420** → **0.660** | [Benchmarks](#benchmarks) |
 | **Local embedder** | p50 **469 ms** vs **919 ms**, p95 **4.2 s** vs **11.1 s**; quality a wash | [§4](docs/benchmark.md#4-first-measurement-one-run) |
 | **Rerank cache** | a repeat ask over the same candidates costs **0** requests instead of 1, and the cold ask is the slow one — **7 s** median, **18.9 s** max | [§7](docs/benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions) |
-| **Cache keys** | embed cache: endpoint + model; rerank cache adds the query and every document — moving one leaves the other valid | [Settings](#settings) |
+| **Cache keys** | embed cache: endpoint + model; rerank cache adds the query and one document's own content, so editing one candidate invalidates one score, not the batch — moving either knob leaves the other valid | [Settings](#settings) |
 | **Tests** | **253** in the suite; the fallback path needs no key | [Tests](#tests) |
 
 ## Why
@@ -196,7 +196,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_RERANK_BASE_URL` | falls back to `NAN_BASE_URL` | rerank endpoint |
 | `NAN_RERANK_API_KEY` | falls back to `NAN_API_KEY` | credential for the rerank endpoint |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model (Qwen3-Reranker-8B, unmetered) |
-| `NAN_RERANK_CACHE_PATH` | beside the embedding cache | rerank score cache: scores are keyed by rerank endpoint, rerank model, query text and every document's content, so the same query over the same candidates costs no request and returns the same numbers. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/rerank.json` when `NAN_CACHE_PATH` is the default one), in memory when that cache is in memory; `-` or `off` disables the disk cache too. The plugin setting `rerankCachePath` sets this variable, so the cache is movable from a settings file, not only from the environment |
+| `NAN_RERANK_CACHE_PATH` | beside the embedding cache | rerank score cache: one score per document, keyed by rerank endpoint, rerank model, query text and **that document's own content**, so the same query over the same candidates costs no request and returns the same numbers, and editing or adding one candidate re-scores only the candidates this query had never seen. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/rerank.json` when `NAN_CACHE_PATH` is the default one), in memory when that cache is in memory; `-` or `off` disables the disk cache too. The plugin setting `rerankCachePath` sets this variable, so the cache is movable from a settings file, not only from the environment. See [the rerank cache file](#the-rerank-cache-file) for its versioned format |
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
 | `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
@@ -232,10 +232,31 @@ export NAN_RERANK_API_KEY="$(security find-generic-password -s NAN_KEY -w)"
 the endpoint that actually produces the vectors: changing `NAN_EMBED_BASE_URL` or `NAN_EMBED_MODEL` starts
 a fresh set of entries, while changing the rerank endpoint leaves every stored vector valid. The rerank score
 cache follows the rerank endpoint the other way round: it is keyed on the rerank endpoint, the rerank model,
-the query text and every document's content, so moving the **rerank** endpoint starts a fresh set of scores
+the query text and each document's own content, so moving the **rerank** endpoint starts a fresh set of scores
 (the first ask is paid again, and the answer cannot differ) while moving the embed endpoint leaves them
-valid. The embed credential is what makes the provider usable at all: a configuration with only a rerank key
-cannot embed, so it runs the keyword fallback instead of failing on every call.
+valid. Editing one candidate invalidates one score and leaves the rest of the batch warm: the documents this
+query has no score for are the only ones sent to the endpoint, and the answer still holds one entry per
+document, in the caller's positions. The embed credential is what makes the provider usable at all: a
+configuration with only a rerank key cannot embed, so it runs the keyword fallback instead of failing on
+every call.
+
+#### The rerank cache file
+
+The file is `{"version": 2, "entries": {<query index>: {"scores": {<document hash>: <score>},
+"order": [<document hash>, …]}}}`: the query index is the rerank fingerprint plus the query text, and each
+entry holds one number per document content hash. It is written atomically (temporary file plus rename), a
+corrupt or wrongly shaped file is an empty cache, and nothing in the cache can fail a search.
+
+**A cache file from before this shape is read as an empty cache, not migrated.** The previous key hashed the
+whole document list and the file stored no per-document identity at all, so there is nothing to split into
+per-document scores; the first search after upgrading pays one rerank and the file is rewritten in the
+current shape. A version marker is in the file so a future shape change invalidates a file instead of
+misreading it.
+
+**Known cost:** scores for documents a query no longer asks about are kept, because a document edited away
+and back is a hit again. The file therefore grows with the number of distinct contents a query has been
+asked over, not just with the current pool; pruning is not implemented and `-`/`off` remains the way to
+keep no file at all.
 
 ### The same move from the plugin settings file
 
@@ -565,7 +586,7 @@ Small composable pieces, each independently testable:
 | `SmartRetrieval` | `src/smart_retrieval.py` | public API; wires the pieces below |
 | `Provider` | `src/providers.py` | `embed()` / `rerank()` / `is_available()` / `name()`; NaN, Keyword, OpenAI |
 | `EmbeddingStore` | `src/stores.py` | content-hash vector cache; a warm store never re-embeds |
-| `RerankStore` | `src/stores.py` | content-hash score cache; a warm store never re-reranks |
+| `RerankStore` | `src/stores.py` | content-hash score cache, per document; a warm store re-reranks only the documents a query has never seen |
 | `Fusion` | `src/fusion.py` | `WeightedFusion` (default), `RRFFusion`, `GatedFusion`, plus the normalising `ConvexFusion` / `LogOddsFusion` and their `normalize_convex` / `normalize_logodds` primitives |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting |
@@ -586,7 +607,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**253 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**292 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 
