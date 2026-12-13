@@ -1,6 +1,8 @@
 # Smart Retrieval MCP Server
 
-Standalone MCP server for semantic enhancement of Engram memory search.
+Standalone MCP server for semantic enhancement of Engram memory search. It is the server behind **JAI Context
+Retrieval**, the display name of this repository: the registration key stays `smart_retrieval` and the tools
+keep their names, so an install that already works keeps working.
 
 ## Layout
 
@@ -54,7 +56,11 @@ Tools then appear to the model as `mcp__smart_retrieval__smart_search` and `mcp_
 ## Where each capability points
 `embed` and `rerank` are resolved independently — base URL, credential and model, first match wins — and
 the server reads them from the environment it inherits, so the registration above needs no new `env`
-entry:
+entry. The generic names are `JAI_CTX_*` (`JAI_CTX_EMBED_BASE_URL`, `JAI_CTX_EMBED_MODEL`,
+`JAI_CTX_EMBED_API_KEY`, `JAI_CTX_RERANK_BASE_URL`, `JAI_CTX_RERANK_MODEL`, `JAI_CTX_RERANK_API_KEY`,
+`JAI_CTX_PROVIDER`, `JAI_CTX_TIMEOUT`, `JAI_CTX_MAX_RETRIES`, `JAI_CTX_MAX_RETRY_WAIT`), and the legacy
+`NAN_*` names below keep working field by field: an explicit `JAI_CTX_*` wins, a blank value falls through to
+the next link, and a `JAI_CTX_*`-only environment behaves exactly like the `NAN_*` one it mirrors.
 
 | Variable | Falls back to | Meaning |
 |---|---|---|
@@ -118,6 +124,40 @@ And a string value must stay on one line: the bridge prints one `KEY=value` line
 plugin builds the child environment by splitting that output on newlines, so a value carrying a line break
 or a NUL would inject another variable — including a credential — past every name check. `urlparse` strips
 line breaks before parsing, so the endpoint keys are covered by the same rule.
+
+## Loadable tools and the context mode
+
+Both tools are **loadable**, and the context module is switchable. The names never move: `smart_search` and
+`find_related`, published as `mcp__smart_retrieval__smart_search` and `mcp__smart_retrieval__find_related` under
+the same registration key.
+
+| Variable | Settings key | Default | Effect |
+|---|---|---|---|
+| `JAI_CTX_ENABLE_SMART_SEARCH` | `enableSmartSearch` | enabled | `false` retires `smart_search` from `tools/list` |
+| `JAI_CTX_ENABLE_FIND_RELATED` | `enableFindRelated` | enabled | `false` retires `find_related` from `tools/list` |
+| `JAI_CTX_MODE` | `jaiContextMode` | `read` | `read` delegates and writes nothing; `full` lets `src/jai_context_retrieval.py` own its sidecars |
+| `JAI_CTX_WIKI_PATH` | `jaiWikiPath` | `~/.engram/smart-retrieval/jai-context/wiki.json` | where `full` keeps its note rows |
+| `JAI_CTX_SIDECAR_PATH` | `jaiSidecarPath` | `~/.engram/smart-retrieval/jai-context/provenance.json` | where `full` keeps its provenance ledger |
+
+A retired tool is not merely hidden: a call to it is refused with a message that names the switch, so the caller
+learns which setting to flip instead of seeing an unexplained failure. Absent or `null` means enabled, so nothing
+changes by default, and the ten-key search contract and the four-key `related` contract are the same in both
+modes.
+
+## Installed extension copies are generated artifacts
+
+The extension that a host loads is a copy of `pi/smart-retrieval/` in this repository. Sync it instead of
+editing it, so the running tool can never be older than the source:
+
+```bash
+python3 tools/settings/sync_installed_extension.py           # copy, report OK
+python3 tools/settings/sync_installed_extension.py --check   # compare only
+```
+
+The script copies exactly the three files the extension loads and documents (`index.ts`,
+`settings.example.json`, `README.md`) into `~/.gentle-shell/agent/extensions/smart-retrieval` and
+`~/.pi/agent/extensions/smart-retrieval`. It never reads or writes an installed `settings.json`, never touches
+`scripts/`, and never creates a directory that does not exist.
 
 ## Embedding cache
 Embeddings are content-addressed (SHA-256 of the provider fingerprint + text) and persist across processes. The fingerprint covers everything that changes the vector space — provider, embed model and embed base URL — so changing `NAN_EMBED_MODEL` or `NAN_EMBED_BASE_URL` starts a fresh set of entries instead of reusing vectors from the old model, while changing the rerank endpoint or model leaves every stored vector valid, because rerank produces no vectors; nothing can go stale, and no TTL is needed. With `NAN_CACHE_PATH` unset the server keeps them at `~/.engram/smart-retrieval/embeddings.json` (the same state directory telemetry uses); set `NAN_CACHE_PATH=/some/file.json` to put them elsewhere, or to `-` / `off` to disable the disk cache entirely so the store is in-memory only for that process. Saves are atomic (written aside and renamed into place) and never raise, so a concurrent reader never sees a truncated file; a missing parent directory is created, and an unreadable or corrupt cache file is treated as empty, so a damaged cache costs one re-embedding instead of a failed search.

@@ -1,6 +1,6 @@
 # smart-retrieval — Pi plugin
 
-Exposes `smart_search` and `find_related` to Pi / Gentle Shell. It does **not** reimplement retrieval: the
+Plugin de Pi / Gentle Shell para **JAI Context Retrieval**. Exposes `smart_search` and `find_related` to Pi / Gentle Shell. It does **not** reimplement retrieval: the
 pieces live in `src/`, and this plugin decides how the capability is reached and how it is configured.
 
 ## Settings
@@ -29,6 +29,12 @@ key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outr
 | `rerankBaseUrl` | `null` | rerank endpoint; `null` falls back to the shared base URL |
 | `rerankModel` | `null` | rerank model id; `null` keeps the module's own default |
 | `reviewMode` | `null` | **ignored by design** — see below |
+| `enableSmartSearch` | `null` (enabled) | `false` retires `smart_search`; maps to `JAI_CTX_ENABLE_SMART_SEARCH` |
+| `enableFindRelated` | `null` (enabled) | `false` retires `find_related`; maps to `JAI_CTX_ENABLE_FIND_RELATED` |
+| `jaiContextMode` | `null` (`read`) | `read` (default) delegates and writes nothing; `full` lets `src/jai_context_retrieval.py` own its `jaiWikiPath` / `jaiSidecarPath` sidecars. Maps to `JAI_CTX_MODE` |
+| `jaiWikiPath` | `null` | where `full` keeps its note rows; maps to `JAI_CTX_WIKI_PATH` |
+| `jaiSidecarPath` | `null` | where `full` keeps its provenance ledger; maps to `JAI_CTX_SIDECAR_PATH` |
+| `jaiProvider` / `jaiEmbedBaseUrl` / `jaiEmbedModel` / `jaiRerankBaseUrl` / `jaiRerankModel` / `jaiTimeoutSeconds` / `jaiMaxRetries` / `jaiMaxRetryWaitSeconds` / `jaiStrict` | `null` | the provider-neutral family: each key emits its `JAI_CTX_*` variable, and the generic name wins over the legacy `NAN_*` one |
 
 ## Moving one capability
 
@@ -87,10 +93,38 @@ the **Review on/off chip beside the permissions chip**, with default / this-repo
 state lives in provider-owned `review-mode/` directories, not in a user-editable config. A plugin that wrote
 there would be inventing state, so this setting is accepted, ignored, and said out loud at load.
 
+## Loadable tools and the provider-neutral keys
+
+Las dos herramientas son **cargables**, y la configuración no está atada a un proveedor:
+
+- **Interruptores.** `enableSmartSearch` y `enableFindRelated` deciden qué se publica en cada transporte. Los
+  nombres no cambian (`smart_search`, `find_related`), el sobre de resultado tampoco: lo único que cambia es qué
+  herramientas aparecen. Ausente o `null` significa activada, así que un fichero que nunca los menciona carga
+  exactamente las dos de siempre. Un valor que no es booleano se rechaza al cargar; un valor booleano raro se
+  trata como errata, deja la herramienta cargada y escribe un aviso en stderr.
+- **Claves `JAI_CTX_*`.** La familia genérica viaja como `JAI_CTX_PROVIDER`, `JAI_CTX_EMBED_BASE_URL`,
+  `JAI_CTX_EMBED_MODEL`, `JAI_CTX_RERANK_BASE_URL`, `JAI_CTX_RERANK_MODEL`, `JAI_CTX_TIMEOUT`,
+  `JAI_CTX_MAX_RETRIES`, `JAI_CTX_MAX_RETRY_WAIT` y `JAI_CTX_STRICT`, más `JAI_CTX_MODE`,
+  `JAI_CTX_ENABLE_SMART_SEARCH` y `JAI_CTX_ENABLE_FIND_RELATED`. Los nombres antiguos `NAN_*` siguen funcionando
+  campo por campo, y un `JAI_CTX_*` explícito gana.
+- **Modo.** `read` es el valor por defecto y el comportamiento de hoy: la fachada delega y no escribe nada. `full`
+  permite que el módulo de contexto mantenga su propio estado, y solo bajo las dos rutas que le dés.
+
 ## Install
 
+The installed copies are **generated artifacts**. The source of truth is `pi/smart-retrieval/` in this
+repository, and one command copies it into every host that has an installed copy:
+
 ```bash
-cp -r pi/smart-retrieval ~/.pi/agent/extensions/smart-retrieval
+python3 tools/settings/sync_installed_extension.py           # copy index.ts, settings.example.json, README.md
+python3 tools/settings/sync_installed_extension.py --check   # compare only: OK / DRIFT, no writes
+```
+
+The script only ever touches those three files, never an installed `settings.json` (your live settings), never
+`scripts/`, and never creates a directory that does not exist. Editing an installed copy by hand makes it drift,
+which is why the next step is a settings file and not a second implementation:
+
+```bash
 cp pi/smart-retrieval/settings.example.json ~/.pi/agent/smart-retrieval.json
 ```
 

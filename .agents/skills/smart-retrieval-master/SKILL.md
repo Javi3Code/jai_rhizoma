@@ -1,6 +1,6 @@
 ---
 name: smart-retrieval-master
-description: "Trigger: evolucionar smart-retrieval, mantener este repo, smart-retrieval master, cambiar src o tools de smart-retrieval, correr tests o benchmarks, release de smart-retrieval. Master contract for evolving and maintaining the smart-retrieval repository in Gentle Shell: repo map, change workflow, test and bench gates, commit discipline."
+description: "Trigger: evolucionar smart-retrieval (nombre visible JAI Context Retrieval), mantener este repo, smart-retrieval master, cambiar src o tools de smart-retrieval, correr tests o benchmarks, release de smart-retrieval. Master contract for evolving and maintaining the smart-retrieval repository — display name JAI Context Retrieval — in Gentle Shell: repo map, change workflow, test and bench gates, commit discipline."
 license: Apache-2.0
 metadata:
   author: javi3code

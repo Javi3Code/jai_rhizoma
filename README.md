@@ -1,11 +1,36 @@
-# smart-retrieval
+# JAI Context Retrieval
 
-Semantic retrieval for any memory store — embeddings + rerank over candidate lists you already have, with a zero-dependency fallback. Ships working against Engram; the provider is a setting, not a requirement.
+Recuperación de contexto para memorias y wikis — embeddings + rerank sobre las listas de candidatos que ya tienes, con un fallback sin dependencias. Funciona ya contra Engram y el proveedor es un ajuste, no un requisito. Sigue siendo el repositorio `smart-retrieval` y el módulo `smart_retrieval`: cambia el nombre visible, no las rutas.
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Zero required deps](https://img.shields.io/badge/deps-zero-green.svg)](pyproject.toml)
 [![Optional NaN provider](https://img.shields.io/badge/provider-nan-orange.svg)](https://nan.builders)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](tests/)
+
+## Renombrado, fase 1: JAI Context Retrieval
+
+El nombre visible pasa a ser **JAI Context Retrieval**. Nada más se mueve: el repositorio y la distribución
+siguen siendo `smart-retrieval`, el módulo sigue siendo `smart_retrieval` (con el módulo paralelo
+`jai_context_retrieval` al lado), las herramientas siguen llamándose `smart_search` y `find_related`, y el
+servidor MCP conserva su clave de registro y su prefijo `mcp__smart_retrieval__`. No hay renombrado de paquete
+ni de herramienta, y no hay shim: las dos rutas de importación existen y ninguna reemplaza a la otra.
+
+- **Una sola fuente de verdad.** Todo vive en este repositorio. Las copias instaladas de la extensión
+  (`~/.gentle-shell/agent/extensions/smart-retrieval` y `~/.pi/agent/extensions/smart-retrieval`) son
+  **artefactos generados**: se sincronizan con `python3 tools/settings/sync_installed_extension.py` y no se
+  editan a mano, así que el host nunca corre una versión que este árbol no tenga.
+- **Configuración neutra de proveedor.** Los nombres genéricos son `JAI_CTX_*`; los antiguos `NAN_*` siguen
+  funcionando como alias, campo por campo, y un `JAI_CTX_*` explícito gana. Ningún endpoint, modelo o
+  credencial está cableado.
+- **Herramientas cargables.** `enableSmartSearch` / `enableFindRelated` (`JAI_CTX_ENABLE_SMART_SEARCH` /
+  `JAI_CTX_ENABLE_FIND_RELATED`) deciden qué se publica. Ausente o `null` significa activada, así que el
+  fichero de ajustes que nunca menciona estos interruptores carga exactamente las dos herramientas de siempre.
+- **Modos `read` y `full`.** `JAI_CTX_MODE=read` (el valor por defecto) delega y no escribe nada: ni una caché,
+  ni un sidecar, ni un directorio. `full` permite que el módulo mantenga su propio estado, y solo bajo sus dos
+  rutas.
+- **El comportamiento de hoy es el valor por defecto.** `read`, las dos herramientas activadas y los nombres de
+  siempre: una instalación que no toca nada ve exactamente lo que veía. Una guía corta de las tres capacidades
+  y del contrato congelado está en [`docs/jai-context-retrieval.md`](docs/jai-context-retrieval.md).
 
 ## At a glance
 
@@ -25,7 +50,7 @@ Semantic retrieval for any memory store — embeddings + rerank over candidate l
 | **Memory relations** | opt-in, no dependency, no graph DB: one budgeted hop adds **+1** / **+2** items to `find_related` (`2` / `6` relations read, `+0.080 ms` median in-process), the direct prefix and the four result keys unchanged | [Memory relations](#memory-relations--one-budgeted-hop-no-graph-database) |
 | **Query routing** | off by default, no dependency, no model: **5/5** reference queries decide the strategy the design document freezes, and the chosen fusion moves the order on a fixed pool | [Routing per query](#routing-per-query-nan_router-off-by-default) |
 | **Quality telemetry** | opt-in, zero dependencies: an event now names the plan that produced it — `strategy`, `fusion_name`, `rule_id`, `outcome` — while a call that names none writes exactly its old key set | [Optional quality fields](#optional-quality-fields-schema-version-2) |
-| **Tests** | **518** in the suite; the fallback path needs no key | [Tests](#tests) |
+| **Tests** | **991** in the suite; the fallback path needs no key | [Tests](#tests) |
 
 ## Why
 
@@ -1536,7 +1561,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**757 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**991 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 
