@@ -46,6 +46,7 @@ py-modules = [
   "late_interaction",
   "candidate_store",
   "parallel",
+  "jai_context_retrieval",
 ]
 
 [tool.pytest.ini_options]

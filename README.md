@@ -276,6 +276,46 @@ para que un dedazo no pueda esconder una herramienta que el usuario no quería q
 Los dos interruptores no son credenciales y no llevan credencial: se pueden escribir en el fichero de
 ajustes sin problema, y un valor que no sea booleano se rechaza al cargar (`must be a boolean`).
 
+### Modo de recuperación de contexto: `JAI_CTX_MODE`
+
+`src/jai_context_retrieval.py` es un **módulo paralelo**: envuelve `SmartRetrieval` y delega las dos
+herramientas con el mismo contrato de resultado (diez claves en una búsqueda, cuatro en `find_related`). No
+añade, renombra ni quita ninguna clave, y el nombre del módulo y el de `smart_retrieval` conviven en el
+mismo repositorio (`pyproject.toml`, `py-modules`).
+
+| Variable | Ajuste (JSON) | Por defecto | Qué hace |
+|---|---|---|---|
+| `JAI_CTX_MODE` | `jaiContextMode` | `read` | `read` delega y no escribe nada; `full` puede escribir sus dos sidecars |
+| `JAI_CTX_WIKI_PATH` | — | `~/.engram/smart-retrieval/jai-context/wiki.json` | las filas de notas que `full` escribe |
+| `JAI_CTX_SIDECAR_PATH` | — | `~/.engram/smart-retrieval/jai-context/provenance.json` | el registro de procedencia que `full` escribe |
+
+**`read` es el valor por defecto y el comportamiento de hoy**: la fachada delega y no hace nada más — ni
+una escritura, ni una caché, ni un sidecar, ni un directorio. Engram sigue siendo de solo lectura, así que
+una instalación que ya corre junto a gentle Engram ve exactamente lo que veía antes.
+
+**`full`** deja que el módulo tenga su propio estado, y **solo** bajo esas dos rutas. La procedencia es un
+canal lateral (`provenance(query_o_id)`): nunca viaja como clave del resultado, porque el contrato del
+resultado está congelado. `ingest_note(title, content)` es idempotente por título y hash SHA-256 del
+contenido: reingestionar la misma nota añade **0 filas** y no escribe ni un byte. En `full` no se escribe
+nunca `engram.db`: el módulo no importa ni `sqlite3`.
+
+```python
+from jai_context_retrieval import ContextRetrieval
+
+retriever = ContextRetrieval(mode="full")
+retriever.ingest_note("Modo review", "el gate corre una vez por unidad")
+retriever.ingest_note("Modo review", "el gate corre una vez por unidad")  # added: 0
+retriever.wiki_index()["count"]                                            # 1
+retriever.provenance(1)["content_hash"]                                    # sha256 del contenido
+```
+
+Un valor de modo distinto de `read` y `full` **lanza** `ValueError` en vez de caer al valor por defecto, y
+el fichero de ajustes lo rechaza al cargar (`invalid value 'write'`): una errata no puede hacer que `full`
+parezca ejecutado. En `read`, `ingest_note()` lanza `PermissionError` y no crea nada.
+
+No se reclama ninguna mejora de calidad: es el mismo recuperador detrás de un interruptor de modo, y el
+objetivo es que `read` no pueda haber cambiado.
+
 ### Provider-neutral names and strict mode (`JAI_CTX_*`)
 
 The layer is not tied to one vendor. Embeddings and rerank are two capabilities that each resolve
@@ -1421,6 +1461,7 @@ Small composable pieces, each independently testable:
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db`; projects `created_at`/`updated_at` into `TemporalFields` when the schema declares them |
+| `ContextRetrieval` | `src/jai_context_retrieval.py` | the context memory/wiki facade: delegates both tools unchanged and adds `JAI_CTX_MODE=read` (default, writes nothing) / `full` (writes only its own wiki and provenance sidecars) |
 | MCP server | `tools/mcp/smart_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
 
 Deliberate non-goals, so the shape stays a library and not a platform: the ones listed in [What it deliberately

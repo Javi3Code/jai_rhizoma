@@ -60,6 +60,13 @@ MAPPING = {
     # mentions them keeps emitting exactly the lines it emitted before.
     "enableSmartSearch": "JAI_CTX_ENABLE_SMART_SEARCH",
     "enableFindRelated": "JAI_CTX_ENABLE_FIND_RELATED",
+    # The retrieval mode (T3, jai-context-retrieval): `read` keeps the module a
+    # read-only helper alongside gentle Engram, `full` lets it own its sidecars.
+    # Appended last for the same reason as the two families above: a settings
+    # file that never mentions it keeps emitting exactly the lines it emitted
+    # before, and `null` (what the shipped example holds) emits nothing, so the
+    # untouched install stays in the shipped `read` mode.
+    "jaiContextMode": "JAI_CTX_MODE",
 }
 
 # Schema for validation
@@ -122,6 +129,15 @@ SCHEMA = {
     # that removes a tool (`tools/mcp/smart_retrieval_mcp.py`, `tool_enabled`).
     "enableSmartSearch": {"type": "boolean", "nullable": True},
     "enableFindRelated": {"type": "boolean", "nullable": True},
+    # The retrieval mode (T3). Two names and no third: an unknown value makes
+    # `src/jai_context_retrieval.resolve_mode` raise, so the settings file must
+    # refuse it at load time instead of handing the module a value it would
+    # crash on. `null` emits nothing and resolves to `read`, today's behaviour.
+    "jaiContextMode": {
+        "type": "string",
+        "enum": ["read", "full"],
+        "nullable": True,
+    },
     "reviewMode": {"type": "boolean", "nullable": True},
     # Plugin-level switches: they decide HOW the capability is registered, so
     # they intentionally have no environment mapping.

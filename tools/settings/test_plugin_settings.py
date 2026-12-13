@@ -576,6 +576,80 @@ class TestToolSwitches(unittest.TestCase):
                 self.assertFalse(settings_bridge.is_forbidden_key(key))
 
 
+class TestContextModeSetting(unittest.TestCase):
+    """The retrieval mode: read-only alongside gentle Engram, or full (T3).
+
+    `JAI_CTX_MODE` is the one setting that decides whether the module may write
+    at all, so it has exactly two accepted values and no third. Absent or `null`
+    emits nothing, which is what keeps an untouched install in `read` mode --
+    today's behaviour -- and the bridge's output byte-identical.
+    """
+
+    KEY = "jaiContextMode"
+    VARIABLE = "JAI_CTX_MODE"
+
+    def test_each_mode_converts_to_its_variable(self):
+        for mode in ("read", "full"):
+            with self.subTest(mode=mode):
+                result = run_bridge(json.dumps({self.KEY: mode}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    result.stdout.strip().split('\n'), [f"{self.VARIABLE}={mode}"]
+                )
+
+    def test_absent_and_null_emit_nothing(self):
+        for settings in ({}, {self.KEY: None}):
+            with self.subTest(settings=settings):
+                result = run_bridge(json.dumps(settings))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "")
+
+    def test_a_third_mode_is_refused_by_name(self):
+        # A value the module would raise on must not reach the environment:
+        # the bridge names the setting here, at load time.
+        result = run_bridge(json.dumps({self.KEY: "write"}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Validation Error", result.stderr)
+        self.assertIn("invalid value 'write'", result.stderr)
+        self.assertIn("read", result.stderr)
+        self.assertIn("full", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_a_non_string_is_refused(self):
+        for value in (True, 1, ["read"]):
+            with self.subTest(value=json.dumps(value)):
+                result = run_bridge(json.dumps({self.KEY: value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn(self.KEY, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_the_key_is_mapped_last_and_is_not_a_credential(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        import settings_bridge
+
+        self.assertEqual(settings_bridge.MAPPING[self.KEY], self.VARIABLE)
+        # Appended last, like the generic family and the tool switches, so a
+        # legacy settings file keeps its line order.
+        self.assertEqual(list(settings_bridge.MAPPING)[-1], self.KEY)
+        self.assertFalse(settings_bridge.is_forbidden_key(self.KEY))
+
+    def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
+        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        with open(example, "r", encoding="utf-8") as f:
+            shipped = json.load(f)
+        self.assertIn(self.KEY, shipped)
+        self.assertIsNone(shipped[self.KEY])
+        result = subprocess.run(
+            ['python3', 'tools/settings/settings_bridge.py', example],
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(self.VARIABLE, result.stdout)
+
+
 class TestCredentialKeyShapes(unittest.TestCase):
     """The settings file refuses a *credential-shaped name*, not every name that
     happens to contain the word.
@@ -895,6 +969,10 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         # that never mentions them loads both tools, so they emit no line.
         "enableSmartSearch": None,
         "enableFindRelated": None,
+        # The retrieval mode added by T3 (jai-context-retrieval), null for the
+        # same reason: an untouched install stays in `read` mode and emits no
+        # line, so the golden stdout below cannot move.
+        "jaiContextMode": None,
     }
 
     EXPECTED_STDOUT = (

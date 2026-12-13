@@ -22,5 +22,6 @@
   "embedMaxChars": null,
   "rerankBaseUrl": null,
   "rerankModel": null,
-  "reviewMode": null
+  "reviewMode": null,
+  "jaiContextMode": null
 }
