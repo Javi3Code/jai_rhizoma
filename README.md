@@ -220,6 +220,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_DEDUP_THRESHOLD` | `0.8` | Jaccard cut of the opt-in candidate dedup, in `(0, 1]`. Read **only** when a `dedup.SemanticDedup` is injected into the retriever, so with the default `dedup=None` a stale value in the environment changes nothing and cannot fail a search. A value outside the range, or one that is not a number, raises instead of falling back: this setting decides which candidates disappear from a result. Blank means unset. See [semantic candidate deduplication](#semantic-candidate-deduplication) |
 | `NAN_INVALIDATIONS_PATH` | beside the embedding cache | the invalidation sidecar (`invalidations.json`) the opt-in contradiction stage reads. A single JSON file with a `version` and one entry per closed memory — never a row in `engram.db`, which stays read-only. Read **only** when a `contradiction.InvalidationStage` is constructed, so with the default `invalidations=None` a stale value changes nothing. Unset puts it in the embedding cache's directory (`~/.engram/smart-retrieval/invalidations.json` when `NAN_CACHE_PATH` is the default one) and leaves it unread when that cache is in memory; `-` or `off` disables it. A missing, corrupt or wrong-shaped file is an empty sidecar, never a failed search. See [contradiction detection](#contradiction-detection-by-bi-temporal-invalidation) |
 | `NAN_MEMORY_GRAPH_PATH` | beside the embedding cache | the relationship sidecar (`memory_graph.sqlite3`, one `relations` table) the opt-in expansion hop reads. Opened **read-only and never created**, so the file's absence is the shipped behaviour: `find_related` returns its direct neighbourhood exactly as before and no search writes state. Unset looks for it in the embedding cache's directory (`~/.engram/smart-retrieval/memory_graph.sqlite3` when `NAN_CACHE_PATH` is the default one) and finds nothing when that cache is in memory; `-` or `off` disables it whatever else is set; an explicit path reads that file. See [memory relations](#memory-relations--one-budgeted-hop-no-graph-database) |
+| `NAN_EXPLAIN` | unset → off | **opt-in** score explanation: with the literal `1`, every *ranked* `smart_search` result carries one extra `score_parts` object with the components that produced its `hybrid_score` — `keyword`, `semantic`, `rerank`, `fusion`, `memory_boost`, `invalidation`, `hybrid` — and nothing else about the result changes. Unset, blank or **any** other value (`0`, `true`, a typo) means off: no key is added and nothing is raised, because this reports on a run that already happened. The frozen ten-key contract is the default and the only shape a caller can rely on. See [optional score explanation](#optional-score-explanation-nan_explain-off-by-default) |
 | `NAN_TELEMETRY_PATH` | unset | **opt-in** runtime telemetry: set a JSONL path and every tool call appends one event (see below) |
 | `NAN_TELEMETRY_MAX_BYTES` | `1048576` | rotate the live telemetry log to a dated sibling past this size |
 | `NAN_MAX_RETRIES` | `2` | bounded retries on 429 / 5xx, honouring `Retry-After` |
@@ -1237,6 +1238,68 @@ graph.close()
 
 retriever = SmartRetrieval(provider=provider, relationships=MemoryGraph(path, read_only=True))
 retriever.find_related(1, top_k=5)             # direct neighbours + one budgeted hop
+```
+
+### Optional score explanation (`NAN_EXPLAIN`, off by default)
+
+A `hybrid_score` is a product of several stages and four numbers, so when a result moves there is nothing in a
+result that says *which* stage moved it. The explanation is a debugging answer to that, and it lives **outside**
+the frozen result contract: with `NAN_EXPLAIN=1` each ranked result grows one `score_parts` object, and with the
+variable unset — or holding anything but `1` — the result has exactly the ten contract keys it always had.
+
+```bash
+export NAN_EXPLAIN=1      # opt-in; unset it and the contract is the ten keys again
+```
+
+| Part | What it is |
+| :--- | :--- |
+| `keyword` | the first-stage keyword score for this candidate (`keyword_score`) |
+| `semantic` | the cosine similarity of query and content (`semantic_score`) |
+| `rerank` | the reranker's score for this candidate (`rerank_score`), `0.0` outside the rerank depth |
+| `fusion` | the fusion stage's own output, **before** the two multipliers |
+| `memory_boost` | the recency/trust multiplier `MemoryFactors.boost` returned, in `[0, 1]` |
+| `invalidation` | the bi-temporal multiplier, `1.0` unless an `InvalidationStage` is injected |
+| `hybrid` | the score the ranking used (`hybrid_score`) |
+
+The invariant is the arithmetic, and it is checked against the result's own keys rather than restated:
+
+```text
+fusion = 0.2·keyword + 0.5·semantic + 0.3·rerank     # the defaults in fusion.DEFAULT_W_*
+hybrid = fusion × memory_boost × invalidation        # what the boost loop computed
+```
+
+The product holds for every strategy. The weighted sum is the default `weighted` fusion's own arithmetic; under
+`rrf` (rank-only), `gated` (one of the two above, per query) or `convex`/`logodds` (normalised signals) `fusion` is
+that strategy's output, which is exactly what makes the field worth reading — it names the number the strategy
+produced, not a formula re-derived here.
+
+Two details worth knowing before reading a table of these numbers:
+
+- **`fusion` is pre-boost.** The result's own `fusion_score` key keeps its pre-existing meaning — the post-boost
+  score, equal to `hybrid_score` — so the explanation is the only place the raw fusion output is visible. That is
+  deliberate: the frozen keys do not move, and the diagnosis happens in the new object.
+- **A path that fused nothing says so with identity multipliers.** On the `KeywordProvider` fallback and on the
+  degraded exit, `semantic`, `rerank` are `0.0`, `memory_boost` and `invalidation` are `1.0`, and `fusion` equals
+  the keyword score the ordering key already holds. A search that returns before ranking anything (no content, no
+  vector from the store) has no components to report and returns the ten keys untouched even with the flag on.
+
+**What it carries, and what it must never carry.** Numbers the stages already computed: no raw query, no id, no
+credential, no endpoint, no free text. Every value is a `float` and the key order is fixed, so two runs over the
+same data serialise the same bytes. Telemetry is unchanged: the optional quality fields are a closed vocabulary, and
+no explanation reaches the event log.
+
+**What this is not.** It is not a retrieval-quality gain and it moves no ordering, no score and no other key: the
+same query returns the same `hybrid_score` for the same candidate with the flag on and off. It is explainability
+for debugging a ranking, and it is claimed as nothing else.
+
+```python
+import os
+from smart_retrieval import SmartRetrieval
+
+os.environ["NAN_EXPLAIN"] = "1"
+retriever = SmartRetrieval(provider=provider, store=store)
+for result in retriever.smart_search("modelo de embeddings", candidates):
+    print(result["hybrid_score"], result["score_parts"])
 ```
 
 ## Design

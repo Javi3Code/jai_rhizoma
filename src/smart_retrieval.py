@@ -26,7 +26,57 @@ from late_interaction import (
     supports_token_vectors,
 )
 
-__all__ = ["SmartRetrieval", "NaNProvider", "KeywordProvider", "OpenAIProvider", "Provider"]
+__all__ = [
+    "SmartRetrieval",
+    "NaNProvider",
+    "KeywordProvider",
+    "OpenAIProvider",
+    "Provider",
+    "resolve_explain",
+    "EXPLAIN_ENV",
+    "SCORE_PARTS_KEY",
+    "SCORE_PARTS_FIELDS",
+]
+
+
+# The opt-in explanation flag (T19 / P2-18). The result contract is frozen at ten
+# keys, so this is a variable rather than a new default: a debugging aid that
+# moves the shape of every answer is one nobody can leave on.
+EXPLAIN_ENV: str = "NAN_EXPLAIN"
+
+# The key the explanation travels under, and the components it carries, in a
+# fixed order: the three signals that entered fusion, fusion's own output, the
+# two multipliers applied to it, and the score they produced. Every value is a
+# number the stages already computed -- nothing is estimated, and nothing about
+# the query, the caller or an endpoint is echoed.
+SCORE_PARTS_KEY: str = "score_parts"
+SCORE_PARTS_FIELDS: tuple = (
+    "keyword",
+    "semantic",
+    "rerank",
+    "fusion",
+    "memory_boost",
+    "invalidation",
+    "hybrid",
+)
+
+
+def resolve_explain(
+    env: Optional[Dict[str, str]] = None, explicit: Optional[bool] = None
+) -> bool:
+    """Whether a result may carry ``score_parts``.
+
+    Only the literal ``1`` (surrounding whitespace ignored) turns it on. Every
+    other value -- unset, blank, ``0``, ``true``, ``yes``, a typo -- leaves it
+    off instead of raising: ``NAN_STRATEGY`` decides what runs and must fail
+    loudly, while this decides what is *reported* about a run that already
+    happened, so a mistyped diagnostic must not cost a query. An explicit
+    argument wins over the environment, as it does for ``reranker``.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    source = os.environ if env is None else env
+    return str(source.get(EXPLAIN_ENV, "")).strip() == "1"
 
 
 class SmartRetrieval:
@@ -50,6 +100,7 @@ class SmartRetrieval:
         invalidations: Optional[Any] = None,
         relationships: Optional[Any] = None,
         reranker: Optional[str] = None,
+        explain: Optional[bool] = None,
         smart_threshold: float = 0.6,
         soft_threshold: float = 0.3
     ):
@@ -130,6 +181,27 @@ class SmartRetrieval:
                 with a ``RuntimeWarning`` that names the variable and the missing
                 capability -- never silently, and never as a change to a result
                 key. An unknown value raises, like ``NAN_STRATEGY``.
+            explain: Whether each result carries ``score_parts``, the components
+                that produced its ``hybrid_score`` (T19 / P2-18). ``None`` (the
+                default) resolves ``NAN_EXPLAIN``, and only the literal ``1``
+                turns it on; an explicit argument wins over the environment.
+                Off, a result has exactly the ten keys of the frozen contract,
+                which is why the key is stripped in ``_apply_contract_keys``
+                even from a candidate a caller passed in carrying one. On, the
+                returned dicts grow one extra object mapping ``keyword``,
+                ``semantic``, ``rerank``, ``fusion``, ``memory_boost``,
+                ``invalidation`` and ``hybrid`` to numbers the stages already
+                computed -- ``hybrid == fusion × memory_boost × invalidation``,
+                with ``fusion`` stated *before* the two multipliers (the result's
+                own ``fusion_score`` key keeps its pre-existing post-boost
+                meaning). On the keyword and degraded paths no fused stage runs,
+                so the multipliers are ``1.0`` and ``fusion`` equals the keyword
+                score the ordering key already holds. A search that returns
+                before ranking anything (no candidate content, or no vector from
+                the store at all) has no components to report, so it returns the
+                ten keys untouched even with the flag on. It changes no ordering,
+                no score and no other key: this is explainability, not a
+                retrieval improvement.
             smart_threshold: DEPRECATED and unused. Kept only so existing callers keep
                 working. Tier assignment is now derived from the per-query score
                 distribution in ``tiering.tiers`` -- a fixed absolute cut was the
@@ -197,6 +269,11 @@ class SmartRetrieval:
                     stacklevel=2,
                 )
         self.reranker = requested_reranker
+        # The opt-in score explanation (T19 / P2-18). Resolved once here, from
+        # the argument or NAN_EXPLAIN, so one retriever cannot explain one
+        # result and hide the next; the MCP builds a retriever per call, so a
+        # per-call environment still decides.
+        self.explain = resolve_explain(explicit=explain)
         self.smart_threshold = smart_threshold
         self.soft_threshold = soft_threshold
         
@@ -241,10 +318,16 @@ class SmartRetrieval:
         the view must not survive into a returned dict. Dropping it in this one
         funnel covers every exit path — semantic, keyword fallback, degraded —
         including a caller that passes candidates in already projected.
+
+        ``score_parts`` is dropped here for the same reason (T19 / P2-18): the
+        flag is the only thing that may add it, so a candidate that arrives
+        carrying one cannot leak it into an output whose contract is the ten
+        keys. The explained paths attach it *after* this funnel, never before.
         """
         new_r = {
             k: v for k, v in r.items()
-            if not str(k).startswith(TEMPORAL_METADATA_PREFIX)
+            if k != SCORE_PARTS_KEY
+            and not str(k).startswith(TEMPORAL_METADATA_PREFIX)
         }
         
         defaults = {
@@ -272,6 +355,22 @@ class SmartRetrieval:
         
         return new_r
 
+    def _explained(self, result: Dict[str, Any], parts: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach the explanation to *result*, or return it untouched.
+
+        The single place the flag is consulted for a result shape, so "no key
+        unless ``NAN_EXPLAIN=1``" is one branch instead of one per exit path.
+        Values are coerced through ``float`` so what a caller serialises is
+        always a JSON number, and the key order is ``SCORE_PARTS_FIELDS``'s so
+        two runs over the same data produce the same bytes.
+        """
+        if not self.explain:
+            return result
+        result[SCORE_PARTS_KEY] = {
+            name: float(parts[name]) for name in SCORE_PARTS_FIELDS
+        }
+        return result
+
     def smart_search(
         self, 
         query: str, 
@@ -298,6 +397,19 @@ class SmartRetrieval:
                 new_r["fusion_score"] = new_r["hybrid_score"]
                 if self._auto_fallback_reason:
                     new_r["degraded_reason"] = self._auto_fallback_reason
+                # No semantic, fusion or boost stage runs on this path, so the
+                # explanation says exactly that: one signal, identity
+                # multipliers, and a fused score equal to the keyword score the
+                # ordering key already holds.
+                new_r = self._explained(new_r, {
+                    "keyword": new_r["keyword_score"],
+                    "semantic": 0.0,
+                    "rerank": 0.0,
+                    "fusion": new_r["hybrid_score"],
+                    "memory_boost": 1.0,
+                    "invalidation": 1.0,
+                    "hybrid": new_r["hybrid_score"],
+                })
                 ranked.append(new_r)
             
             ranked.sort(key=lambda r: r["keyword_score"], reverse=True)
@@ -388,8 +500,10 @@ class SmartRetrieval:
                     )
                 )
             boosted_scores = []
+            memory_boosts = []
             for i, r in enumerate(keyword_results):
                 boost = self.memory_factors.boost(r, now=now)
+                memory_boosts.append(boost)
                 boosted_scores.append(
                     fusion_scores[i] * boost * invalidation_factors[i]
                 )
@@ -428,6 +542,18 @@ class SmartRetrieval:
                 new_r["fusion_score"] = boosted_scores[i]
                 new_r["hybrid_score"] = boosted_scores[i]
                 new_r["tier"] = survivor_tiers[position]
+                # The components, read from the lists the stages above filled:
+                # nothing is recomputed, so an explanation cannot disagree with
+                # the number it explains.
+                new_r = self._explained(new_r, {
+                    "keyword": keyword_scores[i],
+                    "semantic": semantic_scores[i],
+                    "rerank": rerank_scores[i],
+                    "fusion": fusion_scores[i],
+                    "memory_boost": memory_boosts[i],
+                    "invalidation": invalidation_factors[i],
+                    "hybrid": boosted_scores[i],
+                })
                 enhanced_results.append(new_r)
 
             enhanced_results.sort(key=lambda x: x["hybrid_score"], reverse=True)
@@ -435,8 +561,9 @@ class SmartRetrieval:
 
         except Exception as e:
             self._degraded_count += 1
-            return [
-                self._apply_contract_keys({
+            degraded = []
+            for r in keyword_results:
+                new_r = self._apply_contract_keys({
                     **r,
                     "provider": self.provider.name(),
                     "tier": "keyword",
@@ -445,8 +572,20 @@ class SmartRetrieval:
                     "hybrid_score": float(r.get("keyword_score", 0.0)),
                     "degraded_reason": type(e).__name__,
                 })
-                for r in keyword_results
-            ]
+                # A degraded result is still a result, and the stage it never
+                # reached is the reason its score is the keyword score: the
+                # explanation states the identity multipliers rather than
+                # leaving the reader to infer them from a missing key.
+                degraded.append(self._explained(new_r, {
+                    "keyword": new_r["keyword_score"],
+                    "semantic": 0.0,
+                    "rerank": 0.0,
+                    "fusion": new_r["hybrid_score"],
+                    "memory_boost": 1.0,
+                    "invalidation": 1.0,
+                    "hybrid": new_r["hybrid_score"],
+                }))
+            return degraded
 
     # The closed reason vocabulary find_related() reports. Anything outside it
     # would make the log unqueryable, so new branches must reuse a name here.
