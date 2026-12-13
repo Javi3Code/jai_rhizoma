@@ -222,6 +222,14 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
     return retriever
 
 def get_engram_source():
+    """The read-only ``EngramSource`` the ``engram`` candidate store wraps.
+
+    Kept as its own function because it is the seam three things already meet
+    at: the ``NAN_ENGRAM_DB`` setting, the observation-by-id lookup
+    ``find_related`` cannot do without (a candidate pool is not a row store),
+    and the tests that replace it with a recording stand-in. One function, one
+    open, one place to patch.
+    """
     # Add src to path
     current_dir = os.path.dirname(os.path.abspath(__file__))
     src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
@@ -230,6 +238,39 @@ def get_engram_source():
     
     import sources
     return sources.EngramSource(db_path=os.environ.get("NAN_ENGRAM_DB") or None)
+
+
+def resolve_candidate_source_name(env: Optional[Mapping[str, str]] = None) -> str:
+    """Which candidate store feeds the pool: ``NAN_CANDIDATE_SOURCE``, else ``engram``.
+
+    Asked once per call and before any read, so a typo in the variable raises
+    as the configuration error it is instead of being reported as a failed
+    Engram read. Unset, blank or ``engram`` leaves the shipped behaviour alone.
+    """
+    import candidate_store
+
+    source: Mapping[str, str] = os.environ if env is None else env
+    return candidate_store.resolve_candidate_name(environ=source)
+
+
+def get_candidate_store(name: Optional[str] = None, engram_source=None):
+    """The candidate store ``name`` names, or the configured one.
+
+    The ``engram`` adapter wraps ``get_engram_source()`` -- or the source the
+    caller already resolved, so a tool that needs both never opens the database
+    twice -- and every other name comes from ``candidate_store``'s registry,
+    where an optional adapter owns its own optional import. The default is
+    ``engram``, and an unknown name raises instead of falling back.
+    """
+    import candidate_store
+
+    key = candidate_store.resolve_candidate_name(name)
+    if key == "engram":
+        return candidate_store.EngramCandidateStore(
+            source=engram_source if engram_source is not None else get_engram_source()
+        )
+    return candidate_store.resolve_candidate_source(key)
+
 
 def get_telemetry() -> telemetry.NullTelemetry:
     """Telemetry is opt-in: only a NAN_TELEMETRY_PATH setting turns it on."""
@@ -363,20 +404,33 @@ def run_smart_search(
     if keyword_results is None and use_engram_candidates:
         source_obj = None
         try:
-            source_obj = get_engram_source()
-            if not source_obj.is_available():
-                return [], "Engram DB is unavailable. Please ensure Engram is running and ~/.engram/engram.db is accessible."
+            from candidate_store import candidate_row
+
+            # Resolved first: an unknown NAN_CANDIDATE_SOURCE is a configuration
+            # error and raises past the read's handlers (see `except ValueError`).
+            candidate_name = resolve_candidate_source_name()
+            if candidate_name == "engram":
+                source_obj = get_engram_source()
+            store = get_candidate_store(candidate_name, source_obj)
+            if not store.is_available():
+                if store.name == "engram":
+                    return [], "Engram DB is unavailable. Please ensure Engram is running and ~/.engram/engram.db is accessible."
+                return [], f"Candidate source '{store.name}' is unavailable."
             # Wider than top_k: the first stage is a LIKE over at most eight
             # OR-joined terms, so the requested count is a ceiling on the pool
             # only after the semantic stages have ranked a real neighbourhood.
-            keyword_results = source_obj.candidates(query, top_k=pool_width)
-            source = "engram_db"
-            if source_obj.last_error:
+            keyword_results = [
+                candidate_row(candidate) for candidate in store.search(query, top_k=pool_width)
+            ]
+            # The telemetry value names where the pool came from. ``engram_db``
+            # is unchanged for the default; a swapped store says its own name.
+            source = "engram_db" if store.name == "engram" else f"{store.name}_store"
+            if store.last_error:
                 # The read never raises; it records what went wrong instead.
                 # A broken read returns [] exactly like a legitimately empty
                 # pool, so the cause is surfaced here: one stderr line marking
                 # the event degraded. What the tool returns does not change.
-                kind, _, detail = str(source_obj.last_error).partition(": ")
+                kind, _, detail = str(store.last_error).partition(": ")
                 if kind == "engram_unavailable":
                     degraded_reason = "engram_unavailable"
                     log_error(f"smart_search: Engram store unavailable ({detail})")
@@ -385,6 +439,10 @@ def run_smart_search(
                     log_error(f"smart_search: Engram read failed ({detail})")
         except ImportError:
             return [], "Keyword results were requested but EngramSource (src/sources.py) is missing. Please provide keyword_results or install the module."
+        except ValueError:
+            # A misconfigured NAN_CANDIDATE_SOURCE is not an Engram read failure:
+            # a typo must fail loudly instead of degrading into an empty result.
+            raise
         except Exception as e:
             return [], f"Error fetching candidates from Engram: {str(e)}"
 
@@ -473,6 +531,13 @@ def run_find_related(
                 log_error(f"find_related: Engram DB unavailable; obs {obs_id} was not resolved")
             else:
                 try:
+                    from candidate_store import candidate_row
+
+                    # The observation is still resolved from Engram -- it is the
+                    # row store, and a candidate source is not -- while the pool
+                    # comes from whichever store NAN_CANDIDATE_SOURCE names.
+                    candidate_name = resolve_candidate_source_name()
+                    store = get_candidate_store(candidate_name, source_obj)
                     if content is None:
                         row = source_obj.get(obs_id)  # None for unknown/deleted ids
                         if row:
@@ -480,8 +545,14 @@ def run_find_related(
                     if not corpus and content is not None:
                         # Wider than top_k so the semantic layer orders a real
                         # neighbourhood instead of just the requested count.
-                        corpus = source_obj.candidates(content, top_k=max(top_k, 20))
-                        source = "engram_db"
+                        corpus = [
+                            candidate_row(candidate)
+                            for candidate in store.search(content, top_k=max(top_k, 20))
+                        ]
+                        source = "engram_db" if store.name == "engram" else f"{store.name}_store"
+                except ValueError:
+                    # A misconfigured NAN_CANDIDATE_SOURCE is not a degraded read.
+                    raise
                 except ImportError as e:
                     degraded_reason = "engram_unavailable"
                     log_error(f"find_related: Engram read is unavailable ({e})")

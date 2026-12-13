@@ -125,6 +125,9 @@ On 75 queries, and without the lexical class regressing: numbers, intervals and 
   OpenAI-compatible endpoint works.
 - **A place to land later.** Engram's schema already reserves `observations.embedding`; when its own vector
   search ships, these pieces plug into that column instead of a side cache.
+- **Swap the candidate source, keep the ranking.** `candidate_store.CandidateStore` is the seam: Engram, an
+  in-memory pool or the caller's own corpus behind one protocol, selected by `NAN_CANDIDATE_SOURCE`, with `engram`
+  still the default. No vector database joins the required set.
 - **Opt into per-token scoring if you ever have token vectors.** `late_interaction.maxsim` is four lines of
   standard-library arithmetic behind an extra that installs nothing; it is never on the default path.
 
@@ -209,6 +212,7 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 | `NAN_TIMEOUT` | `30` | per-request timeout, seconds |
 | `NAN_CACHE_COMPACT_ENTRIES` | unset → four times the snapshot | how many journal lines may shadow the embedding cache's snapshot before it is folded back. Unset means the threshold scales with the cache — four times the snapshot's entry count, with a floor of 256 — which is what keeps the amortised cost of one stored vector flat; a positive integer pins the count instead, so a small cache folds back at a known size. Anything else means unset. See [the embedding cache file](#the-embedding-cache-file) |
 | `NAN_POOL_WIDTH` | `max(4 * top_k, 60)` | how many candidates the lexical first stage fetches for a `smart_search` that reads Engram's pool. `smart_search` over-fetches at this width and still returns `top_k`: asking for exactly `top_k` candidates left the semantic, rerank and fusion stages reordering those few memories, so no ordering improvement could beat that permutation. `top_k` reaches the retriever untouched, and a caller-supplied `keyword_results` pool is never over-fetched. Anything that is not a positive integer falls back to the default |
+| `NAN_CANDIDATE_SOURCE` | `engram` | which candidate store the transport reads its pool from: `engram` (the shipped read of `~/.engram/engram.db`, or `NAN_ENGRAM_DB`), `memory` (an empty in-process store) or `caller` (a pool the caller supplies), plus any adapter registered with `register_candidate_source`. Unset, blank or an explicit `engram` leaves the tool output byte-identical; an unknown value raises `ValueError` instead of degrading into an empty result. `find_related` still resolves the observation itself from Engram, because a candidate store is not a row store. See [interchangeable candidate stores](#interchangeable-candidate-stores--a-seam-not-a-second-read) |
 | `NAN_STRATEGY` | `weighted` | the plan's strategy: `weighted` / `rrf` / `gated` / `keyword`. An unknown value raises `ValueError` instead of running on the default, and the transport builds the fusion from the resulting plan. `NAN_FUSION` is the pre-T6 spelling of the same setting and is still honoured; `NAN_STRATEGY` wins when both are set. `weighted` stays the default; `gated` is reachable only by asking for it |
 | `NAN_ROUTER` | `off` | per-query routing: `on` analyzes each query (`src/query_features.py`, stdlib only) and lets the first true rule of `R0`..`R8` decide its strategy, `off` keeps the single plan `NAN_STRATEGY` defines. An explicit `NAN_STRATEGY`/`NAN_FUSION` always wins over an inferred rule, an unknown value raises `ValueError`, and the plan used is logged as `strategy`/`fusion_name`/`rule_id` ([runtime telemetry](#optional-quality-fields-schema-version-2)). See [routing per query](#routing-per-query-nan_router-off-by-default) |
 | `NAN_DEDUP_THRESHOLD` | `0.8` | Jaccard cut of the opt-in candidate dedup, in `(0, 1]`. Read **only** when a `dedup.SemanticDedup` is injected into the retriever, so with the default `dedup=None` a stale value in the environment changes nothing and cannot fail a search. A value outside the range, or one that is not a number, raises instead of falling back: this setting decides which candidates disappear from a result. Blank means unset. See [semantic candidate deduplication](#semantic-candidate-deduplication) |
@@ -1014,6 +1018,94 @@ shipped `weighted-raw` fusion its `0.3` weight is therefore not comparable to th
 default, and a reason the normalising fusions exist. The two synthetic tables in this README disagree about which
 document is best, which is exactly why neither is evidence: they show the mechanism, not a ranking quality.
 
+### Interchangeable candidate stores — a seam, not a second read
+
+`src/candidate_store.py` makes the candidate *source* substitutable. `Candidate` is one frozen value object
+(`id`, `title`, `content`, `score`, `metadata`); `CandidateStore` is a `runtime_checkable` protocol with `name`,
+`last_error`, `is_available()`, `search(query, top_k)`, `add`, `upsert` and `delete`. Three adapters ship in
+`CANDIDATE_SOURCES`, and `resolve_candidate_source()` picks one by name or by `NAN_CANDIDATE_SOURCE`, defaulting
+to `engram`:
+
+| Adapter | What it reads | Writes |
+| :--- | :--- | :--- |
+| `engram` (default) | `EngramSource.candidates` — the same OR-joined term query, `deleted_at` filter and `keyword_score DESC, created_at DESC` order; `last_error` mirrored from the read | refused: Engram is the system of record |
+| `memory` | a dict of candidates; **zero** dependencies, no sqlite file, no environment | `add` / `upsert` / `delete` |
+| `caller` | a list the caller already holds, read by reference and never mutated | refused: the list belongs to the caller |
+
+**It is one read, not two.** `EngramCandidateStore.search` delegates to `EngramSource.candidates` and mirrors its
+`last_error`, so the wrapped read returns exactly the rows `EngramSource` returns today, and "nothing found"
+stays distinguishable from "the store is broken". Duplicating that SQL would have been worse than having no
+protocol, which is what the proposal says outright.
+
+**The contract, including the degenerate cases.** Best score first, and a tie keeps the store's own deterministic
+order: insertion order for `memory`/`caller`, the SQL's `created_at` tie-break for `engram`. An empty query, a
+query with no term of three characters, `top_k <= 0` and an unreadable store all return `[]` and never raise.
+`scores` are store-local term-match counts (one point per match in `title` and one in `content`, per term), so
+`memory` and `caller` score the same rows with the same numbers as `engram` — a test pins that equality, so a drift
+in either term policy fails instead of a swapped store quietly returning different values. Writes on a read-only
+adapter raise `ReadOnlyCandidateStoreError` and leave `last_error` explaining why; `memory.add` refuses a duplicate
+id atomically and `upsert` is the verb that replaces.
+
+**No mandatory vector database, and nothing optional at import time.** `OPTIONAL_VECTOR_MODULES` names the packages
+this module must never import — `faiss`, `hnswlib`, `pgvector`, `psycopg`/`psycopg2`, `qdrant_client`, `chromadb` —
+and a test checks `sys.modules` in a clean interpreter. An adapter over any of them is a factory you register:
+`register_candidate_source("qdrant", factory)` imports its client inside that factory, and `replace=True` is
+required to override a shipped name. `dependencies` stays `[]`.
+
+```python
+from candidate_store import resolve_candidate_source, Candidate
+
+store = resolve_candidate_source()               # NAN_CANDIDATE_SOURCE, else engram
+store.search("worktree isolation", top_k=5)      # [Candidate(id=2, score=3.0, ...), ...]
+resolve_candidate_source("memory", candidates=[Candidate(id=1, content="notes")]).search("notes")
+```
+
+**Measured: the same query, two stores.** Four sqlite rows (three live, one soft-deleted) in a throwaway temp
+directory and the same three live rows in memory; `query_terms` keeps `["worktree", "isolation"]`. Artifact
+`.scratch/evidence/T16/demo_output.json`:
+
+| id | `engram` score | `memory` score | `caller` score |
+| :--- | ---: | ---: | ---: |
+| `1` | `3.0` | `3.0` | `3.0` |
+| `2` | `3.0` | `3.0` | `3.0` |
+| `3` | `1.0` | `1.0` | `1.0` |
+
+Same candidates, same scores, and the soft-deleted row 4 absent from all three. Order differs only inside the tie:
+`engram` returns `2, 1, 3` (`created_at DESC`), the list-backed stores `1, 2, 3` (insertion order) — the documented
+per-store tie-break, not a disagreement about score. Both read-only adapters refused `add` with
+`ReadOnlyCandidateStoreError` and a `read_only:` `last_error`; `is_available()` answered every adapter without a
+socket; and the process loaded none of `OPTIONAL_VECTOR_MODULES`.
+
+**Wired into the transport, byte-identically.** `tools/mcp/smart_retrieval_mcp.py` asks
+`resolve_candidate_source_name()` once per call, before any read, and builds the store with `get_candidate_store()`:
+for `engram` it wraps the same `get_engram_source()` the server already had — one open, one read, no second
+connection — and for any other name it takes the registry entry. `candidate_row()` converts a `Candidate` back into
+the row dict the ranking pipeline consumes, key order included (`id`, `title`, `content`, `keyword_score`, then the
+store's `_temporal` view), which is why the default path is byte-identical rather than merely equivalent.
+`smart_search` reads its pool through the store; `find_related` keeps resolving the observation itself from Engram
+— a candidate store is not a row store — and takes only the *pool* from the configured source. The telemetry
+`source` field is unchanged for the default (`engram_db`) and names the adapter otherwise (`memory_store`,
+`caller_store`). A typo raises `ValueError` out of the tool call: `except ValueError: raise` in front of the read's
+handlers, so a misconfiguration is never reported as a degraded Engram read. `NAN_USE_ENGRAM_CANDIDATES=false`
+still disables the automatic pool read whatever the source is.
+
+**Measured: default-path differential against HEAD.** `git archive HEAD` extracted to a temp tree, the same
+fixture database and the same clean environment (keyword provider, every credential variable removed, caches
+`off`), ten arms through `run_smart_search`/`run_find_related`: `top_k=5`, wider `top_k` with the over-fetch, a
+no-match query, a single term, `NAN_POOL_WIDTH=2`, `NAN_USE_ENGRAM_CANDIDATES=false`, an unavailable store path,
+`NAN_CANDIDATE_SOURCE` blank, `find_related(obs_id=1)`, and the `find_related` pool row list itself. Artefacts
+`.scratch/evidence/T16/differential_{base,new}.json` and `differential.diff`: **4734 bytes each, empty diff, empty
+stderr**. A second fixture whose `title`/`content` columns carry `NULL` diffs empty too
+(`differential_null*.json`), which is why `Candidate.title`/`content` pass a `NULL` through instead of rewriting it
+as `""`. `memory`, `caller` and the loud unknown-value failure are new behaviour with no HEAD counterpart; they are
+pinned by tests, not by the differential.
+
+**What this does not claim.** No retrieval-quality change and no recall number: this is storage
+interchangeability, measured as "the same question reaches the same candidates with the same scores through either
+store", not a benchmark — and the frozen baseline (`semantic` recall@1/5/10 `0.660/0.840/0.920` at T1) is context
+for a later comparison, not a column this unit moves. `score` is a term-match count, not a similarity, and it is
+not comparable across stores with different term policies or across queries.
+
 ## Design
 
 Small composable pieces, each independently testable:
@@ -1029,6 +1121,7 @@ Small composable pieces, each independently testable:
 | `contradiction` | `src/contradiction.py` | opt-in bi-temporal invalidation: closed `VERDICTS`, a `(subject_key, slot)` predicate key over four functional slots, the `invalidations.json` sidecar and a stage that scores an invalidated memory `0.0` |
 | `LateInteractionReranker` | `src/late_interaction.py` | optional MaxSim rerank over caller-supplied token vectors: stdlib arithmetic only, `NAN_RERANKER=provider` by default, activated only when a provider declares `token_vectors` |
 | `QueryFeatures` / `RuleRouter` | `src/query_features.py` | opt-in per-query routing (`NAN_ROUTER`): stdlib regex and word counting turn a query into the signals the `R0`..`R8` table reads, so one query carries one `rule_id` and one strategy |
+| `Candidate` / `CandidateStore` | `src/candidate_store.py` | the candidate-source seam: `engram` (delegates to `EngramSource`, read-only), `memory` and `caller`, selected by `NAN_CANDIDATE_SOURCE` with `engram` by default; no vector DB, nothing optional imported at load |
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db`; projects `created_at`/`updated_at` into `TemporalFields` when the schema declares them |
@@ -1048,7 +1141,7 @@ replaced. Setting them changes nothing.
 python -m pytest -q
 ```
 
-**651 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**708 tests.** The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

@@ -43,6 +43,7 @@ py-modules = [
   "contradiction",
   "query_features",
   "late_interaction",
+  "candidate_store",
 ]
 
 [tool.pytest.ini_options]
