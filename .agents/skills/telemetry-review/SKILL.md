@@ -13,7 +13,7 @@ Use when asked to review, assess, or improve smart-retrieval's live behavior fro
 
 ## Hard Rules
 
-- Run `python3 tools/telemetry_tool.py …` from the repo root; treat its output as the only admissible health evidence.
+- Run `python3 tools/telemetry/telemetry_tool.py …` from the repo root; treat its output as the only admissible health evidence. The tool is local material: `tools/telemetry/` is git-ignored and never versioned, so it exists on this machine only and is not part of a clean clone.
 - Telemetry and `~/.engram/engram.db` are read-only during review. Never tune until it wins: a proposal that loses is reported as lost.
 - Never claim "works well" without numbers from `report` and `queries`.
 - Proposals wait for explicit user approval before implementation.
@@ -32,7 +32,7 @@ Use when asked to review, assess, or improve smart-retrieval's live behavior fro
 
 ## Execution Steps
 
-1. `python3 tools/telemetry_tool.py report` then `paths`; run `compact` if oversized.
+1. `python3 tools/telemetry/telemetry_tool.py report` then `paths`; run `compact` if oversized.
 2. Apply the Decision Gates; on **improve**, run `queries --sort empty --top 20`.
 3. Classify each miss: corpus gap (nothing relevant stored), candidate generation (EngramSource missed it), or ranking (found but below top-k). Follow `references/miss-classification.md`.
 4. For ranking or candidate misses, draft a concrete fix and validate with `python3 bench/run_benchmark.py` before/after; compare against the acceptance rule in `bench/README.md`.

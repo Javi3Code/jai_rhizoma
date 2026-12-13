@@ -251,7 +251,7 @@ def test_retries_are_bounded_and_still_surface():
 # pin an on-disk, content-addressed cache and its failure modes. Every path is
 # a tmp_path: no test reads or writes the real ~/.engram/ state directory.
 
-_TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools"))
+_TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools", "mcp"))
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 

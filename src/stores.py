@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 # Two values, case-insensitive and whitespace-tolerant, mean "in-memory only,
-# write no file at all". `tools/smart_retrieval_mcp.py` uses the same pair for the
+# write no file at all". `tools/mcp/smart_retrieval_mcp.py` uses the same pair for the
 # embedding cache; the rerank cache honours them too, so one vocabulary disables
 # both and there is no second place to learn.
 CACHE_DISABLE_VALUES = ("-", "off")

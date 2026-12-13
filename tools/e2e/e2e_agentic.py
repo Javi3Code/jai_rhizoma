@@ -33,13 +33,13 @@ Environment:
     AGENT_MAX_STEPS   optional  tool-calling rounds allowed (default 8)
     AGENT_TIMEOUT     optional  per-request timeout in seconds (default 120)
     AGENT_PROMPT      optional  the user turn handed to the model
-    AGENT_MCP_SERVER  optional  stdio MCP server script (default: the sibling
-                                smart_retrieval_mcp.py)
+    AGENT_MCP_SERVER  optional  stdio MCP server script (default: the mcp/
+                                context directory, smart_retrieval_mcp.py)
 
 Usage:
 
-    python3 tools/e2e_agentic.py
-    python3 tools/e2e_agentic.py --json
+    python3 tools/e2e/e2e_agentic.py
+    python3 tools/e2e/e2e_agentic.py --json
 """
 
 import collections
@@ -75,8 +75,10 @@ DEFAULT_PROMPT = (
     "sentence, naming whatever you found."
 )
 
-_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_MCP_SERVER = os.path.join(_TOOLS_DIR, "smart_retrieval_mcp.py")
+_E2E_DIR = os.path.dirname(os.path.abspath(__file__))
+_TOOLS_ROOT = os.path.dirname(_E2E_DIR)
+# The MCP server lives in the sibling mcp/ context directory.
+DEFAULT_MCP_SERVER = os.path.join(_TOOLS_ROOT, "mcp", "smart_retrieval_mcp.py")
 
 ARG_PREVIEW = 160
 

@@ -67,7 +67,7 @@ function resolveRepoRoot(settings: Settings): string {
       : settings.repoRoot;
   }
   const guess = path.resolve(HERE, "..", "..");
-  if (!existsSync(path.join(guess, "tools", "settings_bridge.py"))) {
+  if (!existsSync(path.join(guess, "tools", "settings", "settings_bridge.py"))) {
     throw new Error(
       "smart-retrieval: cannot find the repository. Set \"repoRoot\" in the settings file to its absolute path.",
     );
@@ -105,7 +105,7 @@ function loadSettings(file: string): { settings: Settings; env: Record<string, s
     );
   }
 
-  const bridge = path.join(resolveRepoRoot(settings), "tools", "settings_bridge.py");
+  const bridge = path.join(resolveRepoRoot(settings), "tools", "settings", "settings_bridge.py");
   const validation = spawnSync("python3", [bridge, file], { encoding: "utf8" });
   if (validation.status !== 0) {
     throw new Error(`smart-retrieval: invalid settings — ${(validation.stderr || "").trim()}`);
@@ -163,8 +163,8 @@ export default function register(pi: any): void {
   const file = settingsPath();
   const { settings, env } = loadSettings(file);
   const repoRoot = resolveRepoRoot(settings);
-  const bridge = path.join(repoRoot, "tools", "settings_bridge.py");
-  const mcpServer = path.join(repoRoot, "tools", "smart_retrieval_mcp.py");
+  const bridge = path.join(repoRoot, "tools", "settings", "settings_bridge.py");
+  const mcpServer = path.join(repoRoot, "tools", "mcp", "smart_retrieval_mcp.py");
 
   if (settings.reviewMode !== null) {
     // The native review switch is owned by gentle-ai and toggled from the app's

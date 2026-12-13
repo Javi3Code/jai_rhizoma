@@ -6,7 +6,7 @@ import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
 # Make src/ importable from this module regardless of the caller's cwd.
-_SRC = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
+_SRC = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src'))
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
@@ -49,7 +49,7 @@ def log_error(msg: str):
 def get_smart_retrieval():
     # Add src to path
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    src_path = os.path.abspath(os.path.join(current_dir, '..', 'src'))
+    src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
     if src_path not in sys.path:
         sys.path.insert(0, src_path)
     
@@ -111,7 +111,7 @@ def get_smart_retrieval():
 def get_engram_source():
     # Add src to path
     current_dir = os.path.dirname(os.path.abspath(__file__))
-    src_path = os.path.abspath(os.path.join(current_dir, '..', 'src'))
+    src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
     if src_path not in sys.path:
         sys.path.insert(0, src_path)
     

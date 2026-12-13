@@ -269,7 +269,8 @@ def _call(settings: dict, tool: str, args_json: str) -> int:
     uses, so the native and MCP transports cannot drift apart.
     """
     _apply_env(settings)
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    # The MCP server lives in the sibling mcp/ context directory.
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'mcp'))
     import smart_retrieval_mcp as mcp
 
     args = json.loads(args_json) if args_json else {}

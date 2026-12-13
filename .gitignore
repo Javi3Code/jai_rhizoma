@@ -41,4 +41,8 @@ scripts/nan_api_key.key
 !.agents/skills/
 !.agents/skills/**
 
+# local telemetry tooling, not versioned: tools/ is split by context and only telemetry stays local
+/tools/telemetry/
+
 .DS_Store
+.scratch/

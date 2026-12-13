@@ -18,7 +18,7 @@ import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(REPO, "src"))
-sys.path.append(os.path.join(REPO, "tools"))
+sys.path.append(os.path.join(REPO, "tools", "mcp"))
 
 from providers import KeywordProvider, Provider
 from smart_retrieval import SmartRetrieval

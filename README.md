@@ -239,7 +239,7 @@ cannot embed, so it runs the keyword fallback instead of failing on every call.
 
 When the capability is reached through the plugin, the split is installed in its settings file instead of
 a shell profile. `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel` (camelCase, `null` =
-fall back to the shared endpoint and the module default) are converted by `tools/settings_bridge.py`, one
+fall back to the shared endpoint and the module default) are converted by `tools/settings/settings_bridge.py`, one
 variable each: the embed pair becomes the two `NAN_EMBED_*` endpoint variables and the rerank pair the two
 `NAN_RERANK_*` ones, which is what makes the two capabilities move independently. Those four are no longer
 the whole file: the keys that act on those same two paths (`rerankCachePath`, `embedInstruction`,
@@ -309,24 +309,25 @@ property, not an import-time constant):
   bench, and manual trial calls.
 - unset or any other value → `"test": false` — a real call.
 
-`tools/test_mcp.py` sets `test` mode itself, so runs through the test harness
+`tools/mcp/test_mcp.py` sets `test` mode itself, so runs through the test harness
 never pollute the real log. Old events written before this field existed are
 treated as real (the change is additive; older readers ignore the field).
 
-Inspect and maintain it with the repo tool. `report` and `queries` describe
+Inspect and maintain it with the repo tool — local material: `tools/telemetry/` is git-ignored and
+never versioned, so it exists on this machine only. `report` and `queries` describe
 **real events only** by default, so the production picture is never diluted
 by harness runs:
 
 ```bash
-python3 tools/telemetry_tool.py report                    # health over real calls (real/test split + per-tool breakdown)
-python3 tools/telemetry_tool.py report --include-test     # fold test-tagged calls back in
-python3 tools/telemetry_tool.py queries                   # miss mining over real calls, every tool
-python3 tools/telemetry_tool.py queries --test            # miss mining over test calls only
-python3 tools/telemetry_tool.py paths                     # every telemetry file, with sizes
-python3 tools/telemetry_tool.py compact                   # dated compressed archive + truncate + purge
-python3 tools/telemetry_tool.py prune --test              # preview: drop the test-tagged events
-python3 tools/telemetry_tool.py prune --test --yes        # apply: remove test events from the live log
-python3 tools/telemetry_tool.py purge --yes               # remove every telemetry file
+python3 tools/telemetry/telemetry_tool.py report                    # health over real calls (real/test split + per-tool breakdown)
+python3 tools/telemetry/telemetry_tool.py report --include-test     # fold test-tagged calls back in
+python3 tools/telemetry/telemetry_tool.py queries                   # miss mining over real calls, every tool
+python3 tools/telemetry/telemetry_tool.py queries --test            # miss mining over test calls only
+python3 tools/telemetry/telemetry_tool.py paths                     # every telemetry file, with sizes
+python3 tools/telemetry/telemetry_tool.py compact                   # dated compressed archive + truncate + purge
+python3 tools/telemetry/telemetry_tool.py prune --test              # preview: drop the test-tagged events
+python3 tools/telemetry/telemetry_tool.py prune --test --yes        # apply: remove test events from the live log
+python3 tools/telemetry/telemetry_tool.py purge --yes               # remove every telemetry file
 ```
 
 `report` ends with one line per tool — calls, empty rate, degraded rate and
@@ -474,7 +475,7 @@ Small composable pieces, each independently testable:
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db` |
-| MCP server | `tools/smart_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
+| MCP server | `tools/mcp/smart_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
 
 Deliberate non-goals, so the shape stays a library and not a platform: the ones listed in [What it deliberately
 does not do](#what-it-deliberately-does-not-do), and no required dependency at any scale — the `openai` SDK is

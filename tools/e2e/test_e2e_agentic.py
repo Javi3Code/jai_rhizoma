@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the agentic end-to-end harness (tools/e2e_agentic.py).
+"""Offline tests for the agentic end-to-end harness (tools/e2e/e2e_agentic.py).
 
 Every case here runs the harness as a subprocess and asserts on two things at
 once: the exit code (the harness's contract) and what the fake chat server
@@ -11,7 +11,7 @@ local ``http.server`` and the retrieval side is pinned to KeywordProvider with
 the disk cache disabled, which is the module's own documented offline mode.
 
 Run with pytest from anywhere:
-    python3 -m pytest tools/test_e2e_agentic.py -q
+    python3 -m pytest tools/e2e/test_e2e_agentic.py -q
 """
 
 import json

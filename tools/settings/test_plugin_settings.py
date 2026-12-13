@@ -5,8 +5,8 @@ import sys
 import tempfile
 import unittest
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BRIDGE = os.path.join(REPO_ROOT, "tools", "settings_bridge.py")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BRIDGE = os.path.join(REPO_ROOT, "tools", "settings", "settings_bridge.py")
 
 
 def run_bridge(settings_content: str) -> subprocess.CompletedProcess:
@@ -30,7 +30,7 @@ def run_bridge(settings_content: str) -> subprocess.CompletedProcess:
 def schema():
     """The bridge's own schema, so a test covers every key it declares instead
     of a list written here that can fall behind it."""
-    tools_dir = os.path.join(REPO_ROOT, "tools")
+    tools_dir = os.path.join(REPO_ROOT, "tools", "settings")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
     import settings_bridge
@@ -256,7 +256,7 @@ class TestSplitEndpointSettings(unittest.TestCase):
     def test_shipped_example_settings_validates_and_emits_nothing_new(self):
         example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
         result = subprocess.run(
-            ['python3', 'tools/settings_bridge.py', example],
+            ['python3', 'tools/settings/settings_bridge.py', example],
             capture_output=True,
             text=True,
             cwd=REPO_ROOT,
@@ -323,7 +323,7 @@ class TestRerankCachePathSetting(unittest.TestCase):
                 )
 
     def test_key_is_not_treated_as_a_credential(self):
-        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
         import settings_bridge
 
         self.assertIn("rerankCachePath", settings_bridge.SCHEMA)
@@ -344,7 +344,7 @@ class TestRerankCachePathSetting(unittest.TestCase):
         self.assertIn("rerankCachePath", shipped)
         self.assertIsNone(shipped["rerankCachePath"])
         result = subprocess.run(
-            ['python3', 'tools/settings_bridge.py', example],
+            ['python3', 'tools/settings/settings_bridge.py', example],
             capture_output=True,
             text=True,
             cwd=REPO_ROOT,
@@ -397,7 +397,7 @@ class TestEmbedInstructionSetting(unittest.TestCase):
         self.assertIn("must be a string", result.stderr)
 
     def test_key_is_not_treated_as_a_credential(self):
-        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
         import settings_bridge
 
         self.assertIn("embedInstruction", settings_bridge.SCHEMA)
@@ -413,7 +413,7 @@ class TestEmbedInstructionSetting(unittest.TestCase):
         self.assertIn("embedInstruction", shipped)
         self.assertIsNone(shipped["embedInstruction"])
         result = subprocess.run(
-            ['python3', 'tools/settings_bridge.py', example],
+            ['python3', 'tools/settings/settings_bridge.py', example],
             capture_output=True,
             text=True,
             cwd=REPO_ROOT,
@@ -494,7 +494,7 @@ class TestEmbedMaxCharsSetting(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
     def test_key_is_not_treated_as_a_credential(self):
-        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
         import settings_bridge
 
         self.assertIn("embedMaxChars", settings_bridge.SCHEMA)
@@ -510,7 +510,7 @@ class TestEmbedMaxCharsSetting(unittest.TestCase):
         self.assertIn("embedMaxChars", shipped)
         self.assertIsNone(shipped["embedMaxChars"])
         result = subprocess.run(
-            ['python3', 'tools/settings_bridge.py', example],
+            ['python3', 'tools/settings/settings_bridge.py', example],
             capture_output=True,
             text=True,
             cwd=REPO_ROOT,
@@ -620,7 +620,7 @@ class TestCredentialKeyShapes(unittest.TestCase):
     def test_every_key_in_the_schema_passes_credential_detection(self):
         # The narrowing must not reject a supported key: the schema is the set of
         # names the detector may never flag.
-        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
         import settings_bridge
 
         for key in settings_bridge.SCHEMA:
@@ -631,7 +631,7 @@ class TestCredentialKeyShapes(unittest.TestCase):
 class TestBooleanIsNotAnInteger(unittest.TestCase):
     """`isinstance(True, int)` is `True` in Python, so a JSON boolean used to
     pass every integer key. The bridge then printed `NAN_RERANK_DEPTH=true`, and
-    `tools/smart_retrieval_mcp.py` parses that line with
+    `tools/mcp/smart_retrieval_mcp.py` parses that line with
     `int(os.environ.get("NAN_RERANK_DEPTH", "20"))`, which raises. A settings
     file the user was told was valid therefore crashed the tool on its first
     call instead of being refused at load time.
@@ -853,7 +853,7 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
 
     def test_every_mapped_key_is_covered_by_that_golden_file(self):
         # The golden file is only evidence for the keys it sets.
-        tools_dir = os.path.join(REPO_ROOT, "tools")
+        tools_dir = os.path.join(REPO_ROOT, "tools", "settings")
         if tools_dir not in sys.path:
             sys.path.insert(0, tools_dir)
         import settings_bridge

@@ -2,12 +2,27 @@
 
 Standalone MCP server for semantic enhancement of Engram memory search.
 
+## Layout
+
+`tools/` holds one directory per context:
+
+| Directory | Contents | Versioned |
+|---|---|---|
+| `tools/mcp/` | the MCP server (`smart_retrieval_mcp.py`) and its tests | yes |
+| `tools/settings/` | the plugin settings bridge (`settings_bridge.py`) and its tests | yes |
+| `tools/e2e/` | the agentic end-to-end harness (`e2e_agentic.py`) and its tests | yes |
+| `tools/telemetry/` | the telemetry tool (`telemetry_tool.py`) and its tests | **no — local only** |
+
+`tools/telemetry/` is git-ignored: it is local tooling that lives on this machine and is never
+committed. Everything else under `tools/` is tracked, and `install.sh` only ever requires tracked
+material, so a clean clone installs and passes its suite.
+
 ## How to run manually
 Run the server in your terminal:
-`python3 tools/smart_retrieval_mcp.py`
+`python3 tools/mcp/smart_retrieval_mcp.py`
 
 Then pipe JSON-RPC requests via stdin:
-`echo '{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}' | python3 tools/smart_retrieval_mcp.py`
+`echo '{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}' | python3 tools/mcp/smart_retrieval_mcp.py`
 
 ## Registration in Pi
 Add the following to your `~/.pi/agent/mcp.json`:
@@ -17,7 +32,7 @@ Add the following to your `~/.pi/agent/mcp.json`:
   "mcpServers": {
     "smart_retrieval": {
       "command": "python3",
-      "args": ["/absolute/path/to/tools/smart_retrieval_mcp.py"],
+      "args": ["/absolute/path/to/tools/mcp/smart_retrieval_mcp.py"],
       "env": {
         "NAN_API_KEY": "${NAN_API_KEY}"
       },
@@ -33,7 +48,7 @@ The top-level key is `mcpServers`, not `mcp.servers`; Pi reads user-level server
 and project servers from `.pi/mcp.json` (project trust required). `${NAN_API_KEY}` is substituted from the
 environment by Pi — never paste a real key into the file.
 
-Alternatively, from a shell: `pi mcp add smart_retrieval -- python3 /absolute/path/to/tools/smart_retrieval_mcp.py`.
+Alternatively, from a shell: `pi mcp add smart_retrieval -- python3 /absolute/path/to/tools/mcp/smart_retrieval_mcp.py`.
 Tools then appear to the model as `mcp__smart_retrieval__smart_search` and `mcp__smart_retrieval__find_related`.
 
 ## Where each capability points
@@ -67,7 +82,7 @@ key — the historical behaviour. `NAN_TIMEOUT`, `NAN_MAX_RETRIES` and `NAN_MAX_
 
 ### From a plugin settings file
 Nothing above has to be exported by hand when the capability is reached through the plugin: its settings
-file carries the same split, and `tools/settings_bridge.py` converts one key to one variable, so the two
+file carries the same split, and `tools/settings/settings_bridge.py` converts one key to one variable, so the two
 capabilities move independently. `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel` are the
 four endpoint variables in this table; the knobs that act on those same two paths — `rerankCachePath`,
 `embedInstruction`, `embedMaxChars` — are converted beside them, each to its own variable, and `cachePath`,
@@ -89,7 +104,7 @@ as a credential: `maxTokens`, `tokenBudget`, `tokensPerMinute`, `keychainPath`, 
 unknown keys they are, which is the true reason. One residual is documented rather than hidden: the
 **singular** compound `maxToken` ends in `Token` exactly like `accessToken` does, no shape separates a limit
 from a secret, and a list of quantity prefixes would be an allow-list that never ends — so it is refused as
-a credential, on purpose, and `tools/test_plugin_settings.py` pins that.
+a credential, on purpose, and `tools/settings/test_plugin_settings.py` pins that.
 
 A URL must also be `http(s)` with a host and must not carry user info. Both refusals exit non-zero with a
 `Validation Error` naming the setting, which the plugin reports instead of loading on defaults.
@@ -112,13 +127,13 @@ Rerank scores are cached the same way, because the rerank is one request per que
 
 With `NAN_RERANK_CACHE_PATH` unset the cache is the embedding cache's sibling — `~/.engram/smart-retrieval/rerank.json` by default, in memory when `NAN_CACHE_PATH` is `-`/`off` or when the library was given an in-memory store; set `NAN_RERANK_CACHE_PATH=/some/scores.json` to put it elsewhere, or to `-` / `off` to disable the disk cache for scores only. It obeys the same contract as the embedding cache: one JSON file, content-addressed keys, atomic save, nothing raises, and an unreadable or corrupt file is an empty cache that costs one request instead of a failed search.
 
-The plugin setting `rerankCachePath` sets that variable, next to `cachePath` for the embeddings (`tools/settings_bridge.py` is the single mapping). `null` — what `settings.example.json` ships — emits nothing, so an untouched install behaves as if the variable were unset and the scores stay beside the embedding cache; a path emits `NAN_RERANK_CACHE_PATH=<path>` verbatim, and `-` / `off` still mean in memory. It is a filesystem path, so it is never put through the URL validator, and it is not a secret, so the credential detector leaves it alone.
+The plugin setting `rerankCachePath` sets that variable, next to `cachePath` for the embeddings (`tools/settings/settings_bridge.py` is the single mapping). `null` — what `settings.example.json` ships — emits nothing, so an untouched install behaves as if the variable were unset and the scores stay beside the embedding cache; a path emits `NAN_RERANK_CACHE_PATH=<path>` verbatim, and `-` / `off` still mean in memory. It is a filesystem path, so it is never put through the URL validator, and it is not a secret, so the credential detector leaves it alone.
 
 ## Verification
 Once registered, check it inside a Pi session using the `/mcp` command.
 
 ## Agentic end-to-end check
-`tools/e2e_agentic.py` proves the retrieval stack works when an agent drives it, not only when a tool is called
+`tools/e2e/e2e_agentic.py` proves the retrieval stack works when an agent drives it, not only when a tool is called
 by hand. A tool-calling model is offered `smart_search` and `find_related` as function definitions, read from
 this server's own `tools/list` so the schemas cannot drift; whatever it chooses is executed over this same
 stdio server, spawned with the harness environment. The result is fed back and the loop continues until the
@@ -128,7 +143,7 @@ call succeeded, and the answer came after the model saw the result. Stdlib only,
 ```bash
 export AGENT_BASE_URL="http://127.0.0.1:8080/v1"   # any OpenAI-compatible chat endpoint
 export AGENT_MODEL="<tool-calling model id>"
-python3 tools/e2e_agentic.py
+python3 tools/e2e/e2e_agentic.py
 ```
 
 Everything is configuration, and nothing in the harness names an endpoint, a model or a host:
@@ -141,7 +156,7 @@ Everything is configuration, and nothing in the harness names an endpoint, a mod
 | `AGENT_MAX_STEPS` | tool-calling rounds allowed (default 8) |
 | `AGENT_TIMEOUT` | per-request timeout in seconds (default 120) |
 | `AGENT_PROMPT` | the user turn handed to the model (an agnostic default exists) |
-| `AGENT_MCP_SERVER` | stdio MCP server script (default: this server, next to the harness) |
+| `AGENT_MCP_SERVER` | stdio MCP server script (default: the server in `tools/mcp/`) |
 
 The retrieval side needs no new variable: the server is spawned with the harness environment and resolves its
 own embed and rerank endpoint, credential and model exactly as it does under any client, so the configuration
@@ -164,12 +179,12 @@ which retrieval path answered: rows that all name `keyword` mean the semantic la
 embed credential or an unreachable embed endpoint, and rows carrying a `degraded_reason` are reported the same
 way. A pass with that note is a pass of the loop, not of the composition.
 
-`tools/test_e2e_agentic.py` covers the harness offline: a local fake chat server scripts the model's turns, and
+`tools/e2e/test_e2e_agentic.py` covers the harness offline: a local fake chat server scripts the model's turns, and
 the retrieval side runs with the keyword provider and the disk cache disabled, so no test reaches a network or
 needs a key.
 
 ```bash
-python3 -m pytest tools/test_e2e_agentic.py -q
+python3 -m pytest tools/e2e/test_e2e_agentic.py -q
 ```
 
 ## Fallback Story

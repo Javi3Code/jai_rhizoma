@@ -12,7 +12,7 @@ import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(REPO, "src"))
-sys.path.append(os.path.join(REPO, "tools"))
+sys.path.append(os.path.join(REPO, "tools", "mcp"))
 
 
 @pytest.fixture
@@ -96,7 +96,7 @@ def test_no_telemetry_path_means_no_log(tmp_path, monkeypatch):
 
 def test_bridge_routes_through_shared_path(env):
     """The native bridge must use the same instrumented execution path."""
-    settings = os.path.join(REPO, "tools", "settings_bridge.py")
+    settings = os.path.join(REPO, "tools", "settings", "settings_bridge.py")
     bridge_settings = env.parent / "settings.json"
     bridge_settings.write_text(json.dumps({
         "enabled": True, "transport": "native",

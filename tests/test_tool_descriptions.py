@@ -4,7 +4,7 @@ import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PI_INDEX_PATH = REPO_ROOT / "pi/smart-retrieval/index.ts"
-MCP_PATH = REPO_ROOT / "tools/smart_retrieval_mcp.py"
+MCP_PATH = REPO_ROOT / "tools/mcp/smart_retrieval_mcp.py"
 
 def get_ts_tool_info(path: pathlib.Path):
     content = path.read_text()

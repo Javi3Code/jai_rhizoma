@@ -35,7 +35,7 @@ say() { printf '%s\n' "$*"; }
 run() { if [ "$DRY" = 1 ]; then say "  would: $*"; else "$@"; fi; }
 
 # Sanity: the pieces the extension shells out to must exist here.
-for required in tools/settings_bridge.py tools/smart_retrieval_mcp.py src/smart_retrieval.py; do
+for required in tools/settings/settings_bridge.py tools/mcp/smart_retrieval_mcp.py src/smart_retrieval.py; do
   [ -f "$REPO_ROOT/$required" ] || { echo "error: $required missing — is this the repository root?" >&2; exit 1; }
 done
 
@@ -97,7 +97,7 @@ say "4/5 validating the settings against the real schema"
 if [ "$DRY" = 1 ]; then
   say "  would run: settings_bridge.py $SETTINGS"
 else
-  if ! "$PYTHON" "$REPO_ROOT/tools/settings_bridge.py" "$SETTINGS" >/dev/null; then
+  if ! "$PYTHON" "$REPO_ROOT/tools/settings/settings_bridge.py" "$SETTINGS" >/dev/null; then
     echo "error: settings failed validation (see message above)" >&2
     exit 1
   fi
@@ -109,7 +109,7 @@ say "5/5 end-to-end smoke test (one real call, no Pi needed)"
 if [ "$DRY" = 1 ]; then
   say "  would run: settings_bridge.py $SETTINGS --call smart_search"
 else
-  out="$("$PYTHON" "$REPO_ROOT/tools/settings_bridge.py" "$SETTINGS" \
+  out="$("$PYTHON" "$REPO_ROOT/tools/settings/settings_bridge.py" "$SETTINGS" \
         --call smart_search --args '{"query":"smoke test","keyword_results":[{"id":1,"title":"t","content":"c","keyword_score":1.0}]}')"
   case "$out" in
     *"hybrid_score"*) say "  ok: returned a ranked result with the full contract" ;;

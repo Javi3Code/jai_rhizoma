@@ -66,7 +66,7 @@ def run_suite(env=None):
 
     # Start the server. Tests run with NAN_TELEMETRY_MODE=test so the
     # harness's own telemetry events are tagged `test: true` and can be
-    # pruned from the live log later (telemetry_tool.py prune --test).
+    # pruned from the live log later (tools/telemetry/telemetry_tool.py prune --test).
     env = harness_env() if env is None else env
     env["NAN_TELEMETRY_MODE"] = "test"
     process = subprocess.Popen(

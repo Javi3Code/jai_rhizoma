@@ -100,8 +100,8 @@ own location, so a different working directory is fine).
 ## Verify
 
 ```bash
-python3 tools/settings_bridge.py ~/.pi/agent/smart-retrieval.json        # prints the env mapping, or an error
-python3 tools/settings_bridge.py ~/.pi/agent/smart-retrieval.json \
+python3 tools/settings/settings_bridge.py ~/.pi/agent/smart-retrieval.json        # prints the env mapping, or an error
+python3 tools/settings/settings_bridge.py ~/.pi/agent/smart-retrieval.json \
   --call smart_search --args '{"query":"git worktree"}'                  # one real call, no Pi needed
 ```
 
