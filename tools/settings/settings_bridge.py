@@ -55,6 +55,11 @@ MAPPING = {
     # the settings surface asks for a number a human can verify at a glance.
     "jaiMaxRetryWaitSeconds": "JAI_CTX_MAX_RETRY_WAIT",
     "jaiStrict": "JAI_CTX_STRICT",
+    # Per-tool switches (T2): one variable per tool, named after it, appended last
+    # for the same reason as the generic family -- a settings file that never
+    # mentions them keeps emitting exactly the lines it emitted before.
+    "enableSmartSearch": "JAI_CTX_ENABLE_SMART_SEARCH",
+    "enableFindRelated": "JAI_CTX_ENABLE_FIND_RELATED",
 }
 
 # Schema for validation
@@ -111,6 +116,12 @@ SCHEMA = {
     # A switch, and the only key whose printed text is not `true`/`false`: see
     # `env_value`, because the resolver reads the literal `1` and nothing else.
     "jaiStrict": {"type": "boolean", "nullable": True},
+    # Per-tool switches (T2). `null` and absent both mean "load it": the shipped
+    # behaviour is both tools registered, so an untouched settings file emits no
+    # line and the tool list cannot shrink by accident. `false` is the only value
+    # that removes a tool (`tools/mcp/smart_retrieval_mcp.py`, `tool_enabled`).
+    "enableSmartSearch": {"type": "boolean", "nullable": True},
+    "enableFindRelated": {"type": "boolean", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},
     # Plugin-level switches: they decide HOW the capability is registered, so
     # they intentionally have no environment mapping.

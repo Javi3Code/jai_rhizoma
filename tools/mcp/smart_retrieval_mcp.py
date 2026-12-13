@@ -43,6 +43,125 @@ def resolve_cache_path(env_value: Optional[str]) -> Optional[str]:
 SMART_SEARCH_DESCRIPTION = "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings."
 FIND_RELATED_DESCRIPTION = "Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists."
 
+# ---------------------------------------------------------------------------
+# Loadable tools (T2, S1/S2/S5).
+#
+# One repository, two tools, and each one can be loaded or not: the switch decides
+# whether the tool is *published* (``tools/list``, and what the extension
+# registers), so a user who wants only related-memory discovery keeps one tool
+# instead of trusting the model not to call the other. Both default to enabled, so
+# an install that never mentions a switch gets exactly the two tools it got before,
+# with the same names, descriptions and result envelope.
+#
+# Each switch has one spelling per surface and they live together, so the rejection
+# message cannot name a variable the schema does not map:
+# ``enableSmartSearch`` (settings) -> ``JAI_CTX_ENABLE_SMART_SEARCH`` (environment).
+# ---------------------------------------------------------------------------
+
+# Declaration order, which is also the order a client sees.
+TOOL_ORDER: Tuple[str, ...] = ("smart_search", "find_related")
+
+TOOL_SWITCHES: Dict[str, str] = {
+    "smart_search": "JAI_CTX_ENABLE_SMART_SEARCH",
+    "find_related": "JAI_CTX_ENABLE_FIND_RELATED",
+}
+
+# The plugin settings key behind each variable, so one error can name the surface
+# the reader actually has in front of them.
+TOOL_SETTINGS_KEYS: Dict[str, str] = {
+    "smart_search": "enableSmartSearch",
+    "find_related": "enableFindRelated",
+}
+
+# What a switch accepts. `true`/`false` is the text the settings bridge prints for
+# a boolean; the rest are the spellings a shell profile tends to carry.
+SWITCH_ON = frozenset({"1", "true", "yes", "on"})
+SWITCH_OFF = frozenset({"0", "false", "no", "off"})
+
+
+def tool_enabled(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the tool *name* is loadable in *env* (default: this process).
+
+    Unset, blank or unrecognised means **enabled**: both tools loaded is the
+    shipped behaviour, so only an explicit off removes one. An unrecognised value
+    is a typo, not a decision -- it is named on stderr and the tool stays, the way
+    ``NAN_PARALLEL_SOURCES`` reports a bad count. A typo that silently hid a tool
+    would be the one failure the user cannot see in ``tools/list``.
+    """
+    variable = TOOL_SWITCHES.get(name)
+    if variable is None:
+        return True  # not a switchable tool: nothing here can hide it
+
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = source.get(variable)
+    value = str(raw).strip().lower() if raw is not None else ""
+    if not value or value in SWITCH_ON:
+        return True
+    if value in SWITCH_OFF:
+        return False
+    sys.stderr.write(
+        f"WARNING: {variable}={raw!r} is not a switch; expected one of "
+        f"{', '.join(sorted(SWITCH_ON | SWITCH_OFF))}. Keeping {name} enabled.\n"
+    )
+    sys.stderr.flush()
+    return True
+
+
+def enabled_tool_names(env: Optional[Mapping[str, str]] = None) -> List[str]:
+    """The tools this process publishes, in declaration order."""
+    return [name for name in TOOL_ORDER if tool_enabled(name, env)]
+
+
+def disabled_tool_error(name: str) -> str:
+    """The rejection for a tool the configuration switched off.
+
+    It names both surfaces -- the variable and the settings key -- because the
+    caller may have either in hand, and it says what loads the tool again. A
+    refusal that only said "not found" would be a lie: the tool exists and is one
+    setting away.
+    """
+    return (
+        f"Tool '{name}' is disabled. Set {TOOL_SWITCHES[name]}=true in the "
+        f"environment, or \"{TOOL_SETTINGS_KEYS[name]}\": true in the plugin "
+        "settings file, to load it."
+    )
+
+
+# The published descriptors, one per tool, in declaration order. `tools/list`
+# returns only the enabled ones; a disabled tool is absent, and an enabled one is
+# this exact object, so a client cannot tell a filtered server from an unfiltered
+# one when both tools are on.
+TOOLS: Dict[str, Dict[str, Any]] = {
+    "smart_search": {
+        "name": "smart_search",
+        "description": SMART_SEARCH_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "top_k": {"type": "integer", "default": 10},
+                "keyword_results": {"type": "array", "items": {"type": "object"}},
+            },
+            "required": ["query"],
+        },
+    },
+    "find_related": {
+        "name": "find_related",
+        "description": FIND_RELATED_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "obs_id": {"type": "integer"},
+                "content": {"type": "string"},
+                "corpus": {"type": "array", "items": {"type": "object"}},
+                "top_k": {"type": "integer", "default": 5},
+            },
+            "required": ["obs_id"],
+        },
+    },
+}
+
+
 def log_error(msg: str):
     sys.stderr.write(f"ERROR: {msg}\n")
     sys.stderr.flush()
@@ -658,7 +777,20 @@ def run_find_related(
     return results, None
 
 
-def handle_call(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+def handle_call(
+    name: str,
+    arguments: Dict[str, Any],
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Dispatch one call. *env* defaults to this process's environment.
+
+    A disabled tool is refused here, before any read and before a retriever is
+    built, by the same rule that keeps it out of ``tools/list``: one decision, so
+    the list and the dispatch cannot disagree about what is loaded.
+    """
+    if name in TOOL_SWITCHES and not tool_enabled(name, env):
+        raise ValueError(disabled_tool_error(name))
+
     if name == "smart_search":
         query = arguments.get("query")
         if not query:
@@ -720,39 +852,14 @@ def main():
                     }
                 }
             elif method == "tools/list":
+                # Only the tools this configuration loads. A disabled tool is
+                # absent, never listed and rejected later: a client that cannot
+                # see it cannot ask for it.
                 response = {
                     "jsonrpc": "2.0",
                     "id": request_id,
                     "result": {
-                        "tools": [
-                            {
-                                "name": "smart_search",
-                                "description": SMART_SEARCH_DESCRIPTION,
-                                "inputSchema": {
-                                    "type": "object",
-                                    "properties": {
-                                        "query": {"type": "string"},
-                                        "top_k": {"type": "integer", "default": 10},
-                                        "keyword_results": {"type": "array", "items": {"type": "object"}}
-                                    },
-                                    "required": ["query"]
-                                }
-                            },
-                            {
-                                "name": "find_related",
-                                "description": FIND_RELATED_DESCRIPTION,
-                                "inputSchema": {
-                                    "type": "object",
-                                    "properties": {
-                                        "obs_id": {"type": "integer"},
-                                        "content": {"type": "string"},
-                                        "corpus": {"type": "array", "items": {"type": "object"}},
-                                        "top_k": {"type": "integer", "default": 5}
-                                    },
-                                    "required": ["obs_id"]
-                                }
-                            }
-                        ]
+                        "tools": [TOOLS[name] for name in enabled_tool_names()]
                     }
                 }
             elif method == "tools/call":

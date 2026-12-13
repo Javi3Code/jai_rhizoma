@@ -2,6 +2,8 @@
   "enabled": true,
   "transport": "native",
   "repoRoot": null,
+  "enableSmartSearch": null,
+  "enableFindRelated": null,
   "provider": "auto",
   "fusion": "weighted",
   "rerankDepth": 20,

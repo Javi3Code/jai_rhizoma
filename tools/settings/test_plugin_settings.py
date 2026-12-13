@@ -519,6 +519,63 @@ class TestEmbedMaxCharsSetting(unittest.TestCase):
         self.assertNotIn("NAN_EMBED_MAX_CHARS", result.stdout)
 
 
+class TestToolSwitches(unittest.TestCase):
+    """Per-tool switches: each tool can be loaded or not (T2, S1/S2/S5).
+
+    The two keys decide *which* tools the capability publishes, so they are
+    booleans that default to on: absent or ``null`` emits nothing, which is what
+    keeps an untouched install loading exactly the two tools it loaded before.
+    """
+
+    SWITCHES = {
+        "enableSmartSearch": "JAI_CTX_ENABLE_SMART_SEARCH",
+        "enableFindRelated": "JAI_CTX_ENABLE_FIND_RELATED",
+    }
+
+    def test_each_switch_converts_to_its_variable(self):
+        for key, expected in (
+            ("enableSmartSearch", "JAI_CTX_ENABLE_SMART_SEARCH=false"),
+            ("enableFindRelated", "JAI_CTX_ENABLE_FIND_RELATED=false"),
+        ):
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: False}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip().split('\n'), [expected])
+
+    def test_true_is_printed_the_way_every_other_switch_prints(self):
+        result = run_bridge(json.dumps({"enableSmartSearch": True}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.strip().split('\n'), ["JAI_CTX_ENABLE_SMART_SEARCH=true"]
+        )
+
+    def test_absent_and_null_emit_nothing(self):
+        for settings in ({}, {key: None for key in self.SWITCHES}):
+            with self.subTest(settings=settings):
+                result = run_bridge(json.dumps(settings))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "")
+
+    def test_a_non_boolean_is_refused(self):
+        for value in ("false", 0, 1, [], {}):
+            with self.subTest(value=json.dumps(value)):
+                result = run_bridge(json.dumps({"enableSmartSearch": value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("enableSmartSearch", result.stderr)
+                self.assertIn("must be a boolean", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_the_switches_are_not_credentials(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        import settings_bridge
+
+        for key in self.SWITCHES:
+            with self.subTest(key=key):
+                self.assertIn(key, settings_bridge.SCHEMA)
+                self.assertFalse(settings_bridge.is_forbidden_key(key))
+
+
 class TestCredentialKeyShapes(unittest.TestCase):
     """The settings file refuses a *credential-shaped name*, not every name that
     happens to contain the word.
@@ -834,6 +891,10 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         "jaiMaxRetries": None,
         "jaiMaxRetryWaitSeconds": None,
         "jaiStrict": None,
+        # The per-tool switches added by T2, null for the same reason: an install
+        # that never mentions them loads both tools, so they emit no line.
+        "enableSmartSearch": None,
+        "enableFindRelated": None,
     }
 
     EXPECTED_STDOUT = (

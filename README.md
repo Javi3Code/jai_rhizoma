@@ -232,6 +232,50 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 
 > NaN's embeddings and rerank consume **zero credits** (unmetered) — the semantic layer is free to run.
 
+### Herramientas cargables: `enableSmartSearch` y `enableFindRelated`
+
+Un solo repositorio, dos herramientas, y **cada una se carga o no se carga**. Los nombres no cambian
+(`smart_search` y `find_related`), sus descripciones tampoco, y el sobre de resultado es el mismo: lo
+único que cambia es qué herramientas se publican.
+
+Las dos están **activadas por defecto**. Una instalación que nunca menciona estos ajustes carga
+exactamente las dos herramientas que cargaba antes; por eso un valor ausente o `null` no emite ninguna
+línea y no hay forma de perder una herramienta por omisión.
+
+| Ajuste (JSON) | Variable de entorno | Por defecto | Qué hace |
+|---|---|---|---|
+| `enableSmartSearch` | `JAI_CTX_ENABLE_SMART_SEARCH` | activada (`null` o ausente) | `false` retira `smart_search` |
+| `enableFindRelated` | `JAI_CTX_ENABLE_FIND_RELATED` | activada (`null` o ausente) | `false` retira `find_related` |
+
+```json
+{
+  "enableSmartSearch": true,
+  "enableFindRelated": false
+}
+```
+
+Con ese archivo se carga solo `smart_search`:
+
+- **Transporte `native`**: la extensión registra únicamente las herramientas activadas, así que
+  `find_related` ni siquiera aparece como herramienta de Pi.
+- **Transporte `mcp`**: el registro del servidor MCP no cambia (mismo nombre `smart_retrieval`, mismo
+  prefijo `mcp__smart_retrieval__`), pero `tools/list` devuelve solo las herramientas activadas. Una
+  llamada a una herramienta desactivada se rechaza con un error que nombra el interruptor, nunca se
+  ejecuta en silencio:
+
+```text
+Tool 'find_related' is disabled. Set JAI_CTX_ENABLE_FIND_RELATED=true in the environment, or
+"enableFindRelated": true in the plugin settings file, to load it.
+```
+
+Valores aceptados: `true`/`false`, `1`/`0`, `on`/`off`, `yes`/`no` (sin distinguir mayúsculas ni
+espacios). Un valor distinto de esos se trata como una errata, no como una decisión: la herramienta
+**sigue cargada** y se escribe un aviso en stderr nombrando la variable, el valor y el valor por defecto,
+para que un dedazo no pueda esconder una herramienta que el usuario no quería quitar.
+
+Los dos interruptores no son credenciales y no llevan credencial: se pueden escribir en el fichero de
+ajustes sin problema, y un valor que no sea booleano se rechaza al cargar (`must be a boolean`).
+
 ### Provider-neutral names and strict mode (`JAI_CTX_*`)
 
 The layer is not tied to one vendor. Embeddings and rerank are two capabilities that each resolve

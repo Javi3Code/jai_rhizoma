@@ -1,4 +1,5 @@
 import re
+import sys
 import pathlib
 import pytest
 
@@ -84,6 +85,20 @@ def test_tool_descriptions():
     assert "when keyword search is too broad" in ts_info["smart_search"]["promptSnippet"]
     assert "after reading" in ts_info["find_related"]["promptSnippet"]
     assert "before saving" in ts_info["find_related"]["promptSnippet"]
+
+def test_the_published_descriptors_carry_those_constants():
+    """The description a client reads over `tools/list` *is* the constant pinned
+    above, so publishing a subset of tools (T2) cannot change what the tools say.
+    """
+    for path in (REPO_ROOT / "src", REPO_ROOT / "tools/mcp"):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    import smart_retrieval_mcp as mcp
+
+    assert mcp.TOOLS["smart_search"]["description"] == mcp.SMART_SEARCH_DESCRIPTION
+    assert mcp.TOOLS["find_related"]["description"] == mcp.FIND_RELATED_DESCRIPTION
+    assert list(mcp.TOOLS) == ["smart_search", "find_related"]
+
 
 if __name__ == "__main__":
     pytest.main([__file__])

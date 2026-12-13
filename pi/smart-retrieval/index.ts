@@ -6,12 +6,16 @@
  * providers and tiering all live in `src/`, and this file only decides how the
  * capability is reached.
  *
- * Two activation questions this answers explicitly:
+ * Three activation questions this answers explicitly:
  *   - `enabled`   master switch. When false, nothing is registered at all.
  *   - `transport` which route is used: native tools, or the MCP server. Never
  *                 both, because registering both exposes the same capability
  *                 twice (`smart_search` and `mcp__smart_retrieval__smart_search`)
  *                 and invites the model to call whichever it notices first.
+ *   - `enableSmartSearch` / `enableFindRelated` which tools are loaded at all.
+ *                 Both default to on; `false` removes that one tool from the
+ *                 native registration, and the MCP server applies the same two
+ *                 switches to its own `tools/list`.
  */
 
 import { execSync, spawnSync } from "node:child_process";
@@ -57,6 +61,13 @@ type Settings = {
   /** Absolute path to this repository. Required when the extension is copied
    *  rather than symlinked, because a copy has no relative route back. */
   repoRoot: string | null;
+  /** Per-tool switches (T2). `false` is the only value that removes a tool;
+   *  absent or `null` loads it, so an install that never mentions them
+   *  registers exactly the two tools it registered before. The same two keys
+   *  reach the MCP server through the bridge (JAI_CTX_ENABLE_*), so either
+   *  transport publishes the same list. */
+  enableSmartSearch: boolean | null;
+  enableFindRelated: boolean | null;
   [key: string]: unknown;
 };
 
@@ -97,6 +108,8 @@ function loadSettings(file: string): { settings: Settings; env: Record<string, s
     transport: "native",
     reviewMode: null,
     repoRoot: null,
+    enableSmartSearch: null,
+    enableFindRelated: null,
     ...raw,
   };
   if (!["native", "mcp"].includes(settings.transport)) {
@@ -116,6 +129,13 @@ function loadSettings(file: string): { settings: Settings; env: Record<string, s
     if (eq > 0) env[line.slice(0, eq)] = line.slice(eq + 1);
   }
   return { settings, env };
+}
+
+/** Whether a per-tool switch loads its tool: absent or `null` means yes.
+ *  Only an explicit `false` removes a tool, which is what keeps an install that
+ *  never mentions the switches byte-identical to one from before they existed. */
+function toolEnabled(setting: boolean | null | undefined): boolean {
+  return setting !== false;
 }
 
 function callBridge(bridge: string, file: string, tool: string, args: unknown): string {
@@ -193,29 +213,56 @@ export default function register(pi: any): void {
     return;
   }
 
-  pi.registerTool({
-    name: "smart_search",
-    label: "Smart Search",
-    description: SMART_SEARCH_DESCRIPTION,
-    parameters: smartSearchParams,
-    promptSnippet: SMART_SEARCH_PROMPT_SNIPPET,
-    execute: async (_id: string, params: Record<string, unknown>) => ({
-      content: [{ type: "text", text: callBridge(bridge, file, "smart_search", params) }],
-      details: {},
-    }),
-  });
+  // Each tool is its own loadable unit (T2): a switch that is off removes the tool
+  // from what Pi sees, instead of leaving a tool the model must be told not to
+  // call. Declaration order is the order they are registered.
+  const tools = [
+    {
+      name: "smart_search",
+      enabled: toolEnabled(settings.enableSmartSearch),
+      register: () =>
+        pi.registerTool({
+          name: "smart_search",
+          label: "Smart Search",
+          description: SMART_SEARCH_DESCRIPTION,
+          parameters: smartSearchParams,
+          promptSnippet: SMART_SEARCH_PROMPT_SNIPPET,
+          execute: async (_id: string, params: Record<string, unknown>) => ({
+            content: [{ type: "text", text: callBridge(bridge, file, "smart_search", params) }],
+            details: {},
+          }),
+        }),
+    },
+    {
+      name: "find_related",
+      enabled: toolEnabled(settings.enableFindRelated),
+      register: () =>
+        pi.registerTool({
+          name: "find_related",
+          label: "Find Related Memories",
+          description: FIND_RELATED_DESCRIPTION,
+          parameters: findRelatedParams,
+          promptSnippet: FIND_RELATED_PROMPT_SNIPPET,
+          execute: async (_id: string, params: Record<string, unknown>) => ({
+            content: [{ type: "text", text: callBridge(bridge, file, "find_related", params) }],
+            details: {},
+          }),
+        }),
+    },
+  ];
 
-  pi.registerTool({
-    name: "find_related",
-    label: "Find Related Memories",
-    description: FIND_RELATED_DESCRIPTION,
-    parameters: findRelatedParams,
-    promptSnippet: FIND_RELATED_PROMPT_SNIPPET,
-    execute: async (_id: string, params: Record<string, unknown>) => ({
-      content: [{ type: "text", text: callBridge(bridge, file, "find_related", params) }],
-      details: {},
-    }),
-  });
+  const loaded = tools.filter((tool) => tool.enabled);
+  for (const tool of loaded) tool.register();
 
-  console.info(`smart-retrieval: registered 2 native tools (transport=native, settings=${file}).`);
+  if (loaded.length === 0) {
+    console.info(
+      `smart-retrieval: no native tool loaded (transport=native, settings=${file}); ` +
+        "enableSmartSearch and enableFindRelated are both false.",
+    );
+    return;
+  }
+  console.info(
+    `smart-retrieval: registered ${loaded.map((tool) => tool.name).join(", ")} ` +
+      `(transport=native, settings=${file}).`,
+  );
 }
