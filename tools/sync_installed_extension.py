@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Sync the repo extension source of truth into the installed host copies.
+
+Spec: odd/tasks/jai-context-retrieval.md, T0 (S1, S5).
+
+Two hosts load this extension from an installed copy that drifts from the
+repository, so the tool a user already runs can be older than the code we ship:
+
+    ~/.gentle-shell/agent/extensions/smart-retrieval   (Gentle Shell)
+    ~/.pi/agent/extensions/smart-retrieval             (Pi)
+
+This script compares or copies exactly the three files the extension loads and
+documents from `pi/smart-retrieval/`:
+
+    index.ts, settings.example.json, README.md
+
+Everything else is out of bounds on purpose:
+
+- `settings.json` in an installed copy is the live settings file a user edits;
+  only `settings.example.json` is a source artifact. It is never read or
+  written here.
+- `scripts/` holds local material of the installed copy; it is never touched.
+- An installed directory that does not exist is left alone. The script never
+  creates one, so a machine that never installed a host stays clean.
+
+Output carries paths and status tokens only, never file content: `OK <path>` for
+a file that already matches or was just copied, `DRIFT <path>` for a file that
+differs under `--check`. No settings file and no credential is ever read.
+
+Usage:
+    python3 tools/sync_installed_extension.py           # copy, report OK
+    python3 tools/sync_installed_extension.py --check   # compare only
+
+Exit codes:
+    0   in sync (or, without --check, successfully synced)
+    1   --check found drift; nothing was written
+    2   a source file is missing, or a copy failed
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SOURCE_DIR = REPO_ROOT / "pi" / "smart-retrieval"
+
+# The exact surface the extension loads; nothing else is synced.
+SOURCE_FILES = ("index.ts", "settings.example.json", "README.md")
+
+# Host -> installed extension directory. Order only affects output.
+INSTALLED_RELATIVE = {
+    "gentle-shell": Path(".gentle-shell/agent/extensions/smart-retrieval"),
+    "pi": Path(".pi/agent/extensions/smart-retrieval"),
+}
+
+OK = "OK"
+DRIFT = "DRIFT"
+
+
+def installed_dirs(home: Path | None = None) -> tuple[Path, ...]:
+    """Installed extension directories, resolved against `home`."""
+    base = Path.home() if home is None else home
+    return tuple(base / rel for rel in INSTALLED_RELATIVE.values())
+
+
+def _matches(source: Path, target: Path) -> bool:
+    """True only when `target` is a file with byte-identical content."""
+    if not target.is_file():
+        return False
+    return source.read_bytes() == target.read_bytes()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sync_installed_extension.py",
+        description=(
+            "Copy pi/smart-retrieval/{index.ts,settings.example.json,README.md} "
+            "into the installed extension copies; --check only compares."
+        ),
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="compare only, write nothing, exit 1 on drift",
+    )
+    args = parser.parse_args(argv)
+
+    missing = [SOURCE_DIR / name for name in SOURCE_FILES if not (SOURCE_DIR / name).is_file()]
+    if missing:
+        for source in missing:
+            print(f"MISSING {source}", file=sys.stderr)
+        return 2
+
+    drift = 0
+    for installed in installed_dirs():
+        if not installed.is_dir():
+            # Never create an installed directory that is not there.
+            continue
+        for name in SOURCE_FILES:
+            source = SOURCE_DIR / name
+            target = installed / name
+            if _matches(source, target):
+                print(f"{OK} {target}")
+                continue
+            if args.check:
+                print(f"{DRIFT} {target}")
+                drift += 1
+                continue
+            try:
+                shutil.copyfile(source, target)
+            except OSError:
+                print(f"{DRIFT} {target}", file=sys.stderr)
+                return 2
+            print(f"{OK} {target}")
+
+    return 1 if drift else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
