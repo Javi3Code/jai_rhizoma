@@ -279,7 +279,7 @@ the replayed strategies). `--dry-run` validates the artifact, prints the
 Its tests are run explicitly, because the repository's `testpaths` covers `tests/` and `tools/`:
 
 ```bash
-python3 -m pytest bench/test_paired_eval.py
+.venv/bin/python -m pytest bench/test_paired_eval.py
 ```
 
 ## Structure

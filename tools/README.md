@@ -224,7 +224,7 @@ the retrieval side runs with the keyword provider and the disk cache disabled, s
 needs a key.
 
 ```bash
-python3 -m pytest tools/e2e/test_e2e_agentic.py -q
+.venv/bin/python -m pytest tools/e2e/test_e2e_agentic.py -q
 ```
 
 ## Fallback Story

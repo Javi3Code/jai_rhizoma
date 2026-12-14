@@ -11,7 +11,7 @@ local ``http.server`` and the retrieval side is pinned to KeywordProvider with
 the disk cache disabled, which is the module's own documented offline mode.
 
 Run with pytest from anywhere:
-    python3 -m pytest tools/e2e/test_e2e_agentic.py -q
+    .venv/bin/python -m pytest tools/e2e/test_e2e_agentic.py -q
 """
 
 import json
