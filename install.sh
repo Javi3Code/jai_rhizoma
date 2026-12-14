@@ -72,8 +72,28 @@ run chmod +x "$EXT_DST/scripts/nan_api_key.sh"
 
 say ""
 say "3/5 writing settings (never overwriting an existing file)"
+LEGACY_SETTINGS="$PI_HOME/smart-retrieval.json"
 if [ -f "$SETTINGS" ]; then
   say "  exists, left alone: $SETTINGS"
+elif [ -f "$LEGACY_SETTINGS" ]; then
+  # Migrate the pre-rename settings file so an existing install keeps its own
+  # configuration instead of silently falling back to shipped defaults. The
+  # extension prefers the new file and only reads the legacy one when the new
+  # is absent, so without this migration an existing config would be ignored.
+  if [ "$DRY" = 1 ]; then
+    say "  would migrate $LEGACY_SETTINGS -> $SETTINGS (repoRoot=$REPO_ROOT)"
+  else
+    "$PYTHON" - "$LEGACY_SETTINGS" "$SETTINGS" "$REPO_ROOT" <<'PY'
+import json, sys
+src, dst, root = sys.argv[1], sys.argv[2], sys.argv[3]
+data = json.load(open(src, encoding="utf-8"))
+data["repoRoot"] = root
+with open(dst, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+PY
+    say "  migrated $LEGACY_SETTINGS -> $SETTINGS (existing config preserved)"
+  fi
 else
   # repoRoot is mandatory for a copied install: a copy has no relative route home.
   if [ "$DRY" = 1 ]; then
