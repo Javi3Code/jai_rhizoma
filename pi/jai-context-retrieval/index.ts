@@ -54,7 +54,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_DIR = path.join(process.env.HOME ?? "~", ".pi", "agent");
 const USER_SETTINGS = path.join(AGENT_DIR, "jai-context-retrieval.json");
 /** Legacy pre-rename settings file. Read only when the new one is absent, so an
- *  install that never migrated keeps working (spec S3 of the rename). */
+ *  existing install keeps its configuration until it migrates. The rename
+ *  deliberately leaves the tool names and the MCP registration key unchanged. */
 const LEGACY_USER_SETTINGS = path.join(AGENT_DIR, "smart-retrieval.json");
 const BUNDLED_SETTINGS = path.join(HERE, "settings.example.json");
 

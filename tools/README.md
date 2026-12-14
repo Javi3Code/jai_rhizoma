@@ -156,8 +156,10 @@ python3 tools/settings/sync_installed_extension.py --check   # compare only
 
 The script copies exactly the three files the extension loads and documents (`index.ts`,
 `settings.example.json`, `README.md`) into `~/.gentle-shell/agent/extensions/jai-context-retrieval` and
-`~/.pi/agent/extensions/jai-context-retrieval`. It never reads or writes an installed `settings.json`, never touches
-`scripts/`, and never creates a directory that does not exist.
+`~/.pi/agent/extensions/jai-context-retrieval`. It never reads or writes an installed `settings.json` and never
+touches `scripts/`. A sync creates a missing installed extension directory (reported as `CREATED` on stderr,
+naming `install.sh` for the full migration route); under `--check` a missing directory is reported as `DRIFT` and
+nothing is created.
 
 ## Embedding cache
 Embeddings are content-addressed (SHA-256 of the provider fingerprint + text) and persist across processes. The fingerprint covers everything that changes the vector space — provider, embed model and embed base URL — so changing `NAN_EMBED_MODEL` or `NAN_EMBED_BASE_URL` starts a fresh set of entries instead of reusing vectors from the old model, while changing the rerank endpoint or model leaves every stored vector valid, because rerank produces no vectors; nothing can go stale, and no TTL is needed. With `NAN_CACHE_PATH` unset the server keeps them at `~/.engram/smart-retrieval/embeddings.json` (the same state directory telemetry uses); set `NAN_CACHE_PATH=/some/file.json` to put them elsewhere, or to `-` / `off` to disable the disk cache entirely so the store is in-memory only for that process. Saves are atomic (written aside and renamed into place) and never raise, so a concurrent reader never sees a truncated file; a missing parent directory is created, and an unreadable or corrupt cache file is treated as empty, so a damaged cache costs one re-embedding instead of a failed search.

@@ -17,7 +17,7 @@ Repo map (all paths repo-relative):
 - `tools/` — one directory per context: `mcp/` (MCP server `jai_context_retrieval_mcp.py`), `settings/` (settings bridge `settings_bridge.py`), `e2e/` (harness `e2e_agentic.py`), each with a sibling `test_*.py`; `telemetry/` (telemetry tool `telemetry_tool.py`) is local-only material, git-ignored and never versioned.
 - `pi/jai-context-retrieval/` — Pi extension (`index.ts`).
 - `bench/` — benchmark lab with its own runner (`run_benchmark.py`); rules in `bench/README.md`.
-- `tests/` — pytest suite (993 collected: 987 passed + 6 skipped when no installed host copies exist; `pyproject.toml` testpaths: `tests`, `tools`).
+- `tests/` — pytest suite (`pyproject.toml` testpaths: `tests`, `tools`; run with `.venv/bin/python -m pytest`).
 - `.agents/skills/` — the committed home of every skill: this skill plus `telemetry-review/`.
 - `docs/`, `README.md`, `install.sh`, `scripts/nan_api_key.sh`.
 

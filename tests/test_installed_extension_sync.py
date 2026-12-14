@@ -5,16 +5,18 @@ Spec: odd/tasks/jai-context-retrieval.md, T0 (S1, S5).
 
 Gentle Shell and Pi load the extension from installed copies under `$HOME`,
 not from this repository, so a repo change that is not synced is invisible to
-the user and the tool they already run quietly rots. The installed directories
-exist only on a machine that installed the host, so each one skips when it is
-absent (clean-clone safety); a missing or stale *file* inside an existing
-directory is drift and must fail, never skip.
+the user and the tool they already run quietly rots. A missing or stale *file*
+inside an existing directory is drift and must fail, never skip; a missing
+*directory* is drift under `--check` (reported with the migration route, never
+created) and is created by a sync, so a host that still has only the pre-rename
+copy — or no copy at all — receives the renamed extension through the
+documented sync path and never runs a version the tree does not have.
 
 The behavior half of the file drives `tools/settings/sync_installed_extension.py`
 against a fake `$HOME` in a temp directory: `--check` reports drift without
-writing, a sync copies exactly the three source files and never creates a host
-directory that is not installed, never touches the live `settings.json` and
-never touches `scripts/`.
+writing, a sync copies exactly the three source files, creates a missing host
+extension directory, never touches the live `settings.json` and never touches
+`scripts/`.
 """
 
 import importlib.util
@@ -163,21 +165,22 @@ def test_check_mode_passes_on_matching_copies(tmp_path):
 
 def test_check_mode_reports_drift_and_exits_nonzero_without_writing(tmp_path):
     """A stale file makes `--check` exit 1 naming it, and nothing is rewritten."""
-    home = make_fake_home(tmp_path, ("gentle-shell",), stale={"index.ts"})
+    home = make_fake_home(tmp_path, HOSTS, stale={"index.ts"})
     before = snapshot(home)
     result = run_sync(["--check"], home)
     assert result.returncode == 1, result.stdout + result.stderr
     statuses = status_lines(result.stdout)
     assert [path for status, path in statuses if status == "DRIFT"] == [
-        installed_dir("gentle-shell", home) / "index.ts"
+        installed_dir("gentle-shell", home) / "index.ts",
+        installed_dir("pi", home) / "index.ts",
     ]
-    assert len(statuses) == len(SOURCE_FILES)
+    assert len(statuses) == len(HOSTS) * len(SOURCE_FILES)
     assert snapshot(home) == before
 
 
 def test_check_mode_reports_a_missing_file_as_drift(tmp_path):
     """A file deleted from an existing installed copy is drift, not a skip."""
-    home = make_fake_home(tmp_path, ("pi",))
+    home = make_fake_home(tmp_path, HOSTS)
     (installed_dir("pi", home) / "README.md").unlink()
     before = snapshot(home)
     result = run_sync(["--check"], home)
@@ -186,17 +189,23 @@ def test_check_mode_reports_a_missing_file_as_drift(tmp_path):
     assert [path for status, path in statuses if status == "DRIFT"] == [
         installed_dir("pi", home) / "README.md"
     ]
-    assert len(statuses) == len(SOURCE_FILES)
+    assert len(statuses) == len(HOSTS) * len(SOURCE_FILES)
     assert snapshot(home) == before
 
 
-def test_check_mode_is_silent_when_no_host_is_installed(tmp_path):
-    """No installed directory means nothing to report and no directory created."""
+def test_check_reports_missing_hosts_as_drift_and_creates_nothing(tmp_path):
+    """No installed directory means drift for every host, each reported with
+    the migration route — and still nothing is created."""
     home = tmp_path / "empty-home"
     home.mkdir()
     result = run_sync(["--check"], home)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stdout == ""
+    assert result.returncode == 1, result.stdout + result.stderr
+    statuses = status_lines(result.stdout)
+    assert [path for status, path in statuses if status == "DRIFT"] == [
+        installed_dir("gentle-shell", home),
+        installed_dir("pi", home),
+    ]
+    assert "install.sh" in result.stderr, result.stderr
     assert not (home / ".gentle-shell").exists()
     assert not (home / ".pi").exists()
 
@@ -236,12 +245,43 @@ def test_sync_touches_neither_live_settings_nor_local_scripts(tmp_path):
         ]
 
 
-def test_sync_never_creates_an_absent_installed_directory(tmp_path):
-    """Only installed hosts are synced; the other host stays uninstalled."""
+def test_sync_creates_a_missing_installed_directory(tmp_path):
+    """A host whose extension directory is missing gets it created and synced.
+
+    A host that still has only the pre-rename installed copy — or no copy at
+    all — must receive the renamed extension through the documented sync path,
+    so the host never runs a version the tree does not have. The creation is
+    reported on stderr and names `install.sh` as the full migration route.
+    """
     home = make_fake_home(tmp_path, ("gentle-shell",), stale=set(SOURCE_FILES))
+    missing = installed_dir("pi", home)
+    assert not missing.exists()
     result = run_sync([], home)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert not (home / ".pi").exists()
+    statuses = status_lines(result.stdout)
+    assert len(statuses) == len(HOSTS) * len(SOURCE_FILES)
+    assert {status for status, _ in statuses} == {"OK"}
+    for host in HOSTS:
+        for name in SOURCE_FILES:
+            target = installed_dir(host, home) / name
+            assert target.read_bytes() == (SOURCE_DIR / name).read_bytes()
+    assert f"CREATED {missing}" in result.stderr, result.stderr
+    assert "install.sh" in result.stderr, result.stderr
+
+
+def test_check_reports_a_missing_installed_directory_as_drift(tmp_path):
+    """Under `--check` a missing directory is drift, reported with the
+    migration route; nothing is created."""
+    home = make_fake_home(tmp_path, ("gentle-shell",))
+    missing = installed_dir("pi", home)
+    before = snapshot(home)
+    result = run_sync(["--check"], home)
+    assert result.returncode == 1, result.stdout + result.stderr
+    statuses = status_lines(result.stdout)
+    assert [path for status, path in statuses if status == "DRIFT"] == [missing]
+    assert len(statuses) == len(SOURCE_FILES) + 1
+    assert "install.sh" in result.stderr, result.stderr
+    assert snapshot(home) == before
 
 
 def test_sync_script_declares_only_the_three_source_files_and_two_hosts():

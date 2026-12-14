@@ -26,12 +26,19 @@ Everything else is out of bounds on purpose:
   only `settings.example.json` is a source artifact. It is never read or
   written here.
 - `scripts/` holds local material of the installed copy; it is never touched.
-- An installed directory that does not exist is left alone. The script never
-  creates one, so a machine that never installed a host stays clean.
+- An installed directory that does not exist is created by a sync (reported as
+  `CREATED` on stderr, naming `install.sh` as the full migration route), so a
+  host that still has only the pre-rename copy — or no copy at all — receives
+  the renamed extension through the documented sync path and never runs a
+  version the tree does not have. Under `--check` a missing directory is
+  reported as `DRIFT` and nothing is created, so a machine that never
+  installed a host stays clean until the operator syncs or runs `install.sh`.
 
 Output carries paths and status tokens only, never file content: `OK <path>` for
 a file that already matches or was just copied, `DRIFT <path>` for a file that
-differs under `--check`. No settings file and no credential is ever read.
+differs under `--check` (or a missing installed directory). A `CREATED <path>`
+note on stderr marks a directory the sync just created. No settings file and no
+credential is ever read.
 
 Usage:
     python3 tools/settings/sync_installed_extension.py           # copy, report OK
@@ -103,8 +110,28 @@ def main(argv: list[str] | None = None) -> int:
     drift = 0
     for installed in installed_dirs():
         if not installed.is_dir():
-            # Never create an installed directory that is not there.
-            continue
+            if args.check:
+                # Never create a directory under --check; report it as drift so
+                # the operator sees the host is not running the repo version.
+                print(f"{DRIFT} {installed}")
+                print(
+                    f"note: {installed} is not installed — run install.sh to "
+                    "migrate this host, or the sync without --check to create "
+                    "it",
+                    file=sys.stderr,
+                )
+                drift += 1
+                continue
+            try:
+                installed.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                print(f"{DRIFT} {installed}", file=sys.stderr)
+                return 2
+            print(
+                f"CREATED {installed} — it was not installed; run install.sh "
+                "for the full migration route",
+                file=sys.stderr,
+            )
         for name in SOURCE_FILES:
             source = SOURCE_DIR / name
             target = installed / name

@@ -115,15 +115,18 @@ Las dos herramientas son **cargables**, y la configuración no está atada a un 
 ## Install
 
 The installed copies are **generated artifacts**. The source of truth is `pi/jai-context-retrieval/` in this
-repository, and one command copies it into every host that has an installed copy:
+repository, and one command copies it into every host, creating the installed directory if a host does not have
+one yet:
 
 ```bash
 python3 tools/settings/sync_installed_extension.py           # copy index.ts, settings.example.json, README.md
 python3 tools/settings/sync_installed_extension.py --check   # compare only: OK / DRIFT, no writes
 ```
 
-The script only ever touches those three files, never an installed `settings.json` (your live settings), never
-`scripts/`, and never creates a directory that does not exist. Editing an installed copy by hand makes it drift,
+The script only ever touches those three files, never an installed `settings.json` (your live settings) and never
+`scripts/`. A sync creates a missing installed extension directory (reported as `CREATED` on stderr, naming
+`install.sh` for the full migration route); `--check` reports a missing directory as `DRIFT` and creates nothing.
+Editing an installed copy by hand makes it drift,
 which is why the next step is a settings file and not a second implementation:
 
 ```bash

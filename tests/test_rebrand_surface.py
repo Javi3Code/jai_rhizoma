@@ -17,9 +17,9 @@ user actually calls stay exactly as they are:
 These tests pin both halves. The renamed half fails on the pre-T1 tree (the
 old addresses are still there); the contract half passes on the pre-T1 tree
 and must keep passing, because a rename that moved a tool name or the
-registration key would break the tool that is running today (S1/S3 outrank
-the rebrand). Pure file reading plus two imports of already-installed modules:
-no network, no subprocess.
+registration key would break the tool that is running today: the frozen tool
+names, import paths and registration key outrank the rebrand. Pure file reading
+plus two imports of already-installed modules: no network, no subprocess.
 """
 
 import importlib
@@ -59,6 +59,23 @@ def _frontmatter(text: str) -> dict:
         if match:
             fields.setdefault(match.group(1), match.group(2).strip().strip('"'))
     return fields
+
+
+def _settings_path_body(index_text: str) -> str:
+    """The body of `settingsPath()` in the extension source, opening brace to
+    closing brace, so a test can pin the branch order structurally."""
+    start = index_text.index("function settingsPath()")
+    opening = index_text.index("{", start)
+    depth = 0
+    for pos in range(opening, len(index_text)):
+        char = index_text[pos]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index_text[opening : pos + 1]
+    raise AssertionError("settingsPath() has no closing brace")
 
 
 # --- the rebrand half: the renamed addresses are the new ones ---
@@ -161,7 +178,14 @@ def test_distribution_name_is_renamed_and_the_import_paths_stay():
 
 
 def test_old_addresses_are_gone():
-    """T1 moved them: the old directories and files must not exist anymore."""
+    """T1 moved them: the old directories and files must not exist anymore.
+
+    Scope note: these absence assertions read the working tree only. An
+    installed host copy — or a stale pre-rename installed directory — is not
+    visible from here, and this suite deliberately does not test live host
+    state; keeping installed copies in sync is the responsibility of
+    `tools/settings/sync_installed_extension.py` and `install.sh`.
+    """
     assert not (REPO / "pi" / "smart-retrieval").exists(), (
         "the extension directory is pi/jai-context-retrieval now"
     )
@@ -190,7 +214,8 @@ def test_tool_names_and_server_prefix_are_unchanged():
 
     The registration key `smart_retrieval` is what produces the
     `mcp__smart_retrieval__` prefix; renaming it would break every host
-    config that references the old prefix, so T1 keeps it (S3).
+    config that references the old prefix, so T1 keeps it: the registration
+    key is part of the frozen contract the rename must not move.
     """
     server = _read(MCP_SERVER)
     published = re.findall(r'"name"\s*:\s*"(smart_search|find_related)"', server)
@@ -241,7 +266,9 @@ def test_skill_directory_and_name_are_renamed():
 def test_settings_path_is_renamed_with_a_legacy_fallback():
     """The settings file is `jai-context-retrieval.json`, and the legacy file
     keeps working: the extension reads the new path first and falls back to
-    `smart-retrieval.json` when the new one is absent (spec S3)."""
+    `smart-retrieval.json` when the new one is absent, so an install that
+    never migrated keeps its configuration — the rename deliberately leaves
+    the tool names and the MCP registration key unchanged."""
     text = _read(PI_README)
     assert "~/.pi/agent/jai-context-retrieval.json" in text, (
         "the settings path is ~/.pi/agent/jai-context-retrieval.json"
@@ -251,6 +278,47 @@ def test_settings_path_is_renamed_with_a_legacy_fallback():
     assert "jai-context-retrieval.json" in index, (
         "the extension must read ~/.pi/agent/jai-context-retrieval.json"
     )
-    assert "smart-retrieval.json" in index, (
-        "the extension must keep the legacy ~/.pi/agent/smart-retrieval.json fallback"
+    # The legacy fallback must be a live constant and a live branch, not a
+    # stray mention in a comment: the constant is declared at module level and
+    # referenced inside settingsPath() itself.
+    assert re.search(
+        r'const LEGACY_USER_SETTINGS\s*=\s*path\.join\(AGENT_DIR,\s*"smart-retrieval\.json"\)',
+        index,
+    ), "the legacy constant must be declared as ~/.pi/agent/smart-retrieval.json"
+    assert "LEGACY_USER_SETTINGS" in _settings_path_body(index), (
+        "settingsPath() must reference the legacy constant, so the fallback "
+        "branch cannot be dead code"
     )
+
+
+def test_settings_path_branch_order_is_pinned():
+    """The settings precedence chain is pinned structurally, not by substring.
+
+    `settingsPath()` resolves in exactly this order: an explicit
+    `SMART_RETRIEVAL_SETTINGS` env override, then the new settings file, then
+    the pre-rename file, then the bundled example. A future edit that drops or
+    reorders the legacy branch would silently change which settings file a
+    migrated install reads while the rebrand suite stayed green, so the branch
+    order is asserted by locating each branch inside the function body and
+    comparing their positions.
+    """
+    body = _settings_path_body(_read(PI_INDEX))
+    branches = [
+        ("env override", r"process\.env\.SMART_RETRIEVAL_SETTINGS"),
+        ("new settings file", r"\bUSER_SETTINGS\b"),
+        ("legacy pre-rename file", r"\bLEGACY_USER_SETTINGS\b"),
+        ("bundled example", r"\bBUNDLED_SETTINGS\b"),
+    ]
+    positions = []
+    for label, pattern in branches:
+        match = re.search(pattern, body)
+        assert match, f"settingsPath() must keep the {label} branch"
+        positions.append(match.start())
+    assert positions == sorted(positions), (
+        "settingsPath() precedence must be env override -> new file -> legacy "
+        "file -> bundled example, got "
+        + ", ".join(f"{label} at {pos}" for (label, _), pos in zip(branches, positions))
+    )
+    # The legacy branch must be a live branch, not a dead mention.
+    assert "existsSync(LEGACY_USER_SETTINGS)" in body
+    assert "return LEGACY_USER_SETTINGS" in body
