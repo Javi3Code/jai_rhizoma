@@ -255,7 +255,7 @@ _TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools", 
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
-import smart_retrieval_mcp
+import jai_context_retrieval_mcp
 
 
 class _CountingProvider:
@@ -491,19 +491,19 @@ def test_cache_path_resolution_unset_uses_engram_state_dir():
     expected = os.path.join(
         os.path.expanduser("~"), ".engram", "smart-retrieval", "embeddings.json"
     )
-    assert smart_retrieval_mcp.resolve_cache_path(None) == expected
-    assert smart_retrieval_mcp.resolve_cache_path("") == expected
-    assert smart_retrieval_mcp.resolve_cache_path("   ") == expected
+    assert jai_context_retrieval_mcp.resolve_cache_path(None) == expected
+    assert jai_context_retrieval_mcp.resolve_cache_path("") == expected
+    assert jai_context_retrieval_mcp.resolve_cache_path("   ") == expected
 
 
 def test_cache_path_resolution_explicit_path_wins(tmp_path):
     explicit = str(tmp_path / "elsewhere" / "cache.json")
-    assert smart_retrieval_mcp.resolve_cache_path(explicit) == explicit
+    assert jai_context_retrieval_mcp.resolve_cache_path(explicit) == explicit
 
 
 def test_cache_path_resolution_disable_value_means_in_memory():
     for value in ("-", "off", "OFF", " Off ", "OFF\n"):
-        assert smart_retrieval_mcp.resolve_cache_path(value) is None, value
+        assert jai_context_retrieval_mcp.resolve_cache_path(value) is None, value
 
 
 # --- T3 / P0-2: MemoryFactors trust repair and an injectable clock ----------

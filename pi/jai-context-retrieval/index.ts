@@ -1,5 +1,5 @@
 /**
- * smart-retrieval — Pi extension.
+ * jai-context-retrieval — Pi extension.
  *
  * Exposes `smart_search` and `find_related` to Pi / Gentle Shell, configured by
  * a single settings file. Composition, not duplication: retrieval, fusion,
@@ -28,7 +28,7 @@ import { Type } from "typebox";
 function resolveNanKey(env: Record<string, string>): string | null {
   if ("NAN_API_KEY" in env) return env["NAN_API_KEY"];
 
-  // Repo layout: pi/smart-retrieval/../../scripts; installed layout: <ext>/scripts.
+  // Repo layout: pi/jai-context-retrieval/../../scripts; installed layout: <ext>/scripts.
   const scriptPath = [
     path.join(HERE, "..", "..", "scripts", "nan_api_key.sh"),
     path.join(HERE, "scripts", "nan_api_key.sh"),
@@ -51,7 +51,11 @@ function extendEnv(env: Record<string, string>): void {
 
 /** Directory of this extension, so nothing depends on the caller's cwd. */
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const USER_SETTINGS = path.join(process.env.HOME ?? "~", ".pi", "agent", "smart-retrieval.json");
+const AGENT_DIR = path.join(process.env.HOME ?? "~", ".pi", "agent");
+const USER_SETTINGS = path.join(AGENT_DIR, "jai-context-retrieval.json");
+/** Legacy pre-rename settings file. Read only when the new one is absent, so an
+ *  install that never migrated keeps working (spec S3 of the rename). */
+const LEGACY_USER_SETTINGS = path.join(AGENT_DIR, "smart-retrieval.json");
 const BUNDLED_SETTINGS = path.join(HERE, "settings.example.json");
 
 type Settings = {
@@ -80,7 +84,7 @@ function resolveRepoRoot(settings: Settings): string {
   const guess = path.resolve(HERE, "..", "..");
   if (!existsSync(path.join(guess, "tools", "settings", "settings_bridge.py"))) {
     throw new Error(
-      "smart-retrieval: cannot find the repository. Set \"repoRoot\" in the settings file to its absolute path.",
+      "jai-context-retrieval: cannot find the repository. Set \"repoRoot\" in the settings file to its absolute path.",
     );
   }
   return guess;
@@ -88,7 +92,10 @@ function resolveRepoRoot(settings: Settings): string {
 
 function settingsPath(): string {
   if (process.env.SMART_RETRIEVAL_SETTINGS) return process.env.SMART_RETRIEVAL_SETTINGS;
-  return existsSync(USER_SETTINGS) ? USER_SETTINGS : BUNDLED_SETTINGS;
+  if (existsSync(USER_SETTINGS)) return USER_SETTINGS;
+  // Legacy fallback: the pre-rename settings file keeps working until migrated.
+  if (existsSync(LEGACY_USER_SETTINGS)) return LEGACY_USER_SETTINGS;
+  return BUNDLED_SETTINGS;
 }
 
 /**
@@ -100,7 +107,7 @@ function loadSettings(file: string): { settings: Settings; env: Record<string, s
   const raw = JSON.parse(readFileSync(file, "utf8")) as Settings;
   if ("apiKey" in raw || "NAN_API_KEY" in raw) {
     throw new Error(
-      "smart-retrieval: settings must not contain an API key. Set NAN_API_KEY in the environment.",
+      "jai-context-retrieval: settings must not contain an API key. Set NAN_API_KEY in the environment.",
     );
   }
   const settings: Settings = {
@@ -114,14 +121,14 @@ function loadSettings(file: string): { settings: Settings; env: Record<string, s
   };
   if (!["native", "mcp"].includes(settings.transport)) {
     throw new Error(
-      `smart-retrieval: transport must be "native" or "mcp", got ${JSON.stringify(settings.transport)}`,
+      `jai-context-retrieval: transport must be "native" or "mcp", got ${JSON.stringify(settings.transport)}`,
     );
   }
 
   const bridge = path.join(resolveRepoRoot(settings), "tools", "settings", "settings_bridge.py");
   const validation = spawnSync("python3", [bridge, file], { encoding: "utf8" });
   if (validation.status !== 0) {
-    throw new Error(`smart-retrieval: invalid settings — ${(validation.stderr || "").trim()}`);
+    throw new Error(`jai-context-retrieval: invalid settings — ${(validation.stderr || "").trim()}`);
   }
   const env: Record<string, string> = {};
   for (const line of validation.stdout.split("\n")) {
@@ -184,20 +191,20 @@ export default function register(pi: any): void {
   const { settings, env } = loadSettings(file);
   const repoRoot = resolveRepoRoot(settings);
   const bridge = path.join(repoRoot, "tools", "settings", "settings_bridge.py");
-  const mcpServer = path.join(repoRoot, "tools", "mcp", "smart_retrieval_mcp.py");
+  const mcpServer = path.join(repoRoot, "tools", "mcp", "jai_context_retrieval_mcp.py");
 
   if (settings.reviewMode !== null) {
     // The native review switch is owned by gentle-ai and toggled from the app's
     // Review chip. A plugin cannot honestly flip it, so say so instead of
     // pretending, and never let this setting break retrieval.
     console.warn(
-      "smart-retrieval: reviewMode is ignored — the native review switch is human-owned " +
+      "jai-context-retrieval: reviewMode is ignored — the native review switch is human-owned " +
         "(Gentle Shell: the Review chip beside the permissions chip).",
     );
   }
 
   if (!settings.enabled) {
-    console.info(`smart-retrieval: disabled by ${file} (enabled=false); no tools registered.`);
+    console.info(`jai-context-retrieval: disabled by ${file} (enabled=false); no tools registered.`);
     return;
   }
 
@@ -209,7 +216,7 @@ export default function register(pi: any): void {
       exposure: "direct",
       description: "Semantic search and related-memory discovery over Engram memory.",
     });
-    console.info("smart-retrieval: registered as an MCP server (transport=mcp).");
+    console.info("jai-context-retrieval: registered as an MCP server (transport=mcp).");
     return;
   }
 
@@ -256,13 +263,13 @@ export default function register(pi: any): void {
 
   if (loaded.length === 0) {
     console.info(
-      `smart-retrieval: no native tool loaded (transport=native, settings=${file}); ` +
+      `jai-context-retrieval: no native tool loaded (transport=native, settings=${file}); ` +
         "enableSmartSearch and enableFindRelated are both false.",
     );
     return;
   }
   console.info(
-    `smart-retrieval: registered ${loaded.map((tool) => tool.name).join(", ")} ` +
+    `jai-context-retrieval: registered ${loaded.map((tool) => tool.name).join(", ")} ` +
       `(transport=native, settings=${file}).`,
   );
 }

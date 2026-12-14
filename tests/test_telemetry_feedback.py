@@ -376,7 +376,7 @@ class TestTransportWiring:
         return events[0]
 
     def test_smart_search_event_states_its_plan(self, offline_env):
-        import smart_retrieval_mcp as mcp
+        import jai_context_retrieval_mcp as mcp
 
         results, error = mcp.run_smart_search(
             "hello world",
@@ -395,7 +395,7 @@ class TestTransportWiring:
         assert event["query"] == "hello world"
 
     def test_routed_smart_search_event_states_the_rule(self, offline_env, monkeypatch):
-        import smart_retrieval_mcp as mcp
+        import jai_context_retrieval_mcp as mcp
 
         monkeypatch.setenv("NAN_ROUTER", "on")
         results, error = mcp.run_smart_search(
@@ -410,7 +410,7 @@ class TestTransportWiring:
         assert event["strategy"] in STRATEGY_VOCABULARY
 
     def test_empty_result_is_logged_as_an_empty_outcome(self, offline_env):
-        import smart_retrieval_mcp as mcp
+        import jai_context_retrieval_mcp as mcp
 
         results, error = mcp.run_smart_search("nothing", keyword_results=[], top_k=5)
         assert error is None and results == []
@@ -419,7 +419,7 @@ class TestTransportWiring:
         assert event["n_results"] == 0
 
     def test_find_related_event_keeps_its_old_shape(self, offline_env):
-        import smart_retrieval_mcp as mcp
+        import jai_context_retrieval_mcp as mcp
 
         results, error = mcp.run_find_related(
             obs_id=1,
@@ -437,7 +437,7 @@ class TestProviderReportedCounters:
     """Counters exist only when something measured them; nothing is estimated."""
 
     def test_counter_fields_come_from_the_reported_stats(self):
-        import smart_retrieval_mcp as mcp
+        import jai_context_retrieval_mcp as mcp
 
         plan = type(
             "P",
@@ -462,7 +462,7 @@ class TestProviderReportedCounters:
         assert fields["outcome"] == "ok"
 
     def test_no_counter_fields_without_reported_stats(self):
-        import smart_retrieval_mcp as mcp
+        import jai_context_retrieval_mcp as mcp
 
         plan = type(
             "P",
@@ -481,7 +481,7 @@ class TestProviderReportedCounters:
                 assert name not in fields
 
     def test_reported_stats_outside_the_vocabulary_are_ignored(self):
-        import smart_retrieval_mcp as mcp
+        import jai_context_retrieval_mcp as mcp
 
         retriever = type(
             "R",
@@ -492,7 +492,7 @@ class TestProviderReportedCounters:
         assert fields == {"outcome": "empty"}
 
     def test_a_degraded_call_reports_a_degraded_outcome(self):
-        import smart_retrieval_mcp as mcp
+        import jai_context_retrieval_mcp as mcp
 
         fields = mcp._quality_fields(
             None, [{"id": 1}], degraded_reason="engram_unavailable"

@@ -4,8 +4,8 @@ import pathlib
 import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-PI_INDEX_PATH = REPO_ROOT / "pi/smart-retrieval/index.ts"
-MCP_PATH = REPO_ROOT / "tools/mcp/smart_retrieval_mcp.py"
+PI_INDEX_PATH = REPO_ROOT / "pi/jai-context-retrieval/index.ts"
+MCP_PATH = REPO_ROOT / "tools/mcp/jai_context_retrieval_mcp.py"
 
 def get_ts_tool_info(path: pathlib.Path):
     content = path.read_text()
@@ -93,7 +93,7 @@ def test_the_published_descriptors_carry_those_constants():
     for path in (REPO_ROOT / "src", REPO_ROOT / "tools/mcp"):
         if str(path) not in sys.path:
             sys.path.insert(0, str(path))
-    import smart_retrieval_mcp as mcp
+    import jai_context_retrieval_mcp as mcp
 
     assert mcp.TOOLS["smart_search"]["description"] == mcp.SMART_SEARCH_DESCRIPTION
     assert mcp.TOOLS["find_related"]["description"] == mcp.FIND_RELATED_DESCRIPTION

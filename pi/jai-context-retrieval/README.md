@@ -1,12 +1,14 @@
-# smart-retrieval — Pi plugin
+# jai-context-retrieval — Pi plugin
 
 Plugin de Pi / Gentle Shell para **JAI Context Retrieval**. Exposes `smart_search` and `find_related` to Pi / Gentle Shell. It does **not** reimplement retrieval: the
 pieces live in `src/`, and this plugin decides how the capability is reached and how it is configured.
 
 ## Settings
 
-Copy `settings.example.json` to `~/.pi/agent/smart-retrieval.json` and edit. Never put an API key in it — the
-key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outright.
+Copy `settings.example.json` to `~/.pi/agent/jai-context-retrieval.json` and edit. Never put an API key in it — the
+key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outright. An install that still
+carries the pre-rename `~/.pi/agent/smart-retrieval.json` keeps working: the extension reads the new file first
+and falls back to the legacy one when the new file is absent.
 
 | Setting | Default | Effect |
 | :--- | :--- | :--- |
@@ -112,7 +114,7 @@ Las dos herramientas son **cargables**, y la configuración no está atada a un 
 
 ## Install
 
-The installed copies are **generated artifacts**. The source of truth is `pi/smart-retrieval/` in this
+The installed copies are **generated artifacts**. The source of truth is `pi/jai-context-retrieval/` in this
 repository, and one command copies it into every host that has an installed copy:
 
 ```bash
@@ -125,7 +127,7 @@ The script only ever touches those three files, never an installed `settings.jso
 which is why the next step is a settings file and not a second implementation:
 
 ```bash
-cp pi/smart-retrieval/settings.example.json ~/.pi/agent/smart-retrieval.json
+cp pi/jai-context-retrieval/settings.example.json ~/.pi/agent/jai-context-retrieval.json
 ```
 
 Requires `python3` on PATH and this repository at a stable path (the extension resolves paths relative to its
@@ -134,8 +136,8 @@ own location, so a different working directory is fine).
 ## Verify
 
 ```bash
-python3 tools/settings/settings_bridge.py ~/.pi/agent/smart-retrieval.json        # prints the env mapping, or an error
-python3 tools/settings/settings_bridge.py ~/.pi/agent/smart-retrieval.json \
+python3 tools/settings/settings_bridge.py ~/.pi/agent/jai-context-retrieval.json        # prints the env mapping, or an error
+python3 tools/settings/settings_bridge.py ~/.pi/agent/jai-context-retrieval.json \
   --call smart_search --args '{"query":"git worktree"}'                  # one real call, no Pi needed
 ```
 

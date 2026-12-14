@@ -28,7 +28,7 @@ for _path in (os.path.join(REPO, "src"), os.path.join(REPO, "tools", "mcp")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import smart_retrieval_mcp as mcp
+import jai_context_retrieval_mcp as mcp
 from fusion import WeightedFusion
 from providers import KeywordProvider
 from smart_retrieval import SmartRetrieval

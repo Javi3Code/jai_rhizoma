@@ -1,6 +1,6 @@
 # Benchmark Results
 
-This directory contains the benchmarking suite for the `smart-retrieval` module and the LEGO composition.
+This directory contains the benchmarking suite for the `jai-context-retrieval` module and the LEGO composition.
 
 ## Arms
 

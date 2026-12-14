@@ -521,7 +521,7 @@ def test_a_generic_credential_alone_is_enough_to_select_the_provider(
 
 def test_the_provider_probe_is_derived_from_the_resolved_config(clean_provider_env):
     """Detection cannot drift from selection: both read one resolution."""
-    import smart_retrieval_mcp as mcp
+    import jai_context_retrieval_mcp as mcp
 
     assert mcp.semantic_provider_available() is False
 
@@ -539,7 +539,7 @@ def test_the_provider_probe_sees_the_generic_endpoint_without_a_legacy_key(
     clean_provider_env,
 ):
     """The probe's answer is the config's answer, whatever named the key."""
-    import smart_retrieval_mcp as mcp
+    import jai_context_retrieval_mcp as mcp
 
     env = {
         "JAI_CTX_EMBED_BASE_URL": "https://embed.example/v1",

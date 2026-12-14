@@ -1,6 +1,6 @@
 # JAI Context Retrieval — guía corta
 
-Nombre visible del repositorio `smart-retrieval`. Este documento explica **qué añade** el módulo de contexto y
+Nombre visible del repositorio `jai-context-retrieval`. Este documento explica **qué añade** el módulo de contexto y
 **qué no cambia**; el README es la referencia completa (instalación, ajustes, benchmarks) y no se repite aquí.
 
 ## Qué es
@@ -41,9 +41,11 @@ Lo que un llamador puede asumir, y que este rebranding **no toca**:
   prefijo de servidor `mcp__smart_retrieval__`.
 - Una búsqueda devuelve las mismas diez claves y `find_related` las mismas cuatro. Ninguna capacidad de arriba
   añade, renombra ni quita ninguna.
-- Las rutas no se mueven: distribución `smart-retrieval`, módulos `smart_retrieval` y `jai_context_retrieval`,
-  fichero de ajustes `~/.pi/agent/smart-retrieval.json`, y los nombres de variable de siempre (`JAI_CTX_*` con
-  los alias `NAN_*`, campo por campo).
+- Las rutas se renuevan en fase 2: distribución `jai-context-retrieval`, fichero de ajustes
+  `~/.pi/agent/jai-context-retrieval.json` (con fallback al legacy `~/.pi/agent/smart-retrieval.json`),
+  extensión `pi/jai-context-retrieval/` y servidor MCP `tools/mcp/jai_context_retrieval_mcp.py`.
+  Lo que no se mueve: los módulos `smart_retrieval` y `jai_context_retrieval`, y los nombres de variable de
+  siempre (`JAI_CTX_*` con los alias `NAN_*`, campo por campo).
 - Un despliegue que no configure nada corre como hoy: `read`, las dos herramientas activadas y sin estado
   propio.
 
@@ -51,7 +53,7 @@ Lo que un llamador puede asumir, y que este rebranding **no toca**:
 
 - `README.md` — instalación, la tabla completa de ajustes y los benchmarks.
 - `docs/benchmark.md` — las medidas, con barras de error y retracciones.
-- `pi/smart-retrieval/README.md` — los ajustes del plugin y la configuración del host.
+- `pi/jai-context-retrieval/README.md` — los ajustes del plugin y la configuración del host.
 - `tools/README.md` — el servidor MCP y el puente de ajustes.
 - `python3 tools/settings/sync_installed_extension.py` — sincroniza las copias instaladas de la extensión, que
   son artefactos generados.

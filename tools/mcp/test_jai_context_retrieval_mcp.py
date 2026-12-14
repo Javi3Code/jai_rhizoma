@@ -73,7 +73,7 @@ class StdioServer:
 
     def __init__(self, env=None):
         current_dir = os.path.dirname(os.path.abspath(__file__))
-        server_script = os.path.join(current_dir, "smart_retrieval_mcp.py")
+        server_script = os.path.join(current_dir, "jai_context_retrieval_mcp.py")
         env = harness_env() if env is None else env
         env["NAN_TELEMETRY_MODE"] = "test"
         self.process = subprocess.Popen(

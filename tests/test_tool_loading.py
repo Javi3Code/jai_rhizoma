@@ -37,11 +37,11 @@ for _path in (os.path.join(REPO_ROOT, "src"), os.path.join(REPO_ROOT, "tools", "
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import smart_retrieval_mcp as mcp  # noqa: E402
+import jai_context_retrieval_mcp as mcp  # noqa: E402
 
-MCP_SERVER = os.path.join(REPO_ROOT, "tools", "mcp", "smart_retrieval_mcp.py")
+MCP_SERVER = os.path.join(REPO_ROOT, "tools", "mcp", "jai_context_retrieval_mcp.py")
 BRIDGE = os.path.join(REPO_ROOT, "tools", "settings", "settings_bridge.py")
-EXTENSION = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "index.ts")
+EXTENSION = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "index.ts")
 
 # The two tools, in the order the server publishes them.
 TOOL_NAMES = ["smart_search", "find_related"]
@@ -500,7 +500,7 @@ def test_mcp_transport_registration_is_unchanged_and_carries_the_switches(tmp_pa
     server = observed["servers"][0]
     assert server["name"] == "smart_retrieval"
     assert server["options"]["command"] == "python3"
-    assert server["options"]["args"] == [os.path.join(REPO_ROOT, "tools", "mcp", "smart_retrieval_mcp.py")]
+    assert server["options"]["args"] == [os.path.join(REPO_ROOT, "tools", "mcp", "jai_context_retrieval_mcp.py")]
     assert server["options"]["exposure"] == "direct"
     assert server["options"]["env"]["JAI_CTX_ENABLE_FIND_RELATED"] == "false"
     assert "JAI_CTX_ENABLE_SMART_SEARCH" not in server["options"]["env"]

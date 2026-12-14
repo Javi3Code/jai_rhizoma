@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install smart-retrieval into the Pi agent home so Gentle Shell can use it.
+# Install jai-context-retrieval into the Pi agent home so Gentle Shell can use it.
 #
 #   ./install.sh              install (idempotent)
 #   ./install.sh --dry-run    show what would change, touch nothing
@@ -15,8 +15,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PI_HOME="${PI_HOME:-$HOME/.pi/agent}"
-EXT_DST="$PI_HOME/extensions/smart-retrieval"
-SETTINGS="$PI_HOME/smart-retrieval.json"
+EXT_DST="$PI_HOME/extensions/jai-context-retrieval"
+SETTINGS="$PI_HOME/jai-context-retrieval.json"
 AGENTS_SKILLS="$REPO_ROOT/.agents/skills"
 PYTHON="${PYTHON:-python3}"
 
@@ -35,7 +35,7 @@ say() { printf '%s\n' "$*"; }
 run() { if [ "$DRY" = 1 ]; then say "  would: $*"; else "$@"; fi; }
 
 # Sanity: the pieces the extension shells out to must exist here.
-for required in tools/settings/settings_bridge.py tools/mcp/smart_retrieval_mcp.py src/smart_retrieval.py; do
+for required in tools/settings/settings_bridge.py tools/mcp/jai_context_retrieval_mcp.py src/smart_retrieval.py; do
   [ -f "$REPO_ROOT/$required" ] || { echo "error: $required missing — is this the repository root?" >&2; exit 1; }
 done
 
@@ -63,7 +63,7 @@ say ""
 say "2/5 installing the extension files"
 run mkdir -p "$EXT_DST"
 for f in index.ts settings.example.json README.md; do
-  run cp "$REPO_ROOT/pi/smart-retrieval/$f" "$EXT_DST/$f"
+  run cp "$REPO_ROOT/pi/jai-context-retrieval/$f" "$EXT_DST/$f"
 done
 # Key helper: the extension resolves it at <ext>/scripts (installed) or repo scripts/.
 run mkdir -p "$EXT_DST/scripts"
@@ -79,7 +79,7 @@ else
   if [ "$DRY" = 1 ]; then
     say "  would write $SETTINGS with repoRoot=$REPO_ROOT"
   else
-    "$PYTHON" - "$REPO_ROOT/pi/smart-retrieval/settings.example.json" "$SETTINGS" "$REPO_ROOT" <<'PY'
+    "$PYTHON" - "$REPO_ROOT/pi/jai-context-retrieval/settings.example.json" "$SETTINGS" "$REPO_ROOT" <<'PY'
 import json, sys
 src, dst, root = sys.argv[1], sys.argv[2], sys.argv[3]
 data = json.load(open(src, encoding="utf-8"))

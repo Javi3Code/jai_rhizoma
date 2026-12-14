@@ -31,7 +31,7 @@ for _path in (os.path.join(REPO_ROOT, "src"), os.path.join(REPO_ROOT, "tools", "
 import provider_config  # noqa: E402
 import providers  # noqa: E402
 import smart_retrieval as sr  # noqa: E402
-import smart_retrieval_mcp as mcp  # noqa: E402
+import jai_context_retrieval_mcp as mcp  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 
 STRICT_VARS = (

@@ -34,7 +34,7 @@ Environment:
     AGENT_TIMEOUT     optional  per-request timeout in seconds (default 120)
     AGENT_PROMPT      optional  the user turn handed to the model
     AGENT_MCP_SERVER  optional  stdio MCP server script (default: the mcp/
-                                context directory, smart_retrieval_mcp.py)
+                                context directory, jai_context_retrieval_mcp.py)
 
 Usage:
 
@@ -78,7 +78,7 @@ DEFAULT_PROMPT = (
 _E2E_DIR = os.path.dirname(os.path.abspath(__file__))
 _TOOLS_ROOT = os.path.dirname(_E2E_DIR)
 # The MCP server lives in the sibling mcp/ context directory.
-DEFAULT_MCP_SERVER = os.path.join(_TOOLS_ROOT, "mcp", "smart_retrieval_mcp.py")
+DEFAULT_MCP_SERVER = os.path.join(_TOOLS_ROOT, "mcp", "jai_context_retrieval_mcp.py")
 
 ARG_PREVIEW = 160
 
@@ -262,7 +262,7 @@ class McpClient:
             {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "smart-retrieval-e2e", "version": "1.0.0"},
+                "clientInfo": {"name": "jai-context-retrieval-e2e", "version": "1.0.0"},
             },
         )
         self._notify("notifications/initialized", {})

@@ -254,7 +254,7 @@ class TestSplitEndpointSettings(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
     def test_shipped_example_settings_validates_and_emits_nothing_new(self):
-        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         result = subprocess.run(
             ['python3', 'tools/settings/settings_bridge.py', example],
             capture_output=True,
@@ -338,7 +338,7 @@ class TestRerankCachePathSetting(unittest.TestCase):
         self.assertIn("must be a string", result.stderr)
 
     def test_shipped_example_ships_it_as_null(self):
-        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertIn("rerankCachePath", shipped)
@@ -407,7 +407,7 @@ class TestEmbedInstructionSetting(unittest.TestCase):
         )
 
     def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
-        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertIn("embedInstruction", shipped)
@@ -504,7 +504,7 @@ class TestEmbedMaxCharsSetting(unittest.TestCase):
         )
 
     def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
-        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertIn("embedMaxChars", shipped)
@@ -636,7 +636,7 @@ class TestContextModeSetting(unittest.TestCase):
         self.assertFalse(settings_bridge.is_forbidden_key(self.KEY))
 
     def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
-        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertIn(self.KEY, shipped)
@@ -724,7 +724,7 @@ class TestContextPathSettings(unittest.TestCase):
         self.assertEqual(list(settings_bridge.MAPPING)[-2:], list(self.KEYS))
 
     def test_shipped_example_ships_them_as_null_and_emits_nothing_new(self):
-        example = os.path.join(REPO_ROOT, "pi", "smart-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertEqual(list(shipped)[-2:], list(self.KEYS))
@@ -853,7 +853,7 @@ class TestCredentialKeyShapes(unittest.TestCase):
 class TestBooleanIsNotAnInteger(unittest.TestCase):
     """`isinstance(True, int)` is `True` in Python, so a JSON boolean used to
     pass every integer key. The bridge then printed `NAN_RERANK_DEPTH=true`, and
-    `tools/mcp/smart_retrieval_mcp.py` parses that line with
+    `tools/mcp/jai_context_retrieval_mcp.py` parses that line with
     `int(os.environ.get("NAN_RERANK_DEPTH", "20"))`, which raises. A settings
     file the user was told was valid therefore crashed the tool on its first
     call instead of being refused at load time.

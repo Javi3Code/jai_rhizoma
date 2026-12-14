@@ -533,7 +533,7 @@ def mcp_env(monkeypatch, engram_db, tmp_path):
     monkeypatch.setenv("NAN_TELEMETRY_PATH", str(tmp_path / "events.jsonl"))
     monkeypatch.setenv("NAN_ENGRAM_DB", str(engram_db))
     monkeypatch.setenv("NAN_USE_ENGRAM_CANDIDATES", "true")
-    import smart_retrieval_mcp as mcp
+    import jai_context_retrieval_mcp as mcp
 
     return mcp
 
@@ -700,7 +700,7 @@ def test_mcp_never_writes_through_the_store(mcp_env, engram_db, tmp_path):
 
 
 def test_mcp_resolution_helper_names_the_store():
-    import smart_retrieval_mcp as mcp
+    import jai_context_retrieval_mcp as mcp
 
     assert mcp.resolve_candidate_source_name({}) == "engram"
     assert mcp.resolve_candidate_source_name({"NAN_CANDIDATE_SOURCE": ""}) == "engram"

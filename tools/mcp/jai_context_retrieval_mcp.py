@@ -848,7 +848,7 @@ def main():
                     "result": {
                         "protocolVersion": negotiated,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "smart-retrieval-mcp", "version": "1.0.0"}
+                        "serverInfo": {"name": "jai-context-retrieval-mcp", "version": "1.0.0"}
                     }
                 }
             elif method == "tools/list":

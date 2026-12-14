@@ -134,7 +134,7 @@ SCHEMA = {
     # Per-tool switches (T2). `null` and absent both mean "load it": the shipped
     # behaviour is both tools registered, so an untouched settings file emits no
     # line and the tool list cannot shrink by accident. `false` is the only value
-    # that removes a tool (`tools/mcp/smart_retrieval_mcp.py`, `tool_enabled`).
+    # that removes a tool (`tools/mcp/jai_context_retrieval_mcp.py`, `tool_enabled`).
     "enableSmartSearch": {"type": "boolean", "nullable": True},
     "enableFindRelated": {"type": "boolean", "nullable": True},
     # The retrieval mode (T3). Two names and no third: an unknown value makes
@@ -365,7 +365,7 @@ def _call(settings: dict, tool: str, args_json: str) -> int:
     _apply_env(settings)
     # The MCP server lives in the sibling mcp/ context directory.
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'mcp'))
-    import smart_retrieval_mcp as mcp
+    import jai_context_retrieval_mcp as mcp
 
     args = json.loads(args_json) if args_json else {}
     if tool == "smart_search":

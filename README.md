@@ -1,22 +1,26 @@
 # JAI Context Retrieval
 
-Recuperación de contexto para memorias y wikis — embeddings + rerank sobre las listas de candidatos que ya tienes, con un fallback sin dependencias. Funciona ya contra Engram y el proveedor es un ajuste, no un requisito. Sigue siendo el repositorio `smart-retrieval` y el módulo `smart_retrieval`: cambia el nombre visible, no las rutas.
+Recuperación de contexto para memorias y wikis — embeddings + rerank sobre las listas de candidatos que ya tienes, con un fallback sin dependencias. Funciona ya contra Engram y el proveedor es un ajuste, no un requisito. El repositorio y la distribución se renuevan a `jai-context-retrieval`; el módulo sigue siendo `smart_retrieval` y las herramientas `smart_search` / `find_related` no cambian.
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Zero required deps](https://img.shields.io/badge/deps-zero-green.svg)](pyproject.toml)
 [![Optional NaN provider](https://img.shields.io/badge/provider-nan-orange.svg)](https://nan.builders)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](tests/)
 
-## Renombrado, fase 1: JAI Context Retrieval
+## Renombrado: fase 1 (nombre visible) y fase 2 (direcciones)
 
-El nombre visible pasa a ser **JAI Context Retrieval**. Nada más se mueve: el repositorio y la distribución
-siguen siendo `smart-retrieval`, el módulo sigue siendo `smart_retrieval` (con el módulo paralelo
-`jai_context_retrieval` al lado), las herramientas siguen llamándose `smart_search` y `find_related`, y el
-servidor MCP conserva su clave de registro y su prefijo `mcp__smart_retrieval__`. No hay renombrado de paquete
-ni de herramienta, y no hay shim: las dos rutas de importación existen y ninguna reemplaza a la otra.
+La fase 1 hizo que el nombre visible fuera **JAI Context Retrieval**. La fase 2 renombra las superficies que
+aún llevaban el nombre viejo: la distribución pasa a `jai-context-retrieval`, la extensión a
+`pi/jai-context-retrieval/`, el servidor MCP a `tools/mcp/jai_context_retrieval_mcp.py`, la skill a
+`.agents/skills/jai-context-retrieval-master/` y el fichero de ajustes a
+`~/.pi/agent/jai-context-retrieval.json` — con fallback al legacy `~/.pi/agent/smart-retrieval.json` cuando
+el nuevo aún no existe, así que una instalación existente sigue funcionando. Lo que **no** se mueve: las
+herramientas siguen llamándose `smart_search` y `find_related`, el módulo sigue siendo `smart_retrieval`
+(con el módulo paralelo `jai_context_retrieval` al lado), el servidor MCP conserva su clave de registro
+`smart_retrieval` y su prefijo `mcp__smart_retrieval__`, y el contrato de resultado de diez claves no cambia.
 
 - **Una sola fuente de verdad.** Todo vive en este repositorio. Las copias instaladas de la extensión
-  (`~/.gentle-shell/agent/extensions/smart-retrieval` y `~/.pi/agent/extensions/smart-retrieval`) son
+  (`~/.gentle-shell/agent/extensions/jai-context-retrieval` y `~/.pi/agent/extensions/jai-context-retrieval`) son
   **artefactos generados**: se sincronizan con `python3 tools/settings/sync_installed_extension.py` y no se
   editan a mano, así que el host nunca corre una versión que este árbol no tenga.
 - **Configuración neutra de proveedor.** Los nombres genéricos son `JAI_CTX_*`; los antiguos `NAN_*` siguen
@@ -166,7 +170,7 @@ It does not replace Engram either — Engram keeps the memories, this only reord
 ## Install
 
 ```bash
-cd smart-retrieval             # this repository
+cd jai-context-retrieval       # this repository
 pip install -e .              # core module — the keyword fallback needs nothing else
 pip install -e ".[nan]"       # optional: the openai SDK, only if you want OpenAIProvider
 pip install -e ".[dev]"       # optional: pytest, to run the suite
@@ -694,7 +698,7 @@ before). Without `--yes` it only previews how many events each filter would
 drop and the resulting file size, like `purge`. Lines that are not valid
 JSON — a truncated tail, garbage — are preserved verbatim and never dropped.
 Use it to clear accumulated test calls while keeping the real ones that tell
-you whether smart-retrieval works well with Engram.
+you whether jai-context-retrieval works well with Engram.
 
 `compact` archives the live log into `events.compact.<date>.jsonl` (one line
 per (tool, query) group with call counts, empty counts, degradation and
@@ -712,7 +716,7 @@ candidate generation vs ranking), then accept, maintain, or propose a change
 validated against the bench. Ask any session in this repo to "revisar telemetría"
 or "telemetry review" to run it. The skill is committed in the repository at
 `.agents/skills/telemetry-review/`, the single home of every skill here
-(`.agents/skills/smart-retrieval-master/` lives beside it); there is no install
+(`.agents/skills/jai-context-retrieval-master/` lives beside it); there is no install
 step — the agent loads the committed copy directly, so a worktree can never
 drift from the skill it runs.
 
@@ -1302,7 +1306,7 @@ per-store tie-break, not a disagreement about score. Both read-only adapters ref
 `ReadOnlyCandidateStoreError` and a `read_only:` `last_error`; `is_available()` answered every adapter without a
 socket; and the process loaded none of `OPTIONAL_VECTOR_MODULES`.
 
-**Wired into the transport, byte-identically.** `tools/mcp/smart_retrieval_mcp.py` asks
+**Wired into the transport, byte-identically.** `tools/mcp/jai_context_retrieval_mcp.py` asks
 `resolve_candidate_source_name()` once per call, before any read, and builds the store with `get_candidate_store()`:
 for `engram` it wraps the same `get_engram_source()` the server already had — one open, one read, no second
 connection — and for any other name it takes the registry entry. `candidate_row()` converts a `Candidate` back into
@@ -1545,7 +1549,7 @@ Small composable pieces, each independently testable:
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db`; projects `created_at`/`updated_at` into `TemporalFields` when the schema declares them |
 | `ContextRetrieval` | `src/jai_context_retrieval.py` | the context memory/wiki facade: delegates both tools unchanged and adds `JAI_CTX_MODE=read` (default, writes nothing) / `full` (writes only its own wiki and provenance sidecars), plus three side channels: `provenance()` (with `source_path` and both timestamps), `context_links()` (backlinks and 3+ term unlinked mentions) and `record_invalidations()` (`supersedes: <id>` markers → `invalidations.json`) |
-| MCP server | `tools/mcp/smart_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
+| MCP server | `tools/mcp/jai_context_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
 
 Deliberate non-goals, so the shape stays a library and not a platform: the ones listed in [What it deliberately
 does not do](#what-it-deliberately-does-not-do), and no required dependency at any scale — the `openai` SDK is

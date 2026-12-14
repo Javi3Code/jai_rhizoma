@@ -1,6 +1,6 @@
 ---
-name: smart-retrieval-master
-description: "Trigger: evolucionar smart-retrieval (nombre visible JAI Context Retrieval), mantener este repo, smart-retrieval master, cambiar src o tools de smart-retrieval, correr tests o benchmarks, release de smart-retrieval. Master contract for evolving and maintaining the smart-retrieval repository — display name JAI Context Retrieval — in Gentle Shell: repo map, change workflow, test and bench gates, commit discipline."
+name: jai-context-retrieval-master
+description: "Trigger: evolucionar jai-context-retrieval (nombre visible JAI Context Retrieval), smart-retrieval, smart-retrieval master, mantener este repo, cambiar src o tools, correr tests o benchmarks, release. Master contract for evolving and maintaining the jai-context-retrieval repository — display name JAI Context Retrieval — in Gentle Shell: repo map, change workflow, test and bench gates, commit discipline."
 license: Apache-2.0
 metadata:
   author: javi3code
@@ -14,10 +14,10 @@ Use when changing, extending, benchmarking, or maintaining this repository. Do N
 Repo map (all paths repo-relative):
 
 - `src/` — library: `smart_retrieval.py`, `fusion.py`, `gating.py`, `tiering.py`, `providers.py`, `sources.py`, `stores.py`, `telemetry.py`, `memory.py`.
-- `tools/` — one directory per context: `mcp/` (MCP server `smart_retrieval_mcp.py`), `settings/` (settings bridge `settings_bridge.py`), `e2e/` (harness `e2e_agentic.py`), each with a sibling `test_*.py`; `telemetry/` (telemetry tool `telemetry_tool.py`) is local-only material, git-ignored and never versioned.
-- `pi/smart-retrieval/` — Pi extension (`index.ts`).
+- `tools/` — one directory per context: `mcp/` (MCP server `jai_context_retrieval_mcp.py`), `settings/` (settings bridge `settings_bridge.py`), `e2e/` (harness `e2e_agentic.py`), each with a sibling `test_*.py`; `telemetry/` (telemetry tool `telemetry_tool.py`) is local-only material, git-ignored and never versioned.
+- `pi/jai-context-retrieval/` — Pi extension (`index.ts`).
 - `bench/` — benchmark lab with its own runner (`run_benchmark.py`); rules in `bench/README.md`.
-- `tests/` — pytest suite (281 tests; `pyproject.toml` testpaths: `tests`, `tools`).
+- `tests/` — pytest suite (993 collected: 987 passed + 6 skipped when no installed host copies exist; `pyproject.toml` testpaths: `tests`, `tools`).
 - `.agents/skills/` — the committed home of every skill: this skill plus `telemetry-review/`.
 - `docs/`, `README.md`, `install.sh`, `scripts/nan_api_key.sh`.
 
@@ -38,7 +38,7 @@ Repo map (all paths repo-relative):
 | MCP / tool surface | `tools/` + its `test_*.py` |
 | Retrieval quality | `bench/` + record numbers in `docs/benchmark.md` |
 | Live health, accept/reject results | `.agents/skills/telemetry-review/SKILL.md` |
-| Pi extension or install | `pi/smart-retrieval/`, `install.sh` |
+| Pi extension or install | `pi/jai-context-retrieval/`, `install.sh` |
 | Docs only | `README.md`, `docs/` |
 
 ## Execution Steps

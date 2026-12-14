@@ -3,7 +3,7 @@
     "smart_retrieval": {
       "command": "python3",
       "args": [
-        "/absolute/path/to/smart-retrieval/tools/mcp/smart_retrieval_mcp.py"
+        "/absolute/path/to/jai-context-retrieval/tools/mcp/jai_context_retrieval_mcp.py"
       ],
       "env": {
         "NAN_API_KEY": "${NAN_API_KEY}"

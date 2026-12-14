@@ -1,4 +1,4 @@
-# Smart Retrieval MCP Server
+# JAI Context Retrieval MCP Server
 
 Standalone MCP server for semantic enhancement of Engram memory search. It is the server behind **JAI Context
 Retrieval**, the display name of this repository: the registration key stays `smart_retrieval` and the tools
@@ -10,7 +10,7 @@ keep their names, so an install that already works keeps working.
 
 | Directory | Contents | Versioned |
 |---|---|---|
-| `tools/mcp/` | the MCP server (`smart_retrieval_mcp.py`) and its tests | yes |
+| `tools/mcp/` | the MCP server (`jai_context_retrieval_mcp.py`) and its tests | yes |
 | `tools/settings/` | the plugin settings bridge (`settings_bridge.py`) and its tests | yes |
 | `tools/e2e/` | the agentic end-to-end harness (`e2e_agentic.py`) and its tests | yes |
 | `tools/telemetry/` | the telemetry tool (`telemetry_tool.py`) and its tests | **no — local only** |
@@ -21,10 +21,10 @@ material, so a clean clone installs and passes its suite.
 
 ## How to run manually
 Run the server in your terminal:
-`python3 tools/mcp/smart_retrieval_mcp.py`
+`python3 tools/mcp/jai_context_retrieval_mcp.py`
 
 Then pipe JSON-RPC requests via stdin:
-`echo '{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}' | python3 tools/mcp/smart_retrieval_mcp.py`
+`echo '{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}' | python3 tools/mcp/jai_context_retrieval_mcp.py`
 
 ## Registration in Pi
 Add the following to your `~/.pi/agent/mcp.json`:
@@ -34,7 +34,7 @@ Add the following to your `~/.pi/agent/mcp.json`:
   "mcpServers": {
     "smart_retrieval": {
       "command": "python3",
-      "args": ["/absolute/path/to/tools/mcp/smart_retrieval_mcp.py"],
+      "args": ["/absolute/path/to/tools/mcp/jai_context_retrieval_mcp.py"],
       "env": {
         "NAN_API_KEY": "${NAN_API_KEY}"
       },
@@ -50,7 +50,7 @@ The top-level key is `mcpServers`, not `mcp.servers`; Pi reads user-level server
 and project servers from `.pi/mcp.json` (project trust required). `${NAN_API_KEY}` is substituted from the
 environment by Pi — never paste a real key into the file.
 
-Alternatively, from a shell: `pi mcp add smart_retrieval -- python3 /absolute/path/to/tools/mcp/smart_retrieval_mcp.py`.
+Alternatively, from a shell: `pi mcp add smart_retrieval -- python3 /absolute/path/to/tools/mcp/jai_context_retrieval_mcp.py`.
 Tools then appear to the model as `mcp__smart_retrieval__smart_search` and `mcp__smart_retrieval__find_related`.
 
 ## Where each capability points
@@ -146,7 +146,7 @@ modes.
 
 ## Installed extension copies are generated artifacts
 
-The extension that a host loads is a copy of `pi/smart-retrieval/` in this repository. Sync it instead of
+The extension that a host loads is a copy of `pi/jai-context-retrieval/` in this repository. Sync it instead of
 editing it, so the running tool can never be older than the source:
 
 ```bash
@@ -155,8 +155,8 @@ python3 tools/settings/sync_installed_extension.py --check   # compare only
 ```
 
 The script copies exactly the three files the extension loads and documents (`index.ts`,
-`settings.example.json`, `README.md`) into `~/.gentle-shell/agent/extensions/smart-retrieval` and
-`~/.pi/agent/extensions/smart-retrieval`. It never reads or writes an installed `settings.json`, never touches
+`settings.example.json`, `README.md`) into `~/.gentle-shell/agent/extensions/jai-context-retrieval` and
+`~/.pi/agent/extensions/jai-context-retrieval`. It never reads or writes an installed `settings.json`, never touches
 `scripts/`, and never creates a directory that does not exist.
 
 ## Embedding cache
