@@ -28,6 +28,9 @@ docs/ai/
 PROMPT_NEXT_SESSION.md
 agents.md
 
+# local architecture analysis: documents that stay out of the repository history
+docs/architecture-evolution/
+
 # local install / build artifacts (the installer writes outside the repo)
 node_modules/
 install.log
