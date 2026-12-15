@@ -33,7 +33,9 @@ def main():
     corpus = load_corpus('bench/corpus.jsonl')
     queries = load_queries('bench/queries.jsonl')
 
-    class_stats = {'lexical': [], 'paraphrase': [], 'conceptual': []}
+    # Derived from the queries in first-appearance order, never a hardcoded list:
+    # a class appended to the corpus used to KeyError here instead of being audited.
+    class_stats = {}
     leaks = []
 
     for q in queries:
@@ -55,7 +57,7 @@ def main():
             if count > 0:
                 shared_details.append((rid, shared))
         
-        class_stats[q_class].append(max_shared)
+        class_stats.setdefault(q_class, []).append(max_shared)
         
         if q_class == 'paraphrase' and max_shared > 0:
             leaks.append({

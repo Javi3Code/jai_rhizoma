@@ -314,6 +314,24 @@ def load_jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in fh if line.strip()]
 
 
+def query_classes(queries: list[dict]) -> tuple[str, ...]:
+    """The query classes the corpus declares, in order of first appearance.
+
+    Derived from the corpus rather than hardcoded: a hardcoded class list silently
+    dropped every class appended later from ``metadata.classes``, the "By Query
+    Class" table and the audit. The order is **first appearance in
+    ``queries.jsonl``**, so the historical ``lexical``/``paraphrase``/``conceptual``
+    rows keep the order the published tables always had and appended classes follow
+    in file order. The corpus file is fixed, so the order is deterministic.
+    """
+    classes: list[str] = []
+    for query in queries:
+        cls = query.get("class")
+        if cls is not None and cls not in classes:
+            classes.append(cls)
+    return tuple(classes)
+
+
 def build_candidates(corpus: list[dict], query: str) -> list[dict]:
     """Identical candidate pool for every arm."""
     return [
@@ -1319,7 +1337,7 @@ def main() -> int:
     corpus = load_jsonl(Path(args.corpus))
     queries = load_jsonl(Path(args.queries))
     
-    class_names = ("lexical", "paraphrase", "conceptual")
+    class_names = query_classes(queries)
     metric_names = list(METRICS.keys())
 
     # Initialize Engram Engine (a dry run plans the run, so it needs no engine)
@@ -1600,13 +1618,34 @@ def render_ab_comparison(ab: dict) -> list[str]:
     return out
 
 
+def report_classes(report: dict) -> tuple[str, ...]:
+    """The classes the report describes, in the order its metadata recorded.
+
+    ``metadata.classes`` is written in the corpus's first-appearance order, so the
+    rendered table keeps that order; the arm aggregates are a fallback for a
+    hand-built report without metadata counts.
+    """
+    meta_classes = (report.get("metadata") or {}).get("classes") or {}
+    if meta_classes:
+        return tuple(meta_classes)
+    seen: list[str] = []
+    for block in (report.get("arms") or {}).values():
+        for cls in block.get("by_class") or {}:
+            if cls not in seen:
+                seen.append(cls)
+    return tuple(seen)
+
+
 def render_markdown(report: dict) -> str:
     meta = report["metadata"]
     out = ["# Benchmark results", ""]
+    class_summary = " / ".join(
+        f"{cls} {count}" for cls, count in (meta.get("classes") or {}).items()
+    )
     out.append(
-        f"Corpus **{meta['corpus_size']}** observations · queries **{meta['query_count']}** "
-        f"(lexical {meta['classes']['lexical']} / paraphrase {meta['classes']['paraphrase']} / "
-        f"conceptual {meta['classes']['conceptual']}) · top_k **{meta['top_k']}**"
+        f"Corpus **{meta['corpus_size']}** observations · queries **{meta['query_count']}**"
+        + (f" ({class_summary})" if class_summary else "")
+        + f" · top_k **{meta['top_k']}**"
     )
     if meta.get("fusion"):
         out.append(f"Fusion strategy: **{meta['fusion']}**")
@@ -1744,7 +1783,7 @@ def render_markdown(report: dict) -> str:
     out.append("")
     out.append("| Class | Arm | recall@1 | recall@5 | mrr@10 | ndcg@5 |")
     out.append("| :--- | :--- | ---: | ---: | ---: | ---: |")
-    for cls in ("lexical", "paraphrase", "conceptual"):
+    for cls in report_classes(report):
         for a in arm_names:
             block = arms[a].get("by_class", {}).get(cls)
             if not block:

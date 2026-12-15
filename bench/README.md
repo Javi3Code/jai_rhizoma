@@ -45,6 +45,57 @@ Run offline (keyword only):
 python3 bench/run_benchmark.py --offline
 ```
 
+### `--offline` with the 79-query corpus and an exported `NAN_API_KEY`
+
+`--offline` drops only the `semantic` arm. The three LEGO arms (`engram`, `engram+vectors`,
+`engram+pipeline`) are gated on `NAN_API_KEY`, not on `--offline`, so in a shell that already
+exported the key they are still configured and still spend the remote budget. At the 79-query
+corpus the plan is **474 paced requests → ~47.4 min at the default 10 rpm**, which is longer than
+the default **45**-minute window: the run refuses before sending anything and exits **2** with the
+`estimate ... exceeds the ... min budget window` error. Nothing is spent. The remedies are the
+documented knobs:
+
+| Remedy | Command | Effect |
+| :--- | :--- | :--- |
+| Unset the key | `env -u NAN_API_KEY python3 bench/run_benchmark.py --offline` | keyword arm only (`keyword` is the only arm built), no remote request, no over-window plan |
+| Raise the window | `python3 bench/run_benchmark.py --offline --max-minutes 60` | the ~47.4 min plan fits; the LEGO arms run at 10 rpm |
+| State the intent | `python3 bench/run_benchmark.py --offline --allow-long-run` | start over the default window, same pacing |
+| Faster pacing | `python3 bench/run_benchmark.py --offline --rpm 20` | ~23.7 min, at twice the share of the account's rate limit |
+
+None of these changes how any query is scored or how metrics are computed; they decide which
+arms run and how long the run is paced. The plan is visible before any decision with `--dry-run`.
+
+## Query classes
+
+`queries.jsonl` holds **79** queries: the original 75 (25 `lexical`, 25 `paraphrase`, 25
+`conceptual`) plus four appended, judged scenario queries — one per class — whose lines the
+baseline's own digest pins as untouched. The four new judged classes are:
+
+| Class | Queries | What the judged query exercises |
+| :--- | ---: | :--- |
+| `duplicadas` | 1 | two corpus documents answer the same question; either id is a judged target |
+| `temporal` | 1 | a current-state question, judged against the document that states the current value |
+| `contradictorias` | 1 | a question two documents answer in conflicting terms; one id is the judged preference |
+| `abstention` | 1 | no document in the corpus answers it; `relevant_ids: []` |
+
+The class set is **derived from the corpus** (`query_classes`), in order of first appearance in
+`queries.jsonl` — `lexical`, `paraphrase`, `conceptual`, `duplicadas`, `temporal`,
+`contradictorias`, `abstention` — never hardcoded. That is the order `metadata.classes` and the
+**By Query Class** table use, and `metadata.classes` sums to 79. `bench/audit_queries.py` derives
+its class list the same way and prints one line per class, including the four appended ones;
+run it from the repository root:
+
+```bash
+python3 bench/audit_queries.py
+```
+
+**Abstention scores 0.0 on every arm.** The harness has no abstention notion: its metrics
+(`recall@k`, `mrr@k`, `ndcg@k`) all ask "was a judged target retrieved?", and every metric
+returns `0.0` when `relevant_ids` is empty. The abstention query is therefore a measured row that
+scores **0.0 on every arm** and every metric — it lowers every arm's mean by the same amount, so
+it is neither a quality gain for any arm nor excluded as a miss. It is a fixture for a future
+abstention metric, not a quality statement.
+
 ## Request budget: the bench must not throttle its own owner
 
 A full run fires several hundred HTTP calls at one shared endpoint. The remote side enforces a

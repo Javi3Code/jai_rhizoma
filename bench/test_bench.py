@@ -53,6 +53,28 @@ _ENDPOINT_ENV_VARS = (
 )
 
 
+# --- judged-scenario corpus --------------------------------------------------
+#
+# The 75 queries that existed before the judged-scenario spike are pinned by
+# count AND by the sha256 of their exact bytes, so appending scenarios can never
+# rewrite or drop a line that was already judged. The hash is the digest of the
+# corpus as it stood, not a lookup into git history: a committed test never
+# consults a commit. Defined above the tests because this file also runs its
+# tests from its own ``__main__`` block.
+BASELINE_QUERY_LINES = 75
+JUDGED_SCENARIO_CLASSES = ("duplicadas", "temporal", "contradictorias", "abstention")
+TOTAL_QUERY_LINES = BASELINE_QUERY_LINES + len(JUDGED_SCENARIO_CLASSES)  # 79
+BASELINE_QUERY_SHA256 = (
+    "35f2baa7ec5ab0e66241c8698d140ce9f2fb9252c0b506afb315fea985fb1f4c"
+)
+# The keys the loader actually consumes: ``row_for_query`` reads ``query``,
+# ``class`` and ``relevant_ids``, and ``rationale`` is the documentation field
+# every existing line already carries. The benchmark ignores anything else, so a
+# scenario that invented ``required_*``/``forbidden_*`` keys would be judged by
+# nothing at all.
+QUERY_LINE_KEYS = {"query", "relevant_ids", "class", "rationale"}
+
+
 @contextlib.contextmanager
 def scoped_env(**values):
     """A clean endpoint environment for one test, restored on the way out."""
@@ -1559,7 +1581,9 @@ def test_main_aborts_the_run_on_the_first_429():
             "reason": "throttled",
             "queries_completed": 0,
             "queries_attempted": 1,
-            "queries_total": 75,
+            # 75 baseline queries + 4 appended judged scenarios (see TOTAL_QUERY_LINES,
+            # pinned by count and by the baseline byte digest below).
+            "queries_total": TOTAL_QUERY_LINES,
         }, scratch["aborted"]
         assert scratch["throttling"]["total"] == 1, scratch["throttling"]
         assert scratch["throttling"]["continued"] is False
@@ -1591,7 +1615,9 @@ def test_continue_on_throttle_is_opt_in_and_still_not_a_measurement():
                     rc = stub.result()
 
         assert rc == rb.EXIT_THROTTLED, "a throttled run is never a success, forced or not"
-        assert len(calls) == 5 * 75, f"the forced run did not finish: {len(calls)} calls"
+        assert len(calls) == 5 * TOTAL_QUERY_LINES, (
+            f"the forced run did not finish: {len(calls)} calls"
+        )
         assert not (Path(tmp) / "summary.json").exists(), "a forced throttled run published"
         scratch = json.loads((Path(tmp) / "scratch-summary.json").read_text(encoding="utf-8"))
         assert "aborted" not in scratch, "a forced run must not claim it was aborted"
@@ -2059,9 +2085,230 @@ def test_the_throttle_path_completes_when_the_last_arm_errors():
             "reason": "throttled",
             "queries_completed": 0,
             "queries_attempted": 1,
-            "queries_total": 75,
+            "queries_total": TOTAL_QUERY_LINES,
         }, scratch["aborted"]
         assert scratch["throttling"]["total"] == 1, scratch["throttling"]
         assert any("HTTP Error 429" in e["error"] for e in scratch["errors"]), scratch["errors"]
         assert "abort:" in text, text
         assert (Path(tmp) / "scratch.md").exists()
+
+
+def _query_lines():
+    from run_benchmark import BENCH_DIR
+
+    return (BENCH_DIR / "queries.jsonl").read_bytes().splitlines(keepends=True)
+
+
+def test_the_baseline_queries_are_byte_identical_despite_the_new_scenarios():
+    """PRESERVE: the spike appends; it never rewrites a judged query that existed."""
+    import hashlib
+
+    lines = _query_lines()
+    assert len(lines) == TOTAL_QUERY_LINES == 79, (
+        f"expected 75 baseline + 4 judged scenarios = 79 queries, got {len(lines)}"
+    )
+    baseline = b"".join(lines[:BASELINE_QUERY_LINES])
+    assert hashlib.sha256(baseline).hexdigest() == BASELINE_QUERY_SHA256, (
+        "the 75 baseline query lines are no longer byte-identical"
+    )
+
+
+def test_each_judged_scenario_is_labelled_by_class_and_uses_the_loader_schema():
+    """Four judged scenarios, one per class, in the schema the loader really reads."""
+    from run_benchmark import BENCH_DIR, load_jsonl
+
+    lines = _query_lines()
+    records = load_jsonl(BENCH_DIR / "queries.jsonl")
+    assert len(records) == len(lines) == TOTAL_QUERY_LINES
+
+    new_records = [json.loads(line.decode("utf-8")) for line in lines[BASELINE_QUERY_LINES:]]
+    assert len(new_records) == len(JUDGED_SCENARIO_CLASSES), (
+        f"expected four judged scenarios, got {len(new_records)}"
+    )
+
+    # Explicit class labels: one scenario per requested class, no silent rename.
+    classes = [record["class"] for record in new_records]
+    assert sorted(classes) == sorted(JUDGED_SCENARIO_CLASSES), classes
+
+    corpus_ids = {item["id"] for item in load_jsonl(BENCH_DIR / "corpus.jsonl")}
+    for record in new_records:
+        assert set(record) == QUERY_LINE_KEYS, (
+            f"{record.get('query')!r} must use exactly the loader schema "
+            f"{sorted(QUERY_LINE_KEYS)}; diff: {sorted(set(record) ^ QUERY_LINE_KEYS)}"
+        )
+        assert isinstance(record["query"], str) and record["query"].strip()
+        assert isinstance(record["rationale"], str) and record["rationale"].strip()
+        relevant = record["relevant_ids"]
+        assert isinstance(relevant, list) and all(isinstance(i, int) for i in relevant), relevant
+        assert all(i in corpus_ids for i in relevant), (
+            f"relevant id outside the corpus: {relevant}"
+        )
+        if record["class"] == "abstention":
+            assert relevant == [], "an abstention query has no answer in the corpus"
+        else:
+            assert relevant, f"a {record['class']} scenario needs a judged target"
+
+    # No duplicate query text anywhere in the corpus, baseline or new.
+    texts = [record["query"] for record in records]
+    assert len(texts) == len(set(texts)) == TOTAL_QUERY_LINES, "duplicate query text"
+
+
+def test_the_offline_replay_loads_the_extended_corpus_without_a_network_call(tmp_path):
+    """The documented offline replay runs all 79 queries and opens no socket."""
+    import socket
+
+    import run_benchmark as rb
+
+    real_run_arm = rb.run_arm
+    ran = []
+
+    class NoNetwork:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("the offline replay opened a socket")
+
+    def spy(arm, retriever, query, candidates, top_k):
+        ran.append((arm, query))
+        return real_run_arm(arm, retriever, query, candidates, top_k)
+
+    saved_socket = socket.socket
+    socket.socket = NoNetwork
+    try:
+        # Only the engine (no FTS index) and the bootstrap (10k resamples over a
+        # single arm say nothing) are stubbed; the loader, the corpus, the
+        # candidate pool and the keyword arm are the real offline path.
+        with stubbed_main(tmp_path, spy) as stub:
+            stub.argv = ["run_benchmark.py", "--offline", "--rpm", "0", "--arms", "keyword"]
+            with scoped_env():
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = stub.result()
+    finally:
+        socket.socket = saved_socket
+
+    text = out.getvalue()
+    assert rc == 0, f"the offline replay over the extended corpus failed ({rc}):\n{text}"
+    assert len(ran) == TOTAL_QUERY_LINES, f"expected 79 queries replayed, got {len(ran)}"
+    assert {arm for arm, _ in ran} == {"keyword"}, {arm for arm, _ in ran}
+    assert "corpus=70" in text and f"queries={TOTAL_QUERY_LINES}" in text, text
+
+    artifact = json.loads((Path(tmp_path) / "scratch.json").read_text(encoding="utf-8"))
+    assert artifact["metadata"]["query_count"] == TOTAL_QUERY_LINES
+    assert len(artifact["per_query"]) == TOTAL_QUERY_LINES
+    assert {record["class"] for record in artifact["per_query"]} >= set(
+        JUDGED_SCENARIO_CLASSES
+    ), sorted({record["class"] for record in artifact["per_query"]})
+    assert not (Path(tmp_path) / "summary.json").exists(), (
+        "an offline run must not overwrite the published ablation"
+    )
+
+
+# --- query-class plumbing derives from the corpus -----------------------------
+
+
+def test_query_classes_derive_from_the_corpus_in_first_appearance_order():
+    """The class set is read from the queries, never hardcoded, and ordered.
+
+    Order is fixed as **first appearance in ``queries.jsonl``**: the three
+    historical classes keep the order the published tables always had and the
+    appended judged scenarios follow in the order the loader reads them. A
+    committed table must be reproducible, so the same corpus declares the same
+    order on every call.
+    """
+    from run_benchmark import BENCH_DIR, load_jsonl, query_classes
+
+    queries = load_jsonl(BENCH_DIR / "queries.jsonl")
+    expected = (
+        "lexical",
+        "paraphrase",
+        "conceptual",
+        *JUDGED_SCENARIO_CLASSES,
+    )
+    classes = query_classes(queries)
+    assert classes == expected, f"unexpected class order: {classes}"
+    assert query_classes(queries) == classes, "class order must be deterministic"
+
+    # Independently: the order really is first appearance in the file.
+    first_seen = []
+    for record in queries:
+        if record["class"] not in first_seen:
+            first_seen.append(record["class"])
+    assert list(classes) == first_seen, (classes, first_seen)
+    assert set(classes) == {record["class"] for record in queries}
+
+
+def test_metadata_classes_and_by_class_table_cover_the_79_query_corpus(tmp_path):
+    """metadata.classes sums to 79 and the By Query Class table covers all seven.
+
+    Also pins the abstention consequence: ``relevant_ids: []`` has no answer to
+    find, and the harness has no abstention notion, so its row is measured and
+    scores 0.0 on every metric of every arm instead of being excluded.
+    """
+    import run_benchmark as rb
+    from run_benchmark import BENCH_DIR, METRICS, load_jsonl, query_classes
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        return [1], 1.0, None
+
+    with stubbed_main(tmp_path, fake_run_arm) as stub:
+        stub.argv = ["run_benchmark.py", "--offline", "--arms", "keyword", "--rpm", "0"]
+        with scoped_env():
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert stub.result() == 0, "the stubbed keyword run did not finish"
+
+    report = json.loads((Path(tmp_path) / "scratch.json").read_text(encoding="utf-8"))
+    classes = query_classes(load_jsonl(BENCH_DIR / "queries.jsonl"))
+    expected_counts = {
+        "lexical": 25,
+        "paraphrase": 25,
+        "conceptual": 25,
+        "duplicadas": 1,
+        "temporal": 1,
+        "contradictorias": 1,
+        "abstention": 1,
+    }
+    assert report["metadata"]["classes"] == expected_counts, report["metadata"]["classes"]
+    assert sum(report["metadata"]["classes"].values()) == 79 == TOTAL_QUERY_LINES
+    # Deterministic order is preserved into the artifact, not just the helper.
+    assert list(report["metadata"]["classes"]) == list(classes)
+
+    markdown = (Path(tmp_path) / "scratch.md").read_text(encoding="utf-8")
+    header = markdown.splitlines()[2]
+    for cls, count in expected_counts.items():
+        assert f"{cls} {count}" in header, f"{cls} missing from the header: {header}"
+
+    section = markdown.split("## By Query Class", 1)[1].split("\n## ", 1)[0]
+    for cls in classes:
+        assert f"| {cls} | keyword |" in section, (
+            f"{cls} missing from the By Query Class table:\n{section}"
+        )
+
+    # Abstention scores 0.0 on every metric: the row is measured, not dropped.
+    abstention = report["arms"]["keyword"]["by_class"]["abstention"]
+    for metric in METRICS:
+        assert abstention[metric] == 0.0, (metric, abstention[metric])
+    abstention_record = next(
+        r for r in report["per_query"] if r["class"] == "abstention"
+    )
+    assert abstention_record["relevant"] == [], abstention_record
+    assert abstention_record["error"] is None, abstention_record
+
+
+def test_audit_queries_accepts_the_extended_corpus_without_a_key_error():
+    """The audit script reads the same corpus and reports every class it finds."""
+    import subprocess
+
+    from run_benchmark import BENCH_DIR
+
+    proc = subprocess.run(
+        [sys.executable, "bench/audit_queries.py"],
+        cwd=str(BENCH_DIR.parent),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = proc.stdout + proc.stderr
+    assert "KeyError" not in combined and "Traceback" not in combined, combined
+    assert proc.returncode == 0, f"audit exited {proc.returncode}:\n{combined}"
+    for cls in ("lexical", "paraphrase", "conceptual", *JUDGED_SCENARIO_CLASSES):
+        assert f"{cls}: " in proc.stdout, f"{cls} missing from audit output:\n{proc.stdout}"
+    assert "abstention: 1 queries" in proc.stdout, proc.stdout
+    assert "No paraphrase leaks detected." in proc.stdout, proc.stdout
