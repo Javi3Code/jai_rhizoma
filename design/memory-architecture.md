@@ -1,0 +1,594 @@
+# Memory architecture: pluggable layered memory + wiki form
+
+Detailed design for a layered, pluggable memory stack with a Karpathy × Obsidian
+wiki form, digest/capture consolidation, and research cards as first-class
+memory records. Audience: the implementation writers of `odd/tasks/graph-mem-wiki-layers.md`
+(T4–T6) and future adapters. Every name below is either verified in source
+(`path:line`) or explicitly marked **new** (to be implemented).
+
+## Decision
+
+**Do not adopt Neo4j — as a dependency or as a service.** It fails the
+zero-dependency / no-service gate: `pyproject.toml:20` keeps `dependencies = []`,
+and `src/memory_graph.py` + `src/contradiction.py` already provide bitemporal
+graph parity with stdlib `sqlite3` (relations with validity windows, one
+budgeted expansion hop, contradiction verdicts that close old windows). The
+`GraphPort` slot stays open for a future adapter; see *Graph port and the Neo4j
+gate* for the exact reopen condition.
+
+Build the named ideas behind pluggable ports instead:
+
+| Idea | Source of the idea | Where it lands |
+| --- | --- | --- |
+| Layered memory (L1/L2/RAM/GPU/disk) | hardware cache hierarchy; brain symbolism | `src/memory_stack.py` (new) |
+| Wiki form (raw / wiki / schema, `ingest`/`query`/`lint`, `index.md`, `log.md`) | Karpathy `llm-wiki` gist × Obsidian links/backlinks | `src/wiki_form.py` (new) |
+| Digest / capture (sleep-like consolidation, append-only deltas) | Letta sleeptime, MemGPT paging, LCM, ACE grow-and-refine | `src/wiki_form.py` (`capture`/`digest`) (new) |
+| Graph traversal port | `src/memory_graph.py` parity; SQLite recursive CTEs | `src/graph_ports.py` (new) |
+| Research cards in memory | this workspace's evidence rule | `src/wiki_form.py` record schema (new) |
+
+Composition over inheritance, zero coupling, pluggable: ports are
+`typing.Protocol`s, adapters are plain objects registered by name via
+`register_*`/`resolve_*` registries following `src/candidate_store.py:134,465,472`.
+No imports of, references to, or assumptions about gentle-engram, Neo4j, Letta,
+or any other memory system in code. Every resolver takes an injectable
+`env: Mapping`. New feature is inert by default. `dependencies = []` unchanged.
+Keyword fallback still works with no API key.
+
+**Parent finding (L7, `odd/tasks/graph-mem-wiki-layers.md`): the decoupling
+mechanism already exists.** `candidate_store.py:134,465,472` (structural
+`CandidateStore` Protocol + registry), `smart_retrieval.py:95-115` (injection
+slots), `jai_context_retrieval.py:640-650` (facade injection with `env`), and
+`pyproject.toml:20` already decouple the system. The `candidate_store.py:136-141`
+docstring says an external adapter satisfies the port "by having these members,
+not by importing a base class". Therefore the new ports below add **canonical
+vocabulary and new capabilities** (layer stack, digest/capture, wiki form,
+multi-hop traversal) — not decoupling. Writers must not present them as a
+decoupling mechanism, and must not add a port-selection key to the shared
+settings bridge (`tools/settings/settings_bridge.py:46-77`).
+
+## Constraints and non-goals
+
+Constraints (inherited, non-negotiable):
+
+1. `dependencies = []` in `pyproject.toml:20` stays empty. Stdlib only.
+2. Keyword fallback works with no API key and no network.
+3. No result key is added, renamed or dropped in the existing pipeline
+   (`src/memory_graph.py` header, §5.8 rule; `ContextRetrieval` delegates and
+   changes nothing, `src/jai_context_retrieval.py:1-60`).
+4. A layer never raises into a query (§5.9 rule, `src/memory_graph.py` header).
+5. A search never writes state; writes belong to the explicit curation step
+   (`MemoryGraph.add` docstring, `src/memory_graph.py:427`).
+6. New features are inert by default: unset env changes nothing
+   (`SmartRetrieval(relationships=None)` pattern, `src/smart_retrieval.py:105-106`).
+7. No quality claim without a measured number; no third-party benchmark is ever
+   our measurement.
+
+Non-goals:
+
+- No graph database, no `networkx`, no embeddings, no model in the new modules.
+- No inference of relations: relations are recorded, never inferred here
+  (`src/memory_graph.py` "deliberate limits").
+- No change to the existing retrieval pipeline, its result contract, or
+  `engram.db` (never opened for writing by this design).
+- No settings-bridge keys (see *Configuration* for the recorded risk).
+- No adoption of, or code coupling to, any external memory system.
+
+## Ports and adapters
+
+All three modules are **new** (`src/memory_stack.py`, `src/wiki_form.py`,
+`src/graph_ports.py`); they are added to `pyproject.toml` `py-modules` by a
+later writer. The Protocol style is the shipped one: `@runtime_checkable`,
+structural, data members checked per instance (`src/candidate_store.py:134`).
+
+### `src/memory_stack.py` (new)
+
+```python
+@dataclass(frozen=True)
+class Observation:
+    id: Any
+    title: str
+    content: str
+    source: str = ""
+    tags: Tuple[str, ...] = ()
+    valid_from: Optional[str] = None
+
+@runtime_checkable
+class MemoryPort(Protocol):
+    """One named memory backend. Structural: an external adapter satisfies it
+    by having these members, not by importing a base class
+    (same contract as candidate_store.py:136-141)."""
+    name: str
+    def read(self, key: str) -> Sequence[Observation]: ...   # never raises
+    def write(self, items: Sequence[Observation]) -> int: ... # returns count landed
+
+LAYER_ORDER: Tuple[str, ...] = ("l1", "l2", "ram", "gpu", "disk")
+
+@dataclass(frozen=True)
+class LayerSpec:
+    name: str                 # one of LAYER_ORDER
+    residence: str            # where the data lives
+    volatility: str           # per-query | session | durable
+    brain_analogy: str        # always suffixed " [inferred] metaphor"
+    cost_hint: str            # free | one write | metered
+
+LAYERS: Tuple[LayerSpec, ...]  # exactly one spec per LAYER_ORDER name
+
+def register_adapter(name: str, factory: Callable[..., MemoryPort],
+                     *, replace: bool = False) -> None: ...
+def resolve_adapter(name: Optional[str] = None, *,
+                    environ: Optional[Mapping[str, str]] = None,
+                    **kwargs: Any) -> MemoryPort: ...
+def configured_adapters(env: Optional[Mapping[str, str]] = None) -> Tuple[MemoryPort, ...]: ...
+
+class MemoryStack:
+    def promote(self, item: Observation, to: str) -> bool: ...
+    def evict(self, item: Observation) -> bool: ...
+    def consolidate(self) -> Sequence[ContextDelta]: ...
+    @staticmethod
+    def stack_from_env(env: Optional[Mapping[str, str]] = None) -> "MemoryStack": ...
+```
+
+Registry semantics copy `register_candidate_source` / `resolve_candidate_name`
+(`src/candidate_store.py:472,519,544`): names normalize to lowercase, an unknown
+name raises loudly (a typo must not look like a working configuration), and
+`replace=True` is the explicit override, never the default. `JAI_CTX_MEMORY_LAYERS`
+is a comma-separated list of adapter names; unset or blank yields an empty
+tuple — the stack is inert.
+
+### `src/wiki_form.py` (new)
+
+```python
+@dataclass(frozen=True)
+class WikiNote:
+    slug: str
+    title: str
+    content: str
+    sources: Tuple[str, ...] = ()
+
+@dataclass(frozen=True)
+class ContextDelta:
+    slug: str
+    items: Tuple[str, ...]
+    reason: str
+
+@dataclass(frozen=True)
+class LintReport:
+    contradictions: Tuple[...]  # pairs flagged by contradiction.decide
+    stale: Tuple[...]           # claims under an in-force invalidation
+    orphans: Tuple[...]         # pages with no inbound and no outbound link
+    # counts are data, never exceptions
+
+def extract_wikilinks(text: str) -> Tuple[str, ...]: ...
+def emit_wikilink(slug: str) -> str: ...
+def derive_backlinks(notes: Iterable[WikiNote]) -> Dict[str, Tuple[str, ...]]: ...
+def lint(notes: Iterable[WikiNote]) -> LintReport: ...
+def capture(note: WikiNote, existing: Sequence[WikiNote]) -> Optional[ContextDelta]: ...
+def apply_deltas(deltas: Sequence[ContextDelta], wiki_dir: Path) -> int: ...
+def digest(notes: Sequence[WikiNote]) -> Sequence[ContextDelta]: ...
+def index_md(notes: Iterable[WikiNote]) -> str: ...
+def log_md(entries: Iterable[str]) -> str: ...
+```
+
+`extract_wikilinks` reuses the shipped link regex shape
+(`_LINK_RE = re.compile(r"\[\[([^\[\]]{1,200})\]\]")`,
+`src/jai_context_retrieval.py:199`) and the deterministic tokeniser rules of
+`derive_links` (`src/jai_context_retrieval.py:500`); it does not re-derive them
+differently.
+
+### `src/graph_ports.py` (new)
+
+```python
+@runtime_checkable
+class GraphPort(Protocol):
+    name: str
+    def neighbours(self, fact_id: Any, *,
+                   min_weight: float = 0.5) -> Sequence[Relation]: ...
+    def traverse(self, facts: Iterable[Any], *,
+                 hops: int = 1, per_fact: int = 3,
+                 total_factor: int = 2) -> Sequence[Relation]: ...
+
+def register_graph_adapter(name: str, factory: Callable[..., GraphPort],
+                           *, replace: bool = False) -> None: ...
+def resolve_graph_adapter(name: Optional[str] = None, *,
+                          environ: Optional[Mapping[str, str]] = None,
+                          **kwargs: Any) -> Optional[GraphPort]: ...
+def configured_graph_adapter(env: Optional[Mapping[str, str]] = None) -> Optional[GraphPort]: ...
+def adapt_relations(fn: Callable[[Any], Iterable[Relation]]) -> GraphPort: ...
+```
+
+Shipped adapters:
+
+- `InMemoryGraphAdapter` — dict-backed, for tests and caller pools; mirrors
+  `InMemoryCandidateStore`'s role (`src/candidate_store.py`).
+- `SqliteCTEAdapter` — stdlib `sqlite3` with a recursive CTE
+  (`https://sqlite.org/lang_with.html`) for multi-hop traversal, budgeted by
+  the same constants as `select_expansion` (`src/memory_graph.py:285`:
+  `EXPANSION_PER_FACT = 3`, `EXPANSION_TOTAL_FACTOR = 2`,
+  `EXPANSION_MIN_WEIGHT = 0.5`). Reads the existing `relations` table shape
+  (`src/memory_graph.py:_SCHEMA`), never creates a second store.
+- `adapt_relations(fn)` — wraps any callable returning relations into a
+  `GraphPort`, so `MemoryGraph.neighbours` (`src/memory_graph.py`) or any
+  external adjacency source plugs in without a class.
+
+`Relation` is imported from `memory_graph` (same package, stdlib only). There
+is **no `neo4j` import anywhere**; a Neo4j adapter, if ever built, registers
+itself from code that already depends on its driver — the exact pattern of
+`OPTIONAL_VECTOR_MODULES` in `src/candidate_store.py` (FAISS/HNSWlib/pgvector/
+Qdrant/Chroma adapters live in their own factories, never in this repo's import
+graph).
+
+## Layer map
+
+Mirror of the L1 cache / L2 cache / RAM / GPU / disk hierarchy. The brain
+column is an explicit `[inferred]` metaphor for orientation, not a biological
+claim, and every `LayerSpec.brain_analogy` string carries that suffix.
+
+| Layer | Residence | Volatility | Cost | Allowed knowledge | Brain analogy `[inferred]` |
+| --- | --- | --- | --- | --- | --- |
+| `l1` working set | in-process, per query | per query, discarded at end | free | query text, direct candidates, expansion budget; nothing about paths, providers or disk | sensory / working memory |
+| `l2` candidate cache | JSON snapshot + JSONL journal (`src/stores.py:115`, journal/compaction `:238-369`; `src/candidate_store.py`) | durable, content-addressed | one atomic write per miss | provider-fingerprint keys and answers only; no query semantics | short-term buffer awaiting consolidation |
+| `ram` fusion / gating | in-process (`src/fusion.py:14`, `src/gating.py:475`) | per query | free | scores, plans, router features only | attention / decision |
+| `gpu` optional provider | external provider process (`src/providers.py:126`, `src/provider_config.py:126,312`) | per call | metered | text and vectors only | optional dedicated compute |
+| `disk` durable | `src/memory_graph.py` sqlite sidecar, `src/stores.py:407,599` caches, Markdown wiki under `JAI_CTX_WIKI_DIR` | durable | file writes | durable records, relations, provenance, deltas | neocortical long-term store |
+
+Existing modules already occupy these layers; the stack names them, it does not
+replace them. `EmbeddingStore`/`RerankStore` (`src/stores.py:407,599`) are the
+shipped `l2`/`disk` adapters; `WeightedFusion`/`RRFFusion` (`src/fusion.py`)
+and `AdaptiveRouter` (`src/gating.py:475`) are the `ram` layer; `Provider`
+(`src/providers.py:126`) is the `gpu` slot.
+
+### promote / evict / consolidate
+
+- **`promote(item, to)`** moves an observation to a more durable layer only
+  when the target write is confirmed first. The ordering is the safety
+  argument, copied from `_compact` (`src/stores.py:340-369`): snapshot replaced
+  atomically while the journal is still whole; a crash between the two leaves a
+  replayable state, never a loss.
+- **`evict(item)`** drops an observation from a volatile layer without writing.
+  `l1` is always evicted at query end. Eviction from `l2` folds journal lines
+  via the shipped `maybe_compact` threshold (`src/stores.py:328-347`).
+- **`consolidate()`** is the sleep-like digest: it reads volatile layers and
+  emits `ContextDelta`s (append-only, see *Digest / capture*). It never
+  rewrites an existing record and never runs inside a query.
+
+### What each layer is allowed to know
+
+A layer may know the **name** of a port, never its implementation. Knowledge
+flows upward through ports only: `l1` never imports `disk` modules; the `ram`
+layer never reads a cache file; the `gpu` layer never sees relation rows. The
+enforcement is structural (no imports between layer modules) plus the test in
+*Test strategy*.
+
+## Digest / capture
+
+Sleep-like consolidation, inspired by Letta `enable_sleeptime`/`sleeptime_agent`
+`[verified]` (parent web evidence, L5), MemGPT paging (`arxiv.org/abs/2310.08560`
+`[documented]`), LCM hierarchical summaries (registry `lcm-lossless-context:69`,
+LINK not duplicate) and ACE grow-and-refine (registry `deterministic-context-deltas:169`,
+LINK not duplicate). The port surface is the pure-function set in
+`src/wiki_form.py`: `capture` → `digest` → `apply_deltas`.
+
+Observable invariants (each one testable):
+
+1. **Append-only.** `apply_deltas` only appends new lines/rows; it never edits
+   or deletes an existing record. Same discipline as the cache journal
+   (`src/stores.py:300-325`: serialize before open, one truncated line at worst,
+   dropped on load) and `contradiction.save_invalidations` (append, never
+   delete; `src/contradiction.py:599`).
+2. **Deterministic.** Same input notes and same order → byte-identical output.
+   Ordering follows the shipped total-order rule (`(-weight, kind, src_id,
+   dst_id)`, `src/memory_graph.py:_order_key`); deltas are sorted by
+   `(slug, reason)`.
+3. **Idempotent.** Re-running `digest` + `apply_deltas` on unchanged input
+   writes **zero bytes**, exactly like `ingest_note`'s `(title, content_hash)`
+   idempotence (`src/jai_context_retrieval.py:808` docstring) and the
+   content-hash links sidecar (`src/jai_context_retrieval.py:1-60`).
+4. **Linted.** `lint` reports three classes, as data in `LintReport`:
+   - *contradictions*: pairs whose `contradiction.decide` verdict is
+     `contradiction` or `temporal_change` (`src/contradiction.py:412`);
+   - *stale claims*: notes under an in-force invalidation
+     (`contradiction._in_force`, `src/contradiction.py:621`);
+   - *orphan pages*: pages with no inbound and no outbound `[[wikilink]]`
+     (the `karpathy-llm-wiki` lint op `[documented]`).
+5. **Never in a query path.** Digest is an explicit curation step, mirroring
+   the rule that `MemoryGraph.add` is the curation step's verb and a search
+   only reads (`src/memory_graph.py:427`).
+
+## Wiki form and interchange
+
+Three layers, per the Karpathy gist `[verified]` (L5):
+
+| Layer | Content | Mutability |
+| --- | --- | --- |
+| raw sources | ingested material, verbatim | immutable |
+| LLM-owned wiki | Markdown pages, one per slug | append-only via deltas |
+| schema doc | the rules the wiki obeys (this file's invariants) | versioned |
+
+Ops: `ingest` (raw → wiki note), `query` (answers are filed back into the wiki
+as new notes, never as edits), `lint` (the `LintReport` above). Catalog is
+`index.md` (regenerated from notes, deterministic order); `log.md` is
+append-only, one line per delta.
+
+`[[wikilinks]]` + backlinks are the **neutral interchange format**: any other
+memory system can coexist by emitting or consuming Markdown with wikilinks,
+with no import of, or coupling to, this module. Backlink derivation is the
+deterministic scan already shipped in `derive_links`
+(`src/jai_context_retrieval.py:500`); the wiki sidecars (provenance ledger,
+links, invalidations) live at `src/jai_context_retrieval.py:613,640-650` and
+are **not changed** — `src/wiki_form.py` reads the same note rows and writes
+beside them under `JAI_CTX_WIKI_DIR`.
+
+File layout under `JAI_CTX_WIKI_DIR` (new env, default unset = feature inert):
+
+```text
+<JAI_CTX_WIKI_DIR>/
+  index.md          # catalog, regenerated deterministically
+  log.md            # append-only delta log
+  <slug>.md         # one page per WikiNote
+```
+
+Interop with the shipped facade: a `WikiNote` maps to a wiki row by slug ↔
+`(title, content_hash)`; conversion is a pure function in `wiki_form.py`, and
+the existing `ContextRetrieval` pipeline (`src/jai_context_retrieval.py:613`)
+is untouched.
+
+## Research in memory
+
+Research cards are first-class memory records — a `WikiNote` whose `sources`
+carry the evidence and whose front-matter carries the evidence-rule fields:
+
+| Field | Values | Rule |
+| --- | --- | --- |
+| `label` | `documented` \| `verified` \| `inferred` | every fact carries one |
+| `required_*` | judged-scenario fields | a card must satisfy its scenario to be cited |
+| `forbidden_*` | judged-scenario fields | a card is rejected if it violates these |
+
+The `required_*`/`forbidden_*` judged-scenario schema comes from registry
+`judged-scenario-schema:167` (LINK not duplicate; origin `memorygraph-xbrxr03`
+and `memoryagentbench`). Hard rules, inherited from the workspace evidence
+rule:
+
+- No third-party benchmark is ever our measurement. A benchmark we did not run
+  is a claim, labelled `documented`, never `verified`.
+- No quality claim without a measured number. A card asserting a quality gain
+  without a local measurement is a lint failure (*stale/unsupported*), not a
+  note.
+- Contradicting evidence opens an open question (a `ContextDelta` with reason
+  `contradiction`), it is never averaged away.
+
+Cards relate to other memories through the closed `ENTITY_KINDS` vocabulary
+(`concept`, `fact`, `decision`; `src/memory_graph.py:ENTITY_KINDS`) — no new
+edge names are introduced for research.
+
+## Graph port and the Neo4j gate
+
+**Verdict (parent-owned, L6): Neo4j is not adopted** — not as a dependency, not
+as a service. Grounds:
+
+- Zero-dependency / no-service gate: a graph DB means server + driver + Cypher
+  + APOC; Community edition is GPLv3 (`https://neo4j.com/legal-terms/`
+  `[documented]`).
+- Parity: `src/memory_graph.py` (bitemporal `relations` with `valid_from`/
+  `invalid_at`, `:218,335,556`) + `src/contradiction.py` (bi-temporal
+  invalidation, verdicts close old windows, `src/contradiction.py:1-70`) already
+  cover what the research case needed a graph DB for. The research case
+  `context-retrieval-frontier-dorks` eliminated Graphiti/Zep on Neo4j on the
+  same gate (`conclusions.md:45`, L4).
+- The MCP reference memory server
+  (`https://github.com/modelcontextprotocol/servers/tree/main/src/memory`
+  `[documented]`) is a flat-file reference, not an adoption target.
+
+`GraphPort` (`src/graph_ports.py`) is the open slot. **Reopen condition** —
+all three must hold, and the condition is recorded here so it is not
+re-litigated from memory:
+
+| Element | Content |
+| --- | --- |
+| Check | paired benchmark on this repo's bench corpus (`pyproject.toml:53` `testpaths` includes `bench`): `SqliteCTEAdapter.traverse` vs a graph-DB adapter, recall and latency, pre-registered thresholds written before the run |
+| Owner | parent coordinator, under a research case charter in `ai_suite/research/<case>/` (Spanish record, English code) |
+| Condition | (a) measured advantage over the pre-registered threshold, (b) explicit human waiver of the zero-dependency / no-service gate, (c) license review of `https://neo4j.com/legal-terms/` completed |
+
+Until then, multi-hop traversal is the recursive-CTE adapter, budgeted by the
+shipped expansion constants. Recursive CTEs are the stdlib's answer to the one
+query a graph DB would add (`https://sqlite.org/lang_with.html` `[documented]`).
+
+## Composition rules and invariants
+
+1. Ports are `typing.Protocol`s, `@runtime_checkable`, structural. No base
+   class is ever imported by an adapter (`src/candidate_store.py:136-141`).
+2. Adapters are plain objects. Registries are `Dict[str, Callable]` +
+   `register_*`/`resolve_*` (`src/candidate_store.py:465,472,544`;
+   `src/provider_config.py:118,312`). Unknown names raise; `replace=True` is
+   explicit.
+3. Every resolver takes an injectable `env: Mapping` (the
+   `resolve_memory_graph_path(env, ...)` pattern, `src/memory_graph.py:261`).
+4. New feature inert by default: unset env → no adapter, no file, no write
+   (`NAN_MEMORY_GRAPH_PATH` unset changes nothing; `relationships=None`).
+5. `dependencies = []` (`pyproject.toml:20`) unchanged; the three new modules
+   import stdlib and sibling modules only.
+6. Keyword fallback works with no API key: `SmartRetrieval` falls back to
+   `KeywordProvider` automatically (`src/smart_retrieval.py:85-125` docstring);
+   no new module may become a prerequisite of a search.
+7. No layer raises into a query; a damaged adapter costs a feature, never a
+   search (`src/memory_graph.py:_rows_for` sqlite-error path).
+8. No layer imports a lower layer's module; knowledge flows through ports.
+9. No code in `src/` imports or names gentle-engram, Neo4j, Letta, MemGPT,
+   LCM, ACE or any external memory system. Those names appear in docs and
+   evidence only.
+10. Writes are append-only and idempotent; a crash leaves a replayable state
+    (the `_compact` ordering argument, `src/stores.py:340-369`).
+
+## Configuration
+
+Existing knobs (verified, unchanged):
+
+| Env | Module | Default |
+| --- | --- | --- |
+| `NAN_MEMORY_GRAPH_PATH` | `src/memory_graph.py:261` | beside embedding cache; `-`/`off` = none |
+| `NAN_CANDIDATE_SOURCE` | `src/candidate_store.py` | `engram` |
+| `JAI_CTX_MODE` | `src/jai_context_retrieval.py:134` | `read` |
+| `JAI_CTX_WIKI_PATH` / `JAI_CTX_SIDECAR_PATH` | `src/jai_context_retrieval.py:143-144` | `~/.engram/smart-retrieval/jai-context/` |
+| `NAN_INVALIDATIONS_PATH` | `src/contradiction.py:143` | beside provenance ledger |
+
+New knobs (all **new**, all env-only, all inert when unset):
+
+| Env | Module | Values | Default |
+| --- | --- | --- | --- |
+| `JAI_CTX_MEMORY_LAYERS` | `src/memory_stack.py` | comma-separated adapter names | unset = empty stack |
+| `JAI_CTX_GRAPH_ADAPTER` | `src/graph_ports.py` | registered graph adapter name | unset = no graph port |
+| `JAI_CTX_WIKI_DIR` | `src/wiki_form.py` | directory path | unset = wiki form inert |
+
+**Settings-bridge risk (recorded, L7):** `tools/settings/settings_bridge.py:46-77`
+is a shared surface (consumed by the plugin settings, `install.sh`, and
+`tools/settings/test_plugin_settings.py`). Adding a port-selection key there
+couples host configuration to an adapter name and breaks the "desconociéndolas"
+goal. Preference: **env-only opt-in first**; a settings key, if ever added, is
+a separate decision with its own tests, appended last like the existing
+families.
+
+## Failure modes and observability
+
+| Failure | Behaviour | Precedent |
+| --- | --- | --- |
+| corrupt / unreadable cache or wiki file | empty state, never an error in the retrieval path, never stdout (MCP protocol) | `src/stores.py:_load_cache` |
+| damaged graph sidecar | expansion lost, search unaffected; `_available = False` | `src/memory_graph.py:_rows_for` |
+| read-only graph, missing file | "unavailable", file never created | `MemoryGraph.__init__` read-only path |
+| failed delta write | previous state valid, journal replayable; no partial write | `src/stores.py:_compact` ordering |
+| unknown adapter name | loud `ValueError` naming the registry | `resolve_candidate_name` |
+| write to a read-only port | explicit refusal error, never a silent drop | `ReadOnlyCandidateStoreError` |
+
+Observability, all as data:
+
+- `MemoryGraph.reads` counter and `Expansion(facts, candidates, added)` — the
+  budget consumed is logged, not inferred (`src/memory_graph.py:235`).
+- Cache `hits`/`misses` counters (`src/stores.py:_JsonFileCache.__init__`).
+- `last_error` on stores: a failed read says why; an empty result leaves it
+  `None` (`src/candidate_store.py:134` protocol).
+- New: `LintReport` counts, `ContextDelta` counts, and `apply_deltas` return
+  value (rows landed) — the same "how much work did this do, as data" shape.
+
+## Test strategy and acceptance criteria
+
+Style follows `tests/test_memory_graph.py:150-583`: closed vocabularies asserted
+by name, budgets asserted as data, determinism asserted across insertion
+orders, read-only asserted by "never creates a file".
+
+Acceptance criteria (each a test):
+
+- [ ] Default run is byte-identical: with no new env set, every existing test
+      in `tests/` passes unchanged and no file is created.
+- [ ] `dependencies = []` still holds (`pyproject.toml:20`), asserted by a test
+      that parses it.
+- [ ] Protocol conformance: `isinstance` checks pass for every shipped adapter
+      against `MemoryPort` and `GraphPort` (runtime-checkable, per instance).
+- [ ] No forbidden imports: a grep test over `src/` fails on `neo4j`, `letta`,
+      `memgpt`, `networkx`, or any name outside stdlib + siblings.
+- [ ] Layer isolation: no `src/memory_stack.py` import of a disk-layer module;
+      `l1` observations carry no path/provider fields.
+- [ ] Digest determinism: two runs on the same notes produce byte-identical
+      output; idempotence: a second run writes zero bytes.
+- [ ] Append-only: `apply_deltas` never modifies a pre-existing line (hash
+      prefix check).
+- [ ] Lint finds seeded cases: one contradiction pair (via
+      `contradiction.decide`), one stale claim (in-force invalidation), one
+      orphan page.
+- [ ] Wiki round-trip: `WikiNote` → Markdown → `WikiNote` preserves slug,
+      title, content and wikilinks; `index.md` order is deterministic.
+- [ ] Graph budget: `SqliteCTEAdapter.traverse` respects `per_fact` and
+      `total_factor` exactly as `select_expansion` does
+      (`src/memory_graph.py:285`); a cycle terminates.
+- [ ] Keyword fallback: a search with no API key and no network returns results
+      from the keyword path.
+- [ ] Settings bridge untouched: `tools/settings/settings_bridge.py` diff is
+      empty in the feature's commits.
+
+## Rollout and exit cost
+
+Rollout follows the ODD tasks (`odd/tasks/graph-mem-wiki-layers.md`):
+
+1. T4 — `src/memory_stack.py` + tests (ports, registry, layer stack).
+2. T5 — `src/wiki_form.py` + tests (digest/capture, wiki form, lint).
+3. T6 — `src/graph_ports.py` + tests (graph port, CTE adapter, registry).
+4. `py-modules` addition in `pyproject.toml` by a later writer.
+
+Each step lands with its tests; each is inert without its env key.
+
+**Exit cost: low, by construction.** Removing the feature means deleting three
+modules, their registry entries and three env names. No data migration: the
+wiki is Markdown + the existing JSON/sqlite sidecars, all readable by other
+tools; `log.md` and the cache journal are append-only text. No existing module
+changes, so nothing depends on the new ones.
+
+## Open questions
+
+1. Who schedules `digest`? The design keeps it a manual/explicit curation step
+   (matching `MemoryGraph.add`'s rule); a scheduler is a host decision, not a
+   library one.
+2. Does `l1` need a runtime adapter now, or is it documentation-only until a
+   caller asks? Current design: `LAYER_ORDER` names it; no shipped `l1` adapter.
+3. Sync direction between `wiki.json` rows and Markdown pages: one-way
+   (rows → Markdown) is specified; two-way sync is not, and would need its own
+   idempotence proof.
+4. Do research cards need their own store, or do they ride wiki rows with
+   front-matter? Current design: wiki rows; a dedicated store is premature.
+5. Source gap (L7): no primary source was found applying hexagonal
+   architecture specifically to pluggable memory backends; the Cockburn essay
+   is the general reference only. Not filled, recorded as a gap.
+
+## Evidence
+
+Primary sources:
+
+| Source | Label | Used for |
+| --- | --- | --- |
+| `https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f` | `[verified]` (L5) | wiki form: three layers, `ingest`/`query`/`lint`, `index.md` + append-only `log.md` |
+| `https://help.obsidian.md/links`, `https://help.obsidian.md/backlinks` | `[verified]` (L5) | `[[wikilinks]]` + backlinks as interchange |
+| `https://alistair.cockburn.us/hexagonal-architecture/` | `[documented]` | ports & adapters vocabulary (general; see Open question 5) |
+| `https://sqlite.org/lang_with.html` | `[documented]` | recursive CTEs for `SqliteCTEAdapter` |
+| `https://arxiv.org/abs/2310.08560` | `[documented]` | MemGPT paging → digest motivation |
+| `https://neo4j.com/legal-terms/` | `[documented]` | license gate evidence (Community GPLv3) |
+| `https://github.com/modelcontextprotocol/servers/tree/main/src/memory` | `[documented]` | flat-file reference memory server; not an adoption target |
+| Letta `enable_sleeptime` / `sleeptime_agent` | `[verified]` (L5, vendor docs) | sleep-like consolidation naming only; no code coupling |
+
+Local evidence (`path:line`, all read for this document):
+
+- `src/memory_graph.py`: `Relation:218`, `Expansion:235`,
+  `resolve_memory_graph_path:261`, `select_expansion:285`, `MemoryGraph:335`,
+  `add:427`, `expand:556`; closed vocabularies, one-hop budget, read-only
+  never writes, damaged sidecar never fails a search.
+- `src/contradiction.py`: bi-temporal verdicts `:1-70`, `decide:412`,
+  `save_invalidations:599`, `_in_force:621`.
+- `src/candidate_store.py`: `CandidateStore` Protocol `:134`,
+  `CANDIDATE_SOURCES:465`, `register_candidate_source:472`,
+  `resolve_candidate_name:519`, `resolve_candidate_source:544`.
+- `src/stores.py`: `_JsonFileCache:115`, journal/compaction `:238-369`,
+  `EmbeddingStore:407`, `RerankStore:599`.
+- `src/jai_context_retrieval.py`: `_LINK_RE:199`, `derive_links:500`,
+  facade `ContextRetrieval:613`, injection slots `:640-650`,
+  `ingest_note:808` (idempotence).
+- `src/smart_retrieval.py:95-115` injection slots; `src/fusion.py:14` weights;
+  `src/gating.py:475` `AdaptiveRouter` Protocol; `src/providers.py:126`
+  `Provider` ABC; `src/provider_config.py:118,312` registry + `register_provider`.
+- `tools/mcp/jai_context_retrieval_mcp.py:354` `get_memory_graph` (read-only,
+  never created); `tools/settings/settings_bridge.py:46-77` shared settings→env
+  map (risk recorded).
+- `pyproject.toml:20` `dependencies = []`; `:53` `testpaths` (parent spot-check
+  corrects the `:57` in the original brief).
+- `.gitignore`: `docs/` and `odd/` ignored — this design lives at the tracked
+  path `design/`.
+- `tests/test_memory_graph.py:150-583`: the test style this design mirrors.
+- `tests/test_tools_layout.py`: tracked-layout contract (tools/ contexts).
+
+Registry overlaps — LINK, do not duplicate
+(`ai_suite/research/registry/INDEX.md`):
+
+| Registry row | Line | Linked concept |
+| --- | --- | --- |
+| `agent-memory-retrieval` | `:135` | memory + retrieval layer |
+| `engram-memory-layer` | `:136` | persistent memory across sessions |
+| `agent-platform-layering` | `:137` | layered agent architecture |
+| `lcm-lossless-context` | `:69` | hierarchical summaries → digest |
+| `arche` | `:68` | KB/vaults reference architecture |
+| `deterministic-context-deltas` | `:169` | append-only deltas, no monolithic rewrite |
+| `sqlite-vec-optional-adapter` | `:171` | optional adapter after `register_candidate_source` |
+| `judged-scenario-schema` | `:167` | `required_*`/`forbidden_*` card fields |
