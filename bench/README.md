@@ -141,7 +141,7 @@ default 10 rpm the arithmetic is: a two-arm A/B `semantic,semantic-b` (~226 pace
 states its intent with `--allow-long-run` — which is what a one-hour run should require.
 
 The policy — why a benchmark must not be a denial of service, and what makes a run publishable — is
-written up in [docs/benchmark.md](../docs/benchmark.md).
+written up in the local (untracked) `docs/benchmark.md`.
 
 ## Two embedding endpoints in one run
 
@@ -260,7 +260,7 @@ sorted, so the same command on the same artifact produces the same bytes; the re
 into `--out`, and `latest.*` is never written.
 
 **What a replay proves.** That one fusion orders the *recorded* candidates better than another, by a
-delta you can compare with the run-to-run spread of `docs/benchmark.md` §8.7.
+delta you can compare with the run-to-run spread of §8.7 in the local (untracked) `docs/benchmark.md`.
 
 **What it cannot prove.** Nothing about candidate generation (the pool is whatever the run already
 retrieved, so no recall change can be attributed to a candidate-stage change), nothing about live

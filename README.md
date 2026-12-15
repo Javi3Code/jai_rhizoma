@@ -34,18 +34,18 @@ herramientas siguen llamándose `smart_search` y `find_related`, el módulo sigu
   rutas.
 - **El comportamiento de hoy es el valor por defecto.** `read`, las dos herramientas activadas y los nombres de
   siempre: una instalación que no toca nada ve exactamente lo que veía. Una guía corta de las tres capacidades
-  y del contrato congelado está en [`docs/jai-context-retrieval.md`](docs/jai-context-retrieval.md).
+  y del contrato congelado está en la documentación local del repositorio (`docs/jai-context-retrieval.md`, material local no versionado); la fuente de verdad ejecutable son `src/` y sus tests.
 
 ## At a glance
 
 | | The number | Record |
 | :--- | :--- | :--- |
-| **Shipped configuration** | recall@1 **0.620** with the query instruction, **0.467** without it — no extra request, no extra latency | [§6](docs/benchmark.md#6-third-measurement-embedding-variants-and-what-the-instruction-buys) |
-| **The instruction end to end** | with the reranker in the loop it is worth **+0.020** recall@1, not +0.153: the reranker absorbs it. Paraphrase recall@5 **+0.120** | [§7](docs/benchmark.md#7-fourth-measurement-the-instruction-end-to-end-and-what-the-reranker-absorbs) |
-| **Embedder size** | larger **7.9 s** vs smaller **1.4 s** to embed 20 documents / 8 227 words — **5.6x** for **+0.027** recall@1 | [§6](docs/benchmark.md#6-third-measurement-embedding-variants-and-what-the-instruction-buys) |
+| **Shipped configuration** | recall@1 **0.620** with the query instruction, **0.467** without it — no extra request, no extra latency | §6 |
+| **The instruction end to end** | with the reranker in the loop it is worth **+0.020** recall@1, not +0.153: the reranker absorbs it. Paraphrase recall@5 **+0.120** | §7 |
+| **Embedder size** | larger **7.9 s** vs smaller **1.4 s** to embed 20 documents / 8 227 words — **5.6x** for **+0.027** recall@1 | §6 |
 | **Paraphrase recall@5** | keyword **0.040** → **0.840**, overall recall@1 **0.420** → **0.660** | [Benchmarks](#benchmarks) |
-| **Local embedder** | p50 **469 ms** vs **919 ms**, p95 **4.2 s** vs **11.1 s**; quality a wash | [§4](docs/benchmark.md#4-first-measurement-one-run) |
-| **Rerank cache** | a repeat ask over the same candidates costs **0** requests instead of 1, and the cold ask is the slow one — **7 s** median, **18.9 s** max | [§7](docs/benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions) |
+| **Local embedder** | p50 **469 ms** vs **919 ms**, p95 **4.2 s** vs **11.1 s**; quality a wash | §4 |
+| **Rerank cache** | a repeat ask over the same candidates costs **0** requests instead of 1, and the cold ask is the slow one — **7 s** median, **18.9 s** max | §8 |
 | **Cache keys** | embed cache: endpoint + model; rerank cache adds the query and one document's own content, so editing one candidate invalidates one score, not the batch — moving either knob leaves the other valid | [Settings](#settings) |
 | **Embed cache writes** | one new vector costs one appended line — **820 bytes** at 200 stored vectors, **707 bytes** at 800 — instead of a whole-file rewrite of **290 KB** / **1.16 MB** | [The embedding cache file](#the-embedding-cache-file) |
 | **Candidate dedup** | opt-in, no dependency: **8 → 7** candidates on a synthetic pool, the paraphrase at Jaccard **0.875** collapsed while the pair at **0.762** stayed | [Semantic candidate deduplication](#semantic-candidate-deduplication) |
@@ -55,6 +55,8 @@ herramientas siguen llamándose `smart_search` y `find_related`, el módulo sigu
 | **Query routing** | off by default, no dependency, no model: **5/5** reference queries decide the strategy the design document freezes, and the chosen fusion moves the order on a fixed pool | [Routing per query](#routing-per-query-nan_router-off-by-default) |
 | **Quality telemetry** | opt-in, zero dependencies: an event now names the plan that produced it — `strategy`, `fusion_name`, `rule_id`, `outcome` — while a call that names none writes exactly its old key set | [Optional quality fields](#optional-quality-fields-schema-version-2) |
 | **Tests** | **991** in the suite; the fallback path needs no key | [Tests](#tests) |
+
+The § references point to the full measurement record, which lives in the local (untracked) `docs/benchmark.md`; `bench/` is the in-repo lab that regenerates it.
 
 ## Why
 
@@ -722,8 +724,8 @@ drift from the skill it runs.
 
 ## Benchmarks
 
-Measured, not claimed, and every number here links to the record that carries its method, error bars and caveats:
-[the benchmark record](docs/benchmark.md). `bench/` is the in-repo lab — 70 Engram-style memories and **75
+Measured, not claimed, and every number here is backed by the record that carries its method, error bars and caveats:
+the benchmark record, which lives in the local (untracked) `docs/benchmark.md`. `bench/` is the in-repo lab — 70 Engram-style memories and **75
 queries** (25 lexical / 25 paraphrase / 25 conceptual), with every arm ranking **the same candidate pool** from the
 same inputs, so the setup cannot decide the outcome. Regenerate everything with one command:
 
@@ -974,7 +976,7 @@ unmeasured, not established. Cost is O(n) over two passes, negligible next to th
 
 One run, a remote reranker: aggregates are stable, per-class numbers are not. The run-to-run range, the latency
 tail, the scope, the degenerate union arm, the pooled ground truth and the two retracted numbers are in the record
-— [section 8](docs/benchmark.md#8-the-ablation-record-error-bars-cache-and-two-retractions).
+— section 8 of the benchmark record (the local, untracked `docs/benchmark.md`).
 
 ### Semantic candidate deduplication
 

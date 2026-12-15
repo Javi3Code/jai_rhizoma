@@ -31,6 +31,9 @@ agents.md
 # local architecture analysis: documents that stay out of the repository history
 docs/architecture-evolution/
 
+# local documentation: design notes and the benchmark record stay local, never committed
+docs/
+
 # local install / build artifacts (the installer writes outside the repo)
 node_modules/
 install.log
@@ -46,6 +49,9 @@ scripts/nan_api_key.key
 
 # local telemetry tooling, not versioned: tools/ is split by context and only telemetry stays local
 /tools/telemetry/
+
+# local e2e harness: drives live services and local state, never committed
+/tools/e2e/
 
 .DS_Store
 .scratch/
