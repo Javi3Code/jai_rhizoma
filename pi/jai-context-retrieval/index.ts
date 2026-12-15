@@ -53,9 +53,10 @@ function extendEnv(env: Record<string, string>): void {
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_DIR = path.join(process.env.HOME ?? "~", ".pi", "agent");
 const USER_SETTINGS = path.join(AGENT_DIR, "jai-context-retrieval.json");
-/** Legacy pre-rename settings file. Read only when the new one is absent, so an
- *  existing install keeps its configuration until it migrates. The rename
- *  deliberately leaves the tool names and the MCP registration key unchanged. */
+/** Legacy pre-rename settings file. settingsPath() reads this only when the
+ *  new `jai-context-retrieval.json` is absent, so an install that never
+ *  migrated keeps working. The rename deliberately leaves the tool names and
+ *  the MCP registration key unchanged. */
 const LEGACY_USER_SETTINGS = path.join(AGENT_DIR, "smart-retrieval.json");
 const BUNDLED_SETTINGS = path.join(HERE, "settings.example.json");
 
@@ -94,7 +95,8 @@ function resolveRepoRoot(settings: Settings): string {
 function settingsPath(): string {
   if (process.env.SMART_RETRIEVAL_SETTINGS) return process.env.SMART_RETRIEVAL_SETTINGS;
   if (existsSync(USER_SETTINGS)) return USER_SETTINGS;
-  // Legacy fallback: the pre-rename settings file keeps working until migrated.
+  // Legacy fallback: read only when the new settings file is absent, so an
+  // install that never migrated keeps working.
   if (existsSync(LEGACY_USER_SETTINGS)) return LEGACY_USER_SETTINGS;
   return BUNDLED_SETTINGS;
 }

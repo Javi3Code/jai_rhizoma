@@ -63,18 +63,55 @@ def _frontmatter(text: str) -> dict:
 
 def _settings_path_body(index_text: str) -> str:
     """The body of `settingsPath()` in the extension source, opening brace to
-    closing brace, so a test can pin the branch order structurally."""
-    start = index_text.index("function settingsPath()")
-    opening = index_text.index("{", start)
+    closing brace, so a test can pin the branch order.
+
+    The brace scanner skips single/double-quoted string literals, line
+    comments (``//``) and block comments (``/* */``), so a brace inside a
+    string or comment does not truncate or over-extend the extracted body.
+    Template literals are skipped to their closing backtick; a ``${...}``
+    interpolation carrying an unbalanced brace is not tracked (none exists in
+    ``settingsPath()``).
+    """
+    marker = "function settingsPath()"
+    start = index_text.find(marker)
+    assert start != -1, (
+        f"settingsPath() not found in the extension source "
+        f"(looking for {marker!r})"
+    )
+    opening = index_text.find("{", start)
+    assert opening != -1, "settingsPath() has no opening brace"
+    total = len(index_text)
     depth = 0
-    for pos in range(opening, len(index_text)):
+    pos = opening
+    while pos < total:
         char = index_text[pos]
-        if char == "{":
+        nxt = index_text[pos + 1] if pos + 1 < total else ""
+        if char == "/" and nxt == "/":
+            while pos < total and index_text[pos] != "\n":
+                pos += 1
+            continue
+        if char == "/" and nxt == "*":
+            pos += 2
+            while pos + 1 < total and not (
+                index_text[pos] == "*" and index_text[pos + 1] == "/"
+            ):
+                pos += 1
+            pos += 2
+            continue
+        if char in ("'", '"', "`"):
+            quote = char
+            pos += 1
+            while pos < total and index_text[pos] != quote:
+                if index_text[pos] == "\\":
+                    pos += 1
+                pos += 1
+        elif char == "{":
             depth += 1
         elif char == "}":
             depth -= 1
             if depth == 0:
                 return index_text[opening : pos + 1]
+        pos += 1
     raise AssertionError("settingsPath() has no closing brace")
 
 
@@ -279,12 +316,21 @@ def test_settings_path_is_renamed_with_a_legacy_fallback():
         "the extension must read ~/.pi/agent/jai-context-retrieval.json"
     )
     # The legacy fallback must be a live constant and a live branch, not a
-    # stray mention in a comment: the constant is declared at module level and
-    # referenced inside settingsPath() itself.
-    assert re.search(
-        r'const LEGACY_USER_SETTINGS\s*=\s*path\.join\(AGENT_DIR,\s*"smart-retrieval\.json"\)',
-        index,
-    ), "the legacy constant must be declared as ~/.pi/agent/smart-retrieval.json"
+    # stray mention in a comment. Match on the stable semantic parts — the
+    # constant name and that it is assigned a path to the legacy filename —
+    # rather than the exact source spelling, so a harmless reformat of the
+    # declaration does not break this guard, while removing or repointing the
+    # constant still does.
+    legacy_decl = re.search(r"\bLEGACY_USER_SETTINGS\s*=\s*([^;]+)", index)
+    assert legacy_decl, "the legacy constant LEGACY_USER_SETTINGS must be declared"
+    legacy_value = legacy_decl.group(1)
+    assert "smart-retrieval.json" in legacy_value, (
+        "the legacy constant must point at the pre-rename settings file "
+        "~/.pi/agent/smart-retrieval.json"
+    )
+    assert "path.join" in legacy_value or "AGENT_DIR" in legacy_value, (
+        "the legacy constant must be built from the agent directory path"
+    )
     assert "LEGACY_USER_SETTINGS" in _settings_path_body(index), (
         "settingsPath() must reference the legacy constant, so the fallback "
         "branch cannot be dead code"
@@ -292,15 +338,16 @@ def test_settings_path_is_renamed_with_a_legacy_fallback():
 
 
 def test_settings_path_branch_order_is_pinned():
-    """The settings precedence chain is pinned structurally, not by substring.
+    """The settings precedence chain is pinned by branch position, not substring.
 
     `settingsPath()` resolves in exactly this order: an explicit
     `SMART_RETRIEVAL_SETTINGS` env override, then the new settings file, then
-    the pre-rename file, then the bundled example. A future edit that drops or
-    reorders the legacy branch would silently change which settings file a
-    migrated install reads while the rebrand suite stayed green, so the branch
-    order is asserted by locating each branch inside the function body and
-    comparing their positions.
+    the pre-rename file, then the bundled example. A future edit that drops,
+    reorders, or duplicates a branch — or returns early before the env check —
+    would silently change which settings file a migrated install reads. The
+    test pins this three ways: each branch's first occurrence must be found and
+    appear in order, no `return` may precede the env override, and each file
+    branch must carry exactly one guard (no duplicated branch).
     """
     body = _settings_path_body(_read(PI_INDEX))
     branches = [
@@ -319,6 +366,19 @@ def test_settings_path_branch_order_is_pinned():
         "file -> bundled example, got "
         + ", ".join(f"{label} at {pos}" for (label, _), pos in zip(branches, positions))
     )
-    # The legacy branch must be a live branch, not a dead mention.
-    assert "existsSync(LEGACY_USER_SETTINGS)" in body
-    assert "return LEGACY_USER_SETTINGS" in body
+    # No early return before the env override: a return ahead of it would
+    # change which settings file a host reads while the order check stayed
+    # green.
+    env_pos = re.search(r"process\.env\.SMART_RETRIEVAL_SETTINGS", body).start()
+    assert "return" not in body[:env_pos], (
+        "settingsPath() must not return before the env override check"
+    )
+    # The legacy branch must be a live branch, not a dead mention, and each
+    # file branch must be a single guard: a duplicated existsSync/return for
+    # the same file would mean a dead or reordered branch the position check
+    # alone would not catch.
+    assert body.count("existsSync(LEGACY_USER_SETTINGS)") == 1
+    assert body.count("return LEGACY_USER_SETTINGS") == 1
+    assert body.count("existsSync(USER_SETTINGS)") == 1
+    assert body.count("return USER_SETTINGS") == 1
+    assert body.count("return BUNDLED_SETTINGS") == 1

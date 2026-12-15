@@ -161,6 +161,9 @@ touches `scripts/`. A sync creates a missing installed extension directory (repo
 naming `install.sh` for the full migration route); under `--check` a missing directory is reported as `DRIFT` and
 nothing is created.
 
+Exit codes: `0` in sync (or, without `--check`, successfully synced); `1` `--check` found drift and nothing was
+written; `2` a source file is missing, an installed directory could not be created, or a copy failed.
+
 ## Embedding cache
 Embeddings are content-addressed (SHA-256 of the provider fingerprint + text) and persist across processes. The fingerprint covers everything that changes the vector space — provider, embed model and embed base URL — so changing `NAN_EMBED_MODEL` or `NAN_EMBED_BASE_URL` starts a fresh set of entries instead of reusing vectors from the old model, while changing the rerank endpoint or model leaves every stored vector valid, because rerank produces no vectors; nothing can go stale, and no TTL is needed. With `NAN_CACHE_PATH` unset the server keeps them at `~/.engram/smart-retrieval/embeddings.json` (the same state directory telemetry uses); set `NAN_CACHE_PATH=/some/file.json` to put them elsewhere, or to `-` / `off` to disable the disk cache entirely so the store is in-memory only for that process. Saves are atomic (written aside and renamed into place) and never raise, so a concurrent reader never sees a truncated file; a missing parent directory is created, and an unreadable or corrupt cache file is treated as empty, so a damaged cache costs one re-embedding instead of a failed search.
 

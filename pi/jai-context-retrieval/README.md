@@ -126,6 +126,10 @@ python3 tools/settings/sync_installed_extension.py --check   # compare only: OK 
 The script only ever touches those three files, never an installed `settings.json` (your live settings) and never
 `scripts/`. A sync creates a missing installed extension directory (reported as `CREATED` on stderr, naming
 `install.sh` for the full migration route); `--check` reports a missing directory as `DRIFT` and creates nothing.
+
+Exit codes: `0` in sync (or, without `--check`, successfully synced); `1` `--check` found drift and nothing was
+written; `2` a source file is missing, an installed directory could not be created, or a copy failed.
+
 Editing an installed copy by hand makes it drift,
 which is why the next step is a settings file and not a second implementation:
 

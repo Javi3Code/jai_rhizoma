@@ -269,6 +269,36 @@ def test_sync_creates_a_missing_installed_directory(tmp_path):
     assert "install.sh" in result.stderr, result.stderr
 
 
+def test_sync_mkdir_failure_reports_drift_on_stdout_and_exits_2(tmp_path):
+    """A sync that cannot create an installed directory reports DRIFT on stdout
+    and exits 2, writing nothing.
+
+    RDD review-ad8d6cf82e67799e (#3, #8): DRIFT is a status token and lives on
+    stdout like every other one — the failure path must not put it on the stderr
+    stream the module docstring reserves for CREATED notes. Making the parent of
+    gentle-shell's installed directory a regular file forces
+    `installed.mkdir(parents=True)` to raise OSError; the sync reports DRIFT for
+    that host on stdout, exits 2, and leaves the filesystem untouched.
+    """
+    home = make_fake_home(tmp_path, ("pi",))
+    blocker = home / ".gentle-shell" / "agent" / "extensions"
+    blocker.parent.mkdir(parents=True)
+    blocker.write_text("not a directory")
+    before = snapshot(home)
+    result = run_sync([], home)
+    gentle_dir = installed_dir("gentle-shell", home)
+    assert result.returncode == 2, result.stdout + result.stderr
+    statuses = status_lines(result.stdout)
+    assert ("DRIFT", gentle_dir) in statuses, (
+        f"DRIFT {gentle_dir} must be reported on stdout, got "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    # Nothing was partially written: the blocked directory was not created and
+    # the installed host is byte-for-byte untouched.
+    assert not gentle_dir.exists()
+    assert snapshot(home) == before
+
+
 def test_check_reports_a_missing_installed_directory_as_drift(tmp_path):
     """Under `--check` a missing directory is drift, reported with the
     migration route; nothing is created."""

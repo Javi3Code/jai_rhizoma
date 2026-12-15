@@ -34,10 +34,13 @@ Everything else is out of bounds on purpose:
   reported as `DRIFT` and nothing is created, so a machine that never
   installed a host stays clean until the operator syncs or runs `install.sh`.
 
-Output carries paths and status tokens only, never file content: `OK <path>` for
-a file that already matches or was just copied, `DRIFT <path>` for a file that
-differs under `--check` (or a missing installed directory). A `CREATED <path>`
-note on stderr marks a directory the sync just created. No settings file and no
+Output carries paths and status tokens only, never file content, and every token
+has one documented stream. Status tokens go to stdout: `OK <path>` for a file
+that already matches or was just copied, and `DRIFT <path>` for a file that
+differs under `--check`, a missing installed directory under `--check`, or a
+file or directory the sync could not create or copy. Notes go to stderr: a
+`CREATED <path>` note marks a directory the sync just created, and a `note:`
+line gives the migration route for a missing directory. No settings file and no
 credential is ever read.
 
 Usage:
@@ -47,7 +50,8 @@ Usage:
 Exit codes:
     0   in sync (or, without --check, successfully synced)
     1   --check found drift; nothing was written
-    2   a source file is missing, or a copy failed
+    2   a source file is missing, an installed directory could not be created,
+        or a copy failed
 """
 
 from __future__ import annotations
@@ -120,12 +124,18 @@ def main(argv: list[str] | None = None) -> int:
                     "it",
                     file=sys.stderr,
                 )
+                # Drift unit: a missing installed directory is one drift for the
+                # host as a whole (the entire host is not running the repo
+                # version), counted once. A missing or stale file inside an
+                # existing directory is a per-file drift, counted per file below.
                 drift += 1
                 continue
             try:
                 installed.mkdir(parents=True, exist_ok=True)
             except OSError:
-                print(f"{DRIFT} {installed}", file=sys.stderr)
+                # DRIFT is a status token and lives on stdout like every other
+                # one; the failure reason stays out of the token stream.
+                print(f"{DRIFT} {installed}")
                 return 2
             print(
                 f"CREATED {installed} — it was not installed; run install.sh "
@@ -145,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 shutil.copyfile(source, target)
             except OSError:
-                print(f"{DRIFT} {target}", file=sys.stderr)
+                print(f"{DRIFT} {target}")
                 return 2
             print(f"{OK} {target}")
 
