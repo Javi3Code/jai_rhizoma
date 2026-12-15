@@ -377,13 +377,25 @@ Small composable pieces, each independently testable:
 
 `SMART_THRESHOLD` / `SOFT_THRESHOLD` still exist as constructor arguments so existing callers keep working, but they are **deprecated and unused**: a fixed absolute cut is exactly the failure mode the per-query tiering replaced, and setting them changes nothing. Deliberate non-goals are the ones in [How it fits together](#how-it-fits-together), and no required dependency at any scale — the `openai` SDK is optional because the fallback is pure standard library.
 
+## Composition surface: layered memory, wiki form, graph ports
+
+Three opt-in, stdlib-only modules extend the retriever without touching its result contract. All are inert by default: with no env set, nothing is resolved, written or imported into a search path. `dependencies = []` is unchanged, the keyword fallback still needs no API key, no settings-bridge key was added, and no quality number is claimed.
+
+| Module | Surface | Env knob |
+| --- | --- | --- |
+| `src/memory_stack.py` | `MemoryPort` (structural: `name`, `read`, `write`), `LAYER_ORDER` (`l1`, `l2`, `ram`, `gpu`, `disk`), `register_adapter` / `resolve_adapter` / `configured_adapters`, `MemoryStack` / `stack_from_env` | `JAI_CTX_MEMORY_LAYERS`: comma-separated layer names; blank, `off` or `-` means an empty stack; duplicates keep their first occurrence; an unknown name raises `ValueError` |
+| `src/wiki_form.py` | Markdown `[[wikilinks]]` + backlinks as a neutral interchange format: `extract_wikilinks`, `emit_wikilink`, `derive_backlinks`, `LintReport` / `lint`, `ContextDelta` / `capture` / `apply_deltas` / `digest`, `index_md` / `log_md`, `write_index` / `append_log` | `JAI_CTX_WIKI_DIR` (default `~/.jai-context/wiki`): deltas are append-only, deterministic and idempotent — never a monolithic rewrite |
+| `src/graph_ports.py` | `GraphPort`, `InMemoryGraphAdapter`, `SqliteCTEAdapter` (stdlib `sqlite3` recursive CTE, cycle-safe, budgeted; read-only never creates or writes), `adapt_relations`, `register_graph_adapter` / `resolve_graph_adapter` / `configured_graph_adapter` | `JAI_CTX_GRAPH_ADAPTER`: blank, `off` or `-` resolves to `None`; an unknown name raises `ValueError` |
+
+The layer names' brain analogy is a metaphor for orientation, never a biological claim. **Neo4j is not a dependency and no adapter named `neo4j` ships** — `GraphPort` is the open slot a future adapter registers into.
+
 ## Tests
 
 ```bash
 .venv/bin/python -m pytest
 ```
 
-**1081 passed, 185 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**1162 passed, 185 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

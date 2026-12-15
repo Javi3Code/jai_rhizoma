@@ -47,6 +47,9 @@ py-modules = [
   "candidate_store",
   "parallel",
   "jai_context_retrieval",
+  "memory_stack",
+  "wiki_form",
+  "graph_ports",
 ]
 
 [tool.pytest.ini_options]
