@@ -194,15 +194,20 @@ def bootstrap_metrics(
     import random
     random.seed(seed)
     
-    # Group rows by arm and query for paired sampling
+    # Group rows by arm and query for paired sampling. An error row (a raise or a
+    # degraded pool) has no metric keys, so it is not a measurement: skipping it
+    # here keeps the query out of the paired bootstrap instead of failing on
+    # ``r['recall@1']`` for a row that never ranked.
     query_to_rows = {}
     for r in rows:
+        if r.get("error") is not None:
+            continue
         q = r["query"]
         if q not in query_to_rows:
             query_to_rows[q] = {}
         query_to_rows[q][r["arm"]] = r
     
-    # We only bootstrap queries that are present in ALL arms
+    # We only bootstrap queries with a measured row in ALL arms
     eligible_queries = [q for q, arm_map in query_to_rows.items() if all(a in arm_map for a in arm_names)]
     n = len(eligible_queries)
     if n == 0:

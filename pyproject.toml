@@ -50,5 +50,5 @@ py-modules = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "tools"]
+testpaths = ["tests", "tools", "bench"]
 addopts = "-q"

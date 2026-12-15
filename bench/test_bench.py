@@ -1942,3 +1942,126 @@ def test_a_degraded_full_run_cannot_overwrite_the_published_ablation(tmp_path):
     assert published_after["degraded"]["total"] == 0
     assert published_after["degraded"]["unmeasured_arms"] == []
     assert (Path(tmp_path) / "latest.json").read_bytes() != before[0]
+
+
+def _metric_row(arm, query, retrieved, relevant=(1,), cls="lexical", latency=1.0):
+    """A measured (arm, query) row, shaped exactly as ``row_for_query`` builds it."""
+    from run_benchmark import METRICS
+
+    return {
+        "arm": arm,
+        "query": query,
+        "class": cls,
+        "relevant": list(relevant),
+        "retrieved": list(retrieved),
+        "latency_ms": latency,
+        "error": None,
+        **{name: fn(list(relevant), list(retrieved)) for name, fn in METRICS.items()},
+    }
+
+
+def test_error_and_degraded_rows_never_enter_bootstrap_eligibility():
+    """A failed or degraded row cannot join a query to the paired bootstrap.
+
+    ``row_for_query`` keeps an error row (a raise, or a degraded pool) without
+    the metric keys so the failure stays visible in the artifact. Treating the
+    row's presence as measurement made the bootstrap read ``r['recall@1']`` off
+    it and die with ``KeyError`` before the throttle report was even attached.
+    """
+    from run_benchmark import METRICS, bootstrap_metrics, summarize
+
+    arm_names = ["keyword", "semantic"]
+    metric_names = list(METRICS)
+    rows = [
+        _metric_row("keyword", "q1", [1]),
+        _metric_row("semantic", "q1", [2]),
+        _metric_row("keyword", "q2", [1]),
+        {
+            "arm": "semantic",
+            "query": "q2",
+            "class": "lexical",
+            "relevant": [1],
+            "error": "HTTPError: HTTP Error 429: Too Many Requests",
+        },
+        _metric_row("keyword", "q3", [1]),
+        {
+            "arm": "semantic",
+            "query": "q3",
+            "class": "lexical",
+            "relevant": [1],
+            "retrieved": [1],
+            "latency_ms": 1.0,
+            "degraded_reason": "no_semantic_provider",
+            "error": "degraded: no_semantic_provider",
+        },
+    ]
+
+    boot = bootstrap_metrics(rows, arm_names, metric_names, ("lexical",), iterations=25)
+    # Only q1 was ranked by both arms, so the resampled means are its values.
+    assert boot["bootstrap"]["keyword"]["recall@1"][0] == 1.0, boot
+    assert boot["bootstrap"]["semantic"]["recall@1"][0] == 0.0, boot
+
+    # summarize() over the same rows reaches the aggregates without raising.
+    report = summarize(rows, arm_names, metric_names, ("lexical",))
+    assert report["arms"]["semantic"]["queries"] == 1, report["arms"]
+    assert len(report["errors"]) == 2, report["errors"]
+
+    # No query measured by every arm leaves nothing to pair: empty, not a crash.
+    assert bootstrap_metrics(
+        [r for r in rows if r["query"] != "q1"],
+        arm_names,
+        metric_names,
+        ("lexical",),
+        iterations=25,
+    ) == {}
+
+
+def test_the_throttle_path_completes_when_the_last_arm_errors():
+    """A 429 on the last arm aborts into scratch artifacts, not a KeyError.
+
+    Reproduces the observed failure end to end with the real bootstrap in place:
+    four arms rank the first query, the fifth raises its 429 and is recorded as an
+    error row. The documented throttle path must then run to completion: scratch
+    artifacts carry ``aborted`` and the throttle report, exit is EXIT_THROTTLED,
+    and the published ``latest.*``/``summary.json`` stay untouched.
+    """
+    import run_benchmark as rb
+
+    real_bootstrap = rb.bootstrap_metrics
+
+    def fake_run_arm(arm, retriever, query, candidates, top_k):
+        if arm == "engram+pipeline":
+            budget = getattr(getattr(retriever, "provider", None), "budget", None)
+            if budget is not None:
+                budget.note_request("rerank", paced=True)
+                budget.note_throttle("rerank")
+            raise RuntimeError("HTTP Error 429: Too Many Requests")
+        return [1], 1.0, None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        published = Path(tmp) / "summary.json"
+        published.write_text('{"sentinel": "published"}\n', encoding="utf-8")
+        before = published.read_bytes()
+
+        with stubbed_main(tmp, fake_run_arm) as stub:
+            rb.bootstrap_metrics = real_bootstrap
+            stub.argv = ["run_benchmark.py", "--rpm", "0"]
+            with scoped_env(NAN_API_KEY="sk-test", NAN_BASE_URL="https://api.nan.builders/v1"):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = stub.result()
+
+        text = out.getvalue()
+        assert rc == rb.EXIT_THROTTLED == 3, f"a throttled run must not report success: {rc}"
+        assert published.read_bytes() == before, "a throttled run overwrote summary.json"
+        assert not (Path(tmp) / "latest.json").exists(), "a throttled run published latest.json"
+        scratch = json.loads((Path(tmp) / "scratch-summary.json").read_text(encoding="utf-8"))
+        assert scratch["aborted"] == {
+            "reason": "throttled",
+            "queries_completed": 0,
+            "queries_attempted": 1,
+            "queries_total": 75,
+        }, scratch["aborted"]
+        assert scratch["throttling"]["total"] == 1, scratch["throttling"]
+        assert any("HTTP Error 429" in e["error"] for e in scratch["errors"]), scratch["errors"]
+        assert "abort:" in text, text
+        assert (Path(tmp) / "scratch.md").exists()
