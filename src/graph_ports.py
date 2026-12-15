@@ -120,7 +120,8 @@ class GraphReadOnlyError(RuntimeError):
 
 
 class GraphAdapterUnavailableError(RuntimeError):
-    """A write was attempted against a graph backend that cannot be opened."""
+    """A graph backend cannot be opened: a write was attempted against an
+    unavailable store, or an optional driver package is missing."""
 
 
 @dataclass(frozen=True)

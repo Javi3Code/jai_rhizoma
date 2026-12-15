@@ -389,7 +389,7 @@ Three opt-in, stdlib-only modules extend the retriever without touching its resu
 
 `ExpandPortAdapter(port, depth=1)` (`src/graph_ports.py`) is the **opt-in** bridge to `SmartRetrieval(relationships=...)`: it satisfies `relationships.expand(facts)` over `port.traverse` and is never wired by default — `depth=1` reproduces the one-hop semantics, `depth>1` is an explicit caller choice.
 
-The layer names' brain analogy is a metaphor for orientation, never a biological claim. **Neo4j is not a dependency and no adapter named `neo4j` ships** — `GraphPort` is the open slot a future adapter registers into.
+The layer names' brain analogy is a metaphor for orientation, never a biological claim. **Local Neo4j is supported as an opt-in adapter**: `src/neo4j_port.py` exposes a `neo4j`-named `GraphPort` that a caller registers explicitly with `register_neo4j_adapter()`; the default registry stays stdlib-only, `dependencies = []` is unchanged, and the driver is imported lazily on first query. See [design/neo4j-local-support.md](design/neo4j-local-support.md).
 
 ## Tests
 

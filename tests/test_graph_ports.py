@@ -745,6 +745,25 @@ def test_no_neo4j_adapter_is_registered_and_no_forbidden_dependency_is_imported(
     with pytest.raises(ValueError):
         configured_graph_adapter({GRAPH_ADAPTER_ENV: "neo4j"})
 
+    # Opt-in (T9 / S8): the default registry ships no neo4j entry and both
+    # lookups raise above, but an explicit registration makes them resolve.
+    from neo4j_port import Neo4jGraphAdapter, register_neo4j_adapter
+
+    class _FakeDriver:
+        def session(self, database=None):
+            raise AssertionError("registration must not connect")
+
+        def close(self):
+            pass
+
+    opt_in = register_neo4j_adapter(driver=_FakeDriver())
+    try:
+        assert isinstance(opt_in, Neo4jGraphAdapter)
+        assert resolve_graph_adapter("neo4j") is opt_in
+        assert configured_graph_adapter({GRAPH_ADAPTER_ENV: "neo4j"}) is opt_in
+    finally:
+        GRAPH_ADAPTERS.pop("neo4j", None)
+
     source = (REPO / "src" / "graph_ports.py").read_text(encoding="utf-8")
     lowered = source.lower()
     for token in ("neo4j", "cypher", "networkx", "engram"):
