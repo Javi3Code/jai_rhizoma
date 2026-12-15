@@ -15,7 +15,9 @@ Design contract:
   reader keeps working; see ``EXTRA_FIELDS`` and ``event_fields(extra=...)``.
 """
 
+import hashlib
 import json
+import math
 import os
 import time
 from collections import defaultdict
@@ -24,12 +26,15 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 __all__ = ["Telemetry", "NullTelemetry", "get_telemetry", "is_test_mode",
            "event_fields", "report_stats", "compact_jsonl", "prune_events",
-           "write_compact_archive", "EVENT_SCHEMA_VERSION", "EXTRA_FIELDS",
-           "STRATEGY_VOCABULARY", "RULE_ID_VOCABULARY", "OUTCOME_VOCABULARY"]
+           "write_compact_archive", "sample_decision", "EVENT_SCHEMA_VERSION",
+           "EXTRA_FIELDS", "STRATEGY_VOCABULARY", "RULE_ID_VOCABULARY",
+           "OUTCOME_VOCABULARY"]
 
 QUERY_MAX_LEN = 200
 DEFAULT_MAX_BYTES = 1 * 1024 * 1024  # 1 MiB live log before rotation
 TEST_MODE_ENV = "NAN_TELEMETRY_MODE"
+SAMPLE_ENV = "NAN_TELEMETRY_SAMPLE"
+DEFAULT_SAMPLE_RATE = 1.0
 
 # Version of the event schema. It is stamped only on an event that actually
 # carries one of the optional fields below, so a call that supplies none is
@@ -81,6 +86,65 @@ def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _sample_rate(value: Any) -> float:
+    """Parse a sampling probability; blank or invalid means 1.0 (keep all)."""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_SAMPLE_RATE
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return DEFAULT_SAMPLE_RATE
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_SAMPLE_RATE
+    if not math.isfinite(rate) or rate < 0.0 or rate > 1.0:
+        return DEFAULT_SAMPLE_RATE
+    return rate
+
+
+def _sampling_key(event: Mapping[str, Any]) -> str:
+    """The stable key an event is sampled by: query, or ``obs:<id>``."""
+    if event.get("tool") == "find_related":
+        return f"obs:{event.get('obs_id')}"
+    query = event.get("query")
+    if query is None:
+        return ""
+    return query if isinstance(query, str) else str(query)
+
+
+def sample_decision(
+    key: Any,
+    rate: Optional[float] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """Deterministic hash sampling for one event key.
+
+    ``rate`` is a probability in ``[0, 1]``; when omitted it is read from
+    ``NAN_TELEMETRY_SAMPLE`` at call time. Unset, blank or invalid values mean
+    ``1.0`` (keep every event), so enabling the setting never changes the
+    event volume by itself. The same key and rate always give the same answer:
+    the bucket is a stable SHA-256 digest of the key, never a random draw.
+    """
+    if rate is None:
+        source: Any = os.environ if env is None else env
+        try:
+            raw = source.get(SAMPLE_ENV, DEFAULT_SAMPLE_RATE)
+        except Exception:
+            raw = DEFAULT_SAMPLE_RATE
+        effective = _sample_rate(raw)
+    else:
+        effective = _sample_rate(rate)
+    if effective >= 1.0:
+        return True
+    if effective <= 0.0:
+        return False
+    text = key if isinstance(key, str) else str(key)
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    bucket = int.from_bytes(digest, "big") / float(1 << 256)
+    return bucket < effective
+
+
 def is_test_mode(env: Optional[Dict[str, str]] = None) -> bool:
     """True when events should be tagged ``test``.
 
@@ -125,6 +189,8 @@ class Telemetry(NullTelemetry):
     def log_event(self, event: Dict[str, Any]) -> None:
         try:
             record = dict(event)
+            if not sample_decision(_sampling_key(record)):
+                return
             record.setdefault("ts", _utcnow_iso())
             record.setdefault("test", is_test_mode())
             line = json.dumps(record, ensure_ascii=False)

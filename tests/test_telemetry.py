@@ -12,7 +12,13 @@ import pytest
 
 sys.path.append(os.path.abspath("src"))
 
-from telemetry import Telemetry, NullTelemetry, event_fields, compact_jsonl
+from telemetry import (
+    Telemetry,
+    NullTelemetry,
+    event_fields,
+    compact_jsonl,
+    sample_decision,
+)
 
 
 class TestOptIn:
@@ -201,6 +207,108 @@ class TestCompact:
         assert archives
         recs = [json.loads(l) for l in archives[0].read_text().strip().split("\n") if l]
         assert recs[0]["tool"] == "smart_search"
+
+
+class TestDeterministicSampling:
+    """P1-12/T13: deterministic hash sampling by query (Candidate A contract)."""
+
+    def test_default_rate_keeps_every_event(self):
+        for key in ("", "hello world", "obs:7", "q" * 200):
+            assert sample_decision(key) is True
+            assert sample_decision(key, env={}) is True
+
+    def test_rate_one_keeps_all_and_rate_zero_drops_all(self):
+        for key in ("alpha", "beta", "obs:1"):
+            assert sample_decision(key, rate=1.0, env={}) is True
+            assert sample_decision(key, rate=0.0, env={}) is False
+            assert sample_decision(
+                key, env={"NAN_TELEMETRY_SAMPLE": "1"}
+            ) is True
+            assert sample_decision(
+                key, env={"NAN_TELEMETRY_SAMPLE": "0"}
+            ) is False
+
+    @pytest.mark.parametrize(
+        "raw", ["", "   ", "not-a-number", "-0.1", "1.1", "nan", "inf"]
+    )
+    def test_blank_or_invalid_env_is_treated_as_one_without_raising(self, raw):
+        # Invalid values must keep the default (record everything), never raise.
+        assert sample_decision("some query", env={"NAN_TELEMETRY_SAMPLE": raw}) is True
+
+    def test_decision_is_stable_for_the_same_key_and_rate(self):
+        key = "determinism check"
+        first = sample_decision(key, rate=0.5, env={})
+        assert all(sample_decision(key, rate=0.5, env={}) is first for _ in range(20))
+
+    def test_fractional_rate_splits_keys_deterministically(self):
+        decisions = {
+            key: sample_decision(key, rate=0.5, env={})
+            for key in (f"query-{i}" for i in range(200))
+        }
+        assert any(decisions.values())
+        assert not all(decisions.values())
+        # Same set again: the bucket is a stable hash of the key, not random.
+        assert decisions == {
+            key: sample_decision(key, rate=0.5, env={})
+            for key in (f"query-{i}" for i in range(200))
+        }
+
+    def test_explicit_rate_overrides_the_environment(self):
+        env = {"NAN_TELEMETRY_SAMPLE": "1"}
+        assert sample_decision("k", rate=0.0, env=env) is False
+        env = {"NAN_TELEMETRY_SAMPLE": "0"}
+        assert sample_decision("k", rate=1.0, env=env) is True
+
+    def test_log_event_samples_smart_search_by_query(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("NAN_TELEMETRY_SAMPLE", "0.5")
+        kept_query = next(
+            q for q in (f"q-{i}" for i in range(200))
+            if sample_decision(q, rate=0.5, env={})
+        )
+        dropped_query = next(
+            q for q in (f"q-{i}" for i in range(200))
+            if not sample_decision(q, rate=0.5, env={})
+        )
+        log = tmp_path / "events.jsonl"
+        t = Telemetry(log_path=log)
+        t.log_event({"tool": "smart_search", "query": kept_query})
+        t.log_event({"tool": "smart_search", "query": dropped_query})
+        records = [json.loads(l) for l in log.read_text().strip().split("\n")]
+        assert [r["query"] for r in records] == [kept_query]
+
+    def test_log_event_samples_find_related_by_obs_id(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("NAN_TELEMETRY_SAMPLE", "0.5")
+        kept_id = next(
+            i for i in range(200) if sample_decision(f"obs:{i}", rate=0.5, env={})
+        )
+        dropped_id = next(
+            i for i in range(200)
+            if not sample_decision(f"obs:{i}", rate=0.5, env={})
+        )
+        log = tmp_path / "events.jsonl"
+        t = Telemetry(log_path=log)
+        t.log_event({"tool": "find_related", "obs_id": kept_id})
+        t.log_event({"tool": "find_related", "obs_id": dropped_id})
+        records = [json.loads(l) for l in log.read_text().strip().split("\n")]
+        assert [r["obs_id"] for r in records] == [kept_id]
+
+    def test_log_event_writes_nothing_at_rate_zero(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("NAN_TELEMETRY_SAMPLE", "0")
+        log = tmp_path / "events.jsonl"
+        t = Telemetry(log_path=log)
+        t.log_event({"tool": "smart_search", "query": "x"})
+        t.log_event({"tool": "find_related", "obs_id": 1})
+        assert not log.exists()
+
+    def test_unset_env_keeps_every_event_and_legacy_shape(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("NAN_TELEMETRY_SAMPLE", raising=False)
+        log = tmp_path / "events.jsonl"
+        t = Telemetry(log_path=log)
+        t.log_event({"tool": "smart_search", "query": "x"})
+        t.log_event({"tool": "find_related", "obs_id": 3})
+        lines = log.read_text().strip().split("\n")
+        assert len(lines) == 2
+        assert set(json.loads(lines[0])) == {"tool", "query", "ts", "test"}
 
 
 class TestEventFieldsEmptyReason:
