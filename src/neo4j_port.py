@@ -23,9 +23,11 @@ edges ``[:REL {kind, weight}]``. Reads are undirected variable-length patterns
 filtered by ``WHERE r.kind IN $kinds AND coalesce(r.weight, 0.0) >= $min_weight``
 and ordered by ``WITH n, min(length(p)) AS hop`` / ``ORDER BY hop, n.key`` /
 ``LIMIT $budget``. The shortest-path matcher is deliberately never used: it
-ignores the weight predicate when choosing the path. This exact query shape was verified
-against a local server in a Docker spike (480 cells, 0 mismatches against the
-stdlib adapters).
+ignores the weight predicate when choosing the path. The same traversal semantics —
+weight filter during traversal, minimum hop, deterministic key order and budget —
+were verified against a local server in a Docker spike (480 cells, 0 mismatches
+against the stdlib adapters); this adapter adds the closed-kind filter and
+sortable encoded keys.
 
 Licence note (primary-verified): the Python driver package is
 ``Apache-2.0 AND Python-2.0``; the Neo4j server repository is GPLv3 with a

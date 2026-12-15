@@ -12,12 +12,13 @@ keep their names, so an install that already works keeps working.
 |---|---|---|
 | `tools/mcp/` | the MCP server (`jai_context_retrieval_mcp.py`) and its tests | yes |
 | `tools/settings/` | the plugin settings bridge (`settings_bridge.py`) and its tests | yes |
-| `tools/e2e/` | the agentic end-to-end harness (`e2e_agentic.py`) and its tests | yes |
+| `tools/e2e/` | the agentic end-to-end harness (`e2e_agentic.py`) and its tests | **no — local only** |
 | `tools/telemetry/` | the telemetry tool (`telemetry_tool.py`) and its tests | **no — local only** |
 
-`tools/telemetry/` is git-ignored: it is local tooling that lives on this machine and is never
-committed. Everything else under `tools/` is tracked, and `install.sh` only ever requires tracked
-material, so a clean clone installs and passes its suite.
+`tools/telemetry/` and `tools/e2e/` are git-ignored (`.gitignore` entries `/tools/telemetry/` and `/tools/e2e/`):
+they are local tooling that lives on this machine and is never committed. Everything else under `tools/` is
+tracked, and `install.sh` only ever requires tracked material, so a clean clone installs and passes its
+tracked suite.
 
 ## How to run manually
 Run the server in your terminal:
@@ -226,7 +227,8 @@ way. A pass with that note is a pass of the loop, not of the composition.
 
 `tools/e2e/test_e2e_agentic.py` covers the harness offline: a local fake chat server scripts the model's turns, and
 the retrieval side runs with the keyword provider and the disk cache disabled, so no test reaches a network or
-needs a key.
+needs a key. The file is workspace-local: `.gitignore` ignores `/tools/e2e/`, so a clean clone does not have it
+and the command below only applies where that local file exists.
 
 ```bash
 .venv/bin/python -m pytest tools/e2e/test_e2e_agentic.py -q

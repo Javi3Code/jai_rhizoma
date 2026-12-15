@@ -13,8 +13,9 @@ zero-dependency / no-service gate: `pyproject.toml:20` keeps `dependencies = []`
 and `src/memory_graph.py` + `src/contradiction.py` already provide bitemporal
 graph parity with stdlib `sqlite3` (relations with validity windows, one
 budgeted expansion hop, contradiction verdicts that close old windows). The
-`GraphPort` slot stays open for a future adapter; see *Graph port and the Neo4j
-gate* for the exact reopen condition.
+`GraphPort` slot is open and now carries an opt-in adapter: `src/neo4j_port.py`
+ships a Neo4j `GraphPort` adapter that is never imported or registered by
+default; see *Graph port and the Neo4j gate* for the exact reopen condition.
 
 Build the named ideas behind pluggable ports instead:
 
@@ -29,8 +30,12 @@ Build the named ideas behind pluggable ports instead:
 Composition over inheritance, zero coupling, pluggable: ports are
 `typing.Protocol`s, adapters are plain objects registered by name via
 `register_*`/`resolve_*` registries following `src/candidate_store.py:134,465,472`.
-No imports of, references to, or assumptions about gentle-engram, Neo4j, Letta,
-or any other memory system in code. Every resolver takes an injectable
+The shipped default modules and the default graph registry stay stdlib-only:
+no default-path code imports, references, or assumes gentle-engram, Neo4j,
+Letta, or any other memory system. An opt-in adapter may reference such a
+system (`src/neo4j_port.py` references Neo4j) but imports its driver lazily,
+is never registered by default, and `dependencies = []` stays. Every resolver
+takes an injectable
 `env: Mapping`. New feature is inert by default. `dependencies = []` unchanged.
 Keyword fallback still works with no API key.
 
@@ -210,9 +215,12 @@ Shipped adapters:
   `GraphPort`, so `MemoryGraph.neighbours` (`src/memory_graph.py`) or any
   external adjacency source plugs in without a class.
 
-`Relation` is imported from `memory_graph` (same package, stdlib only). There
-is **no `neo4j` import anywhere**; a Neo4j adapter, if ever built, registers
-itself from code that already depends on its driver — the exact pattern of
+`Relation` is imported from `memory_graph` (same package, stdlib only). An
+opt-in Neo4j adapter ships in `src/neo4j_port.py`: it imports the `neo4j`
+driver lazily (only inside its connect helper, never at module import), is
+never imported or registered by default, and registers itself only through the
+explicit `register_neo4j_adapter()` call. The default registry stays stdlib-only
+and `dependencies = []` unchanged — the same isolation pattern as
 `OPTIONAL_VECTOR_MODULES` in `src/candidate_store.py` (FAISS/HNSWlib/pgvector/
 Qdrant/Chroma adapters live in their own factories, never in this repo's import
 graph).
@@ -392,7 +400,7 @@ re-litigated from memory:
 
 | Element | Content |
 | --- | --- |
-| Check | paired benchmark on this repo's bench corpus (`pyproject.toml:53` `testpaths` includes `bench`): `SqliteCTEAdapter.traverse` vs a graph-DB adapter, recall and latency, pre-registered thresholds written before the run |
+| Check | paired benchmark on this repo's bench corpus (`pyproject.toml:57` `testpaths` includes `bench`): `SqliteCTEAdapter.traverse` vs a graph-DB adapter, recall and latency, pre-registered thresholds written before the run |
 | Owner | parent coordinator, under a research case charter in `ai_suite/research/<case>/` (Spanish record, English code) |
 | Condition | (a) measured advantage over the pre-registered threshold, (b) explicit human waiver of the zero-dependency / no-service gate, (c) license review of `https://neo4j.com/legal-terms/` completed |
 
@@ -420,9 +428,12 @@ query a graph DB would add (`https://sqlite.org/lang_with.html` `[documented]`).
 7. No layer raises into a query; a damaged adapter costs a feature, never a
    search (`src/memory_graph.py:_rows_for` sqlite-error path).
 8. No layer imports a lower layer's module; knowledge flows through ports.
-9. No code in `src/` imports or names gentle-engram, Neo4j, Letta, MemGPT,
-   LCM, ACE or any external memory system. Those names appear in docs and
-   evidence only.
+9. The shipped default modules and the default graph registry in `src/` import
+   and name no external memory system (gentle-engram, Neo4j, Letta, MemGPT,
+   LCM, ACE); those names appear in docs, evidence, and opt-in adapters only.
+   An opt-in adapter may name its system but imports its driver lazily, is
+   never registered by default, and no driver is imported on the default path.
+   `dependencies = []` stays.
 10. Writes are append-only and idempotent; a crash leaves a replayable state
     (the `_compact` ordering argument, `src/stores.py:340-369`).
 

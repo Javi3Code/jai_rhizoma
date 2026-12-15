@@ -284,7 +284,7 @@ python3 tools/telemetry/telemetry_tool.py purge --yes               # remove eve
 
 ## Benchmarks
 
-Measured, not claimed. `bench/` is the in-repo lab — 70 Engram-style memories and **75 queries** (25 lexical / 25 paraphrase / 25 conceptual), with every arm ranking **the same candidate pool** from the same inputs. The full record with method, error bars, caveats and per-test evidence lives in the local (untracked) `docs/benchmark.md`; the lab's own rules and options are in [bench/README.md](bench/README.md). Regenerate everything with one command:
+Measured, not claimed. `bench/` is the in-repo lab — 70 Engram-style memories, with every arm ranking **the same candidate pool** from the same inputs. The published tables below are the committed 75-query measurement record (25 lexical / 25 paraphrase / 25 conceptual, `bench/results/latest.md`); the current corpus in `bench/queries.jsonl` has 79 queries — those 75 plus 4 judged scenarios (duplicadas, temporal, contradictorias, abstention). The full record with method, error bars, caveats and per-test evidence lives in the local (untracked) `docs/benchmark.md`; the lab's own rules and options are in [bench/README.md](bench/README.md). Regenerate everything with one command:
 
 ```bash
 export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"   # optional
@@ -320,7 +320,7 @@ Paired bootstrap of `semantic` against `keyword`, 10,000 resamples, 95% CI — e
 
 **The one number that decides the route:** Engram's first stage puts at least one relevant memory in its top 40 for **72%** of queries (recall@40 0.667). Any reranker stacked on top inherits that ceiling — it cannot promote what was never returned. So: corpus fits in memory and recall is the goal → let embeddings rank everything; corpus is large or Engram is the system of record → let Engram recall and let the pipeline order what it returns. Both routes are shipped, and which one runs is a setting.
 
-**recall@5 by query class** (same runs): paraphrase goes from **0.040** (keyword) to **0.840** (ours, full corpus); lexical is untouched (0.980 → 1.000); conceptual is a wash across five runs (0.44 to 0.72) and no stable claim is made in either direction.
+**recall@5 by query class** (same runs): paraphrase goes from **0.040** (keyword) to **0.840** (ours, full corpus); lexical is untouched (0.980 → 1.000); conceptual is a wash across the published runs (see `bench/results/latest.md`) and no stable claim is made in either direction.
 
 ### Which fusion, and when
 
@@ -397,7 +397,7 @@ The layer names' brain analogy is a metaphor for orientation, never a biological
 .venv/bin/python -m pytest
 ```
 
-**1171 passed, 185 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**1184 passed, 185 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

@@ -81,7 +81,8 @@ baseline's own digest pins as untouched. The four new judged classes are:
 The class set is **derived from the corpus** (`query_classes`), in order of first appearance in
 `queries.jsonl` — `lexical`, `paraphrase`, `conceptual`, `duplicadas`, `temporal`,
 `contradictorias`, `abstention` — never hardcoded. That is the order `metadata.classes` and the
-**By Query Class** table use, and `metadata.classes` sums to 79. `bench/audit_queries.py` derives
+**By Query Class** table use: for a new run `metadata.classes` sums to 79, while the committed
+`bench/results/summary.json` carries classes 25/25/25 from the 75-query record. `bench/audit_queries.py` derives
 its class list the same way and prints one line per class, including the four appended ones;
 run it from the repository root:
 
@@ -327,7 +328,7 @@ Exit codes: `0` report produced, `2` refused (malformed artifact, unknown strate
 the replayed strategies). `--dry-run` validates the artifact, prints the
 `queries=/excluded=/top_k=/strategies=/seed=` plan and exits `0` without scoring or writing anything.
 
-Its tests are run explicitly, because the repository's `testpaths` covers `tests/` and `tools/`:
+Its tests are part of the repository's `testpaths` (`pyproject.toml:57` covers `tests`, `tools` and `bench`), and can also be run explicitly:
 
 ```bash
 .venv/bin/python -m pytest bench/test_paired_eval.py
@@ -344,4 +345,4 @@ Its tests are run explicitly, because the repository's `testpaths` covers `tests
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.
   An A/B run writes `ab.md`, `ab-summary.json` and the git-ignored `ab.json` instead of overwriting them.
   The full `*.json` reports carry the per-query records; `*-summary.json` never do.
-- `test_bench.py`, `test_paired_eval.py`: The bench's own tests (see above and run them explicitly).
+- `test_bench.py`, `test_paired_eval.py`: The bench's own tests (see above; part of `testpaths`, and also runnable explicitly).

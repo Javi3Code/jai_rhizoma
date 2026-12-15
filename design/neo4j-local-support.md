@@ -2,7 +2,7 @@
 
 Repository: `jai-context-retrieval`
 Status: opt-in adapter shipped; default behaviour unchanged.
-Evidence base: `docs/neo4j-spike.md` (structural parity spike, 2026-12-15).
+Evidence base: `design/neo4j-spike.md` (structural parity spike, 2026-12-15).
 
 ## What this is
 
@@ -112,13 +112,13 @@ The adapter answers the same `GraphPort` contract as the stdlib adapters
   implementation produced 144/180 mismatches because it ignores the weight
   predicate when choosing the path; the parity-matching shape is a
   weight-filtered variable-length walk taking `min(length(p))` per node
-  (`docs/neo4j-spike.md`, "Porting notes"), and the adapter does not use
+  (`design/neo4j-spike.md`, "Porting notes"), and the adapter does not use
   `shortestPath`.
 
 Structural parity was measured against a real local Neo4j (`neo4j:5.25`,
 Docker): **0 mismatches over 480 cells** (300 + 180) across
 `InMemoryGraphAdapter`, `SqliteCTEAdapter` and Neo4j Cypher, budget respected
-in every cell (`docs/neo4j-spike.md`).
+in every cell (`design/neo4j-spike.md`).
 
 ## Limits
 
