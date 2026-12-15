@@ -12,14 +12,19 @@ registering itself under its own name.
 
 Compatibility note: the repository already has an injectable ``relationships``
 slot on ``SmartRetrieval`` (``SmartRetrieval(relationships=None)``), consumed as
-``relationships.expand(facts)``. ``GraphPort`` formalises the read shape around
-that slot without importing ``src/memory_graph.py``, depending on its classes or
-changing a single one of them: the existing one-hop ``expand`` contract of that
-module stays exactly as it is and is neither extended nor altered by this file.
-Multi-hop ``traverse`` lives only in this port. ``adapt_relations``
-wraps any object exposing ``relations(fact_id, ...)`` by duck typing alone -- a
-bound method, a plain callable, or the existing sidecar -- with no class
-knowledge.
+``relationships.expand(facts)`` (``src/smart_retrieval.py:772-777``).
+``GraphPort`` formalises the read shape around that slot without importing
+``src/memory_graph.py``, depending on its classes or changing a single one of
+them: the existing one-hop ``expand`` contract of that module stays exactly as
+it is and is neither extended nor altered by this file, and its §5.5 decision
+remains one hop. Multi-hop ``traverse`` lives only in this port.
+``ExpandPortAdapter`` is the opt-in bridge between the two: a plain object a
+caller injects explicitly as ``relationships=``, never wired by default, whose
+``expand(facts)`` delegates to ``port.traverse`` and returns the local
+``PortExpansion`` twin of ``Expansion``. It takes no second hop unless the
+caller asks for ``depth > 1``. ``adapt_relations`` wraps any object exposing
+``relations(fact_id, ...)`` by duck typing alone -- a bound method, a plain
+callable, or the existing sidecar -- with no class knowledge.
 
 Rules this module pins:
 
@@ -46,6 +51,11 @@ Rules this module pins:
   mapping: blank, ``off`` and ``-`` mean "no graph" (``None``), and an unknown
   name raises a ``ValueError`` naming the known adapters so a typo cannot look
   like a working configuration.
+* **One opt-in bridge.** ``ExpandPortAdapter`` is inert unless a caller injects
+  it: it is never registered, never wired by default, and its default
+  ``depth=1`` reproduces the one-hop neighbour set. A broken port degrades to an
+  empty expansion instead of raising, so the caller's own result set is never
+  emptied (§5.9).
 """
 
 from __future__ import annotations
@@ -60,6 +70,7 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Protocol, T
 __all__ = [
     "DEFAULT_MIN_WEIGHT",
     "DEFAULT_WEIGHT",
+    "ExpandPortAdapter",
     "GRAPH_ADAPTERS",
     "GRAPH_ADAPTER_ENV",
     "GRAPH_DISABLE_VALUES",
@@ -68,6 +79,8 @@ __all__ = [
     "GraphPort",
     "GraphReadOnlyError",
     "InMemoryGraphAdapter",
+    "PortExpansion",
+    "PortRelation",
     "RELATION_KINDS",
     "RelationsGraphAdapter",
     "SqliteCTEAdapter",
@@ -826,3 +839,143 @@ def configured_graph_adapter(
             f"expected one of {known}"
         )
     return GRAPH_ADAPTERS[key]
+
+
+# ---------------------------------------------------------------------------
+# ExpandPortAdapter: the opt-in bridge to the one-hop relationships slot.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PortRelation:
+    """One node a port walk reached, shaped like the row ``expand`` reads.
+
+    A ``GraphPort`` answers ``traverse`` with node ids and carries no edge kind
+    or weight, so this twin carries the two ends and invents nothing: the
+    ``relationships`` slot reads ``dst_id`` and counts candidates and additions.
+    """
+
+    src_id: Any
+    dst_id: Any
+
+
+@dataclass(frozen=True)
+class PortExpansion:
+    """The structural twin of ``Expansion``, defined locally.
+
+    ``facts`` are the direct ids in the caller's rank order, ``candidates`` is
+    every node the port walk read for them, and ``added`` is what the budget
+    allowed, in the order it was allowed -- the same three field names and the
+    same meaning as the one-hop expansion of ``src/memory_graph.py``, reachable
+    without importing it.
+    """
+
+    facts: Tuple[Any, ...] = ()
+    candidates: Tuple[PortRelation, ...] = ()
+    added: Tuple[PortRelation, ...] = ()
+
+
+class ExpandPortAdapter:
+    """Opt-in bridge from a ``GraphPort`` to the ``relationships`` slot.
+
+    ``SmartRetrieval(relationships=...)`` calls ``relationships.expand(facts)``
+    and reads the returned expansion's ``facts``/``candidates``/``added``, each
+    addition exposing ``dst_id``. This plain object satisfies that structural
+    contract on top of ``port.traverse``: ``depth=1`` (the default) reproduces
+    the one-hop semantics of §5.5, and ``depth > 1`` is an explicit caller
+    choice, never a default. The adapter is never registered and never wired by
+    default; a caller injects it as ``relationships=ExpandPortAdapter(port)``.
+    """
+
+    def __init__(
+        self,
+        port: Any,
+        *,
+        depth: int = 1,
+        per_fact: int = 3,
+        total_factor: int = 2,
+        min_weight: float = 0.5,
+    ) -> None:
+        if isinstance(port, type):
+            raise TypeError(
+                "ExpandPortAdapter expects a port instance, not a class"
+            )
+        if port is None or not callable(getattr(port, "traverse", None)):
+            raise TypeError(
+                "ExpandPortAdapter expects an object exposing a callable "
+                ".traverse(start, depth=..., budget=..., min_weight=...)"
+            )
+        self.port = port
+        self.depth = int(depth)
+        self.per_fact = int(per_fact)
+        self.total_factor = int(total_factor)
+        self.min_weight = float(min_weight)
+        self.last_error: Optional[str] = None
+
+    @property
+    def name(self) -> str:
+        port_name = str(getattr(self.port, "name", "") or "port")
+        return f"expand:{port_name}"
+
+    def expand(
+        self,
+        facts: Optional[Iterable[Any]],
+        *,
+        per_fact: Optional[int] = None,
+        total_factor: Optional[int] = None,
+        min_weight: Optional[float] = None,
+        excluded: Optional[Iterable[Any]] = None,
+    ) -> PortExpansion:
+        """Walk *facts* through the port within the one-hop-style budget.
+
+        The budget is ``total_factor * len(facts)`` overall and ``per_fact``
+        per direct fact, with ``min_weight`` handed to ``traverse``. Direct
+        facts, ``excluded`` ids and already-added targets never appear in
+        ``added``; ``candidates`` keeps what was read. A port that raises
+        degrades to the additions gathered so far (§5.9) and records
+        ``last_error`` instead of raising into the caller.
+        """
+        self.last_error = None
+        direct = tuple(dict.fromkeys(facts or ()))
+        if not direct:
+            return PortExpansion()
+        limit_per_fact = self.per_fact if per_fact is None else int(per_fact)
+        factor = self.total_factor if total_factor is None else int(total_factor)
+        threshold = self.min_weight if min_weight is None else float(min_weight)
+        budget = factor * len(direct)
+        if limit_per_fact < 1 or budget < 1:
+            return PortExpansion(facts=direct)
+
+        seen = set(direct) | set(excluded or ())
+        candidates: list = []
+        added: list = []
+        for fact in direct:
+            # A read wide enough to see past every blocked id: a blocked id can
+            # consume at most one slot of the walk's own budget.
+            read_budget = limit_per_fact + len(seen)
+            try:
+                reached = tuple(
+                    self.port.traverse(
+                        fact,
+                        depth=self.depth,
+                        budget=read_budget,
+                        min_weight=threshold,
+                    )
+                )
+            except Exception as exc:  # a damaged port costs an expansion, never a query
+                self.last_error = (
+                    f"graph_port_expand_degraded: {type(exc).__name__}: {exc}"
+                )
+                continue
+            taken = 0
+            for node in reached:
+                record = PortRelation(src_id=fact, dst_id=node)
+                candidates.append(record)
+                if node in seen or taken >= limit_per_fact or len(added) >= budget:
+                    continue
+                seen.add(node)
+                added.append(record)
+                taken += 1
+        return PortExpansion(
+            facts=direct, candidates=tuple(candidates), added=tuple(added)
+        )

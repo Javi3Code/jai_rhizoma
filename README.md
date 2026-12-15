@@ -387,6 +387,8 @@ Three opt-in, stdlib-only modules extend the retriever without touching its resu
 | `src/wiki_form.py` | Markdown `[[wikilinks]]` + backlinks as a neutral interchange format: `extract_wikilinks`, `emit_wikilink`, `derive_backlinks`, `LintReport` / `lint`, `ContextDelta` / `capture` / `apply_deltas` / `digest`, `index_md` / `log_md`, `write_index` / `append_log` | `JAI_CTX_WIKI_DIR` (default `~/.jai-context/wiki`): deltas are append-only, deterministic and idempotent — never a monolithic rewrite |
 | `src/graph_ports.py` | `GraphPort`, `InMemoryGraphAdapter`, `SqliteCTEAdapter` (stdlib `sqlite3` recursive CTE, cycle-safe, budgeted; read-only never creates or writes), `adapt_relations`, `register_graph_adapter` / `resolve_graph_adapter` / `configured_graph_adapter` | `JAI_CTX_GRAPH_ADAPTER`: blank, `off` or `-` resolves to `None`; an unknown name raises `ValueError` |
 
+`ExpandPortAdapter(port, depth=1)` (`src/graph_ports.py`) is the **opt-in** bridge to `SmartRetrieval(relationships=...)`: it satisfies `relationships.expand(facts)` over `port.traverse` and is never wired by default — `depth=1` reproduces the one-hop semantics, `depth>1` is an explicit caller choice.
+
 The layer names' brain analogy is a metaphor for orientation, never a biological claim. **Neo4j is not a dependency and no adapter named `neo4j` ships** — `GraphPort` is the open slot a future adapter registers into.
 
 ## Tests
@@ -395,7 +397,7 @@ The layer names' brain analogy is a metaphor for orientation, never a biological
 .venv/bin/python -m pytest
 ```
 
-**1162 passed, 185 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**1171 passed, 185 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
 
 ## License
 

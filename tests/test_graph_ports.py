@@ -20,6 +20,10 @@ The rules pinned here, and nothing else:
 * ``adapt_relations`` wraps any object (or callable) exposing ``relations`` by
   duck typing, with no import of ``src/memory_graph.py`` and no knowledge of its
   class;
+* ``ExpandPortAdapter`` is the opt-in bridge to the one-hop ``relationships``
+  slot of ``SmartRetrieval``: a plain object over ``port.traverse`` that returns
+  a local ``PortExpansion`` twin of ``Expansion``, defaults to ``depth=1`` and
+  degrades without raising or emptying the caller's results;
 * no graph-database driver, no query language strings, no service and no
   network: the registry has no adapter named ``neo4j`` and importing the module
   pulls no forbidden dependency into ``sys.modules``.
@@ -27,6 +31,7 @@ The rules pinned here, and nothing else:
 
 import ast
 import dataclasses
+import inspect
 import os
 import sqlite3
 import subprocess
@@ -801,3 +806,494 @@ def test_project_dependencies_stay_empty():
     data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     assert data["project"]["dependencies"] == []
     assert "neo4j" not in str(data["project"]).lower()
+
+
+# ---------------------------------------------------------------------------
+# ExpandPortAdapter: the opt-in bridge to the one-hop relationships slot.
+# ---------------------------------------------------------------------------
+
+
+def _port_chain(*triples):
+    """An in-memory port built from ``(src, dst, kind, weight)`` triples."""
+    graph = InMemoryGraphAdapter()
+    for src, dst, kind, weight in triples:
+        graph.add(src, dst, kind, weight=weight)
+    return graph
+
+
+def _slot_consumer(relationships, facts, pool_ids):
+    """Mirrors exactly what ``SmartRetrieval`` reads from the slot.
+
+    ``src/smart_retrieval.py:772-810`` calls ``relationships.expand(facts)`` and
+    then reads only ``.added`` (each entry's ``dst_id``) and ``.candidates``
+    through ``len``; ``.facts`` is the other field of the expansion twin. No
+    other attribute is touched, so this fake pins the structural contract.
+    """
+    expansion = relationships.expand(facts)
+    direct_ids = set(facts)
+    added = []
+    for relation in getattr(expansion, "added", ()) or ():
+        if relation.dst_id in direct_ids:
+            continue
+        if relation.dst_id not in pool_ids:
+            continue
+        added.append(relation.dst_id)
+    diagnostics = {
+        "facts": len(getattr(expansion, "facts", ()) or ()),
+        "candidates": len(getattr(expansion, "candidates", ()) or ()),
+        "added": len(added),
+    }
+    return added, diagnostics
+
+
+class _RecordingPort:
+    """A port answering ``traverse`` from a dict and recording every call."""
+
+    def __init__(self, reached=None, name="recording", fail_on=()):
+        self._reached = dict(reached or {})
+        self._name = name
+        self._fail_on = set(fail_on)
+        self.calls = []
+        self.neighbour_calls = []
+
+    @property
+    def name(self):
+        return self._name
+
+    def neighbours(self, node, *, min_weight=DEFAULT_MIN_WEIGHT):
+        self.neighbour_calls.append((node, min_weight))
+        return ()
+
+    def traverse(self, start, *, depth, budget, min_weight=DEFAULT_MIN_WEIGHT):
+        self.calls.append((start, depth, budget, min_weight))
+        if start in self._fail_on:
+            raise RuntimeError("port is down")
+        return tuple(self._reached.get(start, ()))[: int(budget)]
+
+
+class _NonePort:
+    """A port whose ``traverse`` answers ``None`` instead of an iterable."""
+
+    name = "none"
+
+    def neighbours(self, node, *, min_weight=DEFAULT_MIN_WEIGHT):
+        return ()
+
+    def traverse(self, start, *, depth, budget, min_weight=DEFAULT_MIN_WEIGHT):
+        return None
+
+
+class _FlakyPort:
+    """A port whose first read fails and whose second read succeeds."""
+
+    name = "flaky"
+
+    def __init__(self):
+        self.calls = 0
+
+    def neighbours(self, node, *, min_weight=DEFAULT_MIN_WEIGHT):
+        return ()
+
+    def traverse(self, start, *, depth, budget, min_weight=DEFAULT_MIN_WEIGHT):
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("first read failed")
+        return ("ok",)
+
+
+def test_expand_port_adapter_satisfies_the_relationships_slot_structurally():
+    graph = _port_chain(("a", "b", "mentions", 0.9))
+    adapter = graph_ports.ExpandPortAdapter(graph)
+
+    assert graph_ports.ExpandPortAdapter.__bases__ == (object,), (
+        "a plain object; no base class is inherited"
+    )
+    assert not isinstance(adapter, graph_ports.GraphPort), (
+        "the bridge is a consumer-side slot, not a GraphPort"
+    )
+    assert adapter.name == "expand:memory"
+    nameless = SimpleNamespace(traverse=lambda start, **kwargs: ())
+    assert graph_ports.ExpandPortAdapter(nameless).name == "expand:port"
+
+    fields = [field.name for field in dataclasses.fields(graph_ports.PortExpansion)]
+    assert fields == ["facts", "candidates", "added"], (
+        "the structural twin of Expansion keeps the same three field names"
+    )
+    assert graph_ports.PortExpansion() == graph_ports.PortExpansion(
+        facts=(), candidates=(), added=()
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        graph_ports.PortExpansion().facts = ("x",)
+
+    expand_signature = inspect.signature(graph_ports.ExpandPortAdapter.expand)
+    assert list(expand_signature.parameters) == [
+        "self",
+        "facts",
+        "per_fact",
+        "total_factor",
+        "min_weight",
+        "excluded",
+    ]
+    for name in ("per_fact", "total_factor", "min_weight", "excluded"):
+        parameter = expand_signature.parameters[name]
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+        assert parameter.default is None
+    init_signature = inspect.signature(graph_ports.ExpandPortAdapter)
+    assert list(init_signature.parameters) == [
+        "port",
+        "depth",
+        "per_fact",
+        "total_factor",
+        "min_weight",
+    ]
+    assert init_signature.parameters["depth"].default == 1
+    assert init_signature.parameters["per_fact"].default == 3
+    assert init_signature.parameters["total_factor"].default == 2
+    assert init_signature.parameters["min_weight"].default == 0.5
+
+    added, diagnostics = _slot_consumer(adapter, ["a"], {"a", "b"})
+    assert added == ["b"]
+    assert diagnostics == {"facts": 1, "candidates": 1, "added": 1}
+
+    assert "expand" not in GRAPH_ADAPTERS, "never wired by default"
+    with pytest.raises(ValueError):
+        resolve_graph_adapter("expand")
+    with pytest.raises(ValueError):
+        configured_graph_adapter({GRAPH_ADAPTER_ENV: "expand"})
+
+
+def test_expand_port_adapter_rejects_a_broken_port_without_touching_it():
+    graph = _port_chain(("a", "b", "mentions", 0.9))
+    for bad in (None, object(), InMemoryGraphAdapter):
+        with pytest.raises(TypeError):
+            graph_ports.ExpandPortAdapter(bad)
+    assert graph.count() == 1, "a refused port leaves the graph untouched"
+    assert _dsts(graph.neighbours("a")) == ["b"]
+
+
+def test_expand_defaults_to_one_hop_equal_to_direct_neighbours():
+    graph = _cycle_graph(InMemoryGraphAdapter())
+    adapter = graph_ports.ExpandPortAdapter(graph)
+    assert adapter.depth == 1, "one hop is the default, never a silent multi-hop"
+
+    expansion = adapter.expand(["a"])
+    assert expansion.facts == ("a",)
+    assert _dsts(expansion.added) == ["b"] == _dsts(
+        graph.neighbours("a", min_weight=DEFAULT_MIN_WEIGHT)
+    ), "the default expansion reproduces the direct neighbours"
+    assert "c" not in _dsts(expansion.added), "a second hop is not taken by default"
+    assert "d" not in _dsts(expansion.added)
+    assert _dsts(expansion.candidates) == ["b"]
+
+    aligned = _port_chain(("a", "b", "mentions", 0.9), ("a", "c", "mentions", 0.5))
+    assert (
+        _dsts(graph_ports.ExpandPortAdapter(aligned).expand(["a"]).added)
+        == _dsts(aligned.neighbours("a", min_weight=DEFAULT_MIN_WEIGHT))
+        == ["b", "c"]
+    )
+
+    weak = _port_chain(("a", "z", "mentions", 0.4))
+    assert graph_ports.ExpandPortAdapter(weak).expand(["a"]).added == (), (
+        "depth=1 keeps the default min_weight of 0.5"
+    )
+    assert _dsts(
+        graph_ports.ExpandPortAdapter(weak, min_weight=0.4).expand(["a"]).added
+    ) == ["z"]
+
+    recording = _RecordingPort({"a": ["b"]})
+    empty = graph_ports.ExpandPortAdapter(recording).expand([])
+    assert empty == graph_ports.PortExpansion()
+    assert recording.calls == [], "no facts means no read of the port"
+    deduped = graph_ports.ExpandPortAdapter(recording).expand(["a", "a"])
+    assert deduped.facts == ("a",), "duplicate facts are read once"
+    assert len(recording.calls) == 1
+    assert recording.calls[0][1:] == (1, 3 + 1, 0.5), (
+        "traverse is called with the adapter's depth, a bounded read and min_weight"
+    )
+    assert recording.neighbour_calls == [], "the bridge delegates to traverse only"
+
+
+def test_expand_takes_multi_hop_only_when_the_caller_asks_for_depth():
+    graph = _port_chain(
+        ("x", "y", "mentions", 0.9),
+        ("y", "z", "mentions", 0.9),
+        ("z", "w", "mentions", 0.9),
+    )
+    assert _dsts(graph_ports.ExpandPortAdapter(graph).expand(["x"]).added) == ["y"]
+
+    two_hop = graph_ports.ExpandPortAdapter(graph, depth=2)
+    assert two_hop.depth == 2
+    expansion = two_hop.expand(["x"])
+    assert expansion.facts == ("x",)
+    assert _dsts(expansion.added) == ["y", "z"], "hop order, and never a third hop"
+    assert _dsts(expansion.candidates) == ["y", "z"]
+
+    three_hop = graph_ports.ExpandPortAdapter(
+        graph, depth=3, per_fact=5, total_factor=10
+    )
+    assert _dsts(three_hop.expand(["x"]).added) == ["y", "z", "w"]
+    capped = graph_ports.ExpandPortAdapter(graph, depth=3)
+    assert _dsts(capped.expand(["x"]).added) == ["y", "z"], (
+        "a deeper walk still honours the 2·len(facts) default budget"
+    )
+
+    reverse = _port_chain(
+        ("z", "w", "mentions", 0.9),
+        ("y", "z", "mentions", 0.9),
+        ("x", "y", "mentions", 0.9),
+    )
+    assert (
+        graph_ports.ExpandPortAdapter(reverse, depth=3).expand(["x"]).added
+        == graph_ports.ExpandPortAdapter(graph, depth=3).expand(["x"]).added
+    ), "insertion order never changes a multi-hop expansion"
+
+    sqlite_port = SqliteCTEAdapter()
+    try:
+        sqlite_port.add("x", "y", "mentions", weight=0.9)
+        sqlite_port.add("y", "z", "mentions", weight=0.9)
+        sqlite_port.add("z", "w", "mentions", weight=0.9)
+        assert (
+            graph_ports.ExpandPortAdapter(sqlite_port, depth=2).expand(["x"])
+            == expansion
+        ), "the recursive-CTE port bridges identically to the in-memory port"
+    finally:
+        sqlite_port.close()
+
+
+def test_expand_budget_per_fact_excluded_and_min_weight_boundaries():
+    graph = _port_chain(
+        ("a", "b", "mentions", 0.9),
+        ("a", "c", "mentions", 0.9),
+        ("a", "d", "mentions", 0.9),
+        ("a", "e", "mentions", 0.9),
+        ("a", "f", "mentions", 0.9),
+    )
+    adapter = graph_ports.ExpandPortAdapter(graph)
+    assert adapter.per_fact == 3
+    assert adapter.total_factor == 2
+    assert adapter.min_weight == 0.5
+
+    total_capped = adapter.expand(["a"])
+    assert _dsts(total_capped.added) == ["b", "c"], (
+        "2·len(facts) total budget binds before the per-fact cap"
+    )
+    per_fact_read = adapter.expand(["a"], per_fact=3, total_factor=10)
+    assert _dsts(per_fact_read.added) == ["b", "c", "d"]
+    assert len(per_fact_read.candidates) >= len(per_fact_read.added)
+    assert _dsts(adapter.expand(["a"], per_fact=1, total_factor=10).added) == ["b"]
+
+    recording = _RecordingPort({"a": ["b", "c"]})
+    zero_per_fact = graph_ports.ExpandPortAdapter(recording, per_fact=0)
+    assert zero_per_fact.expand(["a"]) == graph_ports.PortExpansion(facts=("a",))
+    assert recording.calls == [], "a degenerate budget does not read the port"
+    assert (
+        graph_ports.ExpandPortAdapter(recording, total_factor=0).expand(["a"]).added
+        == ()
+    )
+    assert recording.calls == []
+    assert adapter.expand(["a"], per_fact=0).added == ()
+    assert adapter.expand(["a"], total_factor=-1).added == ()
+    assert adapter.per_fact == 3 and adapter.total_factor == 2, (
+        "per-call overrides never mutate the adapter"
+    )
+
+    pair = _port_chain(
+        ("a", "a1", "mentions", 0.9),
+        ("a", "a2", "mentions", 0.9),
+        ("a", "a3", "mentions", 0.9),
+        ("b", "b1", "mentions", 0.9),
+        ("b", "b2", "mentions", 0.9),
+        ("b", "b3", "mentions", 0.9),
+    )
+    by_rank = graph_ports.ExpandPortAdapter(pair).expand(["b", "a"])
+    assert by_rank.facts == ("b", "a")
+    assert _dsts(by_rank.added) == ["b1", "b2", "b3", "a1"], (
+        "facts are visited in the caller's rank order, then the total cap binds"
+    )
+
+    excluded_graph = _port_chain(
+        ("a", "x", "mentions", 0.9),
+        ("a", "y", "mentions", 0.9),
+        ("a", "z", "mentions", 0.9),
+    )
+    excluded_adapter = graph_ports.ExpandPortAdapter(
+        excluded_graph, per_fact=3, total_factor=10
+    )
+    expansion = excluded_adapter.expand(["a"], excluded={"x"})
+    assert _dsts(expansion.added) == ["y", "z"], "an excluded id is never added"
+    assert "x" in _dsts(expansion.candidates), "the read still reports what it saw"
+    assert _dsts(excluded_adapter.expand(["a"], excluded=("x",)).added) == ["y", "z"]
+    assert _dsts(
+        excluded_adapter.expand(["a"], excluded=("x", "y", "z")).added
+    ) == []
+    assert _dsts(excluded_adapter.expand(["a"], excluded={"a"}).added) == [
+        "x",
+        "y",
+        "z",
+    ], "a direct fact is always excluded, its neighbours are not"
+
+    boundary = _port_chain(
+        ("p", "q", "mentions", 0.5), ("p", "r", "mentions", 0.49)
+    )
+    assert _dsts(graph_ports.ExpandPortAdapter(boundary).expand(["p"]).added) == [
+        "q"
+    ], "0.5 is inclusive, 0.49 is refused"
+    assert _dsts(
+        graph_ports.ExpandPortAdapter(boundary, min_weight=0.49)
+        .expand(["p"])
+        .added
+    ) == ["q", "r"]
+    strict = graph_ports.ExpandPortAdapter(boundary, min_weight=0.9)
+    assert strict.expand(["p"]).added == ()
+    assert _dsts(strict.expand(["p"], min_weight=0.5).added) == ["q"]
+    assert strict.min_weight == 0.9, "a per-call threshold never mutates the adapter"
+    assert boundary.count() == 2, "expanding never writes to the port"
+
+
+def test_expand_terminates_on_cycles_and_reports_each_target_once():
+    graph = _port_chain(
+        ("a", "b", "mentions", 0.9),
+        ("b", "c", "mentions", 0.9),
+        ("c", "a", "mentions", 0.9),
+        ("b", "d", "mentions", 0.9),
+    )
+    adapter = graph_ports.ExpandPortAdapter(
+        graph, depth=10, per_fact=10, total_factor=10
+    )
+    expansion = adapter.expand(["a"])
+    assert _dsts(expansion.added) == ["b", "c", "d"]
+    assert len(set(_dsts(expansion.added))) == len(expansion.added), (
+        "no target repeats"
+    )
+    assert "a" not in _dsts(expansion.added), (
+        "the cycle's return to the start adds nothing"
+    )
+    assert adapter.expand(["a"]) == expansion, "the same read answers identically"
+    assert _dsts(adapter.expand(["a", "b"]).added) == ["c", "d"], (
+        "a target reached from two direct facts is added once"
+    )
+
+    self_loop = _port_chain(("a", "b", "mentions", 0.9), ("b", "a", "mentions", 0.9))
+    assert _dsts(
+        graph_ports.ExpandPortAdapter(self_loop, depth=10).expand(["a"]).added
+    ) == ["b"], "a two-node cycle adds its neighbour once"
+
+
+def test_expand_degrades_when_the_port_is_broken_or_unavailable():
+    broken = _RecordingPort({}, fail_on={"a"})
+    adapter = graph_ports.ExpandPortAdapter(broken)
+    expansion = adapter.expand(["a"])
+    assert expansion.facts == ("a",)
+    assert expansion.candidates == () and expansion.added == ()
+    assert "RuntimeError" in adapter.last_error
+    assert "port is down" in adapter.last_error
+
+    direct = [{"id": "a", "score": 0.9}]
+    kept = direct + [relation.dst_id for relation in expansion.added]
+    assert [item["id"] for item in kept] == ["a"], (
+        "a broken port never empties the caller's result set"
+    )
+    added, diagnostics = _slot_consumer(adapter, ["a"], {"a", "b"})
+    assert added == []
+    assert diagnostics == {"facts": 1, "candidates": 0, "added": 0}
+
+    none_port = graph_ports.ExpandPortAdapter(_NonePort())
+    assert none_port.expand(["a"]).added == ()
+    assert "TypeError" in none_port.last_error
+
+    partial = graph_ports.ExpandPortAdapter(
+        _RecordingPort({"good": ("g1",)}, fail_on={"bad"})
+    )
+    partial_expansion = partial.expand(["bad", "good"])
+    assert _dsts(partial_expansion.added) == ["g1"], (
+        "one failing fact costs its read, not the other facts' additions"
+    )
+    assert partial.last_error is not None
+
+    flaky = _FlakyPort()
+    recovered = graph_ports.ExpandPortAdapter(flaky)
+    assert recovered.expand(["a"]).added == ()
+    assert recovered.last_error is not None
+    second = recovered.expand(["a"])
+    assert _dsts(second.added) == ["ok"]
+    assert recovered.last_error is None, (
+        "a healthy read clears the previous degradation"
+    )
+
+
+def test_expand_against_a_read_only_port_never_writes(tmp_path):
+    path = tmp_path / "graph.sqlite3"
+    writer = SqliteCTEAdapter(path)
+    writer.add("a", "b", "mentions", weight=0.9)
+    writer.add("b", "c", "in_project", weight=0.8)
+    writer.close()
+    before = path.read_bytes()
+    listing_before = sorted(entry.name for entry in tmp_path.iterdir())
+
+    reader = SqliteCTEAdapter(path, read_only=True)
+    try:
+        adapter = graph_ports.ExpandPortAdapter(reader, depth=2)
+        assert _dsts(adapter.expand(["a"]).added) == ["b", "c"]
+        with pytest.raises(GraphReadOnlyError):
+            reader.add("a", "c", "mentions", weight=0.9)
+        assert _dsts(adapter.expand(["a"], excluded={"b"}).added) == ["c"]
+        assert reader.count() == 2
+    finally:
+        reader.close()
+    assert path.read_bytes() == before, "an expansion never writes the graph file"
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == listing_before
+
+    missing_dir = tmp_path / "absent"
+    missing_dir.mkdir()
+    missing = missing_dir / "absent.sqlite3"
+    absent = SqliteCTEAdapter(missing, read_only=True)
+    try:
+        expansion = graph_ports.ExpandPortAdapter(absent).expand(["a"])
+        assert expansion == graph_ports.PortExpansion(facts=("a",))
+        assert not missing.exists(), "an unavailable port is still never created"
+    finally:
+        absent.close()
+    assert list(missing_dir.iterdir()) == []
+
+
+def test_graph_ports_never_imports_memory_graph_or_smart_retrieval():
+    source = (REPO / "src" / "graph_ports.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported.isdisjoint({"memory_graph", "smart_retrieval"}), (
+        "the module documents the seam, it never imports either side of it"
+    )
+
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {SRC!r})\n"
+        "import graph_ports as g\n"
+        "class P:\n"
+        "    name = 'p'\n"
+        "    def neighbours(self, node, *, min_weight=0.5):\n"
+        "        return ()\n"
+        "    def traverse(self, start, *, depth, budget, min_weight=0.5):\n"
+        "        return ('b',)\n"
+        "exp = g.ExpandPortAdapter(P()).expand(['a'])\n"
+        "assert [r.dst_id for r in exp.added] == ['b']\n"
+        "forbidden = ('memory_graph', 'smart_retrieval')\n"
+        "print('ok')\n"
+        "print(','.join(sorted(m for m in forbidden if m in sys.modules)))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(REPO),
+        env={"PYTHONPATH": SRC, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    lines = completed.stdout.splitlines()
+    assert lines[0] == "ok"
+    assert lines[1] == "", f"forbidden modules imported: {lines[1]}"

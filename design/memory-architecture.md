@@ -542,10 +542,14 @@ changes, so nothing depends on the new ones.
 5. Source gap (L7): no primary source was found applying hexagonal
    architecture specifically to pluggable memory backends; the Cockburn essay
    is the general reference only. Not filled, recorded as a gap.
-6. Parent-owned, no verdict: whether/when to bridge `GraphPort.traverse`
-   (multi-hop) to the existing `SmartRetrieval(relationships=None)` slot that
-   calls `.expand(facts)` (the one-hop §5.5 decision in `src/memory_graph.py`).
-   Recorded as an open question only; no code change.
+6. **Resolved.** `ExpandPortAdapter` in `src/graph_ports.py` is the opt-in
+   bridge from `GraphPort.traverse` (multi-hop) to the existing
+   `SmartRetrieval(relationships=None)` slot that calls `.expand(facts)`
+   (`src/smart_retrieval.py:772-777`): a plain object returning the local
+   `PortExpansion` twin (`facts`, `candidates`, `added`), never wired by
+   default, with `depth=1` reproducing the one-hop semantics and `depth>1` an
+   explicit caller choice. The §5.5 one-hop contract of `src/memory_graph.py`
+   stays intact.
 
 ## Evidence
 
