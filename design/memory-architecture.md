@@ -316,9 +316,17 @@ deterministic scan already shipped in `derive_links`
 (`src/jai_context_retrieval.py:500`); the wiki sidecars (provenance ledger,
 links, invalidations) live at `src/jai_context_retrieval.py:613,640-650` and
 are **not changed** — `src/wiki_form.py` reads the same note rows and writes
-beside them under `JAI_CTX_WIKI_DIR`.
+beside them under the resolved wiki directory.
 
-File layout under `JAI_CTX_WIKI_DIR` (new env, default unset = feature inert):
+The wiki directory is `resolve_wiki_dir(env)` (`src/wiki_form.py:507`):
+`WIKI_DIR_ENV = "JAI_CTX_WIKI_DIR"` (`src/wiki_form.py:123`), and unset or blank
+falls back to `~/.jai-context/wiki` (`DEFAULT_WIKI_DIR`, `src/wiki_form.py:124`)
+`[verified]`. Writes happen only through the explicit helpers
+`write_index(wiki_dir: Path, notes)` (`src/wiki_form.py:522`) and
+`append_log(wiki_dir: Path, entry)` (`src/wiki_form.py:532`); read-only and lint
+calls never write `[verified]`.
+
+File layout under the resolved wiki directory:
 
 ```text
 <JAI_CTX_WIKI_DIR>/
@@ -430,13 +438,13 @@ Existing knobs (verified, unchanged):
 | `JAI_CTX_WIKI_PATH` / `JAI_CTX_SIDECAR_PATH` | `src/jai_context_retrieval.py:143-144` | `~/.engram/smart-retrieval/jai-context/` |
 | `NAN_INVALIDATIONS_PATH` | `src/contradiction.py:143` | beside provenance ledger |
 
-New knobs (all **new**, all env-only, all inert when unset):
+New knobs (all **new**, all env-only; the first two are inert when unset):
 
 | Env | Module | Values | Default |
 | --- | --- | --- | --- |
 | `JAI_CTX_MEMORY_LAYERS` | `src/memory_stack.py` | comma-separated adapter names | unset = empty stack |
 | `JAI_CTX_GRAPH_ADAPTER` | `src/graph_ports.py` | registered graph adapter name | unset = no graph port |
-| `JAI_CTX_WIKI_DIR` | `src/wiki_form.py` | directory path | unset = wiki form inert |
+| `JAI_CTX_WIKI_DIR` | `src/wiki_form.py:123,507` | directory path | unset/blank → `~/.jai-context/wiki` `[verified]`; writes only via `write_index`/`append_log`, read-only/lint never write |
 
 **Settings-bridge risk (recorded, L7):** `tools/settings/settings_bridge.py:46-77`
 is a shared surface (consumed by the plugin settings, `install.sh`, and
@@ -534,6 +542,10 @@ changes, so nothing depends on the new ones.
 5. Source gap (L7): no primary source was found applying hexagonal
    architecture specifically to pluggable memory backends; the Cockburn essay
    is the general reference only. Not filled, recorded as a gap.
+6. Parent-owned, no verdict: whether/when to bridge `GraphPort.traverse`
+   (multi-hop) to the existing `SmartRetrieval(relationships=None)` slot that
+   calls `.expand(facts)` (the one-hop §5.5 decision in `src/memory_graph.py`).
+   Recorded as an open question only; no code change.
 
 ## Evidence
 
