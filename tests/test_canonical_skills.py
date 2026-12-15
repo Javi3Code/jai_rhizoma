@@ -1,18 +1,14 @@
 """
-Guard for the agent skills committed in this repository: `.agents/skills/` is the
-single home of every skill, tracked in Git like any other source directory. No
-installer step copies them anywhere, so whatever is committed here is exactly what
-the agent loads.
+Guard for the agent skills in this repository: `.agents/skills/` is the single
+home of every skill on the working tree. By owner decision the whole `.agents/`
+tree is git-ignored — the skills are not versioned — but the agent still loads
+them from disk, so the guards below check the on-disk tree only.
 
-The tests exercise the versioned tree only, plus one read-only `git check-ignore`
-assertion proving the skills subtree is not silently ignored again. Pure file
-reading and read-only Git queries; no network.
+Pure file reading; no network.
 """
 
 import pathlib
 import re
-import shutil
-import subprocess
 
 import pytest
 
@@ -84,51 +80,6 @@ def test_every_referenced_doc_exists_in_the_committed_tree():
         dangling = files_on_disk - set(mentioned)
         assert not dangling, (
             f"{skill_md}: files in references/ never mentioned by the skill: {sorted(dangling)}"
-        )
-
-
-def test_committed_skills_are_not_git_ignored():
-    """The `.agents/` ignore rule must never swallow a committed skill path.
-
-    Directly observable fact: `git check-ignore --no-index <path>` exits
-    non-zero when the path is NOT ignored and 0 when it IS. `--no-index` is
-    load-bearing: git skips tracked paths by default, so without it the
-    ignore rules are never exercised and this guard passes vacuously. Skipped
-    cleanly when Git is unavailable or the tree is not a repository.
-    """
-    if shutil.which("git") is None:
-        pytest.skip("git is not installed")
-    try:
-        inside = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=REPO, capture_output=True, text=True,
-        )
-    except OSError as exc:  # pragma: no cover - only on a broken Git install
-        pytest.skip(f"git could not run: {exc}")
-    if inside.returncode != 0 or inside.stdout.strip() != "true":
-        pytest.skip("not a Git work tree")
-
-    for name in sorted(EXPECTED_SKILLS):
-        rel = f".agents/skills/{name}/SKILL.md"
-        result = subprocess.run(
-            ["git", "check-ignore", "--no-index", "--", rel],
-            cwd=REPO, capture_output=True, text=True,
-        )
-        # Non-zero exit = not ignored. Exit 0 = Git would ignore the path
-        # (the `!` negation rules re-include it, so a healthy tree exits 1).
-        if result.returncode != 0:
-            continue
-        # Only on failure: fetch the matching rule for the message. `-v`
-        # prints `<source>:<line>:<rule>\t<path>`; with `--no-index` a plain
-        # (non-`!`) rule here means the skills subtree became git-ignored.
-        detail = subprocess.run(
-            ["git", "check-ignore", "-v", "--no-index", "--", rel],
-            cwd=REPO, capture_output=True, text=True,
-        )
-        assert False, (
-            f"{rel} is ignored by Git (matching rule: {detail.stdout.strip()!r}); "
-            "the skills subtree must stay versioned — the `!.agents/skills/` "
-            "negation rules in .gitignore must keep committing every skill"
         )
 
 
