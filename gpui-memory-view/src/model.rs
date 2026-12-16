@@ -461,10 +461,26 @@ fn validate(nodes: &[Node], edges: &[Edge]) -> Result<(), ModelError> {
     Ok(())
 }
 
+/// Visible-vs-total counts for the status bar and the rail counter
+/// (GPUI-NOTES §5: "visible counters `n de 16 memorias · m aristas` update
+/// live"). Totals are the full corpus; visible follows the filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VisibleCounts {
+    pub nodes: usize,
+    pub edges: usize,
+    pub total_nodes: usize,
+    pub total_edges: usize,
+}
+
 /// Visibility filter for the rail (GPUI-NOTES §5): empty sets mean "all".
 /// Filters hide nodes and their incident edges without recomputing
 /// positions; a search is a case-insensitive substring over `id`, `title`,
 /// `content` and joined `tags`.
+///
+/// Toggle semantics (T43): an empty set means "all"; toggling an item while
+/// its set is empty activates only that item, and later toggles add or
+/// remove. [`Filter::clear`] resets every criterion — the no-match state
+/// never erases the user's criteria on its own (GPUI-NOTES §6).
 #[derive(Clone, Debug, Default)]
 pub struct Filter {
     pub layers: BTreeSet<Layer>,
@@ -535,6 +551,87 @@ impl Filter {
             .filter(|e| visible.contains(&e.from) && visible.contains(&e.to))
             .collect()
     }
+
+    /// Visible and total counts in one pass, for the rail counter and the
+    /// status bar.
+    pub fn visible_counts(&self, model: &MemoryGraphModel) -> VisibleCounts {
+        VisibleCounts {
+            nodes: self.visible_nodes(model).len(),
+            edges: self.visible_edges(model).len(),
+            total_nodes: model.nodes().len(),
+            total_edges: model.edges().len(),
+        }
+    }
+
+    /// Whether any criterion is set (a criterion-free filter is "all").
+    pub fn is_active(&self) -> bool {
+        !self.layers.is_empty()
+            || !self.kinds.is_empty()
+            || !self.states.is_empty()
+            || self.min_salience.is_some()
+            || self.scope.is_some()
+            || self.query.is_some()
+    }
+
+    /// Toggle a layer in the active set; reports whether the set changed.
+    pub fn toggle_layer(&mut self, layer: Layer) -> bool {
+        toggle_in(&mut self.layers, layer)
+    }
+
+    /// Toggle a kind in the active set; reports whether the set changed.
+    pub fn toggle_kind(&mut self, kind: Kind) -> bool {
+        toggle_in(&mut self.kinds, kind)
+    }
+
+    /// Toggle a state in the active set; reports whether the set changed.
+    pub fn toggle_state(&mut self, state: State) -> bool {
+        toggle_in(&mut self.states, state)
+    }
+
+    /// Set (or clear, with `None`) the salience minimum; reports whether
+    /// anything changed.
+    pub fn set_min_salience(&mut self, min: Option<f32>) -> bool {
+        if self.min_salience == min {
+            return false;
+        }
+        self.min_salience = min;
+        true
+    }
+
+    /// Set (or clear, with `None`) the search query; reports whether
+    /// anything changed. A blank query clears; comparison is
+    /// case-insensitive, so a case-only change is a no-op.
+    pub fn set_query(&mut self, query: Option<String>) -> bool {
+        let next = query
+            .map(|q| q.trim().to_string())
+            .filter(|q| !q.is_empty());
+        let unchanged = match (&self.query, &next) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => false,
+        };
+        if unchanged {
+            return false;
+        }
+        self.query = next;
+        true
+    }
+
+    /// Reset every criterion (the explicit reset of the no-match state,
+    /// GPUI-NOTES §6).
+    pub fn clear(&mut self) {
+        *self = Filter::default();
+    }
+}
+
+/// Add or remove `item` from `set`; always changes the set.
+fn toggle_in<T: Ord>(set: &mut BTreeSet<T>, item: T) -> bool {
+    if set.contains(&item) {
+        set.remove(&item);
+    } else {
+        set.insert(item);
+    }
+    true
 }
 
 /// Selection and hover state. Selection is independent from focus and from

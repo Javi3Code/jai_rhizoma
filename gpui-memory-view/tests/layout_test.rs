@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use jai_memory_view::layout::*;
-use jai_memory_view::model::{Layer, MemoryGraphModel};
+use jai_memory_view::model::{Kind, Layer, MemoryGraphModel, Node};
 
 const FIXTURE: &str = include_str!("../fixtures/sample-graph.json");
 
@@ -253,4 +253,148 @@ fn compute_layout_covers_every_node_exactly_once() {
     let mut expected: Vec<&str> = m.nodes().iter().map(|n| n.id.as_str()).collect();
     expected.sort();
     assert_eq!(ids, expected);
+}
+#[test]
+fn swimlane_design_geometry() {
+    let m = model();
+    let pos = layout_design(&m, LayoutMode::SwimlaneTime);
+    assert_eq!(pos.len(), 16);
+
+    // Row centres per kind (GPUI-NOTES §4, 03): semantic 140, episodic 290,
+    // procedural 440, relational 590; vertical slot (i mod 3 − 1) × 34.
+    let row_of = |k: Kind| match k {
+        Kind::Semantic => 140.0,
+        Kind::Episodic => 290.0,
+        Kind::Procedural => 440.0,
+        Kind::Relational => 590.0,
+    };
+    for kind in Kind::ALL {
+        let mut group: Vec<&Node> = m.nodes().iter().filter(|n| n.kind == kind).collect();
+        group.sort_by(|a, b| a.created.cmp(&b.created).then(a.id.cmp(&b.id)));
+        for (i, n) in group.iter().enumerate() {
+            let p = pos[&n.id];
+            let expected_y = row_of(kind) + ((i as i32 % 3) - 1) as f32 * 34.0;
+            assert!(
+                approx(p.y, expected_y),
+                "{} ({} slot {i}): y {:?} != {expected_y}",
+                n.id,
+                kind,
+                p
+            );
+            let days = days_since_anchor(&n.created, SWIMLANE_TIME_ANCHOR)
+                .expect("fixture dates parse") as f32;
+            let expected_x = SWIMLANE_X_ORIGIN
+                + days.clamp(0.0, SWIMLANE_MAX_DAYS) / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN;
+            assert!(approx(p.x, expected_x), "{}: x {:?} != {expected_x}", n.id, p);
+        }
+    }
+
+    // mem_0101: the first semantic (created 2026-09-14, day 13 after the
+    // anchor), slot 0 → y = 140 − 34 = 106.
+    let p = pos["mem_0101"];
+    assert!(approx(p.x, 64.0 + 13.0 / 110.0 * 556.0), "mem_0101 x: {p:?}");
+    assert!(approx(p.y, 106.0), "mem_0101 y: {p:?}");
+}
+
+#[test]
+fn swimlane_constants_and_helpers() {
+    assert_eq!(SWIMLANE_VIEWBOX, (664.0, 758.0));
+    assert_eq!(SWIMLANE_ROW_Y, [140.0, 290.0, 440.0, 590.0]);
+
+    // Month gridlines at day 0, 30, 61, 91 (sept–dic).
+    let grid = swimlane_gridlines();
+    assert_eq!(
+        grid,
+        [(0.0, "sep"), (30.0, "oct"), (61.0, "nov"), (91.0, "dic")]
+    );
+    assert!(approx(gridline_x(0.0), 64.0) && approx(gridline_x(110.0), 620.0));
+
+    // Days since the anchor (2026-09-01); the ISO prefix is what parses.
+    assert_eq!(days_since_anchor("2026-09-14T10:02:00Z", SWIMLANE_TIME_ANCHOR), Some(13));
+    assert_eq!(days_since_anchor("2026-12-12", SWIMLANE_TIME_ANCHOR), Some(102));
+    assert_eq!(days_since_anchor("2026-08-31", SWIMLANE_TIME_ANCHOR), Some(-1));
+    assert_eq!(days_since_anchor("nonsense", SWIMLANE_TIME_ANCHOR), None);
+    assert_eq!(days_since_anchor("", SWIMLANE_TIME_ANCHOR), None);
+
+    // x mapping clamps into [64, 620]; unparseable dates sit at the origin.
+    assert!(approx(swimlane_x("2026-09-14T10:02:00Z"), 64.0 + 13.0 / 110.0 * 556.0));
+    assert!(approx(swimlane_x("2030-01-01"), 620.0));
+    assert!(approx(swimlane_x("2026-01-01"), 64.0));
+    assert!(approx(swimlane_x("garbage"), 64.0));
+
+    // Kind bands: y = row − 62, x 8, 648 × 124, rx 7; other modes: none.
+    let band = kind_band(LayoutMode::SwimlaneTime, Kind::Episodic).expect("swimlanes have bands");
+    assert!(approx(band.x, 8.0) && approx(band.y, 290.0 - 62.0));
+    assert!(approx(band.w, 648.0) && approx(band.h, 124.0) && approx(band.radius, 7.0));
+    assert!(kind_band(LayoutMode::LayerColumns, Kind::Semantic).is_none());
+    assert!(kind_band(LayoutMode::RadialRings, Kind::Semantic).is_none());
+    assert!(layer_band(LayoutMode::SwimlaneTime, Layer::L2).is_none());
+
+    // Radii: 6.5 + salience × 9.5 (GPUI-NOTES §3, 03).
+    assert_eq!(node_radius(LayoutMode::SwimlaneTime, 0.0), 6.5);
+    assert_eq!(node_radius(LayoutMode::SwimlaneTime, 1.0), 16.0);
+    assert!(approx(node_radius(LayoutMode::SwimlaneTime, 0.5), 11.25));
+
+    // Fit: 1:1 at the artboard size, centred otherwise.
+    let t = fit_transform(LayoutMode::SwimlaneTime, Viewport { width: 664.0, height: 758.0 });
+    assert!(approx(t.scale, 1.0) && approx(t.offset_x, 0.0) && approx(t.offset_y, 0.0));
+}
+
+#[test]
+fn swimlane_edge_controls() {
+    // bend = sign(dy) × (22 + |dy| × 0.16); dy = 0 → 30; ctrl = (mid_x, mid_y − bend).
+    let c = edge_control(
+        LayoutMode::SwimlaneTime,
+        Point { x: 100.0, y: 100.0 },
+        Point { x: 300.0, y: 200.0 },
+        Point { x: 0.0, y: 0.0 },
+    );
+    assert!(approx(c.x, 200.0) && approx(c.y, 150.0 - 38.0), "dy>0: got {c:?}");
+
+    let c = edge_control(
+        LayoutMode::SwimlaneTime,
+        Point { x: 300.0, y: 200.0 },
+        Point { x: 100.0, y: 100.0 },
+        Point { x: 0.0, y: 0.0 },
+    );
+    assert!(approx(c.x, 200.0) && approx(c.y, 150.0 + 38.0), "dy<0: got {c:?}");
+
+    let c = edge_control(
+        LayoutMode::SwimlaneTime,
+        Point { x: 100.0, y: 100.0 },
+        Point { x: 300.0, y: 100.0 },
+        Point { x: 0.0, y: 0.0 },
+    );
+    assert!(approx(c.x, 200.0) && approx(c.y, 100.0 - 30.0), "dy=0: got {c:?}");
+}
+
+#[test]
+fn swimlane_layout_is_deterministic_and_fits() {
+    let m = model();
+    let vp = Viewport { width: 1140.0, height: 700.0 };
+    let a = compute_layout(&m, LayoutMode::SwimlaneTime, vp);
+    let b = compute_layout(&m, LayoutMode::SwimlaneTime, vp);
+    assert_eq!(a, b, "same model + mode + viewport → identical positions");
+    assert_eq!(a.len(), 16);
+    for (id, p) in &a {
+        assert!(p.x >= -0.01 && p.x <= vp.width + 0.01, "{id} x out of viewport: {p:?}");
+        assert!(p.y >= -0.01 && p.y <= vp.height + 0.01, "{id} y out of viewport: {p:?}");
+    }
+
+    // Shuffling the input order does not move a node.
+    let mut shuffled = serde_json::from_str::<serde_json::Value>(FIXTURE).unwrap();
+    let mut rev: Vec<serde_json::Value> = shuffled["nodes"].as_array().unwrap().clone();
+    rev.reverse();
+    shuffled["nodes"] = serde_json::Value::Array(rev);
+    let m2 = model_from(&shuffled.to_string());
+    let c = compute_layout(&m2, LayoutMode::SwimlaneTime, vp);
+    assert_eq!(a, c);
+
+    // Degenerate viewport yields no positions.
+    assert!(compute_layout(
+        &m,
+        LayoutMode::SwimlaneTime,
+        Viewport { width: 0.0, height: 100.0 }
+    )
+    .is_empty());
 }

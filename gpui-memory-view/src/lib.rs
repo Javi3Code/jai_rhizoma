@@ -5,8 +5,8 @@
 //! with native canvas painting — no webview, no HTML, no external assets.
 //!
 //! The crate is the implementation block of `odd/tasks/gpui-memory-view.md`
-//! (T42), built from the design contract in `design/memory-view/`
-//! (`GPUI-NOTES.md` + three artboards).
+//! (T42 scaffold, T43 interactions), built from the design contract in
+//! `design/memory-view/` (`GPUI-NOTES.md` + three artboards).
 //!
 //! ## Embedding API
 //!
@@ -35,21 +35,27 @@
 //! | Module | Role | Needs a window |
 //! | --- | --- | --- |
 //! | [`model`] | graph data contract: parse, validate, order, filter, selection/hover | no |
-//! | [`layout`] | deterministic layouts (columns 01, radial 02), fit, radii, edge controls | no |
-//! | [`theme`] | `0xRRGGBB` tokens + kind/layer/state/edge mappings | no |
+//! | [`layout`] | deterministic layouts (columns 01, radial 02, swimlane×time 03), fit, radii, edge controls | no |
+//! | [`theme`] | `0xRRGGBB` tokens + kind/layer/state/edge mappings (observatory, cortex, graphite) | no |
+//! | [`state`] | pure interaction session: display states, filters, inspector, timeline | no |
 //! | [`view`] | the embeddable `MemoryView` GPUI entity (`ui` feature) | yes |
 //!
-//! ## Stated limits (T42)
+//! ## Stated limits (T43)
 //!
-//! - Layouts 01 and 02 ship; the swimlane×time layout (03) is a T43
-//!   addition. Layouts are computed per paint at demo scale; caching per
-//!   `(dataset, layout, viewport)` is a T43 optimization.
-//! - Canvas text (node id labels, edge labels, tooltips) is T43: GPUI text
-//!   shaping on canvas needs the window's text system; T42 paints glyphs
-//!   (`×`, flagged triangle) as paths only.
+//! - Layouts 01 (layer columns), 02 (radial rings) and 03 (kind swimlanes
+//!   × record date) ship; positions are computed per paint at demo scale —
+//!   caching per `(dataset, layout, viewport)` is a later optimization.
+//! - Canvas text (node id labels, edge labels, tooltips, selection
+//!   callout) is painted with the window text system
+//!   (`window.text_system().shape_line` + `ShapedLine::paint`); the
+//!   system font is used throughout — the design's 9 px mono node labels
+//!   are a documented deviation.
 //! - Interactions shipped: click-select, drag-pan, wheel-zoom about the
-//!   cursor (0.6×–2.4×). Filter rail, search, inspector, timeline, keyboard
-//!   focus and the loading/no-match/empty states are T43.
+//!   cursor (0.6×–2.4×), hover halo + tooltip, filter rail (layers, kinds,
+//!   states, salience minimum), case-insensitive search, inspector with
+//!   incident-edge navigation, timeline strip, layout/theme switchers,
+//!   compact rail toggle, click-to-focus search + arrow-key node cycling,
+//!   and the populated/loading/no-match/empty states.
 //! - No network at runtime; the crate reads JSON from disk only.
 //! - The Python packaging surface (`pyproject.toml`, `tests/`) is untouched
 //!   by this crate; the exporter that produces this schema is T44
@@ -57,15 +63,21 @@
 
 pub mod layout;
 pub mod model;
+pub mod state;
 pub mod theme;
 
 #[cfg(feature = "ui")]
 pub mod view;
 
-pub use layout::{Band, LayoutMode, Point, Transform, Viewport, compute_layout, layout_design};
+pub use layout::{
+    Band, KindBand, LayoutMode, Point, Transform, Viewport, compute_layout, layout_design,
+};
 pub use model::{
     Edge, Filter, Interaction, Kind, Layer, MemoryGraphModel, ModelError, Node, Scope, State,
-    StatusCounts,
+    StatusCounts, VisibleCounts,
+};
+pub use state::{
+    DisplayState, EdgeDirection, InspectorData, MonthCell, RelatedEdge, Timeline, ViewSession,
 };
 pub use theme::{NodePaint, Palette};
 

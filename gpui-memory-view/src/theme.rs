@@ -2,13 +2,16 @@
 //! mapping helpers the canvas paint layer consumes (GPUI-NOTES §3).
 //!
 //! Pure data — `0xRRGGBB` constants, no GPUI types. The view converts a
-//! token to an `Hsla` with its own helper. Two token sets ship:
+//! token to an `Hsla` with its own helper. Three token sets ship, one per
+//! artboard:
 //!
 //! - [`Palette::observatory`] — artboard 01, dark ("observatorio en capas");
-//! - [`Palette::cortex`] — artboard 02, light editorial ("corteza radial").
+//! - [`Palette::cortex`] — artboard 02, light editorial ("corteza radial");
+//! - [`Palette::graphite`] — artboard 03, dense graphite ("instrumento
+//!   embebido").
 //!
-//! Artboard 03's graphite set is a documented extension point, not shipped
-//! here (T43/T45 may add it without touching these mappings).
+//! [`Palette::by_name`] resolves a theme name for the switcher and the
+//! demo binary's `--theme` flag.
 
 use crate::model::{Kind, State};
 
@@ -126,6 +129,46 @@ impl Palette {
             warn: 0xb3261e,
             closed: 0x7d7668,
             flagged_fill: 0xfbeceb,
+        }
+    }
+
+    /// Artboard 03 — graphite instrument.
+    pub const fn graphite() -> Self {
+        Self {
+            name: "graphite",
+            background: 0x15181d,
+            panel: 0x1b1f25,
+            panel2: 0x21262e,
+            line: 0x323a46,
+            line_soft: 0x262d37,
+            ink: 0xeef1e6,
+            ink2: 0xbcc4b6,
+            muted: 0x8e988a,
+            accent: 0xb8f06a,
+            semantic: 0x7fb8ff,
+            episodic: 0xffb454,
+            procedural: 0x6fe0a8,
+            relational: 0xd2a1ff,
+            ok: 0x6fe0a8,
+            warn: 0xff7b6b,
+            closed: 0x8b93a1,
+            // Dark set: the flagged fill stays the dark token (§3).
+            flagged_fill: 0x3a1e1b,
+        }
+    }
+
+    /// Every theme name the switcher and `--theme` accept, in artboard
+    /// order.
+    pub const NAMES: [&'static str; 3] = ["observatory", "cortex", "graphite"];
+
+    /// Resolve a theme by name (case-sensitive, as the artboards spell
+    /// them).
+    pub fn by_name(name: &str) -> Option<Self> {
+        match name {
+            "observatory" => Some(Self::observatory()),
+            "cortex" => Some(Self::cortex()),
+            "graphite" => Some(Self::graphite()),
+            _ => None,
         }
     }
 

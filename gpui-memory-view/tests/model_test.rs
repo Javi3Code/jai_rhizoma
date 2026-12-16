@@ -366,3 +366,70 @@ fn status_counts_for_the_status_bar() {
         }
     );
 }
+#[test]
+fn filter_toggle_helpers_report_changes() {
+    let m = model();
+    let mut f = Filter::default();
+    assert!(!f.is_active());
+
+    // First toggle activates only that item (an empty set means "all").
+    assert!(f.toggle_layer(Layer::L2));
+    assert_eq!(f.visible_nodes(&m).len(), 7);
+
+    // The same toggle removes it again; an empty set means all visible.
+    assert!(f.toggle_layer(Layer::L2));
+    assert!(f.layers.is_empty());
+    assert!(!f.is_active());
+    assert_eq!(f.visible_nodes(&m).len(), 16);
+
+    // Kind ∧ state: semantic ∧ current = 6 (mem_0296 is the superseded semantic).
+    assert!(f.toggle_kind(Kind::Semantic));
+    assert!(f.toggle_state(State::Current));
+    assert_eq!(f.visible_nodes(&m).len(), 6);
+
+    // Salience minimum narrows to the single 0.92 semantic.
+    assert!(f.set_min_salience(Some(0.9)));
+    let ids: Vec<&str> = f.visible_nodes(&m).iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids, vec!["mem_0417"]);
+
+    // Query: case-insensitive substring; unchanged query reports false.
+    assert!(f.set_query(Some("MEM_0417".into())));
+    assert!(f.is_active());
+    assert_eq!(f.visible_nodes(&m).len(), 1);
+    assert!(!f.set_query(Some("mem_0417".into())), "case-folded query is unchanged");
+    f.set_query(None);
+    assert!(f.query.is_none());
+
+    // Clear resets every criterion.
+    f.toggle_kind(Kind::Episodic);
+    f.set_min_salience(Some(0.5));
+    f.set_query(Some("x".into()));
+    f.clear();
+    assert!(!f.is_active());
+    assert!(f.layers.is_empty() && f.kinds.is_empty() && f.states.is_empty());
+    assert_eq!(f.min_salience, None);
+    assert_eq!(f.query, None);
+    assert_eq!(f.visible_nodes(&m).len(), 16);
+}
+
+#[test]
+fn visible_counts_track_the_filter() {
+    let m = model();
+
+    let all = Filter::default();
+    let c = all.visible_counts(&m);
+    assert_eq!(c.nodes, 16);
+    assert_eq!(c.edges, 15);
+    assert_eq!(c.total_nodes, 16);
+    assert_eq!(c.total_edges, 15);
+
+    let l2 = Filter {
+        layers: [Layer::L2].into_iter().collect(),
+        ..Default::default()
+    };
+    let c = l2.visible_counts(&m);
+    assert_eq!(c.nodes, 7);
+    assert_eq!(c.edges, 3); // e05, e03, e09
+    assert_eq!(c.total_nodes, 16);
+    assert_eq!(c.total_edges, 15);
+}

@@ -134,3 +134,35 @@ fn hex_helpers() {
 fn approx(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-6
 }
+#[test]
+fn graphite_tokens() {
+    let p = Palette::graphite();
+    assert_eq!(p.name, "graphite");
+    assert_eq!(p.background, 0x15181d);
+    assert_eq!(p.panel, 0x1b1f25);
+    assert_eq!(p.panel2, 0x21262e);
+    assert_eq!(p.line, 0x323a46);
+    assert_eq!(p.line_soft, 0x262d37);
+    assert_eq!(p.ink, 0xeef1e6);
+    assert_eq!(p.ink2, 0xbcc4b6);
+    assert_eq!(p.muted, 0x8e988a);
+    assert_eq!(p.accent, 0xb8f06a);
+    assert_eq!(p.semantic, 0x7fb8ff);
+    assert_eq!(p.episodic, 0xffb454);
+    assert_eq!(p.procedural, 0x6fe0a8);
+    assert_eq!(p.relational, 0xd2a1ff);
+    assert_eq!(p.ok, 0x6fe0a8);
+    assert_eq!(p.warn, 0xff7b6b);
+    assert_eq!(p.closed, 0x8b93a1);
+    // Dark set: the flagged fill stays the dark token.
+    assert_eq!(p.flagged_fill, 0x3a1e1b);
+}
+
+#[test]
+fn palette_lookup_by_name() {
+    assert_eq!(Palette::by_name("observatory").unwrap().name, "observatory");
+    assert_eq!(Palette::by_name("cortex").unwrap().name, "cortex");
+    assert_eq!(Palette::by_name("graphite").unwrap().name, "graphite");
+    assert!(Palette::by_name("nope").is_none());
+    assert!(Palette::by_name("").is_none());
+}
