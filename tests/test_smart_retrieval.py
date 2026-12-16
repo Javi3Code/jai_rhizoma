@@ -303,3 +303,87 @@ def test_degradation_path_keeps_full_contract():
     assert not missing, f"degraded path dropped contract keys: {missing}"
     assert results[0]["tier"] == "keyword"
     assert results[0]["degraded_reason"] == "RuntimeError"
+
+
+# --- T30 / S17+S19+S20: abstention on zero-overlap queries -----------------------
+# Measured finding (bench/memory_eval.py abstention slice): the shipped keyword
+# branch returned up to top_k rows, all scored 0.0, for a query the corpus
+# cannot support -- confident-looking junk (strict_empty_ranking_rate 0.0).
+
+
+def test_keyword_branch_abstains_on_zero_overlap():
+    """A pool with no lexical overlap must abstain, not return zero-score rows.
+
+    The rule is the gating threshold ``gating.should_use_semantics`` already
+    uses: ``top_score <= 0.0`` means the lexical signal is not conclusive. On
+    the keyword path there is no semantic arm to open the gate for, so the
+    branch must return ``[]`` instead of serving junk.
+    """
+    retriever = SmartRetrieval(provider=KeywordProvider())
+    rows = [
+        {"id": i, "title": f"t{i}", "content": f"content {i}", "keyword_score": 0.0}
+        for i in range(1, 6)
+    ]
+    assert retriever.smart_search("quartz meadow lantern", keyword_results=rows) == []
+
+
+def test_keyword_branch_keeps_zero_rows_when_overlap_exists():
+    """Backward compatible where overlap exists: one positive score keeps the pool.
+
+    Abstention keys on the best keyword score only. A pool whose best candidate
+    has a positive score keeps every row -- including the zero-score ones -- in
+    the same score order as before, so the change moves nothing for a caller
+    that has any lexical overlap.
+    """
+    retriever = SmartRetrieval(provider=KeywordProvider())
+    rows = [
+        {"id": 1, "title": "weak", "content": "alpha", "keyword_score": 0.0},
+        {"id": 2, "title": "hit", "content": "alpha beta", "keyword_score": 0.7},
+        {"id": 3, "title": "weak2", "content": "gamma", "keyword_score": 0.0},
+    ]
+    results = retriever.smart_search("alpha beta", keyword_results=rows)
+    assert [r["id"] for r in results] == [2, 1, 3]
+    assert results[0]["hybrid_score"] == 0.7
+    assert results[0]["keyword_score"] == 0.7
+
+
+def test_keyword_branch_keeps_unscored_rows_when_no_candidate_is_scored():
+    """Rows carrying no ``keyword_score`` at all are not evidence of zero overlap.
+
+    The abstention rule reads the scored candidates only: a pool in which no
+    candidate presents a numeric ``keyword_score`` has no lexical measurement
+    to judge, so it keeps the previous output (rows with the contract's 0.0
+    default) instead of abstaining. The measured T30 defect is scorer-produced
+    0.0 rows, which this keeps abstaining on.
+    """
+    retriever = SmartRetrieval(provider=KeywordProvider())
+    rows = [
+        {"id": 1, "title": "a", "content": "alpha"},
+        {"id": 2, "title": "b", "content": "beta"},
+    ]
+    results = retriever.smart_search("q", keyword_results=rows)
+    assert [r["id"] for r in results] == [1, 2]
+    assert all(r["keyword_score"] == 0.0 for r in results)
+
+
+def test_keyword_abstention_reads_the_raw_signal_not_the_invalidated_hybrid():
+    """Abstention keys on ``keyword_score``, not the post-invalidation hybrid.
+
+    A pool with positive overlap that an invalidation stage zeroes out is
+    scored, not abstained: the stage's contract is "scored 0.0, never filtered
+    out", and the abstention rule must not quietly become a filter on it. The
+    gating threshold the rule mirrors reads the raw top keyword score too.
+    """
+    class _AllZero:
+        def factors(self, items):
+            return [0.0 for _ in items]
+
+    rows = [
+        {"id": 1, "title": "a", "content": "x", "keyword_score": 0.5},
+        {"id": 2, "title": "b", "content": "y", "keyword_score": 0.3},
+    ]
+    retriever = SmartRetrieval(provider=KeywordProvider(), invalidations=_AllZero())
+    results = retriever.smart_search("q", keyword_results=rows)
+    assert len(results) == 2, "an invalidated pool is scored, not abstained"
+    assert all(r["hybrid_score"] == 0.0 for r in results)
+    assert all(r["keyword_score"] > 0.0 for r in results), "the raw signal stays readable"

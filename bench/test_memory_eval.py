@@ -279,17 +279,18 @@ def test_abstention_queries_are_zero_overlap_and_deterministic():
 
 
 def test_abstention_slice_measures_the_shipped_keyword_path_honestly():
-    """What the shipped retrieval actually does on zero-overlap queries.
+    """What the shipped retrieval does on zero-overlap queries (T30 measured).
 
     The evaluated path is ``SmartRetrieval`` + ``KeywordProvider`` exactly as
     the scenario measures it. The documented criterion: retrieval presents no
     confident match when the ranking is empty or every returned row carries
     ``keyword_score == 0.0`` -- the same "lexical signal is not conclusive"
     threshold ``gating.should_use_semantics`` uses (``top_score <= 0.0``).
-    The honest finding is recorded too: the keyword branch has no abstention of
-    its own and still returns up to ``top_k`` zero-score rows, so the strict
-    "empty ranking only" rate stays 0.0 and the per-query rows keep the
-    returned ids and scores visible.
+    Measured improvement (T30): the keyword branch now abstains on a
+    zero-overlap query -- when the best candidate keyword score is ``<= 0.0``
+    it returns ``[]`` after scope filtering -- so ``strict_empty_ranking_rate``
+    is 1.0 (it was 0.0 before T30, when the branch returned up to ``top_k``
+    zero-score rows) and ``abstention_rate`` stays 1.0.
     """
     from memory_eval import build_scenario, evaluate_abstention
     from providers import KeywordProvider
@@ -302,17 +303,21 @@ def test_abstention_slice_measures_the_shipped_keyword_path_honestly():
     assert result["queries"] == 6
     assert result["abstention_correct_count"] == 6
     assert result["abstention_rate"] == 1.0, result
-    assert result["strict_empty_ranking_rate"] == 0.0, (
-        "the shipped keyword branch returns rows even with zero overlap"
+    assert result["strict_empty_ranking_rate"] == 1.0, (
+        "T30: the keyword branch abstains on zero-overlap queries"
     )
     for row in result["rows"]:
+        assert row["empty_ranking"] is True, row
+        assert row["returned_count"] == 0, row
+        assert row["returned_ids"] == [], row
         assert row["top_keyword_score"] == 0.0, row
         assert row["top_hybrid_score"] == 0.0, row
-        assert row["empty_ranking"] is False, row
-        assert row["returned_count"] > 0, row
         assert row["abstention_correct"] is True, row
     assert "keyword_score" in result["criterion"]
     assert "should_use_semantics" in result["criterion"]
+    # The finding records the measured improvement, not the old junk behaviour.
+    assert "T30" in result["finding"]
+    assert "0.0 -> 1.0" in result["finding"]
 
 
 def test_ability_mapping_covers_the_five_abilities_and_every_family():

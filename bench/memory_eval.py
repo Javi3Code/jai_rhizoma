@@ -709,21 +709,23 @@ ABSTENTION_CRITERION = (
     "the top keyword_score and the top hybrid_score say the same thing."
 )
 
-# The honest finding beside the number: the shipped keyword branch has no
-# abstention of its own. For a zero-overlap query it still returns up to top_k
-# rows -- all with score 0.0 -- because the only empty-return path is an empty
-# or fully scope-filtered pool. The strict "empty ranking only" rate is
-# reported beside the criterion rate so the finding stays visible instead of
-# being folded away.
+# The measured finding beside the number (T30): the keyword branch now
+# abstains on zero-overlap queries. Before T30 it returned up to ``top_k``
+# rows, all scored 0.0, for a query the corpus cannot support -- the only
+# empty-return path was an empty or fully scope-filtered pool, and the gate in
+# ``gating.should_use_semantics`` was not consulted on the KeywordProvider path.
+# The branch now applies that same "lexical signal is not conclusive" threshold
+# (best keyword score ``<= 0.0``) and returns ``[]`` after scope filtering.
 ABSTENTION_FINDING = (
-    "The shipped keyword branch never abstains on its own: for a zero-overlap "
-    "query it still returns up to top_k rows, all with score 0.0 (the only "
-    "empty-return path is an empty or fully scope-filtered pool, and the gate "
-    "in gating.should_use_semantics is not consulted on the KeywordProvider "
-    "path). abstention_rate counts 'no confident lexical signal presented'; "
-    "strict_empty_ranking_rate counts 'returned nothing at all', which is 0.0 "
-    "here. The per-query rows keep the returned ids and scores so the "
-    "zero-score rows stay visible."
+    "Measured improvement (T30): the keyword branch now abstains on queries "
+    "with no lexical overlap -- when the best candidate keyword_score is "
+    "<= 0.0 it returns [] after scope filtering, consistent with the "
+    "'lexical signal is not conclusive' threshold gating.should_use_semantics "
+    "already uses. Measured on this slice (seed 42): "
+    "strict_empty_ranking_rate 0.0 -> 1.0 and abstention_rate 1.0; every "
+    "other pinned metric (current_fact_hit, obsolete_recovered, "
+    "conflict_resolved, tokens) is unchanged. Before T30 the branch returned "
+    "up to top_k rows, all with score 0.0, for zero-overlap queries."
 )
 
 

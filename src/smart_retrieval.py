@@ -546,6 +546,32 @@ class SmartRetrieval:
 
         # If provider is KeywordProvider, we just rank the results (already keyword-scored)
         if isinstance(self.provider, KeywordProvider):
+            # Abstention on zero-overlap queries (T30, measured in
+            # bench/memory_eval.py's abstention slice): when every *scored*
+            # candidate has no lexical overlap with the query, the best keyword
+            # score is 0.0 -- the same "lexical signal is not conclusive"
+            # threshold ``gating.should_use_semantics`` uses (``top_score <=
+            # 0.0``). This branch used to return up to ``top_k`` rows, all
+            # scored 0.0, serving confident-looking junk; it now abstains and
+            # returns []. The rule reads the raw keyword score (the ordering
+            # signal before the opt-in invalidation multiplier, matching the
+            # gating threshold) and counts *scored* candidates only: a row that
+            # presents no numeric ``keyword_score`` carries no lexical
+            # measurement to judge, so a pool with no scored rows keeps the
+            # previous output instead of abstaining. It runs after the scope
+            # filter above so scope semantics are unchanged, and never touches
+            # positive-score ordering, tie-break or the result contract.
+            scored = []
+            for r in keyword_results:
+                raw = r.get("keyword_score")
+                if raw is None:
+                    continue
+                try:
+                    scored.append(float(raw))
+                except (TypeError, ValueError):
+                    continue
+            if scored and max(scored) <= 0.0:
+                return []
             # Bi-temporal invalidation (opt-in), the same stage and the same
             # multiplier the semantic branch runs: an invalidated memory is
             # scored 0.0 and stays in the pool, never filtered out. With
