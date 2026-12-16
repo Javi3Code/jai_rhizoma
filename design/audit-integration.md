@@ -88,7 +88,7 @@ Reopen conditions (each needs a measured trigger, not a preference):
 ## 5. Measured numbers (from the local record)
 
 `docs/benchmark.md` is the **local-only (untracked) evidence record**; the figures below are copied
-from its §11–§14 and are **measured in this repository** on 2026-12-16 — one machine,
+from its §11–§19 and are **measured in this repository** on 2026-12-16 — one machine,
 offline/subset runs, one run each, no spread. They move no published figure.
 
 ### 5.1 Permanent evaluation metrics (§11.1, offline run, keyword arm only, 79 queries, 0 requests)
@@ -168,6 +168,33 @@ this bench (they have their own pins in `tests/test_contradiction.py` and
 `tests/test_obsolete_ranking.py`), so the figures are evidence for the ordering fix alone.
 No comparative percentage claim (S18).
 
+### 5.6 The self-improvement wave (T24–T30, specs S19/S20, §15–§19)
+
+The self-improvement wave (branch `feature/self-improvement-evals`, HEAD `626deaa`) answers S19
+«aprender a hacer pruebas que reflejen defectos o ROI par a automejora» and S20 «detectar caminos
+nuevos que mejoran y abren puertas». Every instrument is offline, stdlib-only, deterministic and
+dependency-free; none touches the published corpus; none compares against another benchmark (S18).
+Tool outputs and numbers below are **verified** (measured here, re-run at review); the scientific
+references are **documented** (web research, not independently verified here); the mapping of each
+instrument onto S19/S20 is **inferred**.
+
+| Task | Commit | Instrument | Measured (verified) | Caveats |
+| --- | --- | --- | --- | --- |
+| T24 | `e7a8209` | `bench/metamorphic_eval.py` (§15) | 6/6 metamorphic relations pass on healthy code: MR-1 irrelevant-doc invariance; MR-2 scope monotonicity; MR-3 `tokens_used` monotonicity (Option A — documented boundary: the skip-continue packing design's included-set counterexample, budget 15 → `[C]`/7 tokens vs 16 → `[A]`/16 tokens, recorded as a boundary not a failure); MR-4 corpus-order invariance; MR-5 supersession (invalidated scored 0.0, below current); MR-6 weaker duplicate-invariance + `build_context` duplicate drop. 20 tests. | pass/fail on the healthy path only — fault detection is the defect bank's job (§5.6 T28) |
+| T25 | `fccba76` | `bench/mutation_check.py` (§16) | seeded stdlib AST mutation check: `context_builder` 7/12 killed = **0.583** (Wilson95 [0.320, 0.807], 22 generated); `candidate_store` 4/12 killed = **0.333** (Wilson95 [0.138, 0.609], 88 generated). Survivor backlog recorded as improvement backlog: `context_builder` lines 56/57/61/199/209; `candidate_store` lines 195/251/388/596/735/763/766. 13 tests; runtime ~1.5 s + 3.6 s. | mutation score is not a real-fault rate (Just et al. FSE 2014; Papadakis et al. ISSTA 2018 — `documented`); the scores are low and the survivor lines are the honest improvement input |
+| T26 | `2b1fd2b` | `bench/stats_compare.py` (§17) | stdlib paired bootstrap CI + two-sided permutation test + verdict; verified reproducible examples recorded in `docs/benchmark.md` §17 (the T26-time example — mean_diff 0.275, CI [0.185, 0.365], p 0.00170, `b_better` — could not be re-run: its input vectors were not stored; see §17's note). 56 tests with `paired_eval`. | a paired comparison for gating decisions — not a quality claim, and not a cross-corpus statement |
+| T27 + T30 | `ac0d0c4`, `626deaa` | `bench/memory_eval.py` ability slices (§18) | `information_extraction` hit@1/5/10 1.0; `multi_session_reasoning` 2/2 = 1.0; `temporal_reasoning` 4/4 pairs + 4/4 chains; `knowledge_update` 5/5 = 1.0 with `obsolete_recovered@1` 0.0; `abstention` 6 queries, `abstention_rate` 1.0, `strict_empty_ranking_rate` 0.0 → 1.0 after T30's keyword abstention (scored-candidates-only rule; unscored pools unchanged). Existing pinned metrics unchanged (`current_fact_hit@1` 1.0, `obsolete_recovered@1` 0.0, @5/@10 1.0, missed 0, tokens 432, `conflict_resolved` 1.0). | LongMemEval-shaped own scenario, not LongMemEval (S17); no comparative percentage claim (S18); abstention measured on the keyword path of our own scenario |
+| T28 | `a1a9a04` | `bench/defect_bank.py` (§19) | 10 seeded faults, 10/10 detected = **detection_rate 1.0**: stale-fact-wins, scope leak, private leak, expired returned, budget overflow, duplicate sections, invalidation ignored, provenance dropped, consolidation reapply, supersession deleting old. 17 tests. | detection rate is over self-seeded faults (Boehm & Port 2002 method — `documented`); it proves the checks fire on these faults, not fault-space coverage |
+
+T29 is this docs/evidence refresh. Reference set (**documented**, from web research): mutation
+testing — Just et al., FSE 2014 and Papadakis et al., ISSTA 2018 (the mutation-score-vs-real-faults
+caveat); metamorphic testing — Zhou et al. / Segura et al.; paired bootstrap — Dror et al., ACL 2018
+and Koehn 2004; LongMemEval — Wu et al., ICLR 2025, `arXiv:2410.10813` (the five abilities whose
+reporting shape §18 mirrors); seeded-defect method — Boehm & Port 2002.
+
+Suite state with the wave: **1628 passed, 186 subtests**, zero failures; installed-extension sync
+6 OK; corpus 79 queries / published baseline 75 unchanged.
+
 ## 6. Honest caveats
 
 - **The `obsolete_recovered` limitation of §5.3 was real and is now repaired on the keyword path.**
@@ -206,7 +233,9 @@ No comparative percentage claim (S18).
   independent verifier's durable regression test (`tests/test_local_only.py`: under the guard, a
   non-guard config error such as a malformed `JAI_CTX_TIMEOUT` still raises from `SmartRetrieval`
   auto-selection — only the guard's own named error degrades to keyword). With all of them the full
-  suite is green: **1543 passed, 186 subtests**.
+  suite is green: **1543 passed, 186 subtests**. The self-improvement wave that followed
+  (T24–T30, `e7a8209`…`626deaa`) is mapped in §5.6; the suite stands at **1628 passed, 186
+  subtests** at its HEAD.
 
 ## 7. Where this leaves the suite
 

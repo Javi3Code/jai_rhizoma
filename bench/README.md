@@ -364,6 +364,16 @@ measured numbers of the 2026-12-16 run live in §12 of the local (untracked) `do
 and the measured before/after of the T22 obsolete-recovery ordering fix (§12's
 `obsolete_recovered@1 = 1.0` failure) in §14.
 
+**Ability slices and abstention (T27/T30).** The JSON also carries `ability_slices`, a
+LongMemEval-shaped reporting view of the same structures (Wu et al., ICLR 2025, `arXiv:2410.10813`
+— the five abilities; `documented`): `information_extraction`, `multi_session_reasoning`,
+`temporal_reasoning`, `knowledge_update` and `abstention`. The scenario stays our own — not
+LongMemEval, no dataset, no comparative percentage claim (S18) — and nothing in `metrics` changes.
+The abstention slice measures T30's keyword-path rule: the keyword branch returns an empty ranking
+when no candidate shares a query token with the question (scored-candidates-only; unscored pools
+unchanged), so `strict_empty_ranking_rate` went 0.0 → 1.0 over 6 abstention queries while the
+pinned metrics stayed put. Measured numbers live in §18 of the local record.
+
 ## Dreaming/reflection pass evaluation
 
 `bench/reflection_eval.py` is the measured evidence for the observational reflection/dreaming pass
@@ -395,16 +405,92 @@ lexical patterns the contradiction rules read are name-independent, so a seed ch
 values, never verdicts; only the latency is a machine measurement. The measured numbers of the
 2026-12-16 run live in §13 of the local (untracked) `docs/benchmark.md`.
 
+## Self-improvement instruments
+
+Four offline, stdlib-only, seeded instruments (self-improvement wave, audit S19/S20) — measured
+numbers in §15–§19 of the local (untracked) `docs/benchmark.md`:
+
+### Metamorphic relation suite
+
+`bench/metamorphic_eval.py` (T24) checks the shipped retrieval path against metamorphic relations
+instead of fixed expected outputs: MR-1 irrelevant-doc invariance, MR-2 scope monotonicity, MR-3
+`tokens_used` monotonicity (Option A — the skip-continue packing included-set counterexample, budget
+15 → `[C]`/7 tokens vs 16 → `[A]`/16 tokens, is a documented boundary, not a failure), MR-4
+corpus-order invariance, MR-5 supersession (invalidated scored 0.0, below current), MR-6 weaker
+duplicate-invariance + `build_context` duplicate drop.
+
+```bash
+env -u NAN_API_KEY python3 bench/metamorphic_eval.py            # JSON on stdout; exit 0 only when all relations pass
+```
+
+Pass/fail on the healthy path only: it proves the relations hold, not that the checks fire on
+faults (§19) and not that tests kill mutants (§16).
+
+### Seeded AST mutation check
+
+`bench/mutation_check.py` (T25) generates seeded mutants of a module by stdlib AST rewriting, runs
+its test target, and reports killed/survived counts, a mutation score with a Wilson 95% interval,
+stable mutant ids and a survivor backlog. Deterministic per `--seed` (default 42).
+
+```bash
+env -u NAN_API_KEY python3 bench/mutation_check.py \
+    --module src/context_builder.py --test-target tests/test_context_builder.py
+env -u NAN_API_KEY python3 bench/mutation_check.py \
+    --module src/candidate_store.py --test-target tests/test_candidate_store.py
+```
+
+A mutation score is not a real-fault rate (Just et al., FSE 2014; Papadakis et al., ISSTA 2018 —
+`documented`); the survivor backlog is the recorded improvement input, never noise to hide.
+
+### Paired statistical comparison
+
+`bench/stats_compare.py` (T26) compares two paired vectors of per-query metric values (same order,
+e.g. recall@5 of version A vs version B) with a stdlib paired bootstrap CI, a two-sided permutation
+test and a verdict. Deterministic per `--seed`; identical vectors report p exactly 1 and
+`inconclusive`; malformed input raises before any resampling.
+
+```bash
+python3 bench/stats_compare.py --a results/a.json --b results/b.json
+python3 bench/stats_compare.py --a '[0.5, 0.4]' --b '[0.7, 0.6]' --seed 42
+cat a.json | python3 bench/stats_compare.py --a - --b b.json
+```
+
+A paired comparison for gating decisions — not an absolute quality claim, not a cross-corpus
+statement (paired bootstrap vocabulary: Dror et al., ACL 2018; Koehn 2004 — `documented`).
+
+### Defect-seeded regression bank
+
+`bench/defect_bank.py` (T28) applies the seeded-defect method (Boehm & Port 2002 — `documented`):
+each of ten entries injects one named, minimal deviation of a real shipped behaviour (a module
+attribute patched inside `try/finally`, or a faulty callable handed to the same check) and proves
+the check passes on the healthy component and fails on the faulted one.
+
+```bash
+env -u NAN_API_KEY python3 bench/defect_bank.py            # JSON on stdout; detection_rate
+```
+
+The detection rate is over self-seeded faults: it proves the checks fire on THESE faults, not fault
+space coverage — the mutation instrument above is the complementary measure.
+
 ## Structure
 
 - `run_benchmark.py`: The main benchmark runner.
 - `memory_eval.py`: The own LongMemEval-inspired long-horizon conversational memory evaluation —
   deterministic, offline, stdlib only; no external dataset, no dependency, no comparative
-  percentage claims (S17/S18).
+  percentage claims (S17/S18); carries the `ability_slices` view and the abstention metrics
+  (T27/T30).
 - `reflection_eval.py`: The measured evidence for the observational reflection/dreaming pass —
   deterministic, offline, stdlib only; resolution families driven through `memory_reflection.reflect`,
   persistence/idempotency through `MemoryManager`; no external dataset, no dependency, no comparative
   percentage claims (S13/S17/S18).
+- `metamorphic_eval.py`: The offline metamorphic relation suite (T24) — MR-1..MR-6 over retrieval,
+  budget, scope and supersession; pass/fail on the healthy path, no provider, no network.
+- `mutation_check.py`: The seeded stdlib AST mutation check (T25) — mutation score with Wilson 95%
+  interval and survivor backlog per module/test-target pair.
+- `stats_compare.py`: The stdlib paired bootstrap CI + two-sided permutation comparison (T26) for
+  paired per-query metric vectors, with a verdict.
+- `defect_bank.py`: The defect-seeded regression bank (T28) — ten seeded retrieval/memory faults,
+  each proven detected by the same invariant check on the healthy and the faulted implementation.
 - `paired_eval.py`: The offline paired evaluator — replays recorded rankings through a named fusion and
   reports paired bootstrap deltas. No provider, no network, no new candidate.
 - `engram_engine.py`: A standalone SQLite FTS5 replica of Engram's engine.
@@ -413,4 +499,7 @@ values, never verdicts; only the latency is a machine measurement. The measured 
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.
   An A/B run writes `ab.md`, `ab-summary.json` and the git-ignored `ab.json` instead of overwriting them.
   The full `*.json` reports carry the per-query records; `*-summary.json` never do.
-- `test_bench.py`, `test_paired_eval.py`, `test_memory_eval.py`, `test_reflection_eval.py`: The bench's own tests (see above; part of `testpaths`, and also runnable explicitly).
+- `test_bench.py`, `test_paired_eval.py`, `test_memory_eval.py`, `test_reflection_eval.py`,
+  `test_metamorphic_eval.py`, `test_mutation_check.py`, `test_stats_compare.py`,
+  `test_defect_bank.py`: The bench's own tests (see above; part of `testpaths`, and also runnable
+  explicitly).

@@ -588,11 +588,19 @@ stdlib-only, inert by default, `dependencies = []` unchanged (commits from the t
   facade wires recorded invalidations into its default retriever; measured before/after in §14 of
   the local record (`current_fact_hit@1` 0.0 → 1.0, `obsolete_recovered@1` 1.0 → 0.0; superseded
   records scored, never deleted), pinned by `tests/test_obsolete_ranking.py`.
+- **Abstention on zero-overlap queries** (`626deaa`): the keyword branch returns an empty ranking
+  when no candidate shares a query token with the question (scored-candidates-only rule; unscored
+  pools unchanged) — measured on the own scenario's abstention slice (`abstention_rate` 1.0 over 6
+  queries, `strict_empty_ranking_rate` 0.0 → 1.0). The self-improvement wave also added offline
+  evaluation instruments — metamorphic relations (`bench/metamorphic_eval.py`), seeded AST mutation
+  checks (`bench/mutation_check.py`), paired statistical comparison (`bench/stats_compare.py`) and
+  a defect-seeded regression bank (`bench/defect_bank.py`) — mapped with their caveats and
+  references in `design/audit-integration.md` §5.6.
 
 None of these adds a settings-bridge key beyond `localOnly`, none is wired by default, and none
 claims a quality number without a measured one (the measured numbers live in the local-only
-`docs/benchmark.md` §11–§14 and the tracked `design/audit-integration.md`). The full suite is green
-at the review date: 1543 passed, 186 subtests, with packaging coverage pinned by
+`docs/benchmark.md` §11–§19 and the tracked `design/audit-integration.md`). The full suite is green
+at the review date: 1628 passed, 186 subtests (HEAD `626deaa`), with packaging coverage pinned by
 `tests/test_packaging.py` (`639e1ef`).
 
 ## Open questions
