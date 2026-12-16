@@ -1,0 +1,348 @@
+"""Explicit, opt-in local-only mode (S9, T6).
+
+S9: for a fully local suite the endpoints must be configured explicitly, so
+that "las consultas o documentos" never end up sent to an external service.
+``JAI_CTX_LOCAL_ONLY`` turns the guard on; with it on, resolving the provider
+configuration validates every configured embed/rerank base URL before any
+network call, and a non-loopback URL raises instead of being used.
+
+Three boundaries the tests pin:
+
+* the helper classifies a URL as local only for the loopback hosts ``localhost``,
+  ``127.0.0.1`` and ``::1`` (bracketed IPv6 included), and nothing else;
+* the guard is opt-in: off by default, so every existing configuration resolves
+  byte-identically, and the keyword fallback stays available with no credential
+  and an unconfigured remote default URL;
+* the settings bridge passes a ``localOnly`` boolean through as
+  ``JAI_CTX_LOCAL_ONLY=true`` / ``=false``, emitting nothing when null or
+  absent, exactly like the other boolean switches.
+
+The residual path this guard deliberately closes is the one a URL-only check
+would miss: a credential with no configured endpoint resolves to the shipped
+remote default, so with local-only on and a credential set, resolution raises
+instead of letting the semantic provider send data off-machine.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+for _path in (REPO_ROOT / "src", REPO_ROOT / "tools" / "settings"):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+import provider_config  # noqa: E402
+import providers  # noqa: E402
+import smart_retrieval as sr  # noqa: E402
+from stores import EmbeddingStore  # noqa: E402
+
+SETTINGS_BRIDGE = REPO_ROOT / "tools" / "settings" / "settings_bridge.py"
+
+# Every variable the guard and the resolution read. The host environment must
+# never decide what these tests resolve.
+PROVIDER_VARS = (
+    "JAI_CTX_LOCAL_ONLY",
+    "JAI_CTX_PROVIDER",
+    "JAI_CTX_STRICT",
+    "JAI_CTX_EMBED_BASE_URL",
+    "JAI_CTX_EMBED_API_KEY",
+    "JAI_CTX_EMBED_MODEL",
+    "JAI_CTX_RERANK_BASE_URL",
+    "JAI_CTX_RERANK_API_KEY",
+    "JAI_CTX_RERANK_MODEL",
+    "NAN_PROVIDER",
+    "NAN_BASE_URL",
+    "NAN_API_KEY",
+    "NAN_EMBED_BASE_URL",
+    "NAN_EMBED_API_KEY",
+    "NAN_RERANK_BASE_URL",
+    "NAN_RERANK_API_KEY",
+)
+
+CANDIDATES = [
+    {"id": 1, "keyword_score": 3.0, "content": "worktree cleanup notes"},
+    {"id": 2, "keyword_score": 1.0, "content": "release checklist"},
+]
+
+
+@pytest.fixture(autouse=True)
+def clean_provider_env(monkeypatch):
+    """Nothing from the host reaches these tests, guard included."""
+    for name in PROVIDER_VARS:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+# --- the helper ------------------------------------------------------------
+
+LOCAL_URLS = (
+    "http://localhost:8000/v1",
+    "http://localhost/v1",
+    "http://127.0.0.1:8000/v1",
+    "http://127.0.0.1/v1",
+    "http://[::1]:8000/v1",
+    "http://[::1]/v1",
+    "https://127.0.0.1:8000/v1",
+    "http://LOCALHOST:8000/v1",
+)
+
+NON_LOCAL_URLS = (
+    "",
+    "https://api.nan.builders/v1",
+    "http://192.168.1.10:8000/v1",
+    "http://0.0.0.0:8000/v1",
+    "http://127.0.0.2:8000/v1",
+    "http://localhost.evil.example/v1",
+    "http://127.0.0.1.evil.example/v1",
+    "http://evil.example/v1",
+    "http://[::2]:8000/v1",
+    "/v1",
+    "localhost",
+    "127.0.0.1:8000/v1",
+    "http://[::1",
+)
+
+
+def test_is_local_endpoint_accepts_only_the_three_loopback_hosts():
+    for url in LOCAL_URLS:
+        assert provider_config.is_local_endpoint(url) is True, url
+
+
+def test_is_local_endpoint_rejects_empty_relative_and_other_hosts():
+    for url in NON_LOCAL_URLS:
+        assert provider_config.is_local_endpoint(url) is False, url
+
+
+# --- the setting ------------------------------------------------------------
+
+
+def test_local_only_reads_the_four_truthy_spellings(clean_provider_env):
+    for value in ("1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 "):
+        clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", value)
+        assert provider_config.resolve_local_only() is True, value
+
+
+def test_local_only_is_off_for_every_other_value(clean_provider_env):
+    assert provider_config.resolve_local_only() is False, "unset must stay off"
+    for value in ("0", "false", "FALSE", "no", "off", "", "   ", "maybe", "2"):
+        clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", value)
+        assert provider_config.resolve_local_only() is False, value
+
+
+def test_local_only_accepts_a_caller_supplied_environment():
+    assert provider_config.resolve_local_only({"JAI_CTX_LOCAL_ONLY": "yes"}) is True
+    assert provider_config.resolve_local_only({"JAI_CTX_LOCAL_ONLY": "no"}) is False
+
+
+# --- enabled: the guard -----------------------------------------------------
+
+
+def test_enabled_rejects_a_remote_configured_embed_url(clean_provider_env):
+    """A configured non-loopback URL raises, naming setting, URL and rule."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_BASE_URL", "https://embed.example/v1")
+
+    with pytest.raises(ValueError) as excinfo:
+        provider_config.resolve_provider_config()
+
+    message = str(excinfo.value)
+    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "embed" in message
+    assert "https://embed.example/v1" in message
+    assert "JAI_CTX_EMBED_BASE_URL" in message
+    assert "loopback" in message
+
+
+def test_enabled_rejects_a_remote_shared_legacy_url(clean_provider_env):
+    """The legacy shared URL feeds both capabilities; the guard sees it too."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "true")
+    clean_provider_env.setenv("NAN_BASE_URL", "https://api.nan.builders/v1")
+
+    with pytest.raises(ValueError) as excinfo:
+        provider_config.resolve_provider_config()
+
+    message = str(excinfo.value)
+    assert "NAN_BASE_URL" in message
+    assert "https://api.nan.builders/v1" in message
+    assert "loopback" in message
+
+
+def test_enabled_rejects_an_explicit_remote_url(clean_provider_env):
+    """An explicit constructor argument is validated like any other URL."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "yes")
+
+    with pytest.raises(ValueError) as excinfo:
+        provider_config.resolve_provider_config(
+            explicit={"embed_base_url": "https://explicit.example/v1"}
+        )
+
+    message = str(excinfo.value)
+    assert "https://explicit.example/v1" in message
+    assert "embed_base_url" in message
+    assert "loopback" in message
+
+
+def test_enabled_rejects_a_remote_rerank_url_while_embed_is_local(clean_provider_env):
+    """Each capability is validated on its own: a local embed does not pardon one."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "on")
+    clean_provider_env.setenv("JAI_CTX_EMBED_BASE_URL", "http://127.0.0.1:8000/v1")
+    clean_provider_env.setenv("JAI_CTX_RERANK_BASE_URL", "https://rerank.example/v1")
+
+    with pytest.raises(ValueError) as excinfo:
+        provider_config.resolve_provider_config()
+
+    message = str(excinfo.value)
+    assert "rerank" in message
+    assert "https://rerank.example/v1" in message
+    assert "JAI_CTX_RERANK_BASE_URL" in message
+    assert "loopback" in message
+
+
+def test_enabled_accepts_loopback_endpoints_and_builds_the_client(clean_provider_env):
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_BASE_URL", "http://127.0.0.1:8000/v1")
+    clean_provider_env.setenv("JAI_CTX_RERANK_BASE_URL", "http://[::1]:8001/v1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-local")
+    clean_provider_env.setenv("JAI_CTX_RERANK_API_KEY", "sk-local-rerank")
+
+    config = provider_config.resolve_provider_config()
+    assert config.embed_base_url == "http://127.0.0.1:8000/v1"
+    assert config.rerank_base_url == "http://[::1]:8001/v1"
+
+    provider = providers.NaNProvider()
+    assert provider.is_available() is True
+
+
+def test_enabled_with_a_credential_and_the_unconfigured_default_url_raises(
+    clean_provider_env,
+):
+    """The residual a URL-only check would miss: a credential on the remote default.
+
+    With no endpoint configured the resolution falls through to the shipped
+    remote default, so a credential set under local-only mode would send queries
+    off-machine. The guard refuses that configuration instead.
+    """
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-test")
+
+    with pytest.raises(ValueError) as excinfo:
+        provider_config.resolve_provider_config()
+
+    message = str(excinfo.value)
+    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "embed" in message
+    assert provider_config.DEFAULT_BASE_URL in message
+    assert "loopback" in message
+
+
+# --- disabled and fallback: unchanged ---------------------------------------
+
+
+def test_disabled_keeps_remote_endpoints_working(clean_provider_env):
+    """Off by default: the exact configuration shipped today resolves as before."""
+    clean_provider_env.setenv("NAN_BASE_URL", "https://api.nan.builders/v1")
+    clean_provider_env.setenv("NAN_API_KEY", "sk-legacy")
+
+    config = provider_config.resolve_provider_config()
+
+    assert config.embed_base_url == "https://api.nan.builders/v1"
+    assert config.rerank_base_url == "https://api.nan.builders/v1"
+    assert config.embed_api_key == "sk-legacy"
+
+
+def test_enabled_without_a_credential_resolves_on_the_default(clean_provider_env):
+    """No credential and no configured URL is not a violation: nothing would send."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+
+    config = provider_config.resolve_provider_config()
+
+    assert config.embed_base_url == provider_config.DEFAULT_BASE_URL
+    assert config.embed_api_key is None
+
+
+def test_enabled_keyword_fallback_stays_available_without_a_key(clean_provider_env):
+    """The keyword path is never blocked by the unconfigured remote default."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+
+    retriever = sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
+
+    assert isinstance(retriever.provider, providers.KeywordProvider)
+    assert retriever._auto_fallback_reason == "no_semantic_provider"
+
+    results = retriever.smart_search("worktree", keyword_results=list(CANDIDATES))
+
+    assert [result["id"] for result in results] == [1, 2], "keyword order is untouched"
+    assert {result["tier"] for result in results} == {"keyword"}
+    assert {result["degraded_reason"] for result in results} == {
+        "no_semantic_provider"
+    }
+
+
+# --- the settings bridge passthrough ----------------------------------------
+
+
+def run_bridge(settings: dict) -> subprocess.CompletedProcess:
+    """Run the bridge over *settings* exactly as the plugin does."""
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False
+    ) as handle:
+        json.dump(settings, handle)
+        path = handle.name
+    try:
+        return subprocess.run(
+            [sys.executable, str(SETTINGS_BRIDGE), path],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO_ROOT),
+        )
+    finally:
+        os.unlink(path)
+
+
+def test_local_only_setting_converts_to_its_variable():
+    result = run_bridge({"localOnly": True})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "JAI_CTX_LOCAL_ONLY=true\n"
+
+    off = run_bridge({"localOnly": False})
+    assert off.returncode == 0, off.stderr
+    assert off.stdout == "JAI_CTX_LOCAL_ONLY=false\n", "an explicit off stays explicable"
+
+    null = run_bridge({"localOnly": None})
+    assert null.returncode == 0, null.stderr
+    assert null.stdout == "", "null emits nothing, like every other nullable switch"
+
+
+def test_local_only_setting_refuses_a_non_boolean():
+    for value in ("yes", "on", 1, 0, []):
+        result = run_bridge({"localOnly": value})
+        assert result.returncode == 1, (value, result.stdout)
+        assert "Validation Error" in result.stderr
+        assert "localOnly" in result.stderr
+        assert "must be a boolean" in result.stderr
+        assert result.stdout == ""
+
+
+def test_local_only_is_a_mapped_nullable_boolean_and_not_a_credential():
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "settings"))
+    import settings_bridge
+
+    assert settings_bridge.MAPPING["localOnly"] == "JAI_CTX_LOCAL_ONLY"
+    assert settings_bridge.SCHEMA["localOnly"] == {"type": "boolean", "nullable": True}
+    assert not settings_bridge.is_forbidden_key("localOnly")
+
+
+def test_the_emitted_value_round_trips_into_the_resolver():
+    """The bridge's text is the resolver's input: ``true`` turns the guard on."""
+    on = run_bridge({"localOnly": True}).stdout.strip().partition("=")[2]
+    off = run_bridge({"localOnly": False}).stdout.strip().partition("=")[2]
+
+    assert provider_config.resolve_local_only({"JAI_CTX_LOCAL_ONLY": on}) is True
+    assert provider_config.resolve_local_only({"JAI_CTX_LOCAL_ONLY": off}) is False

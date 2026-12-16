@@ -16,6 +16,12 @@ match wins:
 Every default below reproduces the value the modules carried before this file
 existed, so an empty environment resolves to the shipped configuration.
 
+One explicit guard rides on top of the resolution: ``JAI_CTX_LOCAL_ONLY``
+(local-only mode, S9) makes ``resolve_provider_config`` refuse any configured
+embed/rerank endpoint that is not loopback, and any capability that carries a
+credential on the unconfigured remote default, so queries and documents cannot
+reach an external service while the guard is on. Off by default.
+
 Two rules this file exists to keep in one place:
 
 * a credential is never rendered -- ``__repr__`` and ``redacted()`` mask it, and
@@ -31,6 +37,7 @@ Stdlib only, and no import of ``providers``: that module imports this one.
 import os
 from dataclasses import dataclass, fields
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from urllib.parse import urlparse
 
 DEFAULT_BASE_URL = "https://api.nan.builders/v1"
 DEFAULT_EMBED_MODEL = "qwen3-embedding"
@@ -91,6 +98,27 @@ MAX_RETRY_WAIT_CHAIN: Tuple[str, ...] = (
 )
 PROVIDER_CHAIN: Tuple[str, ...] = ("JAI_CTX_PROVIDER", "NAN_PROVIDER")
 STRICT_CHAIN: Tuple[str, ...] = ("JAI_CTX_STRICT", "NAN_STRICT")
+
+# The local-only guard (S9): one variable, no legacy spelling -- it is a new
+# setting, so there is nothing to keep byte-identical with a rename.
+LOCAL_ONLY_ENV = "JAI_CTX_LOCAL_ONLY"
+LOCAL_ONLY_CHAIN: Tuple[str, ...] = (LOCAL_ONLY_ENV,)
+
+# The spellings that turn the guard on. Anything else -- unset, blank, ``0``,
+# ``false``, a typo -- is off without raising, the same asymmetry strict mode
+# uses: an interactive or MCP caller must not break on a mistyped variable.
+LOCAL_ONLY_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+# The only hosts local-only mode accepts. ``::1`` covers the bracketed IPv6
+# form because ``urlparse`` reports the hostname without brackets.
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+# Per capability: the resolved field, its variable chain and its credential
+# field, in the order the guard checks them.
+LOCAL_ONLY_CAPABILITIES: Tuple[Tuple[str, str, Tuple[str, ...], str], ...] = (
+    ("embed", "embed_base_url", EMBED_BASE_URL_CHAIN, "embed_api_key"),
+    ("rerank", "rerank_base_url", RERANK_BASE_URL_CHAIN, "rerank_api_key"),
+)
 
 # The variables an operator is told to set when a capability has no credential.
 # Named per capability because the two are resolved independently: telling
@@ -294,7 +322,7 @@ def resolve_provider_config(
         if given.get("max_retry_wait") is not None
         else _as_float(source, MAX_RETRY_WAIT_CHAIN, DEFAULT_MAX_RETRY_WAIT)
     )
-    return ProviderConfig(
+    config = ProviderConfig(
         embed_base_url=text("embed_base_url", EMBED_BASE_URL_CHAIN, DEFAULT_BASE_URL),
         embed_api_key=credential("embed_api_key", EMBED_API_KEY_CHAIN),
         embed_model=text("embed_model", EMBED_MODEL_CHAIN, DEFAULT_EMBED_MODEL),
@@ -307,6 +335,13 @@ def resolve_provider_config(
         max_retries=max_retries,
         max_retry_wait=max_retry_wait,
     )
+    # The local-only guard (S9) validates the resolved endpoints here, so every
+    # client build path that resolves a configuration -- ``NaNProvider()`` among
+    # them -- is checked before any network call can be made. Off by default:
+    # this is an explicit guard, not a new default (see ``resolve_local_only``).
+    if resolve_local_only(source):
+        _enforce_local_only(config, given, source)
+    return config
 
 
 def register_provider(
@@ -368,6 +403,85 @@ def resolve_strict_mode(environ: Optional[Mapping[str, str]] = None) -> bool:
     """
     source = _source(environ)
     return (_first_set(source, STRICT_CHAIN) or "").strip() == "1"
+
+
+def is_local_endpoint(url: str) -> bool:
+    """Whether *url* names a loopback endpoint: ``localhost``, ``127.0.0.1`` or ``::1``.
+
+    The classifier for local-only mode (S9), and deliberately narrow: it is true
+    only for those three hosts -- the bracketed IPv6 form included, because
+    ``urlparse`` reports ``[::1]`` as ``::1`` -- and false for everything else,
+    including empty and relative values, malformed URLs and hosts that merely
+    look like loopback (``localhost.evil.example``, ``127.0.0.2``, ``0.0.0.0``).
+    A URL that cannot be parsed is not a local endpoint.
+    """
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    host = parsed.hostname
+    return host is not None and host in LOOPBACK_HOSTS
+
+
+def resolve_local_only(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether local-only mode is on: ``JAI_CTX_LOCAL_ONLY``, truthy or not.
+
+    ``1``, ``true``, ``yes`` and ``on`` turn it on, in any case and with
+    surrounding whitespace ignored; every other value is off without raising.
+    Off is the default and stays the default: the guard is an explicit choice
+    (S9), never a new configuration an install inherits.
+    """
+    source = _source(environ)
+    raw = _first_set(source, LOCAL_ONLY_CHAIN)
+    if raw is None:
+        return False
+    return raw.strip().lower() in LOCAL_ONLY_TRUTHY
+
+
+def _enforce_local_only(
+    config: "ProviderConfig",
+    given: Mapping[str, Any],
+    source: Mapping[str, str],
+) -> None:
+    """Refuse any capability whose endpoint is not loopback, while the guard is on.
+
+    Two configurations are refused, and one is not:
+
+    * a *configured* URL (explicit argument or a variable of the capability's
+      chain) that is not loopback -- the setting to fix is named in the error;
+    * a capability with a credential but no configured URL, which resolves to
+      the shipped remote default: that is the path where queries would still
+      slip off-machine, so it is refused too, naming the variable to set;
+    * a capability with no credential and no configured URL is *not* refused:
+      nothing would send anywhere, and the keyword fallback must stay available
+      with an unconfigured remote default (S5).
+    """
+    violations = []
+    for capability, field, chain, key_field in LOCAL_ONLY_CAPABILITIES:
+        url = getattr(config, field)
+        if is_local_endpoint(url):
+            continue
+        origin: Optional[str] = None
+        if field in given:
+            origin = f"stated explicitly as {field}"
+        else:
+            name = _first_set_name(source, chain)
+            if name is not None:
+                origin = f"set by {name}"
+        if origin is None and getattr(config, key_field) is None:
+            continue
+        if origin is None:
+            origin = "the unconfigured default while the capability has a credential"
+        violations.append(
+            f"local-only mode ({LOCAL_ONLY_ENV}) requires a loopback endpoint "
+            f"for {capability}: {field} is {url!r} ({origin}); local-only mode "
+            "accepts only localhost, 127.0.0.1 or ::1. Set "
+            f"{chain[0]} to a loopback endpoint, or unset {LOCAL_ONLY_ENV}."
+        )
+    if violations:
+        raise ValueError(" ".join(violations))
 
 
 def missing_credential_message(capability: str) -> str:

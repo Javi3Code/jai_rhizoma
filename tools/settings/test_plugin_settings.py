@@ -1056,6 +1056,11 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         "jaiMaxRetries": None,
         "jaiMaxRetryWaitSeconds": None,
         "jaiStrict": None,
+        # The local-only guard added by T6, null for the same reason: an
+        # untouched install keeps the guard off and emits no line. It is mapped
+        # beside `jaiStrict`, not appended at the end, so the line order every
+        # position-pinned test asserts cannot move.
+        "localOnly": None,
         # The per-tool switches added by T2, null for the same reason: an install
         # that never mentions them loads both tools, so they emit no line.
         "enableSmartSearch": None,

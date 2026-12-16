@@ -55,6 +55,12 @@ MAPPING = {
     # the settings surface asks for a number a human can verify at a glance.
     "jaiMaxRetryWaitSeconds": "JAI_CTX_MAX_RETRY_WAIT",
     "jaiStrict": "JAI_CTX_STRICT",
+    # The local-only guard (S9, T6). It sits with `jaiStrict` because both are
+    # boolean guards over one capability family, and it is inserted here rather
+    # than appended at the end so every position-pinned line order test keeps
+    # passing: the bridge prints one line per key a settings file actually
+    # sets, so a key no file mentions moves no existing line wherever it sits.
+    "localOnly": "JAI_CTX_LOCAL_ONLY",
     # Per-tool switches (T2): one variable per tool, named after it, appended last
     # for the same reason as the generic family -- a settings file that never
     # mentions them keeps emitting exactly the lines it emitted before.
@@ -131,6 +137,10 @@ SCHEMA = {
     # A switch, and the only key whose printed text is not `true`/`false`: see
     # `env_value`, because the resolver reads the literal `1` and nothing else.
     "jaiStrict": {"type": "boolean", "nullable": True},
+    # The local-only guard (S9, T6): a nullable boolean like `jaiStrict`, but
+    # its printed `true`/`false` are exactly the spellings `resolve_local_only`
+    # honours, so it keeps the ordinary boolean text instead of the literal `1`.
+    "localOnly": {"type": "boolean", "nullable": True},
     # Per-tool switches (T2). `null` and absent both mean "load it": the shipped
     # behaviour is both tools registered, so an untouched settings file emits no
     # line and the tool list cannot shrink by accident. `false` is the only value
