@@ -22,7 +22,15 @@ What is evaluated, all through the existing components -- nothing re-implemented
 * supersede edges: ``memory_graph.MemoryGraph`` -- one in-memory sidecar, the
   recorded ``supersedes``/``contradicts`` edges expanded back to their targets;
 * temporal relevance: ``memory.MemoryFactors`` with an injected clock at the
-  pinned instant, checking the current fact outranks its obsolete predecessor.
+  pinned instant, checking the current fact outranks its obsolete predecessor;
+* abstention slice (T27): deterministic queries whose subject appears in no
+  document of the corpus, measured through the same keyword path -- what the
+  shipped retrieval does when nothing supports the query;
+* per-ability breakdown: the scenario families and the new slice mapped onto
+  the LongMemEval ability vocabulary (information_extraction,
+  multi_session_reasoning, temporal_reasoning, knowledge_update, abstention),
+  reported under ``ability_slices`` beside the pinned metrics, which keep
+  their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -42,7 +50,10 @@ Output: JSON on stdout (or ``--out``), with the measured metrics --
 ``conflict_resolved``, ``missed``, ``tokens_consumed`` (the documented stdlib
 whitespace-split estimate, imported from ``run_benchmark``), p50/p95 latency and
 the corpus/session counts -- plus the per-query records, the conflict table, the
-temporal table and the graph expansion result.
+temporal table, the graph expansion result, the scope check and the
+``ability_slices`` breakdown (the five ability slices; the pinned metrics keep
+their shape and values, and the slice numbers are derived from the same
+structures the pinned metrics are measured over).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -59,7 +70,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent
@@ -78,7 +89,7 @@ from contradiction import (  # noqa: E402
 from memory import MemoryFactors  # noqa: E402
 from memory_graph import RELATION_KINDS, MemoryGraph  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
-from run_benchmark import estimate_tokens, keyword_score  # noqa: E402
+from run_benchmark import estimate_tokens, keyword_score, tokenize  # noqa: E402
 from smart_retrieval import SmartRetrieval  # noqa: E402
 from sources import TEMPORAL_METADATA_PREFIX, TemporalFields  # noqa: E402
 
@@ -648,6 +659,311 @@ def evaluate_scope(scenario: Dict[str, Any], top_k: int, retriever: SmartRetriev
     }
 
 
+# --- the abstention slice (T27) ---------------------------------------------------
+#
+# LongMemEval's abstention ability asks what a memory system does when the
+# question has no answer in the conversations it holds. The scenario's corpus
+# supports every chain query, so the slice builds its own queries: held-out
+# vocabulary the corpus cannot support, so ``keyword_score`` (the overlap
+# coefficient) is exactly 0.0 against every document. The shipped retrieval is
+# then measured honestly on them -- no criterion is invented that the code does
+# not already carry.
+
+# Held-out words, disjoint from every vocabulary the scenario uses (project
+# names, language names, subjects/objects, filler notes, titles). The build
+# filters them against the actual corpus token set of the seed anyway, so a
+# collision can never silently leak.
+ABSTENTION_WORD_POOL = (
+    "quartz", "meadow", "lantern", "orchid", "compass", "velvet", "thistle",
+    "marble", "copper", "willow", "cinnamon", "pavilion", "tundra", "glacier",
+    "pebble", "ivory", "walnut", "saffron", "meridian", "citadel", "fjord",
+    "basalt", "obsidian", "topaz", "garnet", "heather", "juniper",
+)
+
+# Templates whose fixed words are also disjoint from the corpus vocabulary
+# (stopwords are stripped by ``tokenize`` and contribute nothing). The build
+# asserts the disjointness of the finished query instead of trusting the table.
+ABSTENTION_TEMPLATES = (
+    "What did the {a} promise about the {b} during the winter stay?",
+    "Where did the {a} mention the {b} before the autumn trip?",
+    "Who agreed to the {a} plan after the {b} visit?",
+    "Why did the {a} replace the {b} before the summer break?",
+    "How was the {a} described during the {b} interview?",
+    "Which {a} was mentioned alongside the {b} at the spring meeting?",
+)
+
+# The criterion, grounded in the shipped code rather than invented: the
+# retrieval presents no confident match when the ranking is empty or every
+# returned row carries ``keyword_score == 0.0``. That is exactly the
+# "lexical signal is not conclusive" threshold ``gating.should_use_semantics``
+# already uses (``top_score <= 0.0`` opens the gate instead of trusting the
+# keyword order). On the evaluated keyword path ``hybrid_score`` equals
+# ``keyword_score`` (the invalidation stage is off, factor 1.0), so the top of
+# either key says the same thing.
+ABSTENTION_CRITERION = (
+    "abstention_correct: the retrieval presents no confident match -- the "
+    "ranking is empty, or every returned row carries keyword_score == 0.0. "
+    "This is the same 'lexical signal is not conclusive' threshold "
+    "gating.should_use_semantics uses (top_score <= 0.0). On the evaluated "
+    "keyword path hybrid_score == keyword_score (invalidation stage off), so "
+    "the top keyword_score and the top hybrid_score say the same thing."
+)
+
+# The honest finding beside the number: the shipped keyword branch has no
+# abstention of its own. For a zero-overlap query it still returns up to top_k
+# rows -- all with score 0.0 -- because the only empty-return path is an empty
+# or fully scope-filtered pool. The strict "empty ranking only" rate is
+# reported beside the criterion rate so the finding stays visible instead of
+# being folded away.
+ABSTENTION_FINDING = (
+    "The shipped keyword branch never abstains on its own: for a zero-overlap "
+    "query it still returns up to top_k rows, all with score 0.0 (the only "
+    "empty-return path is an empty or fully scope-filtered pool, and the gate "
+    "in gating.should_use_semantics is not consulted on the KeywordProvider "
+    "path). abstention_rate counts 'no confident lexical signal presented'; "
+    "strict_empty_ranking_rate counts 'returned nothing at all', which is 0.0 "
+    "here. The per-query rows keep the returned ids and scores so the "
+    "zero-score rows stay visible."
+)
+
+
+def build_abstention_queries(seed: int = DEFAULT_SEED) -> List[Dict[str, Any]]:
+    """Deterministic queries the corpus cannot support.
+
+    Each query is built from held-out words drawn with one ``random.Random(seed)``
+    stream (a separate stream from ``build_scenario``'s, so the scenario is
+    untouched), filtered against the seed's actual corpus token set. The build
+    then asserts the finished query's tokens (same tokenization as
+    ``keyword_score``) share nothing with the corpus: zero overlap is verified,
+    not assumed. Same seed, same queries.
+    """
+    scenario = build_scenario(seed)
+    corpus_tokens = set()
+    for doc in scenario["documents"]:
+        corpus_tokens.update(tokenize(f"{doc.get('title', '')} {doc.get('content', '')}"))
+
+    available = [word for word in ABSTENTION_WORD_POOL if word not in corpus_tokens]
+    if len(available) < 2 * len(ABSTENTION_TEMPLATES):
+        raise ValueError(
+            "the held-out pool shrank below the slice's needs "
+            f"({len(available)} < {2 * len(ABSTENTION_TEMPLATES)})"
+        )
+
+    rng = random.Random(seed)
+    queries: List[Dict[str, Any]] = []
+    for template in ABSTENTION_TEMPLATES:
+        first, second = rng.sample(available, 2)
+        text = template.format(a=first, b=second)
+        overlap = set(tokenize(text)) & corpus_tokens
+        if overlap:
+            raise ValueError(
+                f"abstention query leaks corpus tokens {sorted(overlap)}: {text!r}"
+            )
+        queries.append({"text": text, "zero_overlap_verified": True})
+    return queries
+
+
+def evaluate_abstention(
+    scenario: Dict[str, Any],
+    top_k: int,
+    retriever: SmartRetrieval,
+    queries: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """The shipped retrieval measured on the no-support queries.
+
+    Same pool build and same ``smart_search`` call as ``evaluate_retrieval`` --
+    nothing re-implemented -- then the documented criterion (``criterion`` below)
+    is applied to what actually came back, and the strict empty-ranking rate is
+    recorded beside it so the finding stays visible. ``queries`` defaults to the
+    seed's own abstention queries, built from the scenario's seed.
+    """
+    if queries is None:
+        queries = build_abstention_queries(scenario["seed"])
+    rows: List[Dict[str, Any]] = []
+    for query in queries:
+        pool = _pool(scenario, query["text"])
+        ranked = retriever.smart_search(query["text"], keyword_results=pool, top_k=top_k)
+        ids = [row["id"] for row in ranked if row.get("id") is not None]
+        top_keyword = max((float(row.get("keyword_score", 0.0)) for row in ranked), default=0.0)
+        top_hybrid = max((float(row.get("hybrid_score", 0.0)) for row in ranked), default=0.0)
+        empty = not ranked
+        rows.append(
+            {
+                "query": query["text"],
+                "zero_overlap_verified": bool(query.get("zero_overlap_verified")),
+                "returned_ids": ids,
+                "returned_count": len(ids),
+                "top_keyword_score": top_keyword,
+                "top_hybrid_score": top_hybrid,
+                "empty_ranking": empty,
+                "abstention_correct": empty or top_keyword == 0.0,
+            }
+        )
+    count = len(rows)
+    correct = sum(1 for row in rows if row["abstention_correct"])
+    strict_empty = sum(1 for row in rows if row["empty_ranking"])
+    return {
+        "queries": count,
+        "abstention_correct_count": correct,
+        "abstention_rate": correct / count,
+        "strict_empty_ranking_rate": strict_empty / count,
+        "criterion": ABSTENTION_CRITERION,
+        "finding": ABSTENTION_FINDING,
+        "rows": rows,
+    }
+
+
+# --- the per-ability breakdown (T27) ---------------------------------------------
+
+# The LongMemEval ability vocabulary, used only as a reporting shape. The
+# scenario is our own deterministic construction (S17) and no comparative
+# percentage claim is made against LongMemEval, LoCoMo or any other benchmark
+# (S18); the disclaimer lives in the note below and in the scenario label.
+ABILITY_VOCABULARY = (
+    "information_extraction",
+    "multi_session_reasoning",
+    "temporal_reasoning",
+    "knowledge_update",
+    "abstention",
+)
+
+ABILITY_SLICE_NOTE = (
+    "The ability names follow the LongMemEval reporting shape only. The "
+    "scenario is our own deterministic offline construction, not LongMemEval "
+    "(S17), and no comparative percentage claim is made against LongMemEval, "
+    "LoCoMo or any other benchmark (S18). Every number here is derived from "
+    "the same structures the pinned metrics are measured over; nothing in "
+    "``metrics`` changes."
+)
+
+
+def compute_ability_slices(
+    conflicts: Dict[str, Any],
+    temporal: Dict[str, Any],
+    rows: Sequence[Dict[str, Any]],
+    abstention: Dict[str, Any],
+    top_k: int,
+) -> Dict[str, Any]:
+    """One measured slice per LongMemEval ability name.
+
+    Every number is plain arithmetic over the report's own structures (the
+    retrieval rows, the conflict entries, the temporal chains, the abstention
+    rows), so the breakdown cannot drift from the pinned evidence it
+    summarises. The mapping covers every scenario family exactly once: four
+    mapped, the no-signal ``unknown`` family explicitly unmapped.
+    """
+    count = len(rows)
+
+    def hit_at(k: int) -> float:
+        return sum(
+            1.0 for row in rows if recovered_at_k(row["relevant"], row["retrieved"], k)
+        ) / count
+
+    information_extraction = {
+        "description": (
+            "retrieve the fact stated in an earlier session: the current end "
+            "of each language chain, asked for by the four chain queries"
+        ),
+        "queries": count,
+        "current_fact_hit@1": hit_at(1),
+        "current_fact_hit@5": hit_at(5),
+        f"current_fact_hit@{top_k}": hit_at(top_k),
+    }
+
+    msr_pairs = [
+        entry for entry in conflicts["conflicts"]
+        if entry["family"] in ("duplicate", "complementary")
+    ]
+    multi_session_reasoning = {
+        "description": (
+            "reason over facts that span sessions: a verbatim repeat months "
+            "apart and two complementary statements about different subjects"
+        ),
+        "families": ["duplicate", "complementary"],
+        "pairs": len(msr_pairs),
+        "resolved": sum(1 for entry in msr_pairs if entry["state_correct"]),
+        "rate": sum(1 for entry in msr_pairs if entry["state_correct"]) / len(msr_pairs),
+    }
+
+    tr_pairs = [
+        entry for entry in conflicts["conflicts"] if entry["family"] == "temporal_change"
+    ]
+    chains = temporal["chains"]
+    temporal_reasoning = {
+        "description": (
+            "order facts across time: the migrated fact is judged temporal_change "
+            "and its recency boost outranks the one it superseded"
+        ),
+        "families": ["temporal_change"],
+        "pairs": len(tr_pairs),
+        "verdict_correct": sum(1 for entry in tr_pairs if entry["verdict_correct"]),
+        "verdict_rate": sum(1 for entry in tr_pairs if entry["verdict_correct"]) / len(tr_pairs),
+        "chains": len(chains),
+        "ordering_correct": sum(1 for chain in chains if chain["ordering_correct"]),
+        "ordering_rate": (
+            sum(1 for chain in chains if chain["ordering_correct"]) / len(chains)
+        ),
+    }
+
+    ku_pairs = [
+        entry for entry in conflicts["conflicts"]
+        if entry["family"] in ("temporal_change", "contradiction")
+    ]
+    knowledge_update = {
+        "description": (
+            "use the updated fact: the superseded/contradicted memory is "
+            "invalidated in force (scored 0.0, not deleted) and no longer leads "
+            "the query that asks for the current one"
+        ),
+        "families": ["temporal_change", "contradiction"],
+        "pairs": len(ku_pairs),
+        "invalidation_state_correct": sum(
+            1 for entry in ku_pairs if entry["verdict_correct"] and entry["state_correct"]
+        ),
+        "rate": sum(
+            1 for entry in ku_pairs if entry["verdict_correct"] and entry["state_correct"]
+        ) / len(ku_pairs),
+        "obsolete_recovered@1": sum(
+            1.0 for row in rows if recovered_at_k(row["obsolete"], row["retrieved"], 1)
+        ) / count,
+    }
+
+    mapping = {
+        "information_extraction": {
+            "families": [],
+            "scenario_sources": [
+                "the four chain queries: the current fact stated in an earlier session"
+            ],
+        },
+        "multi_session_reasoning": {"families": ["duplicate", "complementary"]},
+        "temporal_reasoning": {"families": ["temporal_change"]},
+        "knowledge_update": {"families": ["temporal_change", "contradiction"]},
+        "abstention": {
+            "families": [],
+            "slice": "queries whose subject appears in no document of the corpus",
+        },
+        "unmapped_families": {
+            "families": ["unknown"],
+            "reason": (
+                "the closed verdict vocabulary's no-signal verdict: it exercises "
+                "the contradiction rules (a pair no rule can read must record "
+                "nothing), which is not a LongMemEval ability; kept in the "
+                "family counts for completeness"
+            ),
+        },
+    }
+
+    return {
+        "note": ABILITY_SLICE_NOTE,
+        "mapping": mapping,
+        "information_extraction": information_extraction,
+        "multi_session_reasoning": multi_session_reasoning,
+        "temporal_reasoning": temporal_reasoning,
+        "knowledge_update": knowledge_update,
+        "abstention": abstention,
+    }
+
+
 # --- aggregation and the report ----------------------------------------------------
 
 
@@ -691,6 +1007,10 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
     retriever = SmartRetrieval(provider=KeywordProvider(), strict=False)
     rows = evaluate_retrieval(scenario, top_k, retriever)
     scope = evaluate_scope(scenario, top_k, retriever)
+    abstention = evaluate_abstention(
+        scenario, top_k, retriever, build_abstention_queries(seed)
+    )
+    slices = compute_ability_slices(conflicts, temporal, rows, abstention, top_k)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -717,6 +1037,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
             "queries": len(scenario["queries"]),
         },
         "metrics": metrics,
+        "ability_slices": slices,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],

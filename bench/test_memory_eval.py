@@ -209,6 +209,20 @@ def test_cli_runs_offline_and_is_deterministic():
     assert "LongMemEval" in report["scenario"]["label"]
     assert "not LongMemEval" in report["scenario"]["label"]
 
+    # The per-ability breakdown (T27) rides beside the pinned metrics, and the
+    # scenario stays our own deterministic construction, not LongMemEval (S18).
+    slices = report["ability_slices"]
+    for ability in (
+        "information_extraction",
+        "multi_session_reasoning",
+        "temporal_reasoning",
+        "knowledge_update",
+        "abstention",
+    ):
+        assert ability in slices, f"missing ability slice {ability}"
+    assert "not LongMemEval" in slices["note"]
+    assert "S18" in slices["note"]
+
     # Same seed, same stable numbers: only the clock differs between runs.
     second = subprocess.run(
         [sys.executable, "bench/memory_eval.py", "--seed", "42"],
@@ -226,6 +240,228 @@ def build_scenario_docs(seed):
     from memory_eval import build_scenario
 
     return build_scenario(seed)["documents"]
+
+
+def test_abstention_queries_are_zero_overlap_and_deterministic():
+    """The abstention slice: queries no document of the corpus can support.
+
+    Every token of every abstention query (after stopword removal, the same
+    tokenization ``keyword_score`` reads) must be disjoint from the corpus
+    vocabulary, so the keyword overlap coefficient is exactly 0.0 against every
+    document. The construction is seeded like the scenario: same seed, same
+    queries; a different seed draws different held-out words.
+    """
+    from memory_eval import build_abstention_queries, build_scenario
+    from run_benchmark import tokenize
+
+    scenario = build_scenario(42)
+    corpus_tokens = set()
+    for doc in scenario["documents"]:
+        corpus_tokens.update(tokenize(f"{doc['title']} {doc['content']}"))
+
+    queries = build_abstention_queries(42)
+    assert len(queries) == 6, "the slice needs a stable number of queries"
+    assert queries == build_abstention_queries(42), "same seed must build the same queries"
+
+    other = build_abstention_queries(7)
+    assert [q["text"] for q in other] != [q["text"] for q in queries], (
+        "a different seed must draw different held-out words"
+    )
+
+    for query in queries:
+        assert query["zero_overlap_verified"] is True
+        text_tokens = set(tokenize(query["text"]))
+        assert text_tokens, "an abstention query must be a real query"
+        assert len(text_tokens) >= 3, query
+        assert not (text_tokens & corpus_tokens), (
+            f"the query leaks corpus tokens: {sorted(text_tokens & corpus_tokens)} in {query['text']!r}"
+        )
+
+
+def test_abstention_slice_measures_the_shipped_keyword_path_honestly():
+    """What the shipped retrieval actually does on zero-overlap queries.
+
+    The evaluated path is ``SmartRetrieval`` + ``KeywordProvider`` exactly as
+    the scenario measures it. The documented criterion: retrieval presents no
+    confident match when the ranking is empty or every returned row carries
+    ``keyword_score == 0.0`` -- the same "lexical signal is not conclusive"
+    threshold ``gating.should_use_semantics`` uses (``top_score <= 0.0``).
+    The honest finding is recorded too: the keyword branch has no abstention of
+    its own and still returns up to ``top_k`` zero-score rows, so the strict
+    "empty ranking only" rate stays 0.0 and the per-query rows keep the
+    returned ids and scores visible.
+    """
+    from memory_eval import build_scenario, evaluate_abstention
+    from providers import KeywordProvider
+    from smart_retrieval import SmartRetrieval
+
+    scenario = build_scenario(42)
+    retriever = SmartRetrieval(provider=KeywordProvider(), strict=False)
+    result = evaluate_abstention(scenario, 10, retriever)
+
+    assert result["queries"] == 6
+    assert result["abstention_correct_count"] == 6
+    assert result["abstention_rate"] == 1.0, result
+    assert result["strict_empty_ranking_rate"] == 0.0, (
+        "the shipped keyword branch returns rows even with zero overlap"
+    )
+    for row in result["rows"]:
+        assert row["top_keyword_score"] == 0.0, row
+        assert row["top_hybrid_score"] == 0.0, row
+        assert row["empty_ranking"] is False, row
+        assert row["returned_count"] > 0, row
+        assert row["abstention_correct"] is True, row
+    assert "keyword_score" in result["criterion"]
+    assert "should_use_semantics" in result["criterion"]
+
+
+def test_ability_mapping_covers_the_five_abilities_and_every_family():
+    """The per-ability breakdown maps families + the new slice, labelled honestly.
+
+    The five LongMemEval ability names are the reporting shape only: the
+    scenario is our own deterministic construction (S17/S18), every scenario
+    family appears in the mapping exactly once (mapped or explicitly unmapped),
+    and the abstention slice sits inside the breakdown under its own key.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    slices = report["ability_slices"]
+    abilities = (
+        "information_extraction",
+        "multi_session_reasoning",
+        "temporal_reasoning",
+        "knowledge_update",
+        "abstention",
+    )
+    for ability in abilities:
+        assert ability in slices, f"missing ability slice {ability}"
+    assert "not LongMemEval" in slices["note"]
+    assert "S18" in slices["note"]
+
+    mapping = slices["mapping"]
+    mapped = set()
+    for ability in abilities:
+        mapped.update(mapping[ability]["families"])
+    mapped.update(mapping["unmapped_families"]["families"])
+    assert mapped == {
+        "temporal_change",
+        "contradiction",
+        "duplicate",
+        "complementary",
+        "unknown",
+    }, "every scenario family must appear in the mapping exactly once"
+    assert mapping["abstention"]["families"] == [], (
+        "the abstention slice is built from queries, not from a corpus family"
+    )
+
+
+def test_ability_slice_numbers_derive_from_the_reported_structures():
+    """The slice numbers are plain arithmetic over the report's own structures.
+
+    Nothing is recomputed behind the slice's back: each ability number equals
+    the value the same report's ``conflicts``/``temporal``/``per_query`` rows
+    give when counted by hand, so the breakdown cannot drift from the pinned
+    evidence it summarises.
+    """
+    from memory_eval import recovered_at_k, run_memory_eval
+
+    report = run_memory_eval(42)
+    slices = report["ability_slices"]
+    rows = report["per_query"]
+    conflicts = report["conflicts"]
+
+    # information_extraction: the current fact of each chain query, retrieved.
+    ie = slices["information_extraction"]
+    assert ie["queries"] == 4
+    assert ie["current_fact_hit@1"] == sum(
+        1.0 for row in rows if recovered_at_k(row["relevant"], row["retrieved"], 1)
+    ) / 4
+
+    # multi_session_reasoning: the duplicate and complementary pairs resolved.
+    msr = slices["multi_session_reasoning"]
+    msr_pairs = [c for c in conflicts if c["family"] in ("duplicate", "complementary")]
+    assert msr["pairs"] == 2
+    assert msr["resolved"] == sum(1 for c in msr_pairs if c["state_correct"])
+    assert msr["rate"] == msr["resolved"] / 2
+
+    # temporal_reasoning: the migrated fact outranks its obsolete predecessor.
+    tr = slices["temporal_reasoning"]
+    chains = report["temporal"]
+    assert tr["chains"] == 4
+    assert tr["ordering_correct"] == sum(1 for ch in chains if ch["ordering_correct"])
+    assert tr["verdict_rate"] == sum(
+        1 for c in conflicts if c["family"] == "temporal_change" and c["verdict_correct"]
+    ) / 4
+
+    # knowledge_update: the binding families invalidated in force, and the
+    # obsolete fact no longer leading the query that asks for the current one.
+    ku = slices["knowledge_update"]
+    ku_pairs = [
+        c for c in conflicts if c["family"] in ("temporal_change", "contradiction")
+    ]
+    assert ku["pairs"] == 5
+    assert ku["invalidation_state_correct"] == sum(
+        1 for c in ku_pairs if c["verdict_correct"] and c["state_correct"]
+    )
+    assert ku["obsolete_recovered@1"] == sum(
+        1.0 for row in rows if recovered_at_k(row["obsolete"], row["retrieved"], 1)
+    ) / 4
+
+    # abstention: the slice's own measured rate, carried into the breakdown.
+    assert slices["abstention"]["abstention_rate"] == (
+        slices["abstention"]["abstention_correct_count"] / slices["abstention"]["queries"]
+    )
+
+
+def test_existing_metric_keys_and_values_are_untouched_by_the_slices():
+    """The slices add a new key; the pinned metrics keep their exact shape.
+
+    T27 extends the report without changing it: ``metrics`` carries exactly the
+    documented keys with the same values the base measurement produced (seed
+    42), and the new ability numbers live only under ``ability_slices``.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    metrics = report["metrics"]
+    assert set(metrics) == {
+        "current_fact_hit@1",
+        "current_fact_hit@5",
+        "current_fact_hit@10",
+        "obsolete_recovered@1",
+        "obsolete_recovered@5",
+        "obsolete_recovered@10",
+        "missed",
+        "missed_mean",
+        "tokens_consumed",
+        "tokens_consumed_mean",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "conflict_resolved",
+    }, "no new key may fold into the pinned metrics"
+    assert metrics["current_fact_hit@1"] == 1.0
+    assert metrics["current_fact_hit@5"] == 1.0
+    assert metrics["current_fact_hit@10"] == 1.0
+    assert metrics["obsolete_recovered@1"] == 0.0
+    assert metrics["obsolete_recovered@5"] == 1.0
+    assert metrics["obsolete_recovered@10"] == 1.0
+    assert metrics["missed"] == 0
+    assert metrics["missed_mean"] == 0.0
+    assert metrics["tokens_consumed"] == 432
+    assert metrics["tokens_consumed_mean"] == 108.0
+    assert metrics["conflict_resolved"] == 1.0
+    assert metrics["p95_latency_ms"] >= metrics["p50_latency_ms"] >= 0.0
+
+
+def test_report_is_deterministic_including_the_new_slices():
+    """Seed 42 fixes identical non-latency numbers across runs, slices included."""
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert _stable(first) == _stable(second)
+    assert first["ability_slices"] == second["ability_slices"]
 
 
 def test_cli_writes_the_out_file_and_needs_no_key():
