@@ -71,6 +71,13 @@ What is evaluated, all through the existing components -- nothing re-implemented
   one below) plus an untagged episode -- reported under the top-level
   ``schema`` key with exact, pinned scenario metrics. It adds no key to
   ``metrics``: the pinned metrics keep their exact keys and values.
+* transactive memory slice (T38): ``src/memory_transactive``'s pure functions
+  over seeded multi-agent records across the existing scopes -- the
+  who-knows-what index measured on a three-owner scenario with overlapping and
+  distinct topics: who-knows top-1 accuracy against gold, the scope filter
+  respected and determinism -- reported under the top-level ``transactive``
+  key with exact, pinned scenario metrics. It adds no key to ``metrics``: the
+  pinned metrics keep their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -101,7 +108,9 @@ through the module's pure functions, T34) and the ``retention`` slice (the
 seeded retention items measured through the module's pure functions, T35) and
 the ``activation`` slice (the seeded relation graph spread through the
 activation module's pure functions, T36) and the ``schema`` slice (the seeded
-episodes generalized through the schema module's pure functions, T37).
+episodes generalized through the schema module's pure functions, T37) and the
+``transactive`` slice (the seeded multi-agent records indexed as who-knows-what,
+T38).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -173,6 +182,11 @@ from memory_schema import (  # noqa: E402
     compression_ratio,
     derive_schemas,
     gist_coverage_all,
+)
+from memory_transactive import (  # noqa: E402
+    KnowsRecord,
+    build_index,
+    who_knows,
 )
 from memory_stack import Observation  # noqa: E402
 from metamemory import (  # noqa: E402
@@ -2191,6 +2205,162 @@ def evaluate_schema(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     }
 
 
+# --- the transactive memory slice (T38) --------------------------------------------------
+#
+# The transactive (who-knows-what) surface of S11, measured on this scenario's
+# own deterministic construction: three seeded multi-agent records across the
+# existing scopes -- two agents and one project, with overlapping and distinct
+# topics -- indexed read-only through src/memory_transactive and queried with
+# its pure functions. Every metric is exact arithmetic over the seeded records
+# -- no quality claim (S4), no result-contract key added (S3), and the slice is
+# our own scenario, not LongMemEval (S17/S18). The index is read-only and
+# deterministic; authorisation stays the caller's existing scope filter, and
+# nothing here sits on the default retrieval path.
+
+TRANSACTIVE_LABEL = (
+    "own deterministic scenario transactive slice (T38/S11): the "
+    "who-knows-what index over the existing scopes -- topic/tag exact "
+    "matches and keyword overlap measured through src/memory_transactive's "
+    "pure functions over seeded multi-agent records. Deterministic scenario "
+    "metrics, not a quality claim; not LongMemEval (S17), and no comparative "
+    "percentage claim against any benchmark (S18)."
+)
+
+TRANSACTIVE_DISCLAIMER = (
+    "Deterministic scenario metrics, not a quality claim: every number here "
+    "is exact arithmetic over this scenario's own seeded multi-agent records, "
+    "measured through the shipped module's pure functions. The index is "
+    "read-only and deterministic; authorisation stays the caller's existing "
+    "scope filter."
+)
+
+TRANSACTIVE_METHOD = (
+    "src/memory_transactive pure functions over the seeded records: "
+    "build_index (records ordered by (owner, id); topic/tag slug maps with "
+    "sorted owners), who_knows (topic exact +2 points, tag exact +1, one "
+    "point per distinct overlapping query token, score = points/4 capped at "
+    "1.0, owner = strongest record, ties by owner asc) and the scope_kind "
+    "filter. The index carries no time: there is no pinned instant to read. "
+    "Offline, stdlib only, deterministic per seed."
+)
+
+
+def build_transactive_records(seed: int = DEFAULT_SEED) -> Tuple[KnowsRecord, ...]:
+    """The slice's seeded records: the structure is fixed, the owners are seeded.
+
+    Three records across two scope kinds: two agents (one on ``deployment``,
+    one on ``monitoring``) and one project whose topics overlap both -- the
+    overlapping/distinct construction the who-knows-what question needs. Only
+    the owner names and the content names come from the seed's stream (a
+    separate ``random.Random(seed)`` stream from ``build_scenario``'s, the
+    prospective, procedural, retention, activation and schema builders', so
+    all of those are untouched); ids, scope kinds, topics, tags and titles are
+    fixed, so every metric is seed-independent.
+    """
+    rng = random.Random(seed)
+    owners = rng.sample(PROJECT_POOL, 3)
+    return (
+        KnowsRecord(
+            id="tx-knows-1",
+            owner=owners[0],
+            scope_kind="agent",
+            topics=("deployment",),
+            tags=("ops",),
+            title="Deployment runbook review",
+            content=f"The {owners[0]} deployment runbook was reviewed by the platform team.",
+        ),
+        KnowsRecord(
+            id="tx-knows-2",
+            owner=owners[1],
+            scope_kind="agent",
+            topics=("monitoring",),
+            tags=("alerts",),
+            title="Monitoring dashboard audit",
+            content=f"The {owners[1]} monitoring dashboard was audited by the ops team.",
+        ),
+        KnowsRecord(
+            id="tx-knows-3",
+            owner=owners[2],
+            scope_kind="project",
+            topics=("deployment", "monitoring"),
+            tags=("infra",),
+            title="Project infra audit",
+            content=f"The {owners[2]} project deployment dashboard and alerts were audited.",
+        ),
+    )
+
+
+def evaluate_transactive(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The transactive slice: the pure functions over the seeded records.
+
+    Five queries with a structural gold: two keyword-overlap questions with a
+    unique winner, one scoped to the project kind (the filter must exclude the
+    agents), one unfiltered tie between the first and third records -- the
+    owner-asc tie-break is the documented gold there -- and one no-match query
+    whose gold is the empty result. Determinism is measured over two insertion
+    orders and a rebuild; the scope filter is checked against the records' own
+    kinds. All three metrics are exact over this scenario.
+    """
+    records = build_transactive_records(seed)
+    index = build_index(records)
+    reversed_index = build_index(tuple(reversed(records)))
+    owners = [record.owner for record in records]
+    kind_by_owner = {record.owner: record.scope_kind for record in records}
+    tie = sorted((owners[0], owners[2]))
+    queries: Tuple[Tuple[str, Optional[str], Optional[str]], ...] = (
+        # (query text, scope_kind filter, gold top-1 owner or None)
+        ("deployment runbook", None, owners[0]),
+        ("monitoring dashboard", None, owners[1]),
+        ("deployment", "project", owners[2]),
+        ("deployment", None, tie[0]),
+        ("quarterly budget totals", None, None),
+    )
+    top1_correct = 0
+    scope_filter_respected = True
+    determinism = True
+    rows: List[Dict[str, Any]] = []
+    for text, scope_kind, gold in queries:
+        measured = who_knows(index, text, scope_kind=scope_kind)
+        if who_knows(reversed_index, text, scope_kind=scope_kind) != measured:
+            determinism = False
+        top1_id = measured[0][0] if measured else None
+        correct = top1_id == gold
+        top1_correct += 1 if correct else 0
+        if scope_kind is not None:
+            for owner, _score in measured:
+                if kind_by_owner[owner] != scope_kind:
+                    scope_filter_respected = False
+        rows.append(
+            {
+                "query": text,
+                "scope_kind": scope_kind,
+                "gold": gold,
+                "measured": [[owner, score] for owner, score in measured],
+                "top1_id": top1_id,
+                "top1_correct": correct,
+                "scope_respected": scope_kind is None
+                or all(
+                    kind_by_owner[owner] == scope_kind for owner, _ in measured
+                ),
+            }
+        )
+    if build_transactive_records(seed) != records:
+        determinism = False
+    return {
+        "label": TRANSACTIVE_LABEL,
+        "disclaimer": TRANSACTIVE_DISCLAIMER,
+        "method": TRANSACTIVE_METHOD,
+        "record_count": len(records),
+        "query_count": len(queries),
+        "metrics": {
+            "who_knows_top1_accuracy": top1_correct / len(queries),
+            "scope_filter_respected": scope_filter_respected,
+            "determinism": determinism,
+        },
+        "rows": rows,
+    }
+
+
 def evaluate_calibration(
     scenario: Dict[str, Any], top_k: int, retriever: SmartRetrieval
 ) -> Dict[str, Any]:
@@ -2335,6 +2505,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
     retention = evaluate_retention(seed)
     activation = evaluate_activation(seed)
     schema = evaluate_schema(seed)
+    transactive = evaluate_transactive(seed)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -2368,6 +2539,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         "retention": retention,
         "activation": activation,
         "schema": schema,
+        "transactive": transactive,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],

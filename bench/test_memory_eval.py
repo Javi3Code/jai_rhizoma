@@ -1512,6 +1512,175 @@ def test_schema_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
     }
 
 
+# --- the transactive memory slice (T38) ----------------------------------------------
+
+
+def test_transactive_slice_meets_its_documented_shape():
+    """The T38 slice: seeded multi-agent records measured through the pure functions.
+
+    The slice is our own deterministic scenario measurement (S17/S18): the
+    label must say it is a scenario metric and not LongMemEval, the disclaimer
+    must carry the exact quality-claim boundary, and every documented key must
+    be present.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    assert "transactive" in report, "the transactive slice rides as a top-level key"
+    tx = report["transactive"]
+    for key in (
+        "label",
+        "disclaimer",
+        "method",
+        "record_count",
+        "query_count",
+        "metrics",
+        "rows",
+    ):
+        assert key in tx, f"missing transactive key {key}"
+    assert set(tx["metrics"]) == {
+        "who_knows_top1_accuracy",
+        "scope_filter_respected",
+        "determinism",
+    }
+    assert "not LongMemEval" in tx["label"]
+    assert "S18" in tx["label"]
+    assert "T38" in tx["label"]
+    assert "S11" in tx["label"]
+    assert (
+        "deterministic scenario metrics, not a quality claim"
+        in tx["disclaimer"].lower()
+    )
+
+
+def test_transactive_metrics_are_exact_and_pinned():
+    """Every transactive metric is exact over the seeded scenario (seed 42).
+
+    The slice's own construction pins the numbers: three records -- two agents
+    and one project -- with overlapping and distinct topics, five queries whose
+    gold top-1 is fixed by the documented scoring (topic exact +2, tag exact
+    +1, one point per distinct overlapping token, score = points/4 capped at
+    1.0, ties by owner asc). The top-1 accuracy is 5/5, the scope filter never
+    leaks across kinds and the whole slice is invariant over insertion orders.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    tx = report["transactive"]
+    assert tx["record_count"] == 3
+    assert tx["query_count"] == 5
+    metrics = tx["metrics"]
+    assert metrics["who_knows_top1_accuracy"] == 1.0
+    assert metrics["scope_filter_respected"] is True
+    assert metrics["determinism"] is True
+
+
+def test_transactive_rows_derive_from_the_seeded_records():
+    """No claim without data: the rows are plain facts about the seeded records.
+
+    Each row's measured ranking is recomputed through the shipped module over
+    the slice's own records, the scores are the documented exact fractions,
+    the tie query carries both tied owners in owner-asc order, the scoped query
+    returns only the project owner and the no-match query is the empty result.
+    """
+    from memory_eval import build_transactive_records, run_memory_eval
+    from memory_transactive import build_index, who_knows
+
+    report = run_memory_eval(42)
+    tx = report["transactive"]
+    records = build_transactive_records(42)
+    index = build_index(records)
+    assert tx["record_count"] == len(records) == 3
+    owners = [record.owner for record in records]
+    tie = sorted((owners[0], owners[2]))
+    queries = (
+        # "deployment runbook": the first owner overlaps both tokens (0.5),
+        # the project owner only "deployment" (0.25); the top-1 is unique.
+        ("deployment runbook", None, ((owners[0], 0.5), (owners[2], 0.25))),
+        # "monitoring dashboard": the second owner overlaps both tokens
+        # (0.5), the project owner only "dashboard" (0.25).
+        ("monitoring dashboard", None, ((owners[1], 0.5), (owners[2], 0.25))),
+        # "deployment" scoped to projects: only the project record survives
+        # the filter -- topic exact (2) + overlap (1) -> 0.75.
+        ("deployment", "project", ((owners[2], 0.75),)),
+        # "deployment" unfiltered: the first and third records tie at
+        # 0.75 (topic exact + overlap) and the owner-asc tie-break decides.
+        ("deployment", None, ((tie[0], 0.75), (tie[1], 0.75))),
+        # "quarterly budget totals": no evidence at all -> the empty result.
+        ("quarterly budget totals", None, ()),
+    )
+    golds = (owners[0], owners[1], owners[2], tie[0], None)
+    assert len(tx["rows"]) == len(queries)
+    for row, (text, scope_kind, expected), gold in zip(tx["rows"], queries, golds):
+        assert row["query"] == text
+        assert row["scope_kind"] == scope_kind
+        measured = who_knows(index, text, scope_kind=scope_kind)
+        assert measured == expected, f"ranking of {text!r} moved"
+        assert tuple(tuple(pair) for pair in row["measured"]) == measured
+        assert row["gold"] == gold
+        top1 = measured[0][0] if measured else None
+        assert row["top1_id"] == top1
+        assert row["top1_correct"] is True
+        assert row["scope_respected"] is True
+    # The tie query is a real tie: both owners at the same score, owner asc.
+    tie_row = tx["rows"][3]
+    assert tie_row["measured"][0][1] == tie_row["measured"][1][1] == 0.75
+    assert tie_row["measured"][0][0] < tie_row["measured"][1][0]
+
+
+def test_transactive_builder_is_seeded_and_deterministic():
+    """The builder is seeded like the scenario: same seed, same records.
+
+    The structure (ids, scope kinds, topics, tags, titles) is fixed by the
+    slice, so every metric is seed-independent; the owner names come from the
+    seed's stream, so a different seed draws different names while the
+    structure stays identical.
+    """
+    from memory_eval import build_transactive_records
+
+    first = build_transactive_records(42)
+    assert first == build_transactive_records(42)
+    other = build_transactive_records(7)
+    assert [
+        (r.id, r.scope_kind, r.topics, r.tags, r.title) for r in other
+    ] == [
+        (r.id, r.scope_kind, r.topics, r.tags, r.title) for r in first
+    ], "the slice's structure is seed-independent"
+    assert [r.owner for r in other] != [r.owner for r in first], (
+        "a different seed must draw different owner names"
+    )
+    assert [r.content for r in other] != [r.content for r in first]
+
+
+def test_transactive_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
+    """The slice is a function of the scenario and folds nothing into ``metrics``.
+
+    Same seed, same transactive numbers; the new top-level key never appears
+    inside the pinned ``metrics`` mapping (S3: the result contract is frozen).
+    """
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert first["transactive"] == second["transactive"]
+    assert "transactive" not in first["metrics"]
+    assert set(first["metrics"]) == {
+        "current_fact_hit@1",
+        "current_fact_hit@5",
+        "current_fact_hit@10",
+        "obsolete_recovered@1",
+        "obsolete_recovered@5",
+        "obsolete_recovered@10",
+        "missed",
+        "missed_mean",
+        "tokens_consumed",
+        "tokens_consumed_mean",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "conflict_resolved",
+    }
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
