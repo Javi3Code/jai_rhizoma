@@ -334,9 +334,38 @@ Its tests are part of the repository's `testpaths` (`pyproject.toml:57` covers `
 .venv/bin/python -m pytest bench/test_paired_eval.py
 ```
 
+## Long-horizon conversational memory evaluation
+
+`bench/memory_eval.py` is our own deterministic, offline, stdlib-only long-horizon conversational
+memory scenario, inspired by LongMemEval (S17) — it is **not** LongMemEval: no external dataset,
+no dependency, and no comparative percentage claim against LongMemEval, LoCoMo or any other
+benchmark (S18). Six sessions over 2026-01-06..2026-06-30, 22 documents, 4 queries: four language
+fact chains whose obsolete ends are superseded by migrated ones, plus contradiction, duplicate,
+complementary and unknown pairs — the five verdicts of the closed vocabulary.
+
+```bash
+env -u NAN_API_KEY python3 bench/memory_eval.py            # JSON on stdout
+env -u NAN_API_KEY python3 bench/memory_eval.py --seed 7 --top-k 5
+env -u NAN_API_KEY python3 bench/memory_eval.py --out /tmp/memory_eval.json
+```
+
+It measures through the existing components only: retrieval ordering via `SmartRetrieval` +
+`KeywordProvider` (the offline keyword path), contradiction/invalidation via `contradiction.decide`
++ `invalidations_from_decisions` + `resolve_invalidations`, supersede edges via
+`memory_graph.MemoryGraph`, temporal relevance via `memory.MemoryFactors` with a pinned injected
+clock, and the `smart_search` scope filter. The JSON carries `current_fact_hit@k`,
+`obsolete_recovered@k` (lower is better), `conflict_resolved`, `missed`, `tokens_consumed` (the
+documented stdlib whitespace-split estimate, imported from `run_benchmark`), p50/p95 latency and
+the corpus/session counts. The scenario is seeded (`--seed`, default 42): the same seed rebuilds
+the same documents, queries and expected verdicts; only the latency is a machine measurement. The
+measured numbers of the 2026-12-16 run live in §12 of the local (untracked) `docs/benchmark.md`.
+
 ## Structure
 
 - `run_benchmark.py`: The main benchmark runner.
+- `memory_eval.py`: The own LongMemEval-inspired long-horizon conversational memory evaluation —
+  deterministic, offline, stdlib only; no external dataset, no dependency, no comparative
+  percentage claims (S17/S18).
 - `paired_eval.py`: The offline paired evaluator — replays recorded rankings through a named fusion and
   reports paired bootstrap deltas. No provider, no network, no new candidate.
 - `engram_engine.py`: A standalone SQLite FTS5 replica of Engram's engine.
@@ -345,4 +374,4 @@ Its tests are part of the repository's `testpaths` (`pyproject.toml:57` covers `
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.
   An A/B run writes `ab.md`, `ab-summary.json` and the git-ignored `ab.json` instead of overwriting them.
   The full `*.json` reports carry the per-query records; `*-summary.json` never do.
-- `test_bench.py`, `test_paired_eval.py`: The bench's own tests (see above; part of `testpaths`, and also runnable explicitly).
+- `test_bench.py`, `test_paired_eval.py`, `test_memory_eval.py`: The bench's own tests (see above; part of `testpaths`, and also runnable explicitly).
