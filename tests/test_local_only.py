@@ -37,6 +37,19 @@ enforced before any client exists and therefore before any network call:
   JSON-RPC error response, so the server survives and no query reaches a
   remote endpoint), while an unconfigured run with no credential still answers
   ``False`` and degrades to keyword.
+
+T16 closes the two rough edges T12 flagged, and neither fix ever allows a
+remote call:
+
+* under a violating configuration (a configured non-loopback URL, or a
+  credential on the unconfigured remote default) ``SmartRetrieval``
+  auto-selection degrades to the keyword pool with a recorded reason instead
+  of raising -- the same graceful degradation as a missing key -- while
+  explicit provider construction keeps raising the named error, so the T6/T12
+  construction guards are untouched;
+* the MCP openai probe answers ``False`` for a configuration the guard would
+  reject instead of ``True`` for a build that can never exist, and it answers
+  offline: a URL classification, never a network probe.
 """
 
 import json
@@ -601,3 +614,172 @@ def test_enabled_keyword_fallback_is_unaffected_by_the_openai_guard(clean_provid
 
     assert [result["id"] for result in results] == [1, 2]
     assert {result["tier"] for result in results} == {"keyword"}
+
+
+# --- T16: the two remaining rough edges --------------------------------------
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Any attempt to open a connection fails the test.
+
+    Both T16 fixes answer offline: the guard classifies URLs and the probe
+    reads configuration. A network attempt on either path is a bug, not a
+    slow answer, so the spy turns one into a test failure instead of a
+    hang against a real endpoint.
+    """
+    import urllib.request
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("a network call was attempted")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
+
+
+def test_enabled_violating_config_degrades_smart_retrieval_to_keyword(
+    clean_provider_env, no_network
+):
+    """A credential on the unconfigured remote default: the guard refuses, auto degrades.
+
+    ``SmartRetrieval`` auto-selection builds ``NaNProvider()``, whose
+    resolution raises under the guard. Breaking keyword retrieval with that
+    raise would punish every query for one misconfiguration, so the semantic
+    arm degrades exactly like a missing key: the keyword pool is returned,
+    in order, and the reason is recorded on the instance and on every
+    result. The spy pins that nothing was sent anywhere.
+    """
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-test")
+
+    retriever = sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
+
+    assert isinstance(retriever.provider, providers.KeywordProvider)
+    assert retriever._auto_fallback_reason == "local_only_rejected"
+
+    results = retriever.smart_search("worktree", keyword_results=list(CANDIDATES))
+
+    assert [result["id"] for result in results] == [1, 2], "keyword order is untouched"
+    assert {result["tier"] for result in results} == {"keyword"}
+    assert {result["degraded_reason"] for result in results} == {
+        "local_only_rejected"
+    }
+
+
+def test_enabled_remote_configured_url_also_degrades_smart_retrieval(
+    clean_provider_env, no_network
+):
+    """The other violating shape: a configured non-loopback URL with a credential."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_BASE_URL", "https://embed.example/v1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-test")
+
+    retriever = sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
+
+    assert isinstance(retriever.provider, providers.KeywordProvider)
+    assert retriever._auto_fallback_reason == "local_only_rejected"
+
+    results = retriever.smart_search("worktree", keyword_results=list(CANDIDATES))
+
+    assert [result["id"] for result in results] == [1, 2]
+    assert {result["tier"] for result in results} == {"keyword"}
+    assert {result["degraded_reason"] for result in results} == {
+        "local_only_rejected"
+    }
+
+
+def test_enabled_violating_config_still_raises_under_strict(
+    clean_provider_env, no_network
+):
+    """Strict mode: the keyword pool is poison for a measurement, so the refusal stays loud."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-test")
+
+    with pytest.raises(ValueError) as excinfo:
+        sr.SmartRetrieval(strict=True, store=EmbeddingStore(cache_path=None))
+
+    assert "JAI_CTX_LOCAL_ONLY" in str(excinfo.value)
+
+
+def test_enabled_explicit_construction_still_raises_under_the_guard(clean_provider_env):
+    """T6/T12 unchanged: the guard is a refusal at construction, not a whisper.
+
+    The degradation is the auto-selection path's, never the boundary's: an
+    explicit ``NaNProvider()`` or ``OpenAIProvider()`` build under a violating
+    configuration keeps raising the named error.
+    """
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-test")
+
+    with pytest.raises(ValueError) as excinfo:
+        providers.NaNProvider()
+
+    assert "JAI_CTX_LOCAL_ONLY" in str(excinfo.value)
+
+    clean_provider_env.setenv("NAN_PROVIDER", "openai")
+    clean_provider_env.setenv("OPENAI_API_KEY", "sk-openai")
+
+    with pytest.raises(ValueError) as excinfo:
+        providers.OpenAIProvider()
+
+    assert "JAI_CTX_LOCAL_ONLY" in str(excinfo.value)
+
+
+def test_the_probe_answers_false_for_the_rejected_openai_config_under_the_guard(
+    clean_provider_env, no_network
+):
+    """``NAN_PROVIDER=openai`` + a credential + a remote base URL: the build is refused.
+
+    The credential-only answer would be ``True`` for a configuration the
+    construction boundary rejects, so the probe answers the fact the guard
+    enforces -- ``False`` -- without ever attempting a network call.
+    """
+    import jai_context_retrieval_mcp as mcp
+
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("NAN_PROVIDER", "openai")
+    clean_provider_env.setenv("OPENAI_API_KEY", "sk-openai")
+    clean_provider_env.setenv("OPENAI_BASE_URL", "https://openai.example/v1")
+
+    assert mcp.semantic_provider_available() is False
+
+
+def test_the_probe_answers_false_for_the_openai_default_base_url_under_the_guard(
+    clean_provider_env, no_network
+):
+    """The shipped default is remote, so the guard refuses it: the probe must not say True.
+
+    With the guard on the constructor refuses even an unkeyed client on the
+    default URL, so a credential on it can never produce a usable provider.
+    """
+    import jai_context_retrieval_mcp as mcp
+
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("NAN_PROVIDER", "openai")
+    clean_provider_env.setenv("OPENAI_API_KEY", "sk-openai")
+
+    assert mcp.semantic_provider_available() is False
+
+
+def test_the_probe_answers_true_for_a_loopback_openai_config_under_the_guard(
+    clean_provider_env, no_network
+):
+    """Accuracy runs both ways: a loopback override builds, so it is available."""
+    import jai_context_retrieval_mcp as mcp
+
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("NAN_PROVIDER", "openai")
+    clean_provider_env.setenv("OPENAI_API_KEY", "sk-openai")
+    clean_provider_env.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8000/v1")
+
+    assert mcp.semantic_provider_available() is True
+
+
+def test_disabled_keeps_the_openai_probe_credential_only(clean_provider_env):
+    """Guard off: the probe answers exactly what it always answered (PRESERVE)."""
+    import jai_context_retrieval_mcp as mcp
+
+    clean_provider_env.setenv("NAN_PROVIDER", "openai")
+    clean_provider_env.setenv("OPENAI_API_KEY", "sk-openai")
+    clean_provider_env.setenv("OPENAI_BASE_URL", "https://openai.example/v1")
+
+    assert mcp.semantic_provider_available() is True

@@ -237,6 +237,14 @@ def semantic_provider_available(env: Optional[Mapping[str, str]] = None) -> bool
     which is what production passes, it answers exactly what
     ``NaNProvider().is_available()`` / ``OpenAIProvider().is_available()`` answer,
     and a test pins that.
+
+    Under the local-only guard (S9 / T16) the openai branch stays accurate too:
+    the generic client's construction boundary (T12) refuses any non-loopback
+    base URL -- an explicit one, ``OPENAI_BASE_URL``, or the shipped remote
+    default -- so the credential alone would answer ``True`` for a build that
+    can never exist. The probe then classifies the base URL offline and answers
+    ``False`` for a configuration the guard would reject; with the guard off,
+    nothing moves.
     """
     import provider_config
 
@@ -247,6 +255,21 @@ def semantic_provider_available(env: Optional[Mapping[str, str]] = None) -> bool
         return False
     openai_present = bool((source.get("OPENAI_API_KEY") or "").strip())
     if name == "openai":
+        # The construction boundary refuses a non-loopback base URL under the
+        # guard, so availability is the credential *and* a base URL the
+        # constructor would accept. Resolved exactly as ``OpenAIProvider``
+        # resolves it -- a constructor argument is not in play here, so the
+        # environment and the shipped default decide -- and classified, never
+        # probed: this answers offline, whatever the guard decides.
+        if provider_config.resolve_local_only(source):
+            import providers
+
+            base_url = source.get(
+                providers.OPENAI_BASE_URL_ENV,
+                providers.OPENAI_DEFAULT_BASE_URL,
+            ).rstrip("/")
+            if not provider_config.is_local_endpoint(base_url):
+                return False
         return openai_present
 
     # ``nan`` and ``auto`` are served by the same recipe, so the answer is the

@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from candidate_store import normalize_scope, scope_matches
 from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
 from provider_config import (
+    LOCAL_ONLY_ENV,
     PROVIDER_REGISTRY,
     missing_semantic_provider_message,
     resolve_strict_mode,
@@ -361,9 +362,31 @@ class SmartRetrieval:
         keyword pool is a legitimate answer for a human and a poison for a
         measurement, because an arm that never ranked would be published as a
         zero-gain result.
+
+        The local-only guard (S9 / T16) is the one construction failure that
+        degrades instead of breaking retrieval: a configuration the guard
+        refuses -- a configured non-loopback endpoint, or a credential on the
+        unconfigured remote default -- raises ``ValueError`` from the
+        resolution here, and auto-selection settles for the keyword pool with
+        ``_auto_fallback_reason="local_only_rejected"``, the same graceful
+        degradation as a missing key, because the semantic arm can never run
+        under the guard and keyword retrieval must stay available. Explicit
+        construction keeps raising the named error: the guard is a refusal at
+        the boundary (T6/T12), never something auto-selection talks down.
+        Under ``strict`` even the degradation raises, like every other lost
+        semantic arm. Only the guard's own named error degrades -- a
+        configuration typo elsewhere (a malformed timeout, say) keeps raising:
+        the check is ``LOCAL_ONLY_ENV`` in the error, which every guard path
+        produces via ``provider_config.local_only_rejection``.
         """
         factory = PROVIDER_REGISTRY.get("nan", NaNProvider)
-        semantic = factory()
+        try:
+            semantic = factory()
+        except ValueError as exc:
+            if self.strict or LOCAL_ONLY_ENV not in str(exc):
+                raise
+            self._auto_fallback_reason = "local_only_rejected"
+            return KeywordProvider()
         if semantic.is_available():
             return semantic
         if self.strict:
