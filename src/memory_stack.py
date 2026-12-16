@@ -1,6 +1,7 @@
 """Pluggable layered memory composition: ports, registry and stack.
 
-Spec: ``odd/tasks/graph-mem-wiki-layers.md`` T4 (S4, S6).
+Spec: ``odd/tasks/graph-mem-wiki-layers.md`` T4 (S4, S6) and
+``odd/tasks/audit-improvements.md`` T4 (S1, the functional levels L0-L5).
 
 This module is a seam, not a storage system. A memory layer is a
 ``MemoryPort``: a ``name``, ``read(key) -> tuple[Observation, ...]`` and
@@ -34,13 +35,37 @@ Operations compose over the ports:
   in composition order (or the explicit order given), merges observations
   deduplicating by ``id`` with the first occurrence winning, and writes the
   merged tuple to ``dst``.
+
+The module also ships the functional memory levels of S1: ``FUNCTIONAL_LEVELS``
+names L0-L5 (working, short_term, long_term, knowledge, episodic, relational)
+and one stdlib-only adapter per level lives below. They are *not* part of
+``LAYER_ORDER`` and ``MemoryStack`` never composes them: they satisfy the same
+``MemoryPort`` protocol, are registered only when a caller calls
+``register_adapter`` explicitly, and the default registry stays empty, so an
+unset environment changes nothing. Each adapter takes its clock, path and
+documents by injection, so tests pin time and storage without touching the
+process environment or the filesystem outside the injected path.
 """
 
+import json
 import os
+import time
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
+from datetime import datetime, timezone
+from pathlib import Path
 from types import MappingProxyType
-from typing import Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
+from typing import (
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+    runtime_checkable,
+)
 
 # The knob this module reads. It is always passed as a mapping by a caller;
 # when the argument is omitted the process environment is the fallback.
@@ -81,6 +106,19 @@ class LayerSpec:
 
 
 LAYER_ORDER: Tuple[str, ...] = ("l1", "l2", "ram", "gpu", "disk")
+
+# The functional memory levels of S1 (audit T4): L0 working, L1 short-term,
+# L2 long-term, L3 knowledge, L4 episodic, L5 relational. They name the
+# shipped adapters below, never a ``MemoryStack`` composition, and stay
+# disjoint from ``LAYER_ORDER``.
+FUNCTIONAL_LEVELS: Tuple[str, ...] = (
+    "working",
+    "short_term",
+    "long_term",
+    "knowledge",
+    "episodic",
+    "relational",
+)
 
 LAYERS: Mapping[str, LayerSpec] = MappingProxyType(
     {
@@ -160,6 +198,393 @@ class MemoryPort(Protocol):
 
     def write(self, items: Iterable[Observation]) -> int:
         """Accept *items* and return how many were written."""
+
+
+# --- functional memory adapters (L0-L5, audit T4 / S1) ----------------------
+
+
+class WorkingMemoryAdapter:
+    """L0 working memory: a bounded in-process store with LRU eviction.
+
+    The store lives only for this process's lifetime and holds at most
+    ``capacity`` observations. A write that overflows the capacity drops the
+    least-recently-used entry first; reading an observation marks it recently
+    used. Observations are addressed by ``id``: ``read(key)`` returns the
+    observations written under that id, in write order.
+    """
+
+    def __init__(self, name: str = "working", *, capacity: int = 128) -> None:
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+            raise ValueError(
+                f"working memory capacity must be a positive integer, got {capacity!r}"
+            )
+        self._name = name
+        self._capacity = capacity
+        self._entries: "OrderedDict[int, Tuple[str, Observation]]" = OrderedDict()
+        self._seq = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def capacity(self) -> int:
+        return self._capacity
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def read(self, key: str) -> Tuple[Observation, ...]:
+        matched: List[Observation] = []
+        for entry_id in list(self._entries):
+            entry_key, observation = self._entries[entry_id]
+            if entry_key == key:
+                self._entries.move_to_end(entry_id)
+                matched.append(observation)
+        return tuple(matched)
+
+    def write(self, items: Iterable[Observation]) -> int:
+        batch = tuple(items)
+        for observation in batch:
+            self._seq += 1
+            self._entries[self._seq] = (observation.id, observation)
+        while len(self._entries) > self._capacity:
+            self._entries.popitem(last=False)
+        return len(batch)
+
+
+class ShortTermMemoryAdapter:
+    """L1 short-term memory: TTL eviction against an injectable clock.
+
+    Every written observation carries the expiry ``now + ttl_seconds``, where
+    ``now`` comes from the injectable ``clock`` (any zero-argument callable
+    returning POSIX seconds, ``time.time`` by default). An entry expires
+    exactly when ``now >= write_time + ttl_seconds``; ``read`` never returns
+    an expired entry and prunes expired entries from storage as it reads.
+    """
+
+    def __init__(
+        self,
+        name: str = "short_term",
+        *,
+        ttl_seconds: float = 300.0,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        if (
+            isinstance(ttl_seconds, bool)
+            or not isinstance(ttl_seconds, (int, float))
+            or ttl_seconds <= 0
+        ):
+            raise ValueError(
+                f"short-term memory ttl_seconds must be a positive number, "
+                f"got {ttl_seconds!r}"
+            )
+        if clock is not None and not callable(clock):
+            raise ValueError("short-term memory clock must be a callable")
+        self._name = name
+        self._ttl_seconds = float(ttl_seconds)
+        self._clock: Callable[[], float] = clock if clock is not None else time.time
+        self._entries: Dict[str, List[Tuple[Observation, float]]] = {}
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def read(self, key: str) -> Tuple[Observation, ...]:
+        now = self._clock()
+        kept: List[Tuple[Observation, float]] = []
+        live: List[Observation] = []
+        for observation, expiry in self._entries.get(key, ()):
+            if expiry > now:
+                kept.append((observation, expiry))
+                live.append(observation)
+        if kept:
+            self._entries[key] = kept
+        else:
+            self._entries.pop(key, None)
+        return tuple(live)
+
+    def write(self, items: Iterable[Observation]) -> int:
+        batch = tuple(items)
+        expiry = self._clock() + self._ttl_seconds
+        for observation in batch:
+            self._entries.setdefault(observation.id, []).append((observation, expiry))
+        return len(batch)
+
+
+def _observation_to_row(observation: Observation) -> Dict[str, object]:
+    """One observation as a JSON-safe row; the inverse is ``_row_to_observation``."""
+    return {
+        "id": observation.id,
+        "title": observation.title,
+        "content": observation.content,
+        "source": observation.source,
+        "tags": list(observation.tags),
+        "valid_from": observation.valid_from,
+    }
+
+
+def _row_to_observation(row: object) -> Optional[Observation]:
+    """A stored row as an ``Observation``, or ``None`` when the row is unusable."""
+    if not isinstance(row, Mapping):
+        return None
+    identifier = row.get("id")
+    title = row.get("title")
+    content = row.get("content")
+    if not isinstance(identifier, str) or not isinstance(title, str) or not isinstance(
+        content, str
+    ):
+        return None
+    tags = row.get("tags") or ()
+    if not isinstance(tags, (list, tuple)):
+        return None
+    return Observation(
+        id=identifier,
+        title=title,
+        content=content,
+        source=str(row.get("source") or ""),
+        tags=tuple(str(tag) for tag in tags),
+        valid_from=row.get("valid_from"),
+    )
+
+
+class LongTermMemoryAdapter:
+    """L2 long-term memory: durable JSON persistence at an injectable path.
+
+    Observations are addressed by ``id`` and round-trip through a JSON file at
+    ``path``: a second adapter opened on the same path reads back exactly what
+    the first wrote. The file is only touched on a non-empty write (atomic
+    temp-file plus rename), never at construction, and an unreadable or damaged
+    file reads as empty state instead of raising -- a damaged file costs the
+    long-term memory, never the caller.
+    """
+
+    def __init__(self, name: str = "long_term", *, path: Union[str, Path]) -> None:
+        if not isinstance(path, (str, Path)) or not str(path).strip():
+            raise ValueError("long-term memory needs a non-empty path")
+        self._name = name
+        self._path = Path(path)
+        self._data: Dict[str, Observation] = {}
+        self._load()
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._data = {}
+            return
+        loaded: Dict[str, Observation] = {}
+        if isinstance(raw, dict):
+            for key, row in raw.items():
+                observation = _row_to_observation(row)
+                if observation is not None:
+                    loaded[str(key)] = observation
+        self._data = loaded
+
+    def _persist(self) -> None:
+        payload = {
+            key: _observation_to_row(observation)
+            for key, observation in self._data.items()
+        }
+        text = json.dumps(payload, ensure_ascii=False) + "\n"
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, self._path)
+
+    def read(self, key: str) -> Tuple[Observation, ...]:
+        observation = self._data.get(key)
+        return (observation,) if observation is not None else ()
+
+    def write(self, items: Iterable[Observation]) -> int:
+        batch = tuple(items)
+        if not batch:
+            return 0
+        for observation in batch:
+            self._data[observation.id] = observation
+        self._persist()
+        return len(batch)
+
+
+class KnowledgeAdapter:
+    """L3 knowledge base: a read-only view over knowledge documents.
+
+    Documents come from an in-memory mapping (``documents``: key -> text) or
+    from files (``paths``; the document key is the file stem). ``read(key)``
+    serves one observation per document; a missing or unreadable file reads as
+    no document, and a changed file is seen on the next read -- the view is
+    live, never a copy. The port's ``write`` refuses loudly: this level is
+    documentation, and a read-only surface must never silently drop a write.
+    """
+
+    def __init__(
+        self,
+        name: str = "knowledge",
+        *,
+        documents: Optional[Mapping[str, str]] = None,
+        paths: Optional[Iterable[Union[str, Path]]] = None,
+    ) -> None:
+        docs: Dict[str, str] = {}
+        if documents is not None:
+            for key, text in documents.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError(
+                        "knowledge documents need non-empty string keys"
+                    )
+                docs[key] = "" if text is None else str(text)
+        files: Dict[str, Path] = {}
+        if paths is not None:
+            for raw in paths:
+                if not isinstance(raw, (str, Path)) or not str(raw).strip():
+                    raise ValueError(
+                        "knowledge paths need non-empty strings or Path values"
+                    )
+                files[Path(raw).stem] = Path(raw)
+        self._name = name
+        self._documents = docs
+        self._files = files
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @staticmethod
+    def _observation(key: str, text: str) -> Observation:
+        return Observation(id=key, title=key, content=text, source="knowledge")
+
+    def read(self, key: str) -> Tuple[Observation, ...]:
+        if not isinstance(key, str):
+            raise ValueError("knowledge read needs a string key")
+        if key in self._documents:
+            return (self._observation(key, self._documents[key]),)
+        path = self._files.get(key)
+        if path is None:
+            return ()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return ()
+        return (self._observation(key, text),)
+
+    def write(self, items: Iterable[Observation]) -> int:
+        raise MemoryStackError(
+            "knowledge level is read-only: documentation is served, never written"
+        )
+
+
+class EpisodicMemoryAdapter:
+    """L4 episodic memory: an append-only, timestamped experience log.
+
+    Every write appends one entry per observation, stamped with the episode
+    time from the injectable ``clock`` (ISO 8601 UTC); an observation that
+    already carries ``valid_from`` keeps its own stamp. Entries are never
+    edited or deleted. Episodes are addressed by the ``source`` of their
+    observation, and ``read(key)`` returns that source's episodes newest-first.
+    """
+
+    def __init__(
+        self,
+        name: str = "episodic",
+        *,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        if clock is not None and not callable(clock):
+            raise ValueError("episodic memory clock must be a callable")
+        self._name = name
+        self._clock: Callable[[], float] = clock if clock is not None else time.time
+        self._entries: List[Tuple[int, Observation]] = []
+        self._seq = 0
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def read(self, key: str) -> Tuple[Observation, ...]:
+        if not isinstance(key, str):
+            raise ValueError("episodic read needs a string key")
+        matched = [
+            observation
+            for _, observation in reversed(self._entries)
+            if observation.source == key
+        ]
+        return tuple(matched)
+
+    def write(self, items: Iterable[Observation]) -> int:
+        batch = tuple(items)
+        stamp = datetime.fromtimestamp(self._clock(), tz=timezone.utc).isoformat()
+        for observation in batch:
+            stamped = (
+                observation
+                if observation.valid_from is not None
+                else dataclass_replace(observation, valid_from=stamp)
+            )
+            self._seq += 1
+            self._entries.append((self._seq, stamped))
+        return len(batch)
+
+
+class RelationalMemoryAdapter:
+    """L5 relational memory: relations between entity keys, recorded not inferred.
+
+    Entities are keys; a relation is a recorded ``(source, relation, target)``
+    triple added with ``link``. ``read(key)`` returns every relation the key
+    participates in -- as source or as target -- as observations, in recording
+    order. ``write`` registers observation ids as entity keys; relations are
+    only ever recorded through ``link``, never inferred from content.
+    """
+
+    def __init__(self, name: str = "relational") -> None:
+        self._name = name
+        self._entities: Dict[str, bool] = {}
+        self._relations: List[Tuple[str, str, str]] = []
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def entities(self) -> Tuple[str, ...]:
+        """The known entity keys, in registration order."""
+        return tuple(self._entities)
+
+    def link(self, source: str, relation: str, target: str) -> None:
+        for value, label in ((source, "source"), (relation, "relation"), (target, "target")):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"relational link needs a non-empty {label}")
+        self._entities.setdefault(source, True)
+        self._entities.setdefault(target, True)
+        self._relations.append((source, relation, target))
+
+    @staticmethod
+    def _relation_observation(source: str, relation: str, target: str) -> Observation:
+        return Observation(
+            id=f"{source}|{relation}|{target}",
+            title=relation,
+            content=f"{source} {relation} {target}",
+            source=source,
+        )
+
+    def read(self, key: str) -> Tuple[Observation, ...]:
+        if not isinstance(key, str):
+            raise ValueError("relational read needs a string key")
+        matched: List[Observation] = []
+        for source, relation, target in self._relations:
+            if key == source or key == target:
+                matched.append(self._relation_observation(source, relation, target))
+        return tuple(matched)
+
+    def write(self, items: Iterable[Observation]) -> int:
+        batch = tuple(items)
+        for observation in batch:
+            self._entities.setdefault(observation.id, True)
+        return len(batch)
 
 
 ADAPTERS: Dict[str, MemoryPort] = {}
