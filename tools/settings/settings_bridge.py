@@ -383,6 +383,7 @@ def _call(settings: dict, tool: str, args_json: str) -> int:
             args.get("query", ""),
             keyword_results=args.get("keyword_results"),
             top_k=args.get("top_k", 10),
+            scope=args.get("scope"),
         )
         payload = {"error": error} if error is not None else results
     elif tool == "find_related":
@@ -391,6 +392,7 @@ def _call(settings: dict, tool: str, args_json: str) -> int:
             content=args.get("content"),
             corpus=args.get("corpus"),
             top_k=args.get("top_k", 5),
+            scope=args.get("scope"),
         )
         payload = {"error": error} if error is not None else results
     else:

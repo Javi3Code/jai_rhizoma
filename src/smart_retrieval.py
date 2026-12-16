@@ -5,8 +5,9 @@ Smart retrieval — surgical enhancement of Engram memory search.
 import math
 import os
 import warnings
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from candidate_store import normalize_scope, scope_matches
 from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
 from provider_config import (
     PROVIDER_REGISTRY,
@@ -38,6 +39,7 @@ __all__ = [
     "OpenAIProvider",
     "Provider",
     "resolve_explain",
+    "resolve_scope_filter",
     "EXPLAIN_ENV",
     "SCORE_PARTS_KEY",
     "SCORE_PARTS_FIELDS",
@@ -82,6 +84,45 @@ def resolve_explain(
         return bool(explicit)
     source = os.environ if env is None else env
     return str(source.get(EXPLAIN_ENV, "")).strip() == "1"
+
+
+# The filter-only keys an S3 scope filter may carry beside the eight normalized
+# scope fields (audit S3 / T2). They are not part of a scope -- ``normalize_scope``
+# owns the eight -- so they are validated alongside it and carried through verbatim
+# into the mapping ``scope_matches`` reads.
+_SCOPE_FILTER_ONLY_KEYS: Tuple[str, ...] = (
+    "min_trust",
+    "since",
+    "until",
+    "include_private",
+    "include_expired",
+)
+
+
+def resolve_scope_filter(
+    scope: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """The validated, normalized scope filter, or ``None`` when unset or empty.
+
+    ``None`` and an empty mapping mean "no filter" and stay exactly that: the
+    caller's behavior is byte-for-byte unchanged. Otherwise the filter is
+    validated through ``candidate_store.normalize_scope`` -- an unknown kind or
+    visibility, or a non-mapping, raises here, before any candidate is read or
+    ranked, because a typo must not look like a working filter -- and the
+    normalized scope fields are merged with the filter-only keys
+    (``min_trust``, ``since``, ``until``, ``include_private``,
+    ``include_expired``), which ``scope_matches`` reads from the same mapping.
+    The matching itself stays ``scope_matches``' (T1); this function only
+    decides *which* mapping it is asked with.
+    """
+    if scope is None or not scope:
+        return None
+    normalized = normalize_scope(scope)
+    merged: Dict[str, Any] = dict(normalized)
+    for key in _SCOPE_FILTER_ONLY_KEYS:
+        if key in scope:
+            merged[key] = scope[key]
+    return merged
 
 
 class SmartRetrieval:
@@ -409,13 +450,32 @@ class SmartRetrieval:
         self, 
         query: str, 
         keyword_results: Optional[List[Dict[str, Any]]] = None, 
-        top_k: Optional[int] = None
+        top_k: Optional[int] = None,
+        scope: Optional[Mapping[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Enhanced search combining keyword + semantic results.
+
+        ``scope`` (audit S3 / T2) is the optional agent-contextual filter --
+        agent, project, user, kind, date window, trust, permissions -- applied
+        through ``candidate_store.scope_matches`` before any ranking stage
+        runs: a filtered-out candidate never reaches scoring or output, and a
+        filter that excludes everything returns ``[]`` without error. ``None``
+        or an empty mapping leaves the behavior unchanged; an unknown
+        kind/visibility raises through ``resolve_scope_filter``.
         """
         self._total_calls += 1
         k_top = top_k or self.top_k
+
+        # The scope filter runs before the empty check and before every
+        # ranking stage: whatever it excludes never reaches scoring, on any
+        # branch (keyword fallback, semantic, degraded).
+        scope_filter = resolve_scope_filter(scope)
+        if scope_filter is not None:
+            keyword_results = [
+                item for item in (keyword_results or ())
+                if scope_matches(item, scope_filter)
+            ]
 
         if not keyword_results:
             return []
@@ -670,7 +730,8 @@ class SmartRetrieval:
         obs_id: int, 
         content: Optional[str] = None, 
         corpus: Optional[List[Dict[str, Any]]] = None, 
-        top_k: int = 5
+        top_k: int = 5,
+        scope: Optional[Mapping[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Auto-discover semantically related memories.
@@ -678,7 +739,21 @@ class SmartRetrieval:
         Every exit path leaves ``related_diagnostics`` filled (see
         ``_empty``), so a caller can record *why* the result was empty
         instead of guessing. The return contract is unchanged: an empty list.
+
+        ``scope`` (audit S3 / T2) filters *corpus* -- the caller's rows and,
+        on the tool path, the pool the transport resolved from the candidate
+        source -- through ``candidate_store.scope_matches`` before any
+        embedding or similarity is computed: a filtered-out candidate never
+        reaches scoring or output, and a filter that excludes everything is
+        the explainable ``no_candidates`` empty, never an error. ``None`` or an
+        empty mapping leaves the behavior unchanged.
         """
+        scope_filter = resolve_scope_filter(scope)
+        if scope_filter is not None:
+            corpus = [
+                item for item in (corpus or ()) if scope_matches(item, scope_filter)
+            ]
+
         self.related_diagnostics = {
             "reason": None,
             "n_corpus": len(corpus) if corpus else 0,

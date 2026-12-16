@@ -700,15 +700,19 @@ class ContextRetrieval:
         query: str,
         keyword_results: Optional[List[Dict[str, Any]]] = None,
         top_k: Optional[int] = None,
+        scope: Optional[Mapping[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """``SmartRetrieval.smart_search``, with the frozen result keys.
 
         Delegated with the same arguments and returned untouched: read mode's
         contract is that this list is byte-identical to the delegate's, and a
-        search never writes, in either mode.
+        search never writes, in either mode. ``scope`` (audit S3 / T2) is
+        forwarded to the delegate unchanged -- the facade adds no filtering of
+        its own, so the filter rules live in one place (the retrieval core and
+        ``candidate_store.scope_matches``).
         """
         return self.retrieval.smart_search(
-            query, keyword_results=keyword_results, top_k=top_k
+            query, keyword_results=keyword_results, top_k=top_k, scope=scope
         )
 
     def related(
@@ -717,10 +721,15 @@ class ContextRetrieval:
         content: Optional[str] = None,
         corpus: Optional[List[Dict[str, Any]]] = None,
         top_k: int = 5,
+        scope: Optional[Mapping[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """``SmartRetrieval.find_related``, with its four result keys."""
+        """``SmartRetrieval.find_related``, with its four result keys.
+
+        ``scope`` (audit S3 / T2) is forwarded to the delegate unchanged, like
+        every other argument: the facade is a seam, not a second retriever.
+        """
         return self.retrieval.find_related(
-            obs_id, content=content, corpus=corpus, top_k=top_k
+            obs_id, content=content, corpus=corpus, top_k=top_k, scope=scope
         )
 
     # -- the side channels ------------------------------------------------

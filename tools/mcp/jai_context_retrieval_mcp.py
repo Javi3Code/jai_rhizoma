@@ -141,6 +141,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
                 "query": {"type": "string"},
                 "top_k": {"type": "integer", "default": 10},
                 "keyword_results": {"type": "array", "items": {"type": "object"}},
+                "scope": {"type": "object"},
             },
             "required": ["query"],
         },
@@ -155,6 +156,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
                 "content": {"type": "string"},
                 "corpus": {"type": "array", "items": {"type": "object"}},
                 "top_k": {"type": "integer", "default": 5},
+                "scope": {"type": "object"},
             },
             "required": ["obs_id"],
         },
@@ -436,6 +438,26 @@ def get_telemetry() -> telemetry.NullTelemetry:
     return telemetry.get_telemetry(os.environ.get("NAN_TELEMETRY_PATH"))
 
 
+def _validate_scope(scope: Optional[Mapping[str, Any]]) -> Any:
+    """Reject an unusable S3 scope filter before any read or ranking.
+
+    ``None`` and an empty mapping pass through as "no filter". Otherwise the
+    filter is validated through ``candidate_store.normalize_scope`` -- the one
+    function that owns the taxonomy -- so an unknown kind or visibility, or a
+    non-mapping, raises here: before the Engram pool is fetched, before a
+    provider is called, and on the same path a missing parameter already
+    travels (``handle_call`` raises, and the stdio loop answers with the usual
+    JSON-RPC error). A typo must never look like a working filter that happens
+    to match nothing.
+    """
+    if scope is None or not scope:
+        return scope
+    import candidate_store
+
+    candidate_store.normalize_scope(scope)
+    return scope
+
+
 def _quality_fields(
     plan: Optional[Any],
     results: List[Dict[str, Any]],
@@ -539,13 +561,19 @@ def run_smart_search(
     query: str,
     keyword_results: Optional[List[Dict[str, Any]]] = None,
     top_k: int = 10,
+    scope: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """The single instrumented execution path for smart_search.
 
     Both transports (native bridge and MCP server) call this, so telemetry and
     the Engram-candidate fallback cannot drift between them.
     Returns (results, error); exactly one is None.
+
+    ``scope`` (audit S3 / T2) is the optional agent-contextual filter, validated
+    before any read and forwarded to the retriever, which applies it to the
+    keyword results and to the candidate pool this function resolved.
     """
+    scope = _validate_scope(scope)
     # Routing is a per-query decision, so when it is on the retriever is built
     # after the pool is known: R2 needs the candidates' own timestamp metadata.
     # Off (the default) — or with an explicit NAN_STRATEGY/NAN_FUSION — the whole
@@ -615,7 +643,9 @@ def run_smart_search(
         )
 
     started = time.monotonic()
-    results = retriever.smart_search(query, keyword_results=keyword_results, top_k=top_k)
+    results = retriever.smart_search(
+        query, keyword_results=keyword_results, top_k=top_k, scope=scope
+    )
     latency_ms = (time.monotonic() - started) * 1000.0
     # The retriever already trims to top_k on its ranked paths, but its
     # degraded fallback returns the whole pool. The widened pool must not
@@ -654,6 +684,7 @@ def run_find_related(
     content: Optional[str] = None,
     corpus: Optional[List[Dict[str, Any]]] = None,
     top_k: int = 5,
+    scope: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     """The single instrumented execution path for find_related.
 
@@ -662,7 +693,13 @@ def run_find_related(
     was given, a candidate pool built by the same read-only candidate source
     run_smart_search uses when the caller supplies none. This function stays
     the only place that fetches, so both transports cannot drift apart.
+
+    ``scope`` (audit S3 / T2) is the optional agent-contextual filter, validated
+    before any read and forwarded to the retriever, which applies it to the
+    corpus — the caller's rows and the pool resolved below alike — before any
+    embedding or similarity runs.
     """
+    scope = _validate_scope(scope)
     retriever = get_smart_retrieval()
     # T17 / P2-15: the relationship sidecar is read here and nowhere else, and
     # only when one exists. With no sidecar (or NAN_MEMORY_GRAPH_PATH=-) the
@@ -735,7 +772,9 @@ def run_find_related(
 
     started = time.monotonic()
     try:
-        results = retriever.find_related(obs_id, content=content, corpus=corpus, top_k=top_k)
+        results = retriever.find_related(
+            obs_id, content=content, corpus=corpus, top_k=top_k, scope=scope
+        )
     except Exception as e:
         results = []
         degraded_reason = "provider_error"
@@ -800,6 +839,7 @@ def handle_call(
             query,
             keyword_results=arguments.get("keyword_results"),
             top_k=arguments.get("top_k", 10),
+            scope=arguments.get("scope"),
         )
         if error is not None:
             return {"error": error}
@@ -815,6 +855,7 @@ def handle_call(
             content=arguments.get("content"),
             corpus=arguments.get("corpus"),
             top_k=arguments.get("top_k", 5),
+            scope=arguments.get("scope"),
         )
         if error is not None:
             return {"error": error}

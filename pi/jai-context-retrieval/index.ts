@@ -170,6 +170,7 @@ const smartSearchParams = Type.Object({
     }),
   ),
   top_k: Type.Optional(Type.Integer({ description: "How many results to return" })),
+  scope: Type.Optional(Type.Record(Type.String(), Type.Any())),
 });
 
 const findRelatedParams = Type.Object({
@@ -177,6 +178,7 @@ const findRelatedParams = Type.Object({
   content: Type.Optional(Type.String({ description: "Its content, if you already fetched it" })),
   corpus: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Any()))),
   top_k: Type.Optional(Type.Integer()),
+  scope: Type.Optional(Type.Record(Type.String(), Type.Any())),
 });
 
 const SMART_SEARCH_DESCRIPTION =

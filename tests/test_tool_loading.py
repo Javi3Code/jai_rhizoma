@@ -190,12 +190,14 @@ def test_the_enabled_tools_keep_their_names_descriptions_and_schemas():
         "query",
         "top_k",
         "keyword_results",
+        "scope",
     }
     assert set(by_name["find_related"]["inputSchema"]["properties"]) == {
         "obs_id",
         "content",
         "corpus",
         "top_k",
+        "scope",
     }
 
 

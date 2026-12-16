@@ -327,5 +327,84 @@ def test_harness_is_hermetic():
         )
 
 
+# ---------------------------------------------------------------------------
+# T2 (audit S3): the optional `scope` filter parameter. Published as an
+# optional object in both input schemas, forwarded through handle_call, and an
+# unknown kind/visibility is rejected through the same JSON-RPC error path the
+# handlers already use for a missing parameter.
+# ---------------------------------------------------------------------------
+
+
+def test_scope_is_published_as_an_optional_object_and_filters_results():
+    """tools/list carries the optional scope object, and a call with one only
+    returns the candidates the scope keeps."""
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        listing = server.send(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+        )
+        by_name = {tool["name"]: tool for tool in listing["result"]["tools"]}
+        for name in ("smart_search", "find_related"):
+            schema = by_name[name]["inputSchema"]
+            assert schema["properties"]["scope"] == {"type": "object"}
+            assert "scope" not in schema["required"]
+
+        resp = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "smart_search",
+                    "arguments": {
+                        "query": "test query",
+                        "top_k": 10,
+                        "keyword_results": [
+                            {"id": 1, "content": "coder note",
+                             "keyword_score": 0.5,
+                             "scope": {"agent": "coder"}},
+                            {"id": 2, "content": "research note",
+                             "keyword_score": 0.5,
+                             "scope": {"agent": "researcher"}},
+                        ],
+                        "scope": {"agent": "coder"},
+                    },
+                },
+            }
+        )
+    assert resp["id"] == 3
+    results = json.loads(resp["result"]["content"][0]["text"])
+    assert [r["id"] for r in results] == [1]
+
+
+def test_an_unknown_scope_value_is_rejected_through_the_error_path():
+    """A scope with an unknown kind never reaches a read: the call fails with
+    the same JSON-RPC error shape a missing parameter already produces."""
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        resp = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "smart_search",
+                    "arguments": {
+                        "query": "test query",
+                        "keyword_results": [
+                            {"id": 1, "content": "note", "keyword_score": 0.5}
+                        ],
+                        "scope": {"kind": "banana"},
+                    },
+                },
+            }
+        )
+    assert resp["id"] == 2
+    assert "result" not in resp
+    assert resp["error"]["code"] == -32603
+    assert "unknown scope kind" in resp["error"]["message"]
+    assert "banana" in resp["error"]["message"]
+
+
 if __name__ == "__main__":
     test_mcp()
