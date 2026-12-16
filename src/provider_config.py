@@ -22,6 +22,11 @@ embed/rerank endpoint that is not loopback, and any capability that carries a
 credential on the unconfigured remote default, so queries and documents cannot
 reach an external service while the guard is on. Off by default.
 
+The same refusal is available at the construction boundary (T12):
+``enforce_local_only`` validates a directly built ``ProviderConfig`` -- an
+injected client included -- before any client can make a network call, and the
+generic OpenAI client's base URL is covered by the same rule in ``providers``.
+
 Two rules this file exists to keep in one place:
 
 * a credential is never rendered -- ``__repr__`` and ``redacted()`` mask it, and
@@ -36,7 +41,7 @@ Stdlib only, and no import of ``providers``: that module imports this one.
 
 import os
 from dataclasses import dataclass, fields
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 DEFAULT_BASE_URL = "https://api.nan.builders/v1"
@@ -440,6 +445,28 @@ def resolve_local_only(environ: Optional[Mapping[str, str]] = None) -> bool:
     return raw.strip().lower() in LOCAL_ONLY_TRUTHY
 
 
+def local_only_rejection(
+    capability: str,
+    field: str,
+    url: str,
+    origin: str,
+    setting: str,
+) -> str:
+    """One local-only rejection, in the single error style the guard uses.
+
+    Names the capability, the field, the offending URL, where the value came
+    from and the variable to set -- the same sentence every guard path raises,
+    so a fix reads the same whether it came from a resolution error, a
+    directly built config or the generic OpenAI client's constructor.
+    """
+    return (
+        f"local-only mode ({LOCAL_ONLY_ENV}) requires a loopback endpoint "
+        f"for {capability}: {field} is {url!r} ({origin}); local-only mode "
+        "accepts only localhost, 127.0.0.1 or ::1. Set "
+        f"{setting} to a loopback endpoint, or unset {LOCAL_ONLY_ENV}."
+    )
+
+
 def _enforce_local_only(
     config: "ProviderConfig",
     given: Mapping[str, Any],
@@ -475,10 +502,47 @@ def _enforce_local_only(
         if origin is None:
             origin = "the unconfigured default while the capability has a credential"
         violations.append(
-            f"local-only mode ({LOCAL_ONLY_ENV}) requires a loopback endpoint "
-            f"for {capability}: {field} is {url!r} ({origin}); local-only mode "
-            "accepts only localhost, 127.0.0.1 or ::1. Set "
-            f"{chain[0]} to a loopback endpoint, or unset {LOCAL_ONLY_ENV}."
+            local_only_rejection(capability, field, url, origin, chain[0])
+        )
+    if violations:
+        raise ValueError(" ".join(violations))
+
+
+def enforce_local_only(
+    config: "ProviderConfig",
+    environ: Optional[Mapping[str, str]] = None,
+) -> None:
+    """Refuse a directly built *config* whose endpoints are not loopback.
+
+    The construction boundary (T12): a ``ProviderConfig`` built by hand and
+    injected -- ``NaNProvider(config=ProviderConfig(...))`` among them -- never
+    passes through ``resolve_provider_config``'s guard, so a remote endpoint
+    stated there would bypass local-only mode entirely. Every client build path
+    that accepts a config object runs it through here before the client can be
+    used, so no injected configuration can reach a non-loopback endpoint while
+    the guard is on.
+
+    The rule is the resolution guard's, per capability: a loopback endpoint is
+    accepted; a URL that is not the shipped remote default is refused, whether
+    or not it carries a credential, because the URL is stated; a capability
+    left on the unconfigured remote default *without* a credential is not
+    refused -- nothing would send anywhere, and the keyword fallback must stay
+    available (S5). With the guard off this is a no-op: nothing is normalised,
+    the config is left untouched.
+    """
+    if not resolve_local_only(environ):
+        return
+    violations: List[str] = []
+    for capability, field, chain, key_field in LOCAL_ONLY_CAPABILITIES:
+        url = getattr(config, field)
+        if is_local_endpoint(url):
+            continue
+        if url == DEFAULT_BASE_URL and getattr(config, key_field) is None:
+            continue
+        violations.append(
+            local_only_rejection(
+                capability, field, url, "stated in the ProviderConfig", chain[0]
+            )
         )
     if violations:
         raise ValueError(" ".join(violations))

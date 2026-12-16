@@ -19,11 +19,23 @@ from provider_config import (
     DEFAULT_BASE_URL as _DEFAULT_BASE_URL,
     SHARED_API_KEY_FIELD,
     ProviderConfig,
+    enforce_local_only,
+    is_local_endpoint,
+    local_only_rejection,
     missing_credential_message,
     register_provider,
+    resolve_local_only,
     resolve_provider_config,
 )
 from typing import Any, Dict, List, Optional
+
+
+# The generic client's endpoint settings (T12): the base URL feeds both
+# capabilities and the shipped default is remote, so local-only mode (S9)
+# rejects any non-loopback base URL at construction, before a client exists.
+OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
+OPENAI_BASE_URL_ENV = "OPENAI_BASE_URL"
+OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1"
 
 
 # The pre-embedding text cap: a measurement knob, off unless set.
@@ -284,10 +296,24 @@ class NaNProvider(Provider):
         side. ``None``, ``""`` and whitespace-only are "not stated" and leave the
         environment to decide, so ``NaNProvider(api_key=os.environ.get(...))``
         keeps working when the variable is unset.
+
+        An injected *config* did not go through ``resolve_provider_config``'s
+        guard, so it is validated here at the construction boundary (T12):
+        under local-only mode a non-loopback endpoint stated in it raises the
+        same named error the resolution guard raises, and with the guard off
+        nothing moves.
         """
-        self.config = config or resolve_provider_config(
-            explicit={SHARED_API_KEY_FIELD: api_key}
-        )
+        if config is None:
+            self.config = resolve_provider_config(
+                explicit={SHARED_API_KEY_FIELD: api_key}
+            )
+        else:
+            # The construction boundary (T12): an injected config skips
+            # resolve_provider_config's guard entirely, so a remote endpoint
+            # stated there would bypass local-only mode. Enforce before any
+            # client can be built from it -- a no-op when the guard is off.
+            enforce_local_only(config)
+            self.config = config
         self.embed_base_url = self.config.embed_base_url
         self.rerank_base_url = self.config.rerank_base_url
         self.embed_api_key = self.config.embed_api_key
@@ -503,15 +529,47 @@ class OpenAIProvider(Provider):
     """
     Generic: any OpenAI-compatible API.
     Requires 'openai' package to be installed, imported lazily.
+
+    The base URL comes from the *base_url* argument, ``OPENAI_BASE_URL``, or
+    the shipped remote default, in that order. Under local-only mode (S9) the
+    constructor refuses any non-loopback base URL -- argument or environment
+    included, and the remote default too -- before a client exists and before
+    any network call; a loopback override stays allowed (T12).
     """
 
     def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None, 
                  embed_model: str = "text-embedding-3-small", rerank_model: str = None):
-        self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
-        self.base_url = base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        self.api_key = api_key or os.environ.get(OPENAI_API_KEY_ENV)
+        self.base_url = (
+            base_url or os.environ.get(OPENAI_BASE_URL_ENV, OPENAI_DEFAULT_BASE_URL)
+        ).rstrip("/")
         self.embed_model = embed_model
         self.rerank_model = rerank_model
         self.timeout = float(os.environ.get("OPENAI_TIMEOUT", "30"))
+        # The local-only guard (S9 / T12) at the construction boundary: this
+        # client's base URL feeds both capabilities and the shipped default is
+        # remote, so with the guard on any non-loopback base URL is refused
+        # here -- before a client exists and before any network call -- naming
+        # the variable and the offending URL. Refused even without a credential:
+        # the default URL is remote, and a rerank model set would otherwise
+        # POST to it. A loopback override stays allowed; with the guard off
+        # nothing moves.
+        if resolve_local_only() and not is_local_endpoint(self.base_url):
+            if base_url is not None and str(base_url).strip():
+                origin = "stated explicitly as base_url"
+            elif (os.environ.get(OPENAI_BASE_URL_ENV) or "").strip():
+                origin = f"set by {OPENAI_BASE_URL_ENV}"
+            else:
+                origin = "the unconfigured default"
+            raise ValueError(
+                local_only_rejection(
+                    "embed/rerank",
+                    "base_url",
+                    self.base_url,
+                    origin,
+                    OPENAI_BASE_URL_ENV,
+                )
+            )
 
     def embed(
         self, texts: List[str], *, role: str = "document"

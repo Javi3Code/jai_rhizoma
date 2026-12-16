@@ -21,6 +21,22 @@ The residual path this guard deliberately closes is the one a URL-only check
 would miss: a credential with no configured endpoint resolves to the shipped
 remote default, so with local-only on and a credential set, resolution raises
 instead of letting the semantic provider send data off-machine.
+
+T12 closes the three slip paths the URL-on-resolution guard leaves open, each
+enforced before any client exists and therefore before any network call:
+
+* a directly built ``ProviderConfig`` injected into ``NaNProvider`` skips
+  ``resolve_provider_config`` entirely, so the construction boundary runs the
+  same rule through ``provider_config.enforce_local_only``;
+* ``OpenAIProvider`` reads ``OPENAI_BASE_URL`` (default remote) outside the
+  resolution, so its constructor refuses any non-loopback base URL under the
+  guard -- the loopback override stays allowed, and the keyword fallback is
+  untouched;
+* the probe's behaviour when the guard rejects is pinned: it keeps raising the
+  named error (the MCP stdio loop turns a raise inside a tool call into a
+  JSON-RPC error response, so the server survives and no query reaches a
+  remote endpoint), while an unconfigured run with no credential still answers
+  ``False`` and degrades to keyword.
 """
 
 import json
@@ -32,7 +48,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-for _path in (REPO_ROOT / "src", REPO_ROOT / "tools" / "settings"):
+for _path in (REPO_ROOT / "src", REPO_ROOT / "tools" / "settings", REPO_ROOT / "tools" / "mcp"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
@@ -62,6 +78,8 @@ PROVIDER_VARS = (
     "NAN_EMBED_API_KEY",
     "NAN_RERANK_BASE_URL",
     "NAN_RERANK_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
 )
 
 CANDIDATES = [
@@ -346,3 +364,240 @@ def test_the_emitted_value_round_trips_into_the_resolver():
 
     assert provider_config.resolve_local_only({"JAI_CTX_LOCAL_ONLY": on}) is True
     assert provider_config.resolve_local_only({"JAI_CTX_LOCAL_ONLY": off}) is False
+
+
+# --- T12: the slip paths the resolution guard leaves open -------------------
+
+
+def test_enabled_rejects_a_directly_built_config_with_a_remote_url(clean_provider_env):
+    """The construction boundary: an injected config never went through resolve.
+
+    ``NaNProvider(config=ProviderConfig(...))`` skips
+    ``resolve_provider_config``'s guard entirely, so a remote endpoint stated
+    there would bypass local-only mode. Enforcing at construction raises the
+    same named error instead of letting the client reach the endpoint.
+    """
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    config = provider_config.ProviderConfig(
+        embed_base_url="https://embed.example/v1",
+        embed_api_key="sk-test",
+    )
+
+    with pytest.raises(ValueError) as excinfo:
+        providers.NaNProvider(config=config)
+
+    message = str(excinfo.value)
+    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "embed_base_url" in message
+    assert "https://embed.example/v1" in message
+    assert "loopback" in message
+
+
+def test_enabled_rejects_a_directly_built_config_with_a_credential_on_the_default(
+    clean_provider_env,
+):
+    """Credential + shipped remote default: the residual T6 closes, at construction."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "true")
+    config = provider_config.ProviderConfig(embed_api_key="sk-test")
+
+    with pytest.raises(ValueError) as excinfo:
+        providers.NaNProvider(config=config)
+
+    message = str(excinfo.value)
+    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "embed" in message
+    assert provider_config.DEFAULT_BASE_URL in message
+    assert "loopback" in message
+
+
+def test_enabled_accepts_an_injected_loopback_config(clean_provider_env):
+    """A loopback override is exactly what the guard asks for."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    config = provider_config.ProviderConfig(
+        embed_base_url="http://127.0.0.1:8000/v1",
+        embed_api_key="sk-local",
+        rerank_base_url="http://localhost:8001/v1",
+        rerank_api_key="sk-local-rerank",
+    )
+
+    provider = providers.NaNProvider(config=config)
+
+    assert provider.is_available() is True
+    assert provider.embed_base_url == "http://127.0.0.1:8000/v1"
+
+
+def test_enabled_accepts_an_injected_unconfigured_default_without_a_credential(
+    clean_provider_env,
+):
+    """S5: nothing would send anywhere, so the harmless config stays constructible."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+
+    provider = providers.NaNProvider(config=provider_config.ProviderConfig())
+
+    assert provider.is_available() is False
+
+
+def test_enforce_local_only_helper_refuses_a_remote_config_and_is_silent_when_disabled(
+    clean_provider_env,
+):
+    """The public construction-boundary guard, checked in both states."""
+    remote = provider_config.ProviderConfig(
+        embed_base_url="https://embed.example/v1",
+        rerank_base_url="https://rerank.example/v1",
+    )
+
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    with pytest.raises(ValueError) as excinfo:
+        provider_config.enforce_local_only(remote)
+
+    message = str(excinfo.value)
+    assert "embed" in message
+    assert "rerank" in message
+    assert "https://embed.example/v1" in message
+    assert "https://rerank.example/v1" in message
+    assert "loopback" in message
+
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "0")
+    provider_config.enforce_local_only(remote)  # off: no raise, no normalisation
+
+
+# --- T12: the generic OpenAI client -----------------------------------------
+
+
+def test_enabled_rejects_a_remote_openai_base_url_from_the_environment(
+    clean_provider_env,
+):
+    """``OPENAI_BASE_URL`` sits outside the resolution, so the constructor guards it."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("OPENAI_BASE_URL", "https://openai.example/v1")
+
+    with pytest.raises(ValueError) as excinfo:
+        providers.OpenAIProvider()
+
+    message = str(excinfo.value)
+    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "OPENAI_BASE_URL" in message
+    assert "https://openai.example/v1" in message
+    assert "loopback" in message
+
+
+def test_enabled_rejects_the_openai_default_base_url(clean_provider_env):
+    """The shipped default is remote: with the guard on even an unkeyed client is refused.
+
+    A rerank model set would otherwise POST to the default URL without a key,
+    so the strict rule (refuse any non-loopback URL) applies here rather than
+    the resolution guard's "no credential, nothing would send" exemption.
+    """
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+
+    with pytest.raises(ValueError) as excinfo:
+        providers.OpenAIProvider()
+
+    message = str(excinfo.value)
+    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "https://api.openai.com/v1" in message
+    assert "OPENAI_BASE_URL" in message
+    assert "loopback" in message
+
+
+def test_enabled_rejects_an_explicit_remote_openai_base_url(clean_provider_env):
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "on")
+
+    with pytest.raises(ValueError) as excinfo:
+        providers.OpenAIProvider(api_key="sk-test", base_url="https://one.example/v1")
+
+    message = str(excinfo.value)
+    assert "base_url" in message
+    assert "https://one.example/v1" in message
+    assert "loopback" in message
+
+
+def test_enabled_accepts_a_loopback_openai_override(clean_provider_env):
+    """The override the guard asks for: explicit argument and environment alike."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+
+    explicit = providers.OpenAIProvider(
+        api_key="sk-test", base_url="http://127.0.0.1:8000/v1"
+    )
+    assert explicit.base_url == "http://127.0.0.1:8000/v1"
+
+    clean_provider_env.setenv("OPENAI_BASE_URL", "http://localhost:8001/v1")
+    from_env = providers.OpenAIProvider(api_key="sk-test")
+    assert from_env.base_url == "http://localhost:8001/v1"
+
+
+def test_disabled_keeps_the_openai_provider_working(clean_provider_env):
+    """Off by default: the generic client resolves exactly as it always has."""
+    clean_provider_env.setenv("OPENAI_BASE_URL", "https://openai.example/v1")
+
+    provider = providers.OpenAIProvider(api_key="sk-test")
+
+    assert provider.base_url == "https://openai.example/v1"
+    assert provider.is_available() is True
+
+
+# --- T12: the probe's behaviour when the guard rejects ----------------------
+
+
+def test_the_probe_raises_the_named_error_when_the_guard_rejects(clean_provider_env):
+    """The chosen probe behaviour (T12): a rejected configuration is an error.
+
+    ``semantic_provider_available`` resolves the configuration, so with the
+    guard on and a violating configuration the probe raises the same named
+    ``ValueError`` instead of answering a fact the guard has refused. The MCP
+    stdio loop turns a raise inside a tool call into a JSON-RPC error response
+    carrying the message, so the server survives and no query reaches a remote
+    endpoint. An unconfigured run with no credential still answers ``False``
+    and degrades to keyword (the test below), which is why returning ``False``
+    here instead would hide an explicit misconfiguration the guard exists to
+    surface.
+    """
+    import jai_context_retrieval_mcp as mcp
+
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-test")
+
+    with pytest.raises(ValueError) as excinfo:
+        mcp.semantic_provider_available()
+
+    message = str(excinfo.value)
+    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert provider_config.DEFAULT_BASE_URL in message
+    assert "loopback" in message
+
+
+def test_the_probe_stays_false_with_the_guard_on_and_nothing_configured(
+    clean_provider_env,
+):
+    """No credential and no configured URL is not a violation: the probe answers."""
+    import jai_context_retrieval_mcp as mcp
+
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+
+    assert mcp.semantic_provider_available() is False
+
+
+def test_the_probe_answers_true_for_a_loopback_configuration_under_the_guard(
+    clean_provider_env,
+):
+    import jai_context_retrieval_mcp as mcp
+
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_BASE_URL", "http://127.0.0.1:8000/v1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-local")
+
+    assert mcp.semantic_provider_available() is True
+
+
+def test_enabled_keyword_fallback_is_unaffected_by_the_openai_guard(clean_provider_env):
+    """No credential anywhere: auto-selection degrades to keyword, not to a guard error."""
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+
+    retriever = sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
+
+    assert isinstance(retriever.provider, providers.KeywordProvider)
+
+    results = retriever.smart_search("worktree", keyword_results=list(CANDIDATES))
+
+    assert [result["id"] for result in results] == [1, 2]
+    assert {result["tier"] for result in results} == {"keyword"}
