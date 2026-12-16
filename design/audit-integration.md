@@ -195,6 +195,41 @@ reporting shape §18 mirrors); seeded-defect method — Boehm & Port 2002.
 Suite state with the wave: **1628 passed, 186 subtests**, zero failures; installed-extension sync
 6 OK; corpus 79 queries / published baseline 75 unchanged.
 
+### 5.7 The brain-memory wave (T31–T40, `odd/tasks/brain-memory.md`, specs S1–S12)
+
+The brain-memory wave maps living-being memory/experience concepts onto shipped modules; the
+concept map and the out-of-scope boundaries with their reopen conditions live in
+`design/memory-architecture.md` (*Brain-memory wave: concept map and recorded boundaries*). Every
+wave module is stdlib-only, inert by default and listed in `py-modules` (S2); the frozen result
+contract is untouched (S3); every number is an own-deterministic-scenario metric — never a quality
+claim, never a cross-benchmark comparison (S18). The wave's full measured record lands in the
+local-only `docs/benchmark.md` §20+ (T41). Module facts are **verified** (read in this
+repository); the mapping of biological vocabulary onto shipped modules is **inferred** — a
+metaphor, never a biological claim.
+
+New bench slices added to `bench/memory_eval.py` as top-level keys (the pinned `metrics` keys and
+values are unchanged): `calibration` (T32), `prospective` (T33), `procedural` (T34), `retention`
+(T35), `activation` (T36), `schema` (T37), `transactive` (T38), `executive` (T39).
+
+| Task | Commit | Module / surface | Measured slice (verified) | Limits |
+| --- | --- | --- | --- | --- |
+| T31 | `dfb597d` | `Observation.salience`/`valence` carried through the lifecycle; `MemoryManager.consolidate` aggregates salience by max and valence by mean | affective slice in `bench/reflection_eval.py`: aggregation accuracy (salience = max, valence = mean) under seeded nonzero metadata | affective metadata is a recorded signal, not experience; no ranking-contract change (S3) |
+| T32 | `7daff62`, `13b6146` | `src/metamemory.py` — confidence from ranking results; `13b6146` lets it read the recency evidence the ranking's tie-break used | `calibration` slice: expected calibration error, reliability bins, abstention-confidence check | ECE over the own scenario's bins; one scenario, one seed |
+| T33 | `ee0c5ae` | `src/memory_prospective.py` — intentions with time/event triggers, `due()`, injectable clock | `prospective` slice: exact, pinned scenario metrics | explicit curation only — never in the query path (S6) |
+| T34 | `eb31465` | `src/memory_procedural.py` — ordered steps + success feedback | `procedural` slice: deterministic scenario metrics | deterministic and explicit-curation only (S7) |
+| T35 | `89dafe7` | `src/memory_retention.py` — append-only archival/validity over recency/access/salience/invalidation | `retention` slice: retention vs availability over seeded items | never physical deletion (S8); archived items stay queryable |
+| T36 | `91404d7` | `src/memory_activation.py` — spreading activation with per-hop and time decay over `MemoryGraph` | `activation` slice: chain + hub scenario metrics | opt-in; no ranking-contract key (S9) |
+| T37 | `5ef4484` | `src/memory_schema.py` — deterministic episode→schema gist extraction | `schema` slice: compression vs coverage | deterministic extraction only; no model inside the library (S10) |
+| T38 | `d881f74` | `src/memory_transactive.py` — who-knows-what index over existing scopes | `transactive` slice: multi-agent scenario metrics | read-only queries; scopes respected (S11) |
+| T39 | `5c8c4c2` | L0 `WorkingMemoryAdapter` executive ops (`update`/`inhibit`/`release`/`active_ids`, capacity) + `MemoryManager.sources_for`/`origin_chain` | `executive` slice: seeded sequence — capacity overflow, LRU refresh, overflow eviction, in-place update, refusal on an evicted id; source-monitoring query over a manager lifecycle | suppression is reversible, never deletion; provenance queries are read-only (S12) |
+| T40 | pending | this record + the `design/memory-architecture.md` concept map and boundaries | — (docs-only task) | the concept map is `inferred` mapping; biological references stay metaphor |
+
+T41 (pending) records the §20+ measured results and refreshes README/bench README/scorecard. The
+embeddable GPUI memory-view crate `gpui-memory-view/` (`6e38da4`; design docs in
+`design/memory-view/`) is the wave's visualization surface: read-only, native canvas painting, no
+webview; its data contract consumes the shipped record fields (salience, valence, confidence,
+validity windows, `contradiction.decide` verdicts).
+
 ## 6. Honest caveats
 
 - **The `obsolete_recovered` limitation of §5.3 was real and is now repaired on the keyword path.**

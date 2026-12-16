@@ -603,6 +603,70 @@ claims a quality number without a measured one (the measured numbers live in the
 at the review date: 1628 passed, 186 subtests (HEAD `626deaa`), with packaging coverage pinned by
 `tests/test_packaging.py` (`639e1ef`).
 
+## Brain-memory wave: concept map and recorded boundaries
+
+The brain-memory wave (`odd/tasks/brain-memory.md`, T31–T40, 2026-12-16, specs S1–S12) maps
+living-being memory and experience concepts onto the shipped modules. Every biological reference
+below is a **metaphor** for orientation (`[inferred]`), never a biological claim; module facts are
+**verified** (read in this repository); the wave's measured record lands in the local-only
+`docs/benchmark.md` §20+ (T41) and the tracked task/commit map in `design/audit-integration.md`
+§5.7. No comparative percentage claim anywhere (S18). Every wave module is stdlib-only, inert by
+default and listed in `pyproject.toml` `py-modules` (S2); the frozen result contract is untouched
+(S3).
+
+| Concept | Status | Shipped surface (commit) |
+| --- | --- | --- |
+| Sensory buffer | out-of-scope | `l1` stays a documented metaphor (`LAYER_ORDER`); no runtime `l1` adapter (Open question 2) |
+| Working memory + executive control | shipped | L0 `WorkingMemoryAdapter` with `update`/`inhibit`/`release`/`active_ids` and capacity/LRU measurement (T39 `5c8c4c2`) |
+| Short-term memory | shipped | `FUNCTIONAL_LEVELS` `short_term` adapter (`4b10816`) |
+| Episodic memory | shipped | `episodic` functional adapter + `MemoryManager` lifecycle over episodes (`4b10816`, `5387d67`) |
+| Semantic memory | shipped | `knowledge` documentation level + wiki-form records; consolidation derives durable records (`6192453`) |
+| Relational / associative memory | shipped | `relational` functional adapter + `src/memory_graph.py` relations (curated, never inferred) |
+| Autobiographical memory | partial | episodic records with scopes/tags and validity windows; no autonoetic-specific module (`[inferred]` mapping) |
+| Prospective memory | shipped | `src/memory_prospective.py` — intentions with time/event triggers, `due()`, injectable clock, explicit curation only (T33 `ee0c5ae`) |
+| Procedural memory | shipped | `src/memory_procedural.py` — ordered steps + success feedback, deterministic (T34 `eb31465`) |
+| Priming / activation | shipped | `src/memory_activation.py` — spreading activation with per-hop and time decay over `MemoryGraph`, opt-in (T36 `91404d7`) |
+| Emotional salience / valence-arousal | shipped | `Observation.salience`/`valence` fields carried through the lifecycle; consolidation aggregates salience by max and valence by mean (T31 `dfb597d`) — recorded signals, never experience |
+| Consolidation / dreaming / replay | shipped | `src/memory_reflection.py` + `MemoryManager.consolidate` (audit wave; `5387d67`, `6192453`, `cd2a13e`, `5df138d`) |
+| Reconsolidation | shipped | bitemporal `contradiction` invalidation + reflection supersede: old validity windows close, nothing is deleted (`6192453`, `83435c4`) |
+| Adaptive forgetting / retention | shipped | `src/memory_retention.py` — append-only archival/validity policy over recency/access/salience/invalidation, never physical deletion (T35 `89dafe7`) |
+| Metamemory / confidence | shipped | `src/metamemory.py` — confidence from ranking results, ECE + reliability bins measured in the `calibration` slice (T32 `7daff62`+`13b6146`); abstention on zero-overlap queries (`626deaa`) |
+| Source monitoring | shipped | `MemoryManager.sources_for` / `origin_chain` read-only provenance queries (T39 `5c8c4c2`) |
+| Transactive (who-knows-what) memory | shipped | `src/memory_transactive.py` — read-only who-knows-what index over existing scopes (T38 `d881f74`) |
+| Schema / generalization | shipped | `src/memory_schema.py` — deterministic episode→schema gist extraction, measured compression vs coverage (T37 `5ef4484`) |
+| Encoding specificity / context reinstatement | partial | scope/tag filters and temporal views approximate context; no reinstatement mechanism (`[inferred]`) |
+| Non-associative learning (habituation) | gap | no habituation mechanism ships; dedup exists but is not habituation |
+| Constructive memory / confabulation | out-of-scope | retrieval extracts, never fabricates; reflection is deterministic and injectable |
+| Spatial / cognitive map | out-of-scope | topology only: `MemoryGraph` relations, no geometry (boundary below) |
+| Future simulation | gap | no simulation module; prospective memory covers intention triggers, not simulated futures |
+| Collective / cultural memory | out-of-scope | the wiki is an external interchange substrate; scopes isolate per agent/project/user — no cultural aggregate layer |
+| Immune / epigenetic memory | out-of-scope | analogy only: invalidation/supersede is the closest shipped mechanism |
+| Reward / prediction-error learning | out-of-scope | no weight updates from reward inside a retrieval library |
+| Consciousness / qualia / agency | out-of-scope | permanent for this library: no consciousness; valence is only a recorded signal |
+| Development / degeneration | n/a | records version through validity windows; there is no lifespan-stage concept |
+
+Commits owned by the wave: T31 `dfb597d` (salience/valence), T32 `7daff62`+`13b6146`
+(metamemory confidence), T33 `ee0c5ae` (prospective), T34 `eb31465` (procedural), T35 `89dafe7`
+(retention), T36 `91404d7` (activation), T37 `5ef4484` (schema), T38 `d881f74` (transactive),
+T39 `5c8c4c2` (executive ops + source monitoring), T40 (this record), plus the GPUI memory-view
+crate `gpui-memory-view/` (`6e38da4`; design docs in `design/memory-view/`) and the Python
+exporter (T44) when it exists — not shipped yet.
+
+### Out-of-scope boundaries and reopen conditions
+
+Each out-of-scope item carries its boundary and the condition that would reopen it; biological
+references stay metaphor, never claims:
+
+| Item | Boundary | Reopen condition |
+| --- | --- | --- |
+| Spatial / cognitive map | no geometry or coordinates; relational topology only (`src/memory_graph.py`) | a measured advantage of geometric embedding over graph topology on this repo's bench corpus, paired and pre-registered (same gate shape as the Neo4j record above) |
+| Consciousness / qualia / agency | this library has no consciousness; salience/valence/confidence are recorded signals, never experience | none — permanent for this library by construction |
+| Immune / epigenetic memory | analogy only; invalidation/supersede and reflection are the closest shipped mechanisms | a concrete memory mechanism is requested and measured on its own scenario |
+| Reward / prediction-error RL | no learning-from-reward inside the retrieval library | a separate learning module outside this library, with its own measured evidence |
+| Collective / cultural memory | the wiki is an external interchange substrate; scopes isolate per agent/project/user | a measured need for cross-scope cultural aggregation with its own visibility/privacy model |
+| Constructive memory / confabulation | retrieval extracts, never fabricates; reflection is deterministic and injectable | none planned — a generative surface would belong to the host, not this library |
+| Sensory buffer (`l1`) | documentation-only metaphor; no runtime adapter | a caller asks for a runtime `l1` adapter (Open question 2) |
+
 ## Open questions
 
 1. Who schedules `digest`? The design keeps it a manual/explicit curation step
