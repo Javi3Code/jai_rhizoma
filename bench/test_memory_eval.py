@@ -1201,6 +1201,160 @@ def test_retention_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
     }
 
 
+# --- the activation memory slice (T36) ----------------------------------------------
+
+
+def test_activation_slice_meets_its_documented_shape():
+    """The T36 slice: seeded relations measured through the pure functions.
+
+    The slice is our own deterministic scenario measurement (S17/S18): the
+    label must say it is a scenario metric and not LongMemEval, the disclaimer
+    must carry the exact quality-claim boundary, and every documented key must
+    be present.
+    """
+    from memory_eval import NOW_ISO, run_memory_eval
+
+    report = run_memory_eval(42)
+    assert "activation" in report, "the activation slice rides as a top-level key"
+    act = report["activation"]
+    for key in (
+        "label",
+        "disclaimer",
+        "method",
+        "now",
+        "seed_count",
+        "relation_count",
+        "metrics",
+        "rows",
+    ):
+        assert key in act, f"missing activation key {key}"
+    assert set(act["metrics"]) == {
+        "top1_accuracy",
+        "invalidated_excluded",
+        "budget_respected",
+        "determinism",
+    }
+    assert act["now"] == NOW_ISO, "the slice reads the scenario's pinned instant"
+    assert "not LongMemEval" in act["label"]
+    assert "S18" in act["label"]
+    assert "T36" in act["label"]
+    assert (
+        "deterministic scenario metrics, not a quality claim"
+        in act["disclaimer"].lower()
+    )
+
+
+def test_activation_metrics_are_exact_and_pinned():
+    """Every activation metric is exact over the seeded scenario (seed 42).
+
+    Nearest-neighbour amplification: each chain query's seed is its current
+    fact and the gold top-1 is the superseded fact -- the heaviest valid edge
+    of the seeded graph. The contradicts edge invalidated before the pinned
+    instant is never traversed, the §5.5 budget is respected, and two
+    insertion orders of the same relation set give the same maps.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    metrics = report["activation"]["metrics"]
+    assert metrics["top1_accuracy"] == 1.0
+    assert metrics["invalidated_excluded"] is True
+    assert metrics["budget_respected"] is True
+    assert metrics["determinism"] is True
+
+
+def test_activation_rows_derive_from_the_seeded_graph():
+    """No claim without data: the rows are plain facts about the seeded relations.
+
+    Each row's activation map is recomputed through the shipped module over the
+    slice's own relation graph, its top-1 comes from ``top_activated``'s
+    documented total order, the invalidated target never appears in any map,
+    and the additions stay inside the per-hop budget ``total_factor * len(seeds)`
+    times the hop count -- exact data, not a bound.
+    """
+    from memory_activation import spread_activation, top_activated
+    from memory_eval import build_activation_graph, build_scenario, run_memory_eval
+
+    report = run_memory_eval(42)
+    act = report["activation"]
+    relations = build_activation_graph(42)
+    scenario = build_scenario(42)
+    pairs_by_family = {pair["family"]: pair for pair in scenario["pairs"]}
+    invalidated_target = pairs_by_family["unknown"]["earlier_id"]
+
+    assert act["seed_count"] == len(scenario["queries"]) == 4
+    assert act["relation_count"] == len(relations) == 16
+    assert len(act["rows"]) == 4
+    for row in act["rows"]:
+        scores = spread_activation(relations, [row["seed_id"]], now=act["now"])
+        assert row["activation"] == scores, row
+        neighbours = {
+            key: value for key, value in scores.items() if key != row["seed_id"]
+        }
+        top = top_activated(neighbours, limit=1)
+        assert row["top1_id"] == top[0][0], row
+        assert row["top1_correct"] == (row["top1_id"] == row["gold_id"]), row
+        assert invalidated_target not in scores, (
+            "an edge invalidated at the pinned instant is never activated"
+        )
+        # The seeded graph's exact shape: seed + obsolete + branch + filler.
+        assert row["additions"] == 3, row
+        assert row["additions"] <= 2 * 2 * 1, row  # hops(2) * total_factor(2) * seeds(1)
+    assert all(row["top1_correct"] for row in act["rows"])
+
+
+def test_activation_builder_is_seeded_and_deterministic():
+    """The builder is seeded like the scenario: same seed, same graph.
+
+    The relation structure (ids, kinds, weights, instants) is fixed by the
+    slice, so every metric is seed-independent; the document titles the rows
+    carry come from the scenario's seed, so a different seed draws different
+    titles while the structure stays identical.
+    """
+    from memory_eval import build_activation_graph, run_memory_eval
+
+    first = build_activation_graph(42)
+    assert first == build_activation_graph(42)
+    other = build_activation_graph(7)
+    shape = lambda relations: [
+        (r.src_id, r.dst_id, r.kind, r.weight, r.valid_from, r.invalid_at)
+        for r in relations
+    ]
+    assert shape(other) == shape(first), "the slice's structure is seed-independent"
+    titles_42 = [row["seed_title"] for row in run_memory_eval(42)["activation"]["rows"]]
+    titles_7 = [row["seed_title"] for row in run_memory_eval(7)["activation"]["rows"]]
+    assert titles_42 != titles_7, "a different seed must draw different titles"
+
+
+def test_activation_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
+    """The slice is a function of the scenario and folds nothing into ``metrics``.
+
+    Same seed, same activation numbers; the new top-level key never appears
+    inside the pinned ``metrics`` mapping (S3: the result contract is frozen).
+    """
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert first["activation"] == second["activation"]
+    assert "activation" not in first["metrics"]
+    assert set(first["metrics"]) == {
+        "current_fact_hit@1",
+        "current_fact_hit@5",
+        "current_fact_hit@10",
+        "obsolete_recovered@1",
+        "obsolete_recovered@5",
+        "obsolete_recovered@10",
+        "missed",
+        "missed_mean",
+        "tokens_consumed",
+        "tokens_consumed_mean",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "conflict_resolved",
+    }
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

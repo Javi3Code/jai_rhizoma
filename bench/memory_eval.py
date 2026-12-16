@@ -57,6 +57,14 @@ What is evaluated, all through the existing components -- nothing re-implemented
   already-archived items -- reported under the top-level ``retention`` key
   with exact, pinned scenario metrics. It adds no key to ``metrics``: the
   pinned metrics keep their exact keys and values.
+* activation memory slice (T36): ``src/memory_activation``'s pure functions
+  over a seeded small relation graph on the scenario's own document ids --
+  spreading activation with per-hop and time decay, measured on a chain +
+  branch + invalidated-edge graph: nearest-neighbour amplification top-1
+  accuracy against gold, the invalidated edge never activated, the §5.5
+  budget respected and determinism -- reported under the top-level
+  ``activation`` key with exact, pinned scenario metrics. It adds no key to
+  ``metrics``: the pinned metrics keep their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -84,7 +92,9 @@ structures the pinned metrics are measured over), the ``calibration`` slice
 and the ``prospective`` slice (the seeded intentions measured at the pinned
 instant, T33) and the ``procedural`` slice (the seeded procedures measured
 through the module's pure functions, T34) and the ``retention`` slice (the
-seeded retention items measured through the module's pure functions, T35).
+seeded retention items measured through the module's pure functions, T35) and
+the ``activation`` slice (the seeded relation graph spread through the
+activation module's pure functions, T36).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -118,7 +128,16 @@ from contradiction import (  # noqa: E402
     resolve_invalidations,
 )
 from memory import MemoryFactors  # noqa: E402
-from memory_graph import RELATION_KINDS, MemoryGraph  # noqa: E402
+from memory_graph import (  # noqa: E402
+    EXPANSION_TOTAL_FACTOR,
+    RELATION_KINDS,
+    MemoryGraph,
+    Relation,
+)
+from memory_activation import (  # noqa: E402
+    spread_activation,
+    top_activated,
+)
 from memory_prospective import (  # noqa: E402
     Intention,
     complete_intention,
@@ -1799,6 +1818,214 @@ def evaluate_retention(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     }
 
 
+# --- the activation memory slice (T36) --------------------------------------------------
+#
+# The spreading-activation/priming surface of S9, measured on this scenario's
+# own deterministic construction: a seeded small relation graph over the
+# scenario's document ids -- a chain (current -> obsolete), a branch edge and
+# one edge invalidated before the pinned instant -- measured through
+# src/memory_activation's pure functions at the pinned instant. Every metric
+# is exact arithmetic over the seeded graph -- no quality claim (S4), no
+# result-contract key added (S3), and the slice is our own scenario, not
+# LongMemEval (S17/S18).
+
+# The fixed instants of the slice's edges, relative to the pinned NOW_ISO
+# (2026-07-15T00:00:00+00:00): the valid edges start five days before now
+# (a 5/30 half-life age), and the invalidated edge closes three days before
+# now -- inside the validity window, so it is never traversed.
+ACTIVATION_EDGE_VALID_FROM = "2026-07-10T00:00:00+00:00"
+ACTIVATION_INVALIDED_AT = "2026-07-12T00:00:00+00:00"
+
+# The fixed edge weights: the supersedes edge of each chain is the heaviest
+# valid edge of its seed's adjacency (the gold top-1), the mentions branch is
+# lighter, the invalidated contradicts edge is the heaviest of all (it would
+# win on weight alone if the validity window did not exclude it), and the
+# two-hop precedes edge sits between them.
+ACTIVATION_SUPERSEDES_WEIGHT = 0.9
+ACTIVATION_MENTIONS_WEIGHT = 0.6
+ACTIVATION_INVALIDATED_WEIGHT = 1.0
+ACTIVATION_PRECEDES_WEIGHT = 0.8
+
+ACTIVATION_LABEL = (
+    "own deterministic scenario activation slice (T36/S9): spreading "
+    "activation and priming -- per-hop decay and time decay over the "
+    "scenario's own MemoryGraph relations -- measured through "
+    "src/memory_activation's pure functions. Deterministic scenario metrics, "
+    "not a quality claim; not LongMemEval (S17), and no comparative "
+    "percentage claim against any benchmark (S18)."
+)
+
+ACTIVATION_DISCLAIMER = (
+    "Deterministic scenario metrics, not a quality claim: every number here "
+    "is exact arithmetic over this scenario's own seeded relation graph, "
+    "measured through the shipped module's pure functions at the pinned "
+    "instant."
+)
+
+ACTIVATION_METHOD = (
+    "src/memory_activation pure functions over the seeded relations: "
+    "spread_activation (seeds at 1.0; each hop multiplies the parent "
+    "activation by decay_per_hop x edge weight x 0.5^(age_days/half_life_days) "
+    "from the edge's valid_from; edges with invalid_at <= now are never "
+    "traversed; the §5.5 budget constants per_fact=3, total_factor=2 and "
+    "min_weight=0.5 gate every hop) and top_activated (score desc, id asc). "
+    "The clock is injected: now is the scenario's pinned NOW_ISO. Offline, "
+    "stdlib only, deterministic per seed."
+)
+
+
+def build_activation_graph(seed: int = DEFAULT_SEED) -> Tuple[Relation, ...]:
+    """The slice's seeded relation graph: the structure is fixed, the titles seeded.
+
+    Sixteen relations over the scenario's own document ids -- four per chain
+    query: the ``supersedes`` edge back to the query's obsolete fact (the gold
+    nearest neighbour, the heaviest valid edge of the seed's adjacency), a
+    ``mentions`` branch edge to a distinct neutral fact of the scenario (one
+    per chain, so the four chains never cross-talk), a ``contradicts`` edge to
+    the unknown-pair fact invalidated before the pinned instant (never
+    traversed), and a two-hop ``precedes`` edge from the obsolete fact to the
+    session-1 filler note. The relation structure (ids, kinds, weights,
+    instants) is seed-independent -- every metric is exact -- while the
+    document titles the rows carry come from the scenario's seed.
+    """
+    scenario = build_scenario(seed)
+    pairs_by_family = {pair["family"]: pair for pair in scenario["pairs"]}
+    invalidated_target = pairs_by_family["unknown"]["earlier_id"]
+    filler_id = next(
+        doc["id"]
+        for doc in scenario["documents"]
+        if doc["session"] == 1 and not doc["scope"]
+    )
+    # One distinct branch fact per chain, drawn from the scenario's own
+    # families: a shared branch node would cross-link the four chains and leak
+    # other chains' facts into one seed's activation map.
+    branch_ids = (
+        pairs_by_family["contradiction"]["earlier_id"],
+        pairs_by_family["duplicate"]["earlier_id"],
+        pairs_by_family["complementary"]["earlier_id"],
+        pairs_by_family["complementary"]["later_id"],
+    )
+    relations: List[Relation] = []
+    for query, branch_id in zip(scenario["queries"], branch_ids):
+        current_id = query["relevant_ids"][0]
+        obsolete_id = query["obsolete_ids"][0]
+        relations.append(
+            Relation(
+                src_id=current_id,
+                dst_id=obsolete_id,
+                kind="supersedes",
+                weight=ACTIVATION_SUPERSEDES_WEIGHT,
+                valid_from=ACTIVATION_EDGE_VALID_FROM,
+            )
+        )
+        relations.append(
+            Relation(
+                src_id=current_id,
+                dst_id=branch_id,
+                kind="mentions",
+                weight=ACTIVATION_MENTIONS_WEIGHT,
+                valid_from=ACTIVATION_EDGE_VALID_FROM,
+            )
+        )
+        relations.append(
+            Relation(
+                src_id=current_id,
+                dst_id=invalidated_target,
+                kind="contradicts",
+                weight=ACTIVATION_INVALIDATED_WEIGHT,
+                valid_from=ACTIVATION_EDGE_VALID_FROM,
+                invalid_at=ACTIVATION_INVALIDED_AT,
+            )
+        )
+        relations.append(
+            Relation(
+                src_id=obsolete_id,
+                dst_id=filler_id,
+                kind="precedes",
+                weight=ACTIVATION_PRECEDES_WEIGHT,
+                valid_from=ACTIVATION_EDGE_VALID_FROM,
+            )
+        )
+    return tuple(relations)
+
+
+def evaluate_activation(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The activation slice: the pure functions over the seeded relation graph.
+
+    Nearest-neighbour amplification: each chain query's seed is its current
+    fact and the gold top-1 is the superseded fact -- the heaviest valid edge
+    of the seed's adjacency, so the strongest path wins under the documented
+    decay. The contradicts edge invalidated before the pinned instant must
+    never appear in any activation map. The §5.5 budget is respected: the
+    additions stay inside ``hops * total_factor * len(seeds)`` (the module's
+    per-hop budget, asserted as exact data in the rows). Determinism is
+    measured over two insertion orders: the reversed relation tuple must give
+    identical maps. All four metrics are exact over this scenario.
+    """
+    scenario = build_scenario(seed)
+    docs = _docs_by_id(scenario)
+    pairs_by_family = {pair["family"]: pair for pair in scenario["pairs"]}
+    invalidated_target = pairs_by_family["unknown"]["earlier_id"]
+    relations = build_activation_graph(seed)
+    reversed_relations = tuple(reversed(relations))
+    now = NOW_ISO
+
+    top1_correct = 0
+    invalidated_excluded = True
+    budget_respected = True
+    determinism = True
+    rows: List[Dict[str, Any]] = []
+    # The module's documented defaults, stated as data for the budget bound.
+    hops = 2
+    budget_per_seed = EXPANSION_TOTAL_FACTOR
+    for query in scenario["queries"]:
+        seed_id = query["relevant_ids"][0]
+        gold_id = query["obsolete_ids"][0]
+        scores = spread_activation(relations, [seed_id], now=now)
+        # The top-1 is read over the activated neighbours: the seed itself is
+        # the query's starting point, not a candidate for nearest-neighbour
+        # amplification.
+        neighbours = {key: value for key, value in scores.items() if key != seed_id}
+        top = top_activated(neighbours, limit=1)
+        top1_id = top[0][0] if top else None
+        correct = top1_id == gold_id
+        top1_correct += 1 if correct else 0
+        if invalidated_target in scores:
+            invalidated_excluded = False
+        additions = len(scores) - 1
+        if additions > hops * budget_per_seed:
+            budget_respected = False
+        scores_reversed = spread_activation(reversed_relations, [seed_id], now=now)
+        if scores_reversed != scores:
+            determinism = False
+        rows.append(
+            {
+                "seed_id": seed_id,
+                "seed_title": docs[seed_id].get("title", ""),
+                "gold_id": gold_id,
+                "top1_id": top1_id,
+                "top1_correct": correct,
+                "additions": additions,
+                "activation": dict(sorted(scores.items())),
+            }
+        )
+    return {
+        "label": ACTIVATION_LABEL,
+        "disclaimer": ACTIVATION_DISCLAIMER,
+        "method": ACTIVATION_METHOD,
+        "now": now,
+        "seed_count": len(scenario["queries"]),
+        "relation_count": len(relations),
+        "metrics": {
+            "top1_accuracy": top1_correct / len(scenario["queries"]),
+            "invalidated_excluded": invalidated_excluded,
+            "budget_respected": budget_respected,
+            "determinism": determinism,
+        },
+        "rows": rows,
+    }
+
+
 def evaluate_calibration(
     scenario: Dict[str, Any], top_k: int, retriever: SmartRetrieval
 ) -> Dict[str, Any]:
@@ -1941,6 +2168,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
     prospective = evaluate_prospective(seed)
     procedural = evaluate_procedural(seed)
     retention = evaluate_retention(seed)
+    activation = evaluate_activation(seed)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -1972,6 +2200,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         "prospective": prospective,
         "procedural": procedural,
         "retention": retention,
+        "activation": activation,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],
