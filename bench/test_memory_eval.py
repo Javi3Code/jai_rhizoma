@@ -419,6 +419,97 @@ def test_ability_slice_numbers_derive_from_the_reported_structures():
     )
 
 
+# --- the metamemory calibration slice (T32) --------------------------------------
+
+
+def test_calibration_slice_meets_its_documented_shape():
+    """The T32 slice: ECE, accuracy, bins and the abstention check, labelled.
+
+    The slice is our own deterministic scenario measurement (S17/S18): the
+    label must say it is a scenario metric and not LongMemEval, and every
+    documented key must be present.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    cal = report["calibration"]
+    for key in (
+        "label",
+        "n_bins",
+        "confidence_ece",
+        "confidence_accuracy",
+        "confidence_bins",
+        "pairs",
+        "abstention_confidence",
+        "method",
+    ):
+        assert key in cal, f"missing calibration key {key}"
+    assert cal["n_bins"] == 10
+    assert 0.0 <= cal["confidence_ece"] <= 1.0
+    assert 0.0 <= cal["confidence_accuracy"] <= 1.0
+    assert "not LongMemEval" in cal["label"]
+    assert "scenario metric" in cal["label"]
+    assert "S18" in cal["label"]
+
+
+def test_calibration_numbers_derive_from_the_reported_pairs():
+    """No claim without data: the ECE and the bins are arithmetic over ``pairs``.
+
+    Every pair's confidence comes from the ranked rows of its own query and its
+    correctness is the gold top-1 verdict, so the slice cannot drift from the
+    pinned evidence: the same pairs recomputed through ``metamemory`` give the
+    same numbers, and the accuracy equals the pinned ``current_fact_hit@1``.
+    """
+    from memory_eval import run_memory_eval
+    from metamemory import expected_calibration_error, reliability_bins
+
+    report = run_memory_eval(42)
+    cal = report["calibration"]
+    pairs = [(p["confidence"], p["correct"]) for p in cal["pairs"]]
+    assert len(pairs) == 4, "one pair per chain query"
+    assert cal["confidence_ece"] == expected_calibration_error(pairs, n_bins=cal["n_bins"])
+    assert cal["confidence_bins"] == list(
+        reliability_bins(pairs, n_bins=cal["n_bins"])
+    )
+    assert cal["confidence_accuracy"] == sum(
+        1 for _, correct in pairs if correct
+    ) / len(pairs)
+    # The pinned evidence: current_fact_hit@1 == 1.0, so every gold top-1 is right.
+    assert cal["confidence_accuracy"] == 1.0
+    for pair in cal["pairs"]:
+        assert 0.0 <= pair["confidence"] <= 1.0
+        assert pair["correct"] in (0, 1)
+        assert pair["query"]
+
+
+def test_abstention_confidence_is_zero_on_zero_overlap_queries():
+    """The abstention check: confidence reads 0.0 where the corpus supports nothing.
+
+    The abstention queries have zero overlap with the corpus, the keyword
+    branch abstains (T30) and the ranking comes back empty, so
+    ``confidence_from_results`` reads the abstention floor: every abstention
+    query reports confidence exactly 0.0.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    abst = report["calibration"]["abstention_confidence"]
+    assert abst["queries"] == 6
+    assert abst["mean_confidence"] == 0.0
+    assert abst["max_confidence"] == 0.0
+    assert abst["check_passed"] is True
+    assert "0.0" in abst["check"]
+
+
+def test_calibration_is_deterministic_across_runs():
+    """The calibration slice is a function of the scenario: same seed, same data."""
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert first["calibration"] == second["calibration"]
+
+
 def test_existing_metric_keys_and_values_are_untouched_by_the_slices():
     """The slices add a new key; the pinned metrics keep their exact shape.
 

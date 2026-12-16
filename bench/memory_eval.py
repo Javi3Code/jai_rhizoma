@@ -30,7 +30,13 @@ What is evaluated, all through the existing components -- nothing re-implemented
   the LongMemEval ability vocabulary (information_extraction,
   multi_session_reasoning, temporal_reasoning, knowledge_update, abstention),
   reported under ``ability_slices`` beside the pinned metrics, which keep
-  their exact keys and values.
+  their exact keys and values;
+* metamemory calibration slice (T32): the ranking's own confidence --
+  ``src/metamemory.confidence_from_results`` over the ranked rows of each
+  chain query, scored against the gold top-1 verdict -- reported under the
+  top-level ``calibration`` key with the expected calibration error, the
+  reliability bins and the abstention-confidence check. It adds no key to
+  ``metrics``: the pinned metrics keep their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -50,10 +56,11 @@ Output: JSON on stdout (or ``--out``), with the measured metrics --
 ``conflict_resolved``, ``missed``, ``tokens_consumed`` (the documented stdlib
 whitespace-split estimate, imported from ``run_benchmark``), p50/p95 latency and
 the corpus/session counts -- plus the per-query records, the conflict table, the
-temporal table, the graph expansion result, the scope check and the
+temporal table, the graph expansion result, the scope check, the
 ``ability_slices`` breakdown (the five ability slices; the pinned metrics keep
 their shape and values, and the slice numbers are derived from the same
-structures the pinned metrics are measured over).
+structures the pinned metrics are measured over) and the ``calibration`` slice
+(the metamemory confidence of the ranking, measured with ECE on this scenario).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -88,6 +95,11 @@ from contradiction import (  # noqa: E402
 )
 from memory import MemoryFactors  # noqa: E402
 from memory_graph import RELATION_KINDS, MemoryGraph  # noqa: E402
+from metamemory import (  # noqa: E402
+    confidence_from_results,
+    expected_calibration_error,
+    reliability_bins,
+)
 from providers import KeywordProvider  # noqa: E402
 from run_benchmark import estimate_tokens, keyword_score, tokenize  # noqa: E402
 from smart_retrieval import SmartRetrieval  # noqa: E402
@@ -966,6 +978,118 @@ def compute_ability_slices(
     }
 
 
+# --- the metamemory calibration slice (T32) ---------------------------------------
+#
+# The ranking's confidence in itself, measured with the expected calibration
+# error over the scenario's own gold verdicts. The confidence is read from the
+# ranked rows the shipped retrieval already produced (``hybrid_score``, the
+# documented ordering key, with ``keyword_score`` as fallback -- see
+# ``src/metamemory``): no result-contract key is added or changed (S3), and the
+# numbers are a function of this deterministic scenario (S4). It is a scenario
+# metric, not a LongMemEval ability (S17/S18), and it rides beside ``metrics``,
+# which keep their exact keys and values.
+
+CALIBRATION_N_BINS = 10
+
+CALIBRATION_LABEL = (
+    "own deterministic scenario calibration slice (T32/S5): the ranking's "
+    "confidence estimated by src/metamemory.confidence_from_results over the "
+    "scenario's own queries, measured with the expected calibration error. A "
+    "scenario metric of this deterministic construction, not LongMemEval "
+    "(S17), and no comparative percentage claim against any benchmark (S18)."
+)
+
+CALIBRATION_METHOD = (
+    "confidence: src/metamemory.confidence_from_results over the ranked rows "
+    "of each chain query (hybrid_score, the documented ordering key, with "
+    "keyword_score as fallback); correctness: the gold top-1 verdict -- the "
+    "retrieved first row is the query's current fact; ECE: "
+    "src/metamemory.expected_calibration_error with 10 equal-width bins over "
+    "the four chain-query pairs; abstention check: the same confidence over "
+    "the seed's zero-overlap abstention queries, where the keyword branch "
+    "abstains (T30) and the ranking is empty, so confidence reads the "
+    "abstention floor 0.0. Note the formula's documented edge: when the top "
+    "scores tie (the keyword overlap of the current and the obsolete fact can "
+    "be identical, the recency tie-break deciding the order), the margin is 0 "
+    "and the confidence reads the floor -- an honest statement about the "
+    "lexical evidence, not a retrieval failure. Offline, stdlib only, "
+    "deterministic per seed."
+)
+
+
+def evaluate_calibration(
+    scenario: Dict[str, Any], top_k: int, retriever: SmartRetrieval
+) -> Dict[str, Any]:
+    """The metamemory calibration of the ranking, measured on this scenario.
+
+    Same pool build and same ``smart_search`` call as ``evaluate_retrieval`` --
+    nothing re-implemented. Per chain query the confidence comes from
+    ``confidence_from_results`` over the ranked rows and the correctness from
+    the gold top-1 verdict (the retrieved first row is the query's current
+    fact), so the ECE is plain arithmetic over measured pairs -- no claim
+    without data, and the reliability bins travel beside the number. The
+    abstention queries are measured the same way: the keyword branch abstains
+    on zero-overlap queries (T30), the ranking is empty and the confidence
+    reads the documented abstention floor 0.0.
+    """
+    pair_rows: List[Dict[str, Any]] = []
+    for query in scenario["queries"]:
+        pool = _pool(scenario, query["text"])
+        ranked = retriever.smart_search(query["text"], keyword_results=pool, top_k=top_k)
+        confidence = confidence_from_results(ranked)
+        correct = (
+            1
+            if ranked and ranked[0].get("id") == query["relevant_ids"][0]
+            else 0
+        )
+        pair_rows.append(
+            {
+                "query": query["text"],
+                "project": query["project"],
+                "confidence": confidence,
+                "correct": correct,
+            }
+        )
+    pairs = [(row["confidence"], row["correct"]) for row in pair_rows]
+    ece = expected_calibration_error(pairs, n_bins=CALIBRATION_N_BINS)
+    accuracy = (
+        sum(correct for _, correct in pairs) / len(pairs) if pairs else 0.0
+    )
+    bins = list(reliability_bins(pairs, n_bins=CALIBRATION_N_BINS))
+
+    abstention_confidences: List[float] = []
+    for query in build_abstention_queries(scenario["seed"]):
+        pool = _pool(scenario, query["text"])
+        ranked = retriever.smart_search(query["text"], keyword_results=pool, top_k=top_k)
+        abstention_confidences.append(confidence_from_results(ranked))
+    abstention = {
+        "queries": len(abstention_confidences),
+        "mean_confidence": (
+            sum(abstention_confidences) / len(abstention_confidences)
+            if abstention_confidences
+            else 0.0
+        ),
+        "max_confidence": max(abstention_confidences, default=0.0),
+        "check": (
+            "every abstention query reports confidence exactly 0.0: the "
+            "keyword branch abstains on zero-overlap queries (T30), the "
+            "ranking is empty and confidence_from_results reads the "
+            "abstention floor 0.0"
+        ),
+        "check_passed": all(value == 0.0 for value in abstention_confidences),
+    }
+    return {
+        "label": CALIBRATION_LABEL,
+        "n_bins": CALIBRATION_N_BINS,
+        "confidence_ece": ece,
+        "confidence_accuracy": accuracy,
+        "confidence_bins": bins,
+        "pairs": pair_rows,
+        "abstention_confidence": abstention,
+        "method": CALIBRATION_METHOD,
+    }
+
+
 # --- aggregation and the report ----------------------------------------------------
 
 
@@ -1013,6 +1137,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         scenario, top_k, retriever, build_abstention_queries(seed)
     )
     slices = compute_ability_slices(conflicts, temporal, rows, abstention, top_k)
+    calibration = evaluate_calibration(scenario, top_k, retriever)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -1040,6 +1165,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         },
         "metrics": metrics,
         "ability_slices": slices,
+        "calibration": calibration,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],
