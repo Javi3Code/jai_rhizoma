@@ -24,6 +24,10 @@ def get_ts_tool_info(path: pathlib.Path):
         "find_related": {
             "description": extract_constant("FIND_RELATED_DESCRIPTION"),
             "promptSnippet": extract_constant("FIND_RELATED_PROMPT_SNIPPET")
+        },
+        "build_context": {
+            "description": extract_constant("BUILD_CONTEXT_DESCRIPTION"),
+            "promptSnippet": extract_constant("BUILD_CONTEXT_PROMPT_SNIPPET")
         }
     }
 
@@ -42,6 +46,9 @@ def get_python_tool_info(path: pathlib.Path):
         },
         "find_related": {
             "description": extract_constant("FIND_RELATED_DESCRIPTION")
+        },
+        "build_context": {
+            "description": extract_constant("BUILD_CONTEXT_DESCRIPTION")
         }
     }
 
@@ -56,6 +63,10 @@ def test_tool_descriptions():
     # (b) same for find_related
     assert ts_info["find_related"]["description"] == py_info["find_related"]["description"], \
         f"find_related mismatch\nTS: {ts_info['find_related']['description']}\nPY: {py_info['find_related']['description']}"
+
+    # (b2) same for build_context (T15 / S6)
+    assert ts_info["build_context"]["description"] == py_info["build_context"]["description"], \
+        f"build_context mismatch\nTS: {ts_info['build_context']['description']}\nPY: {py_info['build_context']['description']}"
 
     # (c) each description contains its trigger markers
     # smart_search: "after mem_search", "3+ chars", "max 8", "no stemming",
@@ -79,12 +90,23 @@ def test_tool_descriptions():
     assert "a failed Engram read or provider call" in fr_desc
     assert "not proof that nothing related exists" in fr_desc
 
+    # build_context: the budget contract and the "one packed context" trigger
+    # must both be stated in the description
+    bc_desc = ts_info["build_context"]["description"]
+    assert "token-budgeted context" in bc_desc
+    assert "max_tokens budget" in bc_desc
+    assert "strict" in bc_desc
+    assert "instead of a ranked list" in bc_desc
+
     # (d) both promptSnippets carry their trigger words
     # smart_search: "when keyword search is too broad"
     # find_related: "after reading" and "before saving"
+    # build_context: "one prompt" and the budget
     assert "when keyword search is too broad" in ts_info["smart_search"]["promptSnippet"]
     assert "after reading" in ts_info["find_related"]["promptSnippet"]
     assert "before saving" in ts_info["find_related"]["promptSnippet"]
+    assert "one prompt" in ts_info["build_context"]["promptSnippet"]
+    assert "max_tokens budget" in ts_info["build_context"]["promptSnippet"]
 
 def test_the_published_descriptors_carry_those_constants():
     """The description a client reads over `tools/list` *is* the constant pinned
@@ -97,7 +119,8 @@ def test_the_published_descriptors_carry_those_constants():
 
     assert mcp.TOOLS["smart_search"]["description"] == mcp.SMART_SEARCH_DESCRIPTION
     assert mcp.TOOLS["find_related"]["description"] == mcp.FIND_RELATED_DESCRIPTION
-    assert list(mcp.TOOLS) == ["smart_search", "find_related"]
+    assert mcp.TOOLS["build_context"]["description"] == mcp.BUILD_CONTEXT_DESCRIPTION
+    assert list(mcp.TOOLS) == ["smart_search", "find_related", "build_context"]
 
 
 if __name__ == "__main__":

@@ -395,8 +395,23 @@ def _call(settings: dict, tool: str, args_json: str) -> int:
             scope=args.get("scope"),
         )
         payload = {"error": error} if error is not None else results
+    elif tool == "build_context":
+        # The one instrumented execution path both transports travel (T15):
+        # max_tokens validation and scope validation happen inside it, and a
+        # ValueError travels here as an error payload, like every other error.
+        try:
+            bundle, error = mcp.run_build_context(
+                args.get("query", ""),
+                args.get("max_tokens"),
+                top_k=args.get("top_k", 10),
+                scope=args.get("scope"),
+            )
+        except ValueError as e:
+            payload = {"error": str(e)}
+        else:
+            payload = {"error": error} if error is not None else bundle
     else:
-        sys.stderr.write(f"unknown tool {tool!r}; expected smart_search | find_related\n")
+        sys.stderr.write(f"unknown tool {tool!r}; expected smart_search | find_related | build_context\n")
         return 2
     print(json.dumps(payload, ensure_ascii=False))
     return 0
@@ -405,7 +420,7 @@ def _call(settings: dict, tool: str, args_json: str) -> int:
 def main():
     if len(sys.argv) < 2:
         sys.stderr.write(
-            "Usage: settings_bridge.py <settings.json> [--call smart_search|find_related --args '<json>']\n"
+            "Usage: settings_bridge.py <settings.json> [--call smart_search|find_related|build_context --args '<json>']\n"
         )
         sys.exit(1)
 

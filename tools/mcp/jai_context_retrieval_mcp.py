@@ -12,6 +12,7 @@ if _SRC not in sys.path:
 
 import telemetry
 import gating
+from context_builder import build_context
 
 # Embeddings live next to telemetry, in the one state directory this project
 # owns. Without a disk cache every new MCP process re-embeds the whole corpus:
@@ -42,6 +43,7 @@ def resolve_cache_path(env_value: Optional[str]) -> Optional[str]:
 
 SMART_SEARCH_DESCRIPTION = "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings."
 FIND_RELATED_DESCRIPTION = "Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists."
+BUILD_CONTEXT_DESCRIPTION = "Assemble the definitive token-budgeted context for one prompt from ranked memories. It runs the same retrieval as smart_search — embeddings, rerank, calibrated fusion, optional scope filter — and packs the results into a strict max_tokens budget, ordered by relevance, trust and recency, deduplicated by id and content. It returns the bundle text, the included items, the dropped ones and the token counts. Use it when a prompt needs one packed context instead of a ranked list."
 
 # ---------------------------------------------------------------------------
 # Loadable tools (T2, S1/S2/S5).
@@ -59,7 +61,11 @@ FIND_RELATED_DESCRIPTION = "Find memories semantically related to one observatio
 # ---------------------------------------------------------------------------
 
 # Declaration order, which is also the order a client sees.
-TOOL_ORDER: Tuple[str, ...] = ("smart_search", "find_related")
+#
+# ``build_context`` (T15 / S6) ships without a switch: it is always loaded,
+# like the server itself. The two retrieval tools above keep their switches,
+# and disabling one of them cannot hide ``build_context``.
+TOOL_ORDER: Tuple[str, ...] = ("smart_search", "find_related", "build_context")
 
 TOOL_SWITCHES: Dict[str, str] = {
     "smart_search": "JAI_CTX_ENABLE_SMART_SEARCH",
@@ -159,6 +165,20 @@ TOOLS: Dict[str, Dict[str, Any]] = {
                 "scope": {"type": "object"},
             },
             "required": ["obs_id"],
+        },
+    },
+    "build_context": {
+        "name": "build_context",
+        "description": BUILD_CONTEXT_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "max_tokens": {"type": "integer"},
+                "top_k": {"type": "integer"},
+                "scope": {"type": "object"},
+            },
+            "required": ["query", "max_tokens"],
         },
     },
 }
@@ -816,6 +836,43 @@ def run_find_related(
     return results, None
 
 
+def run_build_context(
+    query: str,
+    max_tokens: Any,
+    top_k: int = 10,
+    scope: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The single instrumented execution path for build_context (T15 / S6).
+
+    Both transports (native bridge and MCP server) call this, so the retrieval
+    and the bundle cannot drift between them. Runs the same retrieval
+    ``smart_search`` runs -- through ``run_smart_search``, telemetry and the
+    Engram-candidate fallback included -- and packs the ranked results into a
+    strict ``max_tokens`` bundle with ``context_builder.build_context``.
+    Returns ``(bundle, error)``; exactly one is None.
+
+    *max_tokens* is validated here, on the one path both transports travel:
+    a non-positive or non-integer budget is a programming error and raises,
+    through the same path a missing parameter already travels. *scope* is
+    validated by ``run_smart_search`` before any read, like everywhere else.
+    """
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise ValueError(
+            f"Parameter max_tokens must be a positive integer, got {max_tokens!r}"
+        )
+    results, error = run_smart_search(query, top_k=top_k, scope=scope)
+    if error is not None:
+        return None, error
+    bundle = build_context(results, max_tokens=max_tokens)
+    return {
+        "text": bundle.text,
+        "items": bundle.items,
+        "dropped": bundle.dropped,
+        "tokens_used": bundle.tokens_used,
+        "max_tokens": bundle.max_tokens,
+    }, None
+
+
 def handle_call(
     name: str,
     arguments: Dict[str, Any],
@@ -860,6 +917,21 @@ def handle_call(
         if error is not None:
             return {"error": error}
         return {"content": [{"type": "text", "text": json.dumps(results)}]}
+
+    elif name == "build_context":
+        query = arguments.get("query")
+        if not query:
+            raise ValueError("Missing required parameter: query")
+
+        bundle, error = run_build_context(
+            query,
+            arguments.get("max_tokens"),
+            top_k=arguments.get("top_k", 10),
+            scope=arguments.get("scope"),
+        )
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(bundle)}]}
 
     else:
         raise ValueError(f"Tool '{name}' not found")

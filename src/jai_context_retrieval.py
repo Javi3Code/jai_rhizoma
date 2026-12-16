@@ -61,10 +61,10 @@ behind a mode switch, and the point is that read mode cannot have changed it.
 Backlinks and unlinked mentions are a side channel too — a ``dict`` beside the
 result, not a scoring change — so no recall gain is claimed for them either.
 
-Stdlib only, plus the two sibling modules it wraps or writes for:
-``smart_retrieval`` (the retriever it delegates to) and ``contradiction`` (the
-invalidation sidecar whose reader already exists), and ``dedup``'s one
-tokeniser.
+Stdlib only, plus the sibling modules it wraps or writes for:
+``smart_retrieval`` (the retriever it delegates to), ``contradiction`` (the
+invalidation sidecar whose reader already exists), ``dedup``'s one tokeniser and
+``context_builder`` (the token-budgeted assembly ``context()`` delegates to).
 """
 
 import hashlib
@@ -85,6 +85,7 @@ from contradiction import (
     resolve_invalidations_path,
     save_invalidations,
 )
+from context_builder import build_context
 from dedup import normalize_tokens
 from smart_retrieval import SmartRetrieval
 
@@ -731,6 +732,37 @@ class ContextRetrieval:
         return self.retrieval.find_related(
             obs_id, content=content, corpus=corpus, top_k=top_k, scope=scope
         )
+
+    def context(
+        self,
+        query: str,
+        *,
+        max_tokens: int,
+        top_k: Optional[int] = None,
+        scope: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """The definitive token-budgeted context for *query* (T15 / S6).
+
+        Runs ``search`` with the same ``top_k``/``scope`` contract and packs the
+        ranked results through ``context_builder.build_context``: sections
+        ordered by relevance, trust and recency, deduplicated, strict
+        ``max_tokens`` budget. The bundle is serialized with the facade's
+        dictionary convention -- ``text``, ``items``, ``dropped``,
+        ``tokens_used``, ``max_tokens`` -- so every transport (the MCP tool,
+        the settings bridge, the Pi extension) returns the same shape.
+
+        Read-only in both modes: a context is a read, like ``search``, and
+        never writes a sidecar.
+        """
+        results = self.search(query, top_k=top_k, scope=scope)
+        bundle = build_context(results, max_tokens=max_tokens)
+        return {
+            "text": bundle.text,
+            "items": bundle.items,
+            "dropped": bundle.dropped,
+            "tokens_used": bundle.tokens_used,
+            "max_tokens": bundle.max_tokens,
+        }
 
     # -- the side channels ------------------------------------------------
 

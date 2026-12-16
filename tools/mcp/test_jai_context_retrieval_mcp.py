@@ -131,7 +131,7 @@ def run_suite(env=None):
             list_req = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
             list_resp = send_request(list_req)
             assert list_resp["id"] == 2
-            assert len(list_resp["result"]["tools"]) == 2
+            assert len(list_resp["result"]["tools"]) == 3
             print("PASSED: tools/list")
 
             # 3. Call smart_search (with keyword_results to avoid Engram dependencies in test)
@@ -178,10 +178,32 @@ def run_suite(env=None):
             assert "result" in rel_resp
             print("PASSED: find_related")
 
-            # 5. Test error handling (missing parameter)
-            err_req = {
+            # 5. Call build_context (T15 / S6). The hermetic env carries no
+            # candidate pool and the keyword provider, so the honest answer is
+            # an empty bundle -- the serialization shape is what this pins.
+            ctx_req = {
                 "jsonrpc": "2.0", 
                 "id": 5, 
+                "method": "tools/call", 
+                "params": {
+                    "name": "build_context",
+                    "arguments": {"query": "test query", "max_tokens": 100}
+                }
+            }
+            ctx_resp = send_request(ctx_req)
+            assert ctx_resp["id"] == 5
+            assert "result" in ctx_resp
+            bundle = json.loads(ctx_resp["result"]["content"][0]["text"])
+            assert set(bundle) == {"text", "items", "dropped", "tokens_used", "max_tokens"}
+            assert bundle["items"] == []
+            assert bundle["tokens_used"] == 0
+            assert bundle["max_tokens"] == 100
+            print("PASSED: build_context")
+
+            # 6. Test error handling (missing parameter)
+            err_req = {
+                "jsonrpc": "2.0", 
+                "id": 6, 
                 "method": "tools/call", 
                 "params": {
                     "name": "smart_search",
@@ -189,7 +211,7 @@ def run_suite(env=None):
                 }
             }
             err_resp = send_request(err_req)
-            assert err_resp["id"] == 5
+            assert err_resp["id"] == 6
             assert "error" in err_resp
             print("PASSED: error handling (missing param)")
 
@@ -212,7 +234,9 @@ def test_a_disabled_tool_is_neither_listed_nor_callable():
         listing = server.send(
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
         )
-        assert [tool["name"] for tool in listing["result"]["tools"]] == ["find_related"]
+        # ``build_context`` (T15) has no switch, so disabling smart_search leaves
+        # find_related and build_context published.
+        assert [tool["name"] for tool in listing["result"]["tools"]] == ["find_related", "build_context"]
         refusal = server.send(
             {
                 "jsonrpc": "2.0",
@@ -404,6 +428,53 @@ def test_an_unknown_scope_value_is_rejected_through_the_error_path():
     assert resp["error"]["code"] == -32603
     assert "unknown scope kind" in resp["error"]["message"]
     assert "banana" in resp["error"]["message"]
+
+
+def test_build_context_rejects_invalid_inputs_through_the_error_path():
+    """The T15 contract: a missing, non-positive or non-integer ``max_tokens``
+    and an unknown scope kind are refused through the same JSON-RPC error path
+    the existing handlers use, before any read."""
+    cases = [
+        {"query": "q"},  # missing max_tokens
+        {"query": "q", "max_tokens": 0},
+        {"query": "q", "max_tokens": "abc"},
+        {"query": "q", "max_tokens": True},
+    ]
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        for next_id, arguments in enumerate(cases, start=2):
+            resp = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": next_id,
+                    "method": "tools/call",
+                    "params": {"name": "build_context", "arguments": arguments},
+                }
+            )
+            assert resp["id"] == next_id
+            assert "result" not in resp
+            assert resp["error"]["code"] == -32603
+            assert "max_tokens" in resp["error"]["message"]
+            assert "positive integer" in resp["error"]["message"]
+        scope_resp = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": len(cases) + 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "build_context",
+                    "arguments": {
+                        "query": "q",
+                        "max_tokens": 10,
+                        "scope": {"kind": "banana"},
+                    },
+                },
+            }
+        )
+    assert "result" not in scope_resp
+    assert scope_resp["error"]["code"] == -32603
+    assert "unknown scope kind" in scope_resp["error"]["message"]
+    assert "banana" in scope_resp["error"]["message"]
 
 
 if __name__ == "__main__":

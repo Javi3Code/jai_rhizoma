@@ -3,13 +3,15 @@
 
 Spec: odd/tasks/jai-context-retrieval.md, task T2 (S1, S2, S5).
 
-Two tools ship here — ``smart_search`` and ``find_related`` — and either one can be
-switched off without touching the other, the server or the routing. Both are
-**enabled by default**, so an install that never mentions a switch publishes
-exactly the two tools it published before: same names, same descriptions, same
-server prefix and same result envelope.
+Three tools ship here — ``smart_search``, ``find_related`` and ``build_context``
+(T15 / audit S6) — and the first two can be switched off without touching the
+other, the server or the routing. ``build_context`` ships **without a switch**:
+it is always loaded, like the server itself. Both switched tools are **enabled
+by default**, so an install that never mentions a switch publishes exactly the
+tools it published before plus ``build_context``: same names, same descriptions,
+same server prefix and same result envelope.
 
-One variable per tool, named after it:
+One variable per switchable tool, named after it:
 
     smart_search  <->  JAI_CTX_ENABLE_SMART_SEARCH  <->  enableSmartSearch
     find_related  <->  JAI_CTX_ENABLE_FIND_RELATED  <->  enableFindRelated
@@ -43,8 +45,9 @@ MCP_SERVER = os.path.join(REPO_ROOT, "tools", "mcp", "jai_context_retrieval_mcp.
 BRIDGE = os.path.join(REPO_ROOT, "tools", "settings", "settings_bridge.py")
 EXTENSION = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "index.ts")
 
-# The two tools, in the order the server publishes them.
-TOOL_NAMES = ["smart_search", "find_related"]
+# The tools, in the order the server publishes them. ``build_context`` (T15)
+# has no switch, so it is always published.
+TOOL_NAMES = ["smart_search", "find_related", "build_context"]
 
 # Everything that could let the developer's own shell change what these tests
 # observe: a credential, an endpoint, a cache path, or a switch left exported.
@@ -182,10 +185,12 @@ def test_the_enabled_tools_keep_their_names_descriptions_and_schemas():
 
     assert by_name["smart_search"]["description"] == mcp.SMART_SEARCH_DESCRIPTION
     assert by_name["find_related"]["description"] == mcp.FIND_RELATED_DESCRIPTION
+    assert by_name["build_context"]["description"] == mcp.BUILD_CONTEXT_DESCRIPTION
     for name in TOOL_NAMES:
         assert by_name[name]["inputSchema"]["type"] == "object"
     assert by_name["smart_search"]["inputSchema"]["required"] == ["query"]
     assert by_name["find_related"]["inputSchema"]["required"] == ["obs_id"]
+    assert by_name["build_context"]["inputSchema"]["required"] == ["query", "max_tokens"]
     assert set(by_name["smart_search"]["inputSchema"]["properties"]) == {
         "query",
         "top_k",
@@ -196,6 +201,12 @@ def test_the_enabled_tools_keep_their_names_descriptions_and_schemas():
         "obs_id",
         "content",
         "corpus",
+        "top_k",
+        "scope",
+    }
+    assert set(by_name["build_context"]["inputSchema"]["properties"]) == {
+        "query",
+        "max_tokens",
         "top_k",
         "scope",
     }
@@ -225,32 +236,33 @@ def test_an_explicit_true_loads_the_tool():
 @pytest.mark.parametrize(
     "variable, disabled, remaining",
     [
-        ("JAI_CTX_ENABLE_SMART_SEARCH", "smart_search", ["find_related"]),
-        ("JAI_CTX_ENABLE_FIND_RELATED", "find_related", ["smart_search"]),
+        ("JAI_CTX_ENABLE_SMART_SEARCH", "smart_search", ["find_related", "build_context"]),
+        ("JAI_CTX_ENABLE_FIND_RELATED", "find_related", ["smart_search", "build_context"]),
     ],
 )
 def test_each_switch_disables_only_its_own_tool(variable, disabled, remaining):
     with Server({variable: "false"}) as server:
         assert server.tool_names() == remaining
-        # The tool that stays is still callable, with its usual envelope.
-        arguments = search_arguments() if remaining == ["smart_search"] else related_arguments()
+        # The switched tool that stays is still callable, with its usual envelope.
+        arguments = search_arguments() if remaining[0] == "smart_search" else related_arguments()
         assert "result" in server.call(remaining[0], arguments)
 
 
-def test_both_switches_off_publish_no_tool_at_all():
+def test_both_switches_off_still_publishes_build_context():
+    """``build_context`` (T15) has no switch: the two tool switches cannot hide it."""
     with Server(
         {
             "JAI_CTX_ENABLE_SMART_SEARCH": "false",
             "JAI_CTX_ENABLE_FIND_RELATED": "false",
         }
     ) as server:
-        assert server.tool_names() == []
+        assert server.tool_names() == ["build_context"]
 
 
 @pytest.mark.parametrize("value", ["false", "FALSE", " false ", "0", "off", "no"])
 def test_every_off_spelling_disables_the_tool(value):
     with Server({"JAI_CTX_ENABLE_SMART_SEARCH": value}) as server:
-        assert server.tool_names() == ["find_related"]
+        assert server.tool_names() == ["find_related", "build_context"]
 
 
 @pytest.mark.parametrize("value", ["true", "TRUE", "1", "on", "yes"])
@@ -456,21 +468,22 @@ def base_settings(**overrides):
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")
-def test_extension_registers_both_tools_by_default(tmp_path):
+def test_extension_registers_all_three_tools_by_default(tmp_path):
     observed = run_extension(str(tmp_path), base_settings())
     assert [tool["name"] for tool in observed["tools"]] == TOOL_NAMES
     assert observed["servers"] == []
     descriptions = {tool["name"]: tool["description"] for tool in observed["tools"]}
     assert descriptions["smart_search"] == mcp.SMART_SEARCH_DESCRIPTION
     assert descriptions["find_related"] == mcp.FIND_RELATED_DESCRIPTION
+    assert descriptions["build_context"] == mcp.BUILD_CONTEXT_DESCRIPTION
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")
 @pytest.mark.parametrize(
     "overrides, expected",
     [
-        ({"enableSmartSearch": False}, ["find_related"]),
-        ({"enableFindRelated": False}, ["smart_search"]),
+        ({"enableSmartSearch": False}, ["find_related", "build_context"]),
+        ({"enableFindRelated": False}, ["smart_search", "build_context"]),
         ({"enableSmartSearch": None, "enableFindRelated": None}, TOOL_NAMES),
     ],
 )
@@ -480,12 +493,13 @@ def test_extension_registers_only_the_enabled_tools(tmp_path, overrides, expecte
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")
-def test_extension_registers_nothing_when_both_switches_are_off(tmp_path):
+def test_extension_still_registers_build_context_when_both_switches_are_off(tmp_path):
+    """``build_context`` (T15) has no switch: the two tool switches cannot hide it."""
     observed = run_extension(
         str(tmp_path),
         base_settings(enableSmartSearch=False, enableFindRelated=False),
     )
-    assert observed["tools"] == []
+    assert [tool["name"] for tool in observed["tools"]] == ["build_context"]
     assert observed["servers"] == []
 
 

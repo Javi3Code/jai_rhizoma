@@ -1,10 +1,10 @@
 /**
  * jai-context-retrieval — Pi extension.
  *
- * Exposes `smart_search` and `find_related` to Pi / Gentle Shell, configured by
- * a single settings file. Composition, not duplication: retrieval, fusion,
- * providers and tiering all live in `src/`, and this file only decides how the
- * capability is reached.
+ * Exposes `smart_search`, `find_related` and `build_context` to Pi / Gentle
+ * Shell, configured by a single settings file. Composition, not duplication:
+ * retrieval, fusion, providers and tiering all live in `src/`, and this file
+ * only decides how the capability is reached.
  *
  * Three activation questions this answers explicitly:
  *   - `enabled`   master switch. When false, nothing is registered at all.
@@ -16,6 +16,9 @@
  *                 Both default to on; `false` removes that one tool from the
  *                 native registration, and the MCP server applies the same two
  *                 switches to its own `tools/list`.
+ *
+ * `build_context` (T15 / audit S6) has no switch and is always loaded, on both
+ * transports: the two tool switches above cannot hide it.
  */
 
 import { execSync, spawnSync } from "node:child_process";
@@ -191,6 +194,18 @@ const FIND_RELATED_DESCRIPTION =
 
 const FIND_RELATED_PROMPT_SNIPPET = "find_related: semantic neighbours of one memory after reading it, or before saving a topic";
 
+const BUILD_CONTEXT_DESCRIPTION =
+  "Assemble the definitive token-budgeted context for one prompt from ranked memories. It runs the same retrieval as smart_search — embeddings, rerank, calibrated fusion, optional scope filter — and packs the results into a strict max_tokens budget, ordered by relevance, trust and recency, deduplicated by id and content. It returns the bundle text, the included items, the dropped ones and the token counts. Use it when a prompt needs one packed context instead of a ranked list.";
+
+const BUILD_CONTEXT_PROMPT_SNIPPET = "build_context: assemble the token-budgeted context for one prompt from ranked memories, under a strict max_tokens budget";
+
+const buildContextParams = Type.Object({
+  query: Type.String({ description: "Natural-language query" }),
+  max_tokens: Type.Integer({ description: "Strict token budget for the assembled context" }),
+  top_k: Type.Optional(Type.Integer({ description: "How many results to retrieve" })),
+  scope: Type.Optional(Type.Record(Type.String(), Type.Any())),
+});
+
 export default function register(pi: any): void {
   const file = settingsPath();
   const { settings, env } = loadSettings(file);
@@ -219,7 +234,7 @@ export default function register(pi: any): void {
       args: [mcpServer],
       env,
       exposure: "direct",
-      description: "Semantic search and related-memory discovery over Engram memory.",
+      description: "Semantic search, related-memory discovery and token-budgeted context assembly over Engram memory.",
     });
     console.info("jai-context-retrieval: registered as an MCP server (transport=mcp).");
     return;
@@ -261,18 +276,29 @@ export default function register(pi: any): void {
           }),
         }),
     },
+    {
+      // T15 / audit S6: no switch, always loaded — the two tool switches above
+      // cannot hide it. The bridge runs the same instrumented path as MCP.
+      name: "build_context",
+      enabled: true,
+      register: () =>
+        pi.registerTool({
+          name: "build_context",
+          label: "Build Context",
+          description: BUILD_CONTEXT_DESCRIPTION,
+          parameters: buildContextParams,
+          promptSnippet: BUILD_CONTEXT_PROMPT_SNIPPET,
+          execute: async (_id: string, params: Record<string, unknown>) => ({
+            content: [{ type: "text", text: callBridge(bridge, file, "build_context", params) }],
+            details: {},
+          }),
+        }),
+    },
   ];
 
   const loaded = tools.filter((tool) => tool.enabled);
   for (const tool of loaded) tool.register();
 
-  if (loaded.length === 0) {
-    console.info(
-      `jai-context-retrieval: no native tool loaded (transport=native, settings=${file}); ` +
-        "enableSmartSearch and enableFindRelated are both false.",
-    );
-    return;
-  }
   console.info(
     `jai-context-retrieval: registered ${loaded.map((tool) => tool.name).join(", ")} ` +
       `(transport=native, settings=${file}).`,
