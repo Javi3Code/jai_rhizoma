@@ -1,0 +1,988 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Memory Brain · 02 Corteza radial</title>
+<style>
+  :root{
+    --backdrop:#e6dfd0; --paper:#f7f2e7; --paper-2:#fbf8f1; --paper-3:#efe8d8;
+    --ink:#1e2430; --ink-2:#3d4656; --muted:#68614f;
+    --line:#d6cdb9; --line-soft:#e6decc;
+    --accent:#b03a22; --accent-ink:#fff9f2;
+    --semantic:#2a62c4; --episodic:#a1660a; --procedural:#11705b; --relational:#6d3fc0;
+    --ok:#11705b; --warn:#b3261e; --closed:#7d7668;
+    --serif:Georgia, "Iowan Old Style", "Times New Roman", serif;
+    --font:-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --mono:ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--backdrop);color:var(--ink);font-family:var(--font);font-size:12px;line-height:1.45}
+  button,input{font:inherit;color:inherit}
+  button{cursor:pointer;background:none;border:none}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+  .artboard{
+    width:1440px;height:900px;margin:0 auto;padding:16px;position:relative;
+    background:
+      radial-gradient(circle at 12% 8%, rgba(255,255,255,.55), transparent 46%),
+      linear-gradient(160deg,#ece5d6,#ddd4c0);
+  }
+  .window{
+    width:100%;height:100%;background:var(--paper);border:1px solid #c4baa4;border-radius:12px;overflow:hidden;
+    display:flex;flex-direction:column;box-shadow:0 18px 44px rgba(74,60,36,.22), 0 2px 0 rgba(255,255,255,.7) inset;
+  }
+  /* host chrome */
+  .hostbar{height:36px;flex:0 0 36px;display:flex;align-items:center;gap:12px;padding:0 14px;background:#e9e1d0;border-bottom:1px solid var(--line)}
+  .dots{display:flex;gap:6px}
+  .dots i{width:10px;height:10px;border-radius:50%;display:block;border:1px solid rgba(0,0,0,.14)}
+  .dots i:nth-child(1){background:#e0806f}.dots i:nth-child(2){background:#e3b95e}.dots i:nth-child(3){background:#8fbf85}
+  .host-title{font-size:11.5px;color:var(--ink-2);white-space:nowrap}
+  .host-title b{font-weight:600;color:var(--ink)}
+  .host-spacer{flex:1}
+  .host-pill{font-size:10.5px;color:var(--ink-2);border:1px solid var(--line);border-radius:20px;padding:2px 9px;background:var(--paper-2);white-space:nowrap}
+  .compact-btn{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--ink-2);padding:3px 8px;border:1px solid var(--line);border-radius:20px;background:var(--paper-2)}
+  .compact-btn .sw{width:20px;height:11px;border-radius:8px;background:#d2c7b0;position:relative;display:inline-block}
+  .compact-btn .sw::after{content:"";position:absolute;left:2px;top:2px;width:7px;height:7px;border-radius:50%;background:var(--paper-2)}
+  .compact-btn[aria-pressed="true"] .sw{background:var(--accent)}
+  .compact-btn[aria-pressed="true"] .sw::after{left:11px}
+
+  /* module header */
+  .modulehead{height:48px;flex:0 0 48px;display:flex;align-items:center;gap:14px;padding:0 16px;background:var(--paper);border-bottom:1px solid var(--line)}
+  .modulehead h1{font-family:var(--serif);font-size:19px;font-weight:600;margin:0;letter-spacing:-.01em;white-space:nowrap}
+  .modulehead .sub{font-size:11px;color:var(--muted);white-space:nowrap}
+  .modulehead .sub code{font-family:var(--mono);font-size:10.5px;color:var(--ink-2)}
+  .modulehead .spacer{flex:1}
+  .embed-pill{font-family:var(--mono);font-size:10px;color:var(--ink-2);border:1px dashed #b8a98c;border-radius:6px;padding:3px 8px;white-space:nowrap;background:var(--paper-2)}
+  .seg{display:flex;background:var(--paper-3);border:1px solid var(--line);border-radius:20px;padding:2px;gap:2px}
+  .seg button{padding:3px 10px;border-radius:16px;color:var(--muted);font-size:11px;white-space:nowrap}
+  .seg button[aria-pressed="true"]{background:var(--paper-2);color:var(--ink);box-shadow:0 1px 2px rgba(60,48,26,.16)}
+
+  /* workspace */
+  .workspace{flex:1;min-height:0;display:flex}
+  .rail{width:236px;flex:0 0 236px;background:var(--paper-2);border-right:1px solid var(--line);overflow-y:auto;padding:11px 14px 10px;display:flex;flex-direction:column;gap:11px}
+  .rail h2{font-family:var(--serif);font-size:11.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:0 0 6px;font-weight:600}
+  .search input{width:100%;height:32px;padding:0 10px;border-radius:18px;border:1px solid var(--line);background:var(--paper);color:var(--ink);font-size:12px}
+  .search input::placeholder{color:#847b66;font-style:italic}
+  .search-hint{font-size:10.5px;color:var(--muted);margin-top:5px}
+  .layer-list{display:flex;flex-direction:column;gap:2px}
+  .layer-btn{display:flex;align-items:center;gap:9px;width:100%;text-align:left;padding:3px 6px;border-radius:6px;color:var(--ink-2);font-size:11.5px}
+  .layer-btn:hover{background:var(--paper-3)}
+  .layer-btn[aria-pressed="false"]{opacity:.42}
+  .layer-btn .ringglyph{width:16px;height:16px;flex:0 0 16px;border-radius:50%;border:1.5px solid var(--accent);position:relative}
+  .layer-btn[data-ring="1"] .ringglyph{border-width:1.5px;transform:scale(.86)}
+  .layer-btn[data-ring="2"] .ringglyph{border-color:#c07f2a}
+  .layer-btn[data-ring="3"] .ringglyph{border-color:#3f8b78}
+  .layer-btn[data-ring="4"] .ringglyph{border-color:#7e67ad}
+  .layer-btn[data-ring="5"] .ringglyph{border-color:#6d3fc0}
+  .layer-btn[aria-pressed="false"] .ringglyph::after{content:"";position:absolute;left:-2px;top:7px;width:18px;height:1.5px;background:var(--muted);transform:rotate(-40deg)}
+  .layer-btn .ltag{font-family:var(--mono);font-size:10.5px;color:var(--ink-2);width:20px;flex:0 0 20px}
+  .layer-btn .lname{flex:1}
+  .layer-btn .lcount{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+  .scope-rows{display:flex;flex-direction:column;gap:4px;font-size:11px}
+  .scope-row{display:flex;justify-content:space-between;gap:8px}
+  .scope-row span:first-child{color:var(--muted)}
+  .scope-row code{font-family:var(--mono);font-size:10.5px;color:var(--ink-2)}
+  .kind-chips{display:flex;flex-wrap:wrap;gap:5px}
+  .kind-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:20px;border:1px solid var(--line);background:var(--paper);font-size:10.5px;color:var(--ink-2)}
+  .kind-chip .kdot{width:8px;height:8px;border-radius:50%;display:inline-block}
+  .kind-chip[aria-pressed="false"]{opacity:.38;text-decoration:line-through}
+  .kind-chip .kc{font-family:var(--mono);color:var(--muted);font-size:10px}
+  .facet-list{display:flex;flex-direction:column;gap:3px}
+  .facet{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--ink-2);padding:2px 1px;cursor:pointer;width:100%;text-align:left;border-radius:5px}
+  .facet:hover{background:var(--paper-3)}
+  .facet input{accent-color:var(--accent);width:13px;height:13px;margin:0;flex:0 0 13px}
+  .state-dot{width:9px;height:9px;border-radius:50%;flex:0 0 9px}
+  .state-dot.current{background:var(--ok)}
+  .state-dot.superseded{background:transparent;border:1.5px dashed var(--closed)}
+  .state-dot.flagged{background:var(--warn);clip-path:polygon(50% 0,100% 100%,0 100%);border-radius:0}
+  .facet .fcount{margin-left:auto;font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+  .range-row{display:flex;align-items:center;gap:8px}
+  .range-row input[type=range]{flex:1;accent-color:var(--accent);min-width:0}
+  .range-row output{font-family:var(--mono);font-size:10.5px;color:var(--ink-2);width:34px;text-align:right}
+  .rail-foot{margin-top:auto;border-top:1px solid var(--line-soft);padding-top:10px;display:flex;flex-direction:column;gap:8px}
+  .visible-count{font-size:11px;color:var(--ink-2)}
+  .visible-count strong{font-family:var(--mono);color:var(--ink)}
+  .btn-ghost{width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:18px;color:var(--ink-2);font-size:11px;background:var(--paper)}
+  .btn-ghost:hover{background:var(--paper-3);color:var(--ink)}
+
+  /* canvas */
+  .canvaswrap{flex:1;min-width:0;position:relative;overflow:hidden;background:
+    radial-gradient(circle at 50% 48%, #fdfaf3 0%, #f6f0e3 55%, #efe7d6 100%)}
+  .canvas-hint{position:absolute;top:0;left:0;right:0;height:30px;display:flex;align-items:center;justify-content:space-between;padding:0 14px;border-bottom:1px solid var(--line-soft);background:rgba(251,248,241,.8);z-index:3;font-size:10.5px;color:var(--muted)}
+  .canvas-hint b{color:var(--ink-2);font-weight:600}
+  #graph{display:block;width:100%;height:100%;padding-top:30px}
+  .legend{position:absolute;left:12px;bottom:10px;z-index:4;background:rgba(251,248,241,.94);border:1px solid var(--line);border-radius:10px;padding:9px 12px;display:flex;flex-wrap:wrap;gap:5px 14px;align-items:center;width:auto;max-width:calc(100% - 190px)}
+  .legend .lg{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--ink-2);white-space:nowrap}
+  .legend .lg .dot{width:9px;height:9px;border-radius:50%}
+  .legend .lg .ln{width:22px;height:0;border-top:2px solid var(--closed)}
+  .legend .lg .ln.dash{border-top:2px dashed var(--closed)}
+  .legend .lg .ln.arrow{border-top:2px solid var(--accent);position:relative}
+  .legend .lg .ln.arrow::after{content:"";position:absolute;right:-2px;top:-4px;border:3px solid transparent;border-left-color:var(--accent)}
+  .legend .lg .sz{background:#b9ad96;border-radius:50%;display:inline-block}
+  .zoom-chrome{position:absolute;top:42px;right:12px;z-index:4;display:flex;flex-direction:column;align-items:center;gap:3px;background:rgba(251,248,241,.95);border:1px solid var(--line);border-radius:10px;padding:5px}
+  .zoom-chrome button{width:26px;height:26px;display:grid;place-items:center;border-radius:7px;color:var(--ink-2);font-size:15px;line-height:1}
+  .zoom-chrome button:hover{background:var(--paper-3)}
+  .zoom-chrome .zlabel{font-family:var(--mono);font-size:9.5px;color:var(--muted)}
+  .minimap{position:absolute;right:12px;bottom:10px;z-index:4;background:rgba(251,248,241,.95);border:1px solid var(--line);border-radius:50%;padding:8px;width:138px;height:138px}
+  .minimap svg{display:block}
+  .minimap figcaption{position:absolute;left:50%;bottom:-18px;transform:translateX(-50%);font-size:9.5px;color:var(--muted);white-space:nowrap;background:rgba(251,248,241,.9);padding:0 4px;border-radius:3px}
+
+  #graph .node{cursor:pointer}
+  #graph .node:focus{outline:none}
+  #graph .node:focus-visible .focusring{opacity:1}
+  #graph .ring{fill:none;stroke:#d8cfbc;stroke-width:1}
+  #graph .ring.label{stroke-dasharray:2 5}
+  #graph .ringtext{font-family:var(--mono);font-size:9.5px;fill:#8b826d;paint-order:stroke;stroke:#f6f0e3;stroke-width:3px}
+  #graph .nid{font-family:var(--mono);font-size:8.5px;fill:#7d745f;text-anchor:middle;paint-order:stroke;stroke:#f6f0e3;stroke-width:2.5px;pointer-events:none}
+  #graph .nid.sel{fill:var(--ink);font-weight:600}
+  #graph .edge{fill:none;stroke:#b3a88f;stroke-width:1.1;opacity:.85}
+  #graph .edge.closed{stroke:#8d8674;stroke-dasharray:3 4;opacity:.7}
+  #graph .edge.hi{stroke:var(--accent);stroke-width:1.8;opacity:1}
+  #graph .elabel{font-family:var(--mono);font-size:9.5px;fill:#4d4637;paint-order:stroke;stroke:#faf6ec;stroke-width:3.5px;stroke-linejoin:round;pointer-events:none}
+  #graph .seltitle{font-family:var(--serif);font-size:11.5px;font-weight:600;fill:var(--ink)}
+  #graph .halo{opacity:.16}
+  #graph .collabel{font-family:var(--serif);font-size:11px;fill:#8b826d;letter-spacing:.03em}
+
+  .overlay{position:absolute;inset:30px 0 0 0;z-index:6;display:grid;place-items:center;background:rgba(247,242,231,.9)}
+  .overlay[hidden]{display:none}
+  .overlay-card{width:440px;max-width:80%;background:var(--paper-2);border:1px solid #c9bda4;border-radius:12px;padding:22px 24px;box-shadow:0 14px 34px rgba(74,60,36,.18)}
+  .overlay-card h2{font-family:var(--serif);font-size:19px;margin:0 0 7px;font-weight:600}
+  .overlay-card p{margin:0 0 9px;color:var(--ink-2);font-size:12px}
+  .overlay-card code{font-family:var(--mono);font-size:11px;background:var(--paper-3);padding:0 4px;border-radius:4px}
+  .overlay-card .meta{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+  .overlay-actions{display:flex;gap:8px;margin-top:13px}
+  .btn-primary{background:var(--accent);color:var(--accent-ink);font-weight:600;padding:7px 14px;border-radius:20px;font-size:12px}
+  .btn-secondary{border:1px solid #bfb194;color:var(--ink);padding:7px 13px;border-radius:20px;font-size:12px;background:var(--paper)}
+  .btn-primary:hover{filter:brightness(1.08)}
+  .btn-secondary:hover{background:var(--paper-3)}
+  .sk-bar{height:10px;border-radius:5px;background:#e3dac7;margin:8px 0}
+  .sk-bar.w60{width:60%}.sk-bar.w80{width:80%}.sk-bar.w40{width:40%}
+  .loading-rings{display:flex;gap:8px;align-items:center;margin:12px 0 6px}
+  .loading-rings span{border-radius:50%;border:2px solid #d8cfbc;border-top-color:var(--accent);display:inline-block}
+  .loading-rings span:nth-child(1){width:26px;height:26px}
+  .loading-rings span:nth-child(2){width:18px;height:18px}
+  .loading-rings span:nth-child(3){width:32px;height:32px}
+  @media (prefers-reduced-motion: no-preference){
+    .loading-rings span{animation:spin 1.2s linear infinite}
+    .loading-rings span:nth-child(2){animation-delay:-.4s}
+    .loading-rings span:nth-child(3){animation-delay:-.8s}
+    .sk-bar{animation:pulse 1.5s ease-in-out infinite}
+  }
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @keyframes pulse{0%,100%{opacity:.5}50%{opacity:1}}
+  .tip{position:absolute;z-index:8;pointer-events:none;max-width:260px;background:var(--paper-2);border:1px solid #bfb194;border-radius:8px;padding:8px 10px;box-shadow:0 8px 22px rgba(74,60,36,.2);font-size:11px;color:var(--ink-2)}
+  .tip[hidden]{display:none}
+  .tip strong{display:block;font-family:var(--serif);font-size:12px;color:var(--ink);margin-bottom:2px}
+  .tip .tmeta{color:var(--muted);font-family:var(--mono);font-size:10px}
+
+  /* inspector */
+  .inspector{width:340px;flex:0 0 340px;background:var(--paper-2);border-left:1px solid var(--line);overflow-y:auto;padding:16px 18px 18px}
+  .insp-empty{color:var(--muted);font-size:12px;padding:20px 2px;font-style:italic}
+  .insp-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+  .chip{display:inline-flex;align-items:center;gap:5px;padding:1px 7px;border-radius:20px;font-size:10px;letter-spacing:.03em;border:1px solid var(--line);color:var(--ink-2);white-space:nowrap;background:var(--paper)}
+  .chip .dot{width:7px;height:7px;border-radius:50%}
+  .chip.kind{font-family:var(--mono);border-color:currentColor;background:transparent}
+  .chip.state-current{color:var(--ok);border-color:#9cc9bb;background:#eef7f3}
+  .chip.state-superseded{color:#6f6857;border-style:dashed;background:#f2ecdf}
+  .chip.state-flagged{color:var(--warn);border-color:#e0a099;background:#fbeceb}
+  .insp-id{font-family:var(--mono);font-size:10.5px;color:var(--muted)}
+  .insp h2{font-family:var(--serif);font-size:20px;line-height:1.22;margin:0 0 8px;font-weight:600;letter-spacing:-.01em}
+  .flagged-note{margin:0 0 10px;padding:8px 10px;border-left:3px solid var(--warn);background:#fbeceb;color:#6e1b15;font-size:11px}
+  .insp-content{margin:0 0 13px;color:var(--ink-2);font-size:12.5px;line-height:1.6}
+  .insp-content code{font-family:var(--mono);font-size:11px;background:var(--paper-3);padding:0 4px;border-radius:4px;color:var(--ink)}
+  .metrics{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
+  .metric{display:grid;grid-template-columns:72px 44px 1fr;align-items:center;gap:8px}
+  .metric .ml{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+  .metric .mv{font-family:var(--mono);font-size:11.5px;color:var(--ink);font-weight:600;text-align:right}
+  .metric .mbar{height:4px;border-radius:2px;background:#e8e0ce;overflow:hidden}
+  .metric .mbar i{display:block;height:100%;border-radius:2px}
+  .insp section{border-top:1px solid var(--line-soft);padding-top:12px;margin-top:12px}
+  .insp h3{font-family:var(--serif);margin:0 0 8px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:600}
+  .trail{list-style:none;margin:0;padding:0 0 0 16px;position:relative}
+  .trail::before{content:"";position:absolute;left:4px;top:5px;bottom:5px;width:1px;background:var(--line)}
+  .trail li{position:relative;padding:0 0 9px;font-size:11px;color:var(--ink-2)}
+  .trail li:last-child{padding-bottom:0}
+  .trail li::before{content:"";position:absolute;left:-16px;top:4px;width:7px;height:7px;border-radius:50%;background:var(--paper-2);border:1.5px solid var(--accent)}
+  .trail .tl{display:block;font-size:9.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+  .trail code{font-family:var(--mono);font-size:10.5px;overflow-wrap:anywhere}
+  .windowbar{display:flex;align-items:center;gap:8px;margin-bottom:5px}
+  .windowbar .seg-w{height:10px;flex:1;border-radius:3px;position:relative;background:#e8e0ce;overflow:hidden;border:1px solid var(--line-soft)}
+  .windowbar .seg-w i{position:absolute;top:0;bottom:0;border-radius:2px;background:linear-gradient(90deg,#d0a08e,#b03a22)}
+  .windowbar .seg-w.closed i{background:linear-gradient(90deg,#b9b09c,#827a67)}
+  .window-dates{display:flex;justify-content:space-between;font-family:var(--mono);font-size:10px;color:var(--muted)}
+  .history-note{font-family:var(--serif);font-style:italic;font-size:12px;color:var(--ink-2);margin:7px 0 0;line-height:1.5}
+  .history-note code{font-family:var(--mono);font-style:normal;font-size:10.5px;background:var(--paper-3);padding:0 3px;border-radius:3px}
+  .rel-list{display:flex;flex-direction:column;gap:2px}
+  .rel-btn{display:grid;grid-template-columns:15px 1fr auto;gap:6px;align-items:center;width:100%;text-align:left;padding:5px 4px;border-radius:6px;border-bottom:1px dotted var(--line);font-size:11px;color:var(--ink-2)}
+  .rel-btn:hover{background:var(--paper-3)}
+  .rel-btn .dir{color:var(--accent);font-family:var(--mono)}
+  .rel-btn .relname{font-family:var(--mono);font-size:10.5px;color:var(--ink)}
+  .rel-btn .relother{font-family:var(--mono);font-size:10px;color:var(--muted)}
+  .rel-btn .relwin{grid-column:2 / span 2;font-family:var(--mono);font-size:9.5px;color:var(--muted)}
+  .tags{display:flex;gap:5px;flex-wrap:wrap}
+  .tag{font-family:var(--mono);font-size:10px;color:var(--ink-2);background:var(--paper);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
+
+  /* bottom strip: timeline + states */
+  .bottomstrip{height:76px;flex:0 0 76px;background:var(--paper-2);border-top:1px solid var(--line);display:flex;align-items:stretch;gap:16px;padding:9px 14px}
+  .tl-block{flex:1;min-width:0;display:flex;flex-direction:column;gap:5px}
+  .tl-head{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+  .tl-head strong{font-family:var(--serif);font-size:11.5px;font-weight:600}
+  .tl-head span{font-size:10px;color:var(--muted)}
+  .tl-months{flex:1;display:grid;grid-template-columns:repeat(12,1fr);gap:4px;align-items:end}
+  .tl-month{position:relative;height:100%;border-radius:4px;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;background:var(--paper);border:1px solid var(--line-soft);padding-bottom:14px}
+  .tl-month .heat{font-family:var(--mono);font-size:9.5px;color:var(--muted);margin-bottom:2px}
+  .tl-month .fill{width:100%;border-radius:3px;background:#e3dac7}
+  .tl-month.c1 .fill{background:#e9c9b6}.tl-month.c2 .fill{background:#d99a7e}.tl-month.c3 .fill{background:#b95c3e}
+  .tl-month .mname{position:absolute;bottom:1px;font-size:9px;color:var(--muted)}
+  .tl-month.inval{border:1px dashed var(--accent)}
+  .tl-month.inval::after{content:"×";position:absolute;top:1px;right:3px;color:var(--accent);font-size:10px;font-weight:700}
+  .tl-legend{display:flex;flex-direction:column;justify-content:center;gap:3px;font-size:10px;color:var(--muted);width:150px;flex:0 0 150px}
+  .tl-legend .k{display:flex;align-items:center;gap:6px}
+  .tl-legend .k i{width:9px;height:9px;border-radius:2px;display:inline-block}
+
+  .states-dock{width:450px;flex:0 0 450px;border-left:1px solid var(--line-soft);padding-left:16px;display:flex;flex-direction:column;gap:5px}
+  .states-dock h3{font-family:var(--serif);margin:0;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:600}
+  .state-cards{display:flex;gap:6px;flex:1}
+  .state-card{flex:1;display:flex;align-items:center;gap:6px;padding:4px 6px;border:1px solid var(--line);border-radius:8px;background:var(--paper);text-align:left;color:var(--ink-2)}
+  .state-card:hover{border-color:var(--accent)}
+  .state-card[aria-pressed="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px rgba(176,58,34,.3)}
+  .state-card .sc-label{font-size:10px;line-height:1.2;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .state-card .sc-label small{display:block;color:var(--muted);font-size:8.5px;overflow:hidden;text-overflow:ellipsis}
+  .sc-thumb{width:40px;height:30px;border-radius:5px;background:var(--paper-2);border:1px solid var(--line-soft);flex:0 0 40px;position:relative;overflow:hidden}
+  .sc-thumb .rd{position:absolute;border-radius:50%;border:1.5px solid #c9bda4}
+  .sc-thumb.sk::before,.sc-thumb.sk::after{content:"";position:absolute;left:6px;border-radius:3px;background:#e3dac7}
+  .sc-thumb.sk::before{top:7px;width:24px;height:5px}
+  .sc-thumb.sk::after{top:16px;width:30px;height:5px}
+  .sc-thumb.zm::before{content:"";position:absolute;left:50%;top:50%;width:12px;height:12px;border:1.5px solid #b3a88f;border-radius:50%;transform:translate(-50%,-50%)}
+  .sc-thumb.zm::after{content:"";position:absolute;left:50%;top:50%;width:5px;height:1.5px;background:#b3a88f;transform:translate(-10%,-50%) rotate(45deg);transform-origin:0 50%}
+
+  .statusbar{height:28px;flex:0 0 28px;display:flex;align-items:center;gap:16px;padding:0 16px;background:var(--paper-3);border-top:1px solid var(--line);font-size:10.5px;color:var(--muted)}
+  .statusbar .counts{font-family:var(--mono);color:var(--ink-2)}
+  .statusbar .counts b{color:var(--ink);font-weight:600}
+  .statusbar .spacer{flex:1}
+  .local-only{display:flex;align-items:center;gap:6px;color:var(--ink-2)}
+  .local-only i{width:7px;height:7px;border-radius:50%;background:var(--ok);display:inline-block}
+  .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  @media (prefers-reduced-motion: reduce){*{transition:none !important;animation:none !important}}
+</style>
+</head>
+<body>
+<div class="artboard" role="application" aria-label="Memory Brain — corteza radial, módulo embebible para JAI Context Retrieval">
+  <div class="window">
+    <header class="hostbar">
+      <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="host-title"><b>Kanvas</b> — espacio de trabajo del proyecto</span>
+      <span class="host-spacer"></span>
+      <span class="host-pill">Panel del host · 1440 × 900</span>
+      <button class="compact-btn" type="button" aria-pressed="false"><span class="sw" aria-hidden="true"></span>Modo compacto</button>
+    </header>
+
+    <div class="modulehead">
+      <h1>Corteza de memoria</h1>
+      <span class="sub">jai-context-retrieval · 16 memorias · <code>solo lectura</code></span>
+      <span class="host-spacer"></span>
+      <span class="embed-pill" title="El módulo se monta como vista GPUI: &lt;MemoryBrainView/&gt; con props theme, compact, scope">&lt;MemoryBrainView theme=light compact=false /&gt;</span>
+      <div class="seg" role="group" aria-label="Estado del módulo">
+        <button type="button" data-mode="populated" aria-pressed="true">Poblado</button>
+        <button type="button" data-mode="loading" aria-pressed="false">Cargando</button>
+        <button type="button" data-mode="nomatch" aria-pressed="false">Sin coincidencias</button>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <nav class="rail" aria-label="Capas, alcances y filtros">
+        <div>
+          <h2 id="q-label">Buscar memoria</h2>
+          <div class="search">
+            <input id="query" type="search" aria-labelledby="q-label" placeholder="id, título o contenido…" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+
+        <section aria-labelledby="lbl-layers">
+          <h2 id="lbl-layers">Anillos L0–L5</h2>
+          <div class="layer-list" id="layerList"></div>
+        </section>
+
+        <section aria-labelledby="lbl-scope">
+          <h2 id="lbl-scope">Alcance</h2>
+          <div class="scope-rows">
+            <div class="scope-row"><span>proyecto</span><code>jai-context-retrieval</code></div>
+            <div class="scope-row"><span>agente</span><code>research-agent</code></div>
+            <div class="scope-row"><span>usuario</span><code>javitxy</code></div>
+            <div class="scope-row"><span>visibilidad</span><code>private</code></div>
+          </div>
+        </section>
+
+        <section aria-labelledby="lbl-kind">
+          <h2 id="lbl-kind">Tipo · kind</h2>
+          <div class="kind-chips" id="kindList"></div>
+        </section>
+
+        <section aria-labelledby="lbl-state">
+          <h2 id="lbl-state">Estado</h2>
+          <div class="facet-list" id="stateList"></div>
+        </section>
+
+        <section aria-labelledby="lbl-sal">
+          <h2 id="lbl-sal">Saliencia mínima</h2>
+          <div class="range-row">
+            <input id="salience" type="range" min="0" max="1" step="0.05" value="0" aria-labelledby="lbl-sal">
+            <output id="salOut" for="salience">0.00</output>
+          </div>
+        </section>
+
+        <div class="rail-foot">
+          <div class="visible-count" aria-live="polite"><strong id="visCount">16</strong> de 16 memorias · <span id="visEdges">15</span> aristas</div>
+          <button class="btn-ghost" id="clearFilters" type="button">Limpiar filtros</button>
+        </div>
+      </nav>
+
+      <main class="canvaswrap" id="canvaswrap" aria-label="Lienzo radial de memorias">
+        <div class="canvas-hint">
+          <span><b>Disposición radial determinista</b> · radio = capa L0→L5 · ángulo = kind · tamaño = saliencia</span>
+          <span aria-hidden="true">pan · zoom · clic para inspeccionar</span>
+        </div>
+        <svg id="graph" viewBox="0 0 824 690" role="img" aria-labelledby="graphTitle graphDesc">
+          <title id="graphTitle">Grafo de memoria del proyecto jai-context-retrieval</title>
+          <desc id="graphDesc">16 nodos en anillos concéntricos por capa L0 a L5 con 15 aristas dirigidas.</desc>
+        </svg>
+        <div class="zoom-chrome" role="group" aria-label="Controles de lienzo: zoom y ajuste">
+          <button type="button" id="zoomIn" aria-label="Acercar" title="Acercar">＋</button>
+          <span class="zlabel" id="zoomLabel" aria-live="polite">100%</span>
+          <button type="button" id="zoomOut" aria-label="Alejar" title="Alejar">−</button>
+          <button type="button" id="zoomFit" aria-label="Ajustar a ventana" title="Ajustar" style="font-size:12px">⤢</button>
+        </div>
+
+        <div class="legend" aria-label="Leyenda del grafo">
+          <span class="lg"><span class="dot" style="background:var(--semantic)"></span>semantic</span>
+          <span class="lg"><span class="dot" style="background:var(--episodic)"></span>episodic</span>
+          <span class="lg"><span class="dot" style="background:var(--procedural)"></span>procedural</span>
+          <span class="lg"><span class="dot" style="background:var(--relational)"></span>relational</span>
+          <span class="lg"><span class="sz" style="width:7px;height:7px"></span><span class="sz" style="width:13px;height:13px"></span>saliencia</span>
+          <span class="lg"><span class="ln arrow" aria-hidden="true"></span>arista vigente</span>
+          <span class="lg"><span class="ln dash" aria-hidden="true"></span>ventana cerrada</span>
+        </div>
+
+        <figure class="minimap" aria-label="Minimapa radial del grafo">
+          <svg id="minimap" width="120" height="120" viewBox="0 0 120 120" aria-hidden="true"></svg>
+          <figcaption id="mmCap">minimapa · viewport 100%</figcaption>
+        </figure>
+
+        <div class="overlay" id="overlay" hidden>
+          <div class="overlay-card" role="status" aria-live="polite" id="overlayCard"></div>
+        </div>
+        <div class="tip" id="tip" hidden></div>
+      </main>
+
+      <aside class="inspector" id="inspector" aria-label="Inspector de la memoria seleccionada" aria-live="polite"></aside>
+    </div>
+
+    <section class="bottomstrip" aria-label="Tira temporal y estados del módulo">
+      <div class="tl-block">
+        <div class="tl-head"><strong>Tira temporal · 2026</strong><span>16 registros creados · 1 ventana cerrada el 02 dic</span></div>
+        <div class="tl-months" id="timeline"></div>
+      </div>
+      <div class="tl-legend" aria-hidden="true">
+        <div class="k"><i style="background:#e3dac7"></i>0 registros</div>
+        <div class="k"><i style="background:#d99a7e"></i>6 registros (dic)</div>
+        <div class="k"><i style="background:#b95c3e"></i>9 registros (nov)</div>
+      </div>
+      <div class="states-dock">
+        <h3 id="states-title">Estados del módulo</h3>
+        <div class="state-cards" role="group" aria-labelledby="states-title">
+          <button class="state-card" type="button" data-mode="populated" aria-pressed="true">
+            <span class="sc-thumb" aria-hidden="true"><span class="rd" style="left:6px;top:6px;width:16px;height:16px"></span><span class="rd" style="left:18px;top:9px;width:11px;height:11px"></span><span class="rd" style="left:11px;top:16px;width:20px;height:20px"></span></span>
+            <span class="sc-label">Poblado<small>16 nodos · 15 aristas</small></span>
+          </button>
+          <button class="state-card" type="button" data-mode="loading" aria-pressed="false">
+            <span class="sc-thumb sk" aria-hidden="true"></span>
+            <span class="sc-label">Cargando<small>catálogo local</small></span>
+          </button>
+          <button class="state-card" type="button" data-mode="nomatch" aria-pressed="false">
+            <span class="sc-thumb zm" aria-hidden="true"></span>
+            <span class="sc-label">Sin coincidencias<small>0 resultados</small></span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <footer class="statusbar">
+      <span class="counts" id="statusCounts" aria-live="polite"></span>
+      <span>vista: corteza radial · semilla determinista <code style="font-family:var(--mono)">seed=0x4D42</code></span>
+      <span class="spacer"></span>
+      <span class="local-only"><i aria-hidden="true"></i>Solo local · <code style="font-family:var(--mono)">JAI_CTX_LOCAL_ONLY=1</code> · sin red</span>
+    </footer>
+  </div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+
+  /* ---------------- seeded memory corpus (same content in all three directions) ---------------- */
+  const KINDS = {
+    semantic:{label:"semantic", color:"#2a62c4"},
+    episodic:{label:"episodic", color:"#a1660a"},
+    procedural:{label:"procedural", color:"#11705b"},
+    relational:{label:"relational", color:"#6d3fc0"}
+  };
+  const LAYERS = [
+    {id:"L0", name:"working"},
+    {id:"L1", name:"short_term"},
+    {id:"L2", name:"long_term"},
+    {id:"L3", name:"knowledge"},
+    {id:"L4", name:"episodic"},
+    {id:"L5", name:"relational"}
+  ];
+  const STATES = [
+    {id:"current", label:"Vigentes"},
+    {id:"superseded", label:"Superseded"},
+    {id:"flagged", label:"Flagged"}
+  ];
+  const NODES = [
+    {id:"ep_0104", kind:"episodic", layer:"L0", state:"current", title:"Consulta activa: credenciales del servicio semántico",
+     content:"Consulta en curso: «cómo cablear las credenciales del servicio semántico». En L0 solo viven el texto de la consulta y los candidatos directos; se descarta al terminar la query.",
+     salience:0.41, valence:-0.20, confidence:0.60, trust:0.60, valid_from:"2026-12-16", invalid_at:null, created:"2026-12-16",
+     source_path:"memoria en proceso (L0 working)", hash:"sha256:c41e0b7a92d1", ingested_at:"2026-12-16T09:12:04Z", recorded_via:"query en curso",
+     history:"Se descarta al cerrar la consulta; nunca se persiste.", tags:["consulta-activa","l0"]},
+    {id:"mem_0356", kind:"procedural", layer:"L1", state:"current", title:"Sonda del endpoint local (caché de candidatos)",
+     content:"Entrada de caché con fingerprint del proveedor: la sonda a `127.0.0.1:8000/v1/models` respondió 200 en 38 ms. Solo guarda la respuesta; no guarda semántica de la consulta.",
+     salience:0.44, valence:0.05, confidence:0.65, trust:0.70, valid_from:"2026-12-16", invalid_at:null, created:"2026-12-16",
+     source_path:"caché JSON de candidatos (journal)", hash:"sha256:7b2d94c0f1e8", ingested_at:"2026-12-16T09:12:06Z", recorded_via:"caché de candidatos (l2)",
+     history:"Durable y direccionada por contenido; una escritura atómica por fallo de caché.", tags:["caché","local-only"]},
+    {id:"mem_0142", kind:"semantic", layer:"L2", state:"current", title:"Modelo NaN por defecto para embeddings",
+     content:"El proveedor por defecto es NaN (`qwen3-embedding`, 4096 dimensiones) porque embeddings y rerank no se facturan; cualquier endpoint OpenAI-compatible puede sustituirlo sin tocar el pipeline.",
+     salience:0.92, valence:0.35, confidence:0.95, trust:0.90, valid_from:"2026-11-03", invalid_at:null, created:"2026-11-03",
+     source_path:"docs/ecosistemas-llm.md", hash:"sha256:1a8f3c60d9b2", ingested_at:"2026-11-03T10:21:44Z", recorded_via:"ingest_note (wiki)",
+     history:"Registro vigente; sin supersesiones.", tags:["proveedor","embeddings"]},
+    {id:"mem_0187", kind:"semantic", layer:"L2", state:"current", title:"Fallback de keyword sin API key",
+     content:"Sin credencial o ante error del proveedor, `smart_search` degrada a `KeywordProvider` (stdlib, ~0,1 ms) y devuelve las filas con `degraded_reason`. El contrato de diez claves no cambia.",
+     salience:0.88, valence:0.20, confidence:0.98, trust:0.95, valid_from:"2026-11-03", invalid_at:null, created:"2026-11-03",
+     source_path:"src/smart_retrieval.py", hash:"sha256:4e91b02c7a55", ingested_at:"2026-11-03T10:24:10Z", recorded_via:"ingest_note (wiki)",
+     history:"Registro vigente.", tags:["fallback","keyword"]},
+    {id:"mem_0311", kind:"procedural", layer:"L2", state:"current", title:"Worktree para mantener líneas vivas",
+     content:"Un `git worktree` por rama de caso permite trabajar varias líneas a la vez sin tocar el checkout principal: `git worktree add ../caso-x feature/caso-x`.",
+     salience:0.71, valence:0.15, confidence:0.90, trust:0.80, valid_from:"2026-11-20", invalid_at:null, created:"2026-11-20",
+     source_path:"AGENTS.md", hash:"sha256:5f0d2ab8c714", ingested_at:"2026-11-20T08:55:12Z", recorded_via:"ingest_note (procedimiento)",
+     history:"Registro vigente.", tags:["git","worktree"]},
+    {id:"mem_0338", kind:"procedural", layer:"L1", state:"current", title:"Rotar la clave del proveedor sin reiniciar",
+     content:"La credencial se resuelve por invocación (`JAI_CTX_*` → `NAN_*` → defecto): cambiar la variable de entorno basta. La caché no se invalida porque el fingerprint no contiene la clave.",
+     salience:0.64, valence:-0.10, confidence:0.82, trust:0.75, valid_from:"2026-11-25", invalid_at:null, created:"2026-11-25",
+     source_path:"docs/ecosistemas-llm.md", hash:"sha256:3c1f8a60b2d7", ingested_at:"2026-11-25T14:08:19Z", recorded_via:"ingest_note (procedimiento)",
+     history:"Registro vigente.", tags:["credenciales","provider-config"]},
+    {id:"mem_0401", kind:"procedural", layer:"L2", state:"current", title:"Cerrar la ventana al superseder sin borrar",
+     content:"Pasos: 1) escribir el registro nuevo con `supersedes: <id>`; 2) cerrar `invalid_at` en la entrada antigua; 3) conservar la antigua en el historial por clave. Nada se borra físicamente.",
+     salience:0.66, valence:0.25, confidence:0.87, trust:0.85, valid_from:"2026-12-02", invalid_at:null, created:"2026-12-02",
+     source_path:"src/memory_manager.py", hash:"sha256:0b6e9d24a1f3", ingested_at:"2026-12-02T11:30:41Z", recorded_via:"apply_reflection (promote)",
+     history:"Registro vigente; el historial conserva la entrada previa.", tags:["supersede","historial"]},
+    {id:"mem_0417", kind:"semantic", layer:"L2", state:"current", title:"Con JAI_CTX_LOCAL_ONLY=1 el endpoint debe ser loopback",
+     content:"Con `JAI_CTX_LOCAL_ONLY=1` cualquier endpoint de embedding o rerank fuera de loopback se rechaza en el constructor y la selección automática degrada a keyword. El endpoint remoto por defecto queda sustituido.",
+     salience:0.79, valence:-0.10, confidence:0.91, trust:0.90, valid_from:"2026-12-02", invalid_at:null, created:"2026-12-02",
+     source_path:"design/memory-architecture.md", hash:"sha256:8d5e2f71a0c9", ingested_at:"2026-12-02T11:28:03Z", recorded_via:"apply_reflection (supersede)",
+     history:"Ventana 2026-12-02 → vigente. Sustituye a `mem_0296` por veredicto `temporal_change`; el original se conserva con la ventana cerrada.",
+     tags:["local-only","endpoint"], supersedes:"mem_0296"},
+    {id:"mem_0296", kind:"semantic", layer:"L2", state:"superseded", title:"El endpoint de embeddings apunta a api.nan.builders por defecto",
+     content:"El endpoint de embeddings por defecto es `api.nan.builders/v1`; no hay restricción de loopback en la construcción del proveedor.",
+     salience:0.55, valence:-0.30, confidence:0.86, trust:0.60, valid_from:"2026-09-14", invalid_at:"2026-12-02", created:"2026-09-14",
+     source_path:"docs/ecosistemas-llm.md", hash:"sha256:2f7b60c9e4a1", ingested_at:"2026-09-14T09:00:00Z", recorded_via:"ingest_note (wiki)",
+     history:"Ventana 2026-09-14 → 2026-12-02, cerrada por `temporal_change` (`contradiction.decide`). Sustituida por `mem_0417`; nunca se borra.",
+     tags:["endpoint","obsoleta"]},
+    {id:"mem_0445", kind:"semantic", layer:"L2", state:"flagged", title:"¿El rerank debe usar el mismo proveedor que el embedding?",
+     content:"Candidato marcado para revisión humana por la pasada de reflexión: el extractor no puede decidir si el rerank comparte proveedor con el embedding. Sin resolver: no se escribe como vigente.",
+     salience:0.47, valence:-0.05, confidence:0.41, trust:0.40, valid_from:"2026-12-09", invalid_at:null, created:"2026-12-09",
+     source_path:"reflexión · flag unknown", hash:"sha256:e6a0c4b17f28", ingested_at:"2026-12-09T07:45:30Z", recorded_via:"memory_reflection.reflect (flag)",
+     history:"Marcada `unknown` para revisión humana; sin ventana cerrada.", tags:["revisión-humana","rerank"]},
+    {id:"mem_0201", kind:"semantic", layer:"L3", state:"current", title:"Wiki: límites del grafo bitemporal",
+     content:"Las relaciones se registran, nunca se infieren; cada arista lleva `valid_from` e `invalid_at`, y una contradicción cierra la ventana antigua sin borrar la fila. Esta vista de conocimiento es de solo lectura.",
+     salience:0.76, valence:0.10, confidence:0.90, trust:0.85, valid_from:"2026-11-10", invalid_at:null, created:"2026-11-10",
+     source_path:"design/memory-architecture.md", hash:"sha256:d05a7e31bc48", ingested_at:"2026-11-10T17:02:33Z", recorded_via:"wiki (L3 knowledge)",
+     history:"Registro vigente; página `[[grafo-bitemporal]]`.", tags:["grafo","wiki","solo-lectura"]},
+    {id:"mem_0128", kind:"semantic", layer:"L3", state:"current", title:"Wiki: la forma wiki es el formato de intercambio",
+     content:"`[[wikilinks]]` y backlinks son el formato neutral: cualquier otro sistema de memoria puede convivir emitiendo o consumiendo Markdown con wikilinks, sin importar un adaptador.",
+     salience:0.74, valence:0.30, confidence:0.92, trust:0.85, valid_from:"2026-11-03", invalid_at:null, created:"2026-11-03",
+     source_path:"design/memory-architecture.md", hash:"sha256:a3c7f19d8e02", ingested_at:"2026-11-03T18:40:00Z", recorded_via:"wiki (L3 knowledge)",
+     history:"Registro vigente; página `[[formato-de-intercambio]]`.", tags:["wiki","intercambio"]},
+    {id:"ep_0091", kind:"episodic", layer:"L4", state:"current", title:"Sesión: auditoría del guard local-only",
+     content:"Sesión de trabajo del 2026-12-02: al revisar `JAI_CTX_LOCAL_ONLY=1` se decide que el endpoint por defecto ya no puede ser remoto; se crea `mem_0417` y se cierra la ventana de `mem_0296`.",
+     salience:0.83, valence:-0.45, confidence:0.88, trust:0.80, valid_from:"2026-12-02", invalid_at:null, created:"2026-12-02",
+     source_path:"sesión de trabajo · 2026-12-02", hash:"sha256:b9d41c7e0a63", ingested_at:"2026-12-02T11:20:00Z", recorded_via:"episodio (L4 episodic)",
+     history:"Traza original; nunca se modifica. Origen del registro promovido `mem_0417`.", tags:["sesión","local-only"]},
+    {id:"ep_0077", kind:"episodic", layer:"L4", state:"current", title:"Sesión: primera ingesta de la wiki",
+     content:"Ingesta inicial de la forma wiki: `index.md`, `log.md` y una página por slug; los wikilinks se derivan con el escáner determinista ya existente.",
+     salience:0.52, valence:0.10, confidence:0.80, trust:0.70, valid_from:"2026-11-03", invalid_at:null, created:"2026-11-03",
+     source_path:"sesión de trabajo · 2026-11-03", hash:"sha256:c0f3a2d85b71", ingested_at:"2026-11-03T18:30:00Z", recorded_via:"episodio (L4 episodic)",
+     history:"Traza original; nunca se modifica.", tags:["sesión","wiki"]},
+    {id:"mem_0362", kind:"relational", layer:"L5", state:"current", title:"Acoplamiento de alcance: research-agent ↔ jai-context-retrieval",
+     content:"El alcance del agente de research incluye el proyecto `jai-context-retrieval` y excluye `nan-builders-infra`: la búsqueda no arrastra contexto de otras líneas de trabajo. Un alcance es un filtro, no una reescritura.",
+     salience:0.69, valence:0.10, confidence:0.84, trust:0.80, valid_from:"2026-11-18", invalid_at:null, created:"2026-11-18",
+     source_path:"ledger de alcance (scope)", hash:"sha256:f2a8d10c6b93", ingested_at:"2026-11-18T12:15:22Z", recorded_via:"ledger de alcance",
+     history:"Registro vigente.", tags:["scope","transactive"]},
+    {id:"mem_0379", kind:"relational", layer:"L5", state:"current", title:"Backlink de wiki: modelo-nan-por-defecto",
+     content:"Backlink derivado por `derive_links`: la página `[[modelo-nan-por-defecto]]` enlaza a `[[proveedor-de-embeddings]]`; sin menciones sin enlazar de 3+ términos.",
+     salience:0.50, valence:0.05, confidence:0.78, trust:0.70, valid_from:"2026-11-12", invalid_at:null, created:"2026-11-12",
+     source_path:"links.json (sidecar)", hash:"sha256:91b6e4c2a8d0", ingested_at:"2026-11-12T16:05:44Z", recorded_via:"derive_links (backlinks)",
+     history:"Registro vigente; derivado determinista.", tags:["backlink","wiki"]}
+  ];
+  const EDGES = [
+    {id:"e01", from:"mem_0417", to:"mem_0296", rel:"supersedes", weight:0.92, valid_from:"2026-12-02", invalid_at:null, verdict:"temporal_change"},
+    {id:"e02", from:"mem_0417", to:"ep_0091", rel:"derived_from", weight:0.81, valid_from:"2026-12-02", invalid_at:null},
+    {id:"e03", from:"ep_0091", to:"mem_0296", rel:"mentions", weight:0.64, valid_from:"2026-11-28", invalid_at:"2026-12-02"},
+    {id:"e04", from:"mem_0187", to:"mem_0142", rel:"part_of", weight:0.60, valid_from:"2026-11-03", invalid_at:null},
+    {id:"e05", from:"mem_0142", to:"mem_0201", rel:"supports", weight:0.72, valid_from:"2026-11-10", invalid_at:null},
+    {id:"e06", from:"mem_0128", to:"mem_0201", rel:"relates_to", weight:0.68, valid_from:"2026-11-03", invalid_at:null},
+    {id:"e07", from:"ep_0077", to:"mem_0128", rel:"mentions", weight:0.62, valid_from:"2026-11-03", invalid_at:null},
+    {id:"e08", from:"mem_0311", to:"mem_0401", rel:"relates_to", weight:0.52, valid_from:"2026-12-04", invalid_at:null},
+    {id:"e09", from:"mem_0401", to:"mem_0417", rel:"supports", weight:0.66, valid_from:"2026-12-02", invalid_at:null},
+    {id:"e10", from:"mem_0338", to:"mem_0142", rel:"relates_to", weight:0.48, valid_from:"2026-11-25", invalid_at:null},
+    {id:"e11", from:"mem_0445", to:"mem_0142", rel:"relates_to", weight:0.45, valid_from:"2026-12-09", invalid_at:null},
+    {id:"e12", from:"mem_0362", to:"mem_0128", rel:"relates_to", weight:0.57, valid_from:"2026-11-18", invalid_at:null},
+    {id:"e13", from:"mem_0379", to:"mem_0128", rel:"derived_from", weight:0.58, valid_from:"2026-11-12", invalid_at:null},
+    {id:"e14", from:"ep_0104", to:"mem_0142", rel:"relates_to", weight:0.40, valid_from:"2026-12-16", invalid_at:null},
+    {id:"e15", from:"mem_0356", to:"mem_0187", rel:"supports", weight:0.44, valid_from:"2026-12-16", invalid_at:null}
+  ];
+  const NODE_BY_ID = {}; NODES.forEach(function(n){ NODE_BY_ID[n.id] = n; });
+  const MONTHS = ["ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic"];
+  const MONTH_COUNTS = [0,0,0,0,0,0,0,0,1,0,9,6];
+
+  const state = {
+    selected:"mem_0417",
+    mode:"populated",
+    query:"",
+    layers:{L0:true, L1:true, L2:true, L3:true, L4:true, L5:true},
+    kinds:{semantic:true, episodic:true, procedural:true, relational:true},
+    states:{current:true, superseded:true, flagged:true},
+    minSalience:0,
+    zoom:1
+  };
+
+  const $ = function(id){ return document.getElementById(id); };
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+  function fmtDate(iso){
+    if(!iso) return "—";
+    const p = iso.split("-"); return p.length===3 ? (p[2] + " " + MONTHS[Number(p[1])-1] + " " + p[0]) : iso;
+  }
+  function valText(v){ return (v>0?"+":"") + v.toFixed(2); }
+
+  function nodeMatches(n){
+    if(!state.layers[n.layer]) return false;
+    if(!state.kinds[n.kind]) return false;
+    if(!state.states[n.state]) return false;
+    if(n.salience < state.minSalience) return false;
+    const q = state.query.trim().toLowerCase();
+    if(q && !(n.id.toLowerCase().includes(q) || n.title.toLowerCase().includes(q) || n.content.toLowerCase().includes(q) || n.tags.join(" ").includes(q))) return false;
+    return true;
+  }
+
+  /* ---------------- deterministic radial layout: ring = layer, sector = kind, radius = salience ---------------- */
+  const SVG_W = 824, SVG_H = 690, CX = 412, CY = 352;
+  const RING = {L0:58, L1:100, L2:148, L3:196, L4:240, L5:282};
+  const KIND_ORDER = {semantic:0, episodic:1, procedural:2, relational:3};
+  const POS = {};
+  function computeLayout(){
+    LAYERS.forEach(function(l, li){
+      const ns = NODES.filter(function(n){ return n.layer===l.id; }).sort(function(a,b){ return KIND_ORDER[a.kind]-KIND_ORDER[b.kind] || a.id.localeCompare(b.id); });
+      const start = -90 + li * 17;
+      ns.forEach(function(n, i){
+        const ang = (start + i * (360 / ns.length)) * Math.PI / 180;
+        const r = RING[l.id] + (0.5 - n.salience) * 6;
+        POS[n.id] = {x: CX + r * Math.cos(ang), y: CY + r * Math.sin(ang), ang: ang, ring: RING[l.id]};
+      });
+    });
+  }
+  computeLayout();
+  function radius(n){ return 6.5 + n.salience * 9; }
+
+  function edgeGeometry(e){
+    const a = POS[e.from], b = POS[e.to];
+    const rA = radius(NODE_BY_ID[e.from]), rB = radius(NODE_BY_ID[e.to]);
+    // quadratic control pulled toward the ring-space center: straight chords bend inwards
+    const mx = (a.x+b.x)/2, my = (a.y+b.y)/2;
+    const pull = 0.72;
+    const ctrl = {x: mx + (CX - mx) * pull * 0.5, y: my + (CY - my) * pull * 0.5};
+    function trim(from, to, r){
+      const dx = to.x-from.x, dy = to.y-from.y, len = Math.hypot(dx,dy)||1;
+      return {x: from.x + dx/len * r, y: from.y + dy/len * r};
+    }
+    const p0 = trim(a, ctrl, rA + 2);
+    const p1 = trim(b, ctrl, rB + 7);
+    return {d: "M " + p0.x.toFixed(1) + " " + p0.y.toFixed(1) + " Q " + ctrl.x.toFixed(1) + " " + ctrl.y.toFixed(1) + " " + p1.x.toFixed(1) + " " + p1.y.toFixed(1), ctrl:ctrl};
+  }
+
+  let visibleNodes = [];
+  function renderGraph(){
+    const svg = $("graph");
+    const visible = {}; visibleNodes = NODES.filter(function(n){ return state.mode==="populated" && nodeMatches(n); });
+    visibleNodes.forEach(function(n){ visible[n.id]=true; });
+    const visibleEdges = EDGES.filter(function(e){ return visible[e.from] && visible[e.to]; });
+
+    let s = '<title id="graphTitle">Grafo de memoria del proyecto jai-context-retrieval</title><desc id="graphDesc">' + visibleNodes.length + ' nodos visibles en anillos concéntricos L0 a L5 con ' + visibleEdges.length + ' aristas dirigidas.</desc>';
+    s += '<defs>';
+    s += '<marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#a2977e"/></marker>';
+    s += '<marker id="arrClosed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#8d8674"/></marker>';
+    s += '<marker id="arrHi" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#b03a22"/></marker>';
+    s += '</defs>';
+
+    // rings + labels
+    LAYERS.forEach(function(l, idx){
+      const r = RING[l.id];
+      s += '<circle class="ring' + (idx>0 ? ' label' : '') + '" cx="' + CX + '" cy="' + CY + '" r="' + r + '" opacity="' + (state.layers[l.id] ? '1' : '.3') + '"/>';
+      const la = 188 * Math.PI / 180;
+      const lx = CX + r * Math.cos(la) - 2, ly = CY + r * Math.sin(la) + 3;
+      s += '<text class="ringtext" x="' + lx.toFixed(1) + '" y="' + ly.toFixed(1) + '" text-anchor="end">' + l.id + ' ' + l.name + '</text>';
+    });
+    // center mark
+    s += '<circle cx="' + CX + '" cy="' + CY + '" r="5" fill="none" stroke="#b3a88f"/><circle cx="' + CX + '" cy="' + CY + '" r="1.8" fill="#b3a88f"/>';
+
+    let hiIdx = 0;
+    visibleEdges.forEach(function(e){
+      const g = edgeGeometry(e);
+      const closed = !!e.invalid_at;
+      const hi = state.selected && (e.from===state.selected || e.to===state.selected);
+      const cls = "edge" + (closed ? " closed" : "") + (hi ? " hi" : "");
+      const marker = hi ? "url(#arrHi)" : (closed ? "url(#arrClosed)" : "url(#arr)");
+      s += '<path class="' + cls + '" d="' + g.d + '" marker-end="' + marker + '"/>';
+      if(hi){
+        const a = POS[e.from], b = POS[e.to];
+        const mx = 0.25*a.x + 0.5*g.ctrl.x + 0.25*b.x;
+        const my = 0.25*a.y + 0.5*g.ctrl.y + 0.25*b.y;
+        const loff = (hiIdx % 2) * 12; hiIdx++;
+        const label = e.rel + " · " + fmtDate(e.valid_from).slice(0,6) + " → " + (e.invalid_at ? fmtDate(e.invalid_at).slice(0,6) : "vigente");
+        s += '<text class="elabel" x="' + mx.toFixed(1) + '" y="' + (my-4-loff).toFixed(1) + '" text-anchor="middle">' + esc(label) + '</text>';
+      }
+    });
+
+    visibleNodes.forEach(function(n){
+      const p = POS[n.id], r = radius(n), col = KINDS[n.kind].color;
+      const sel = state.selected === n.id;
+      const closed = n.state === "superseded";
+      const flagged = n.state === "flagged";
+      const label = n.id + " · " + n.title + " · " + n.kind + " · " + n.layer + " · " + n.state;
+      s += '<g class="node" data-id="' + n.id + '" tabindex="0" role="button" aria-label="' + esc(label) + '" aria-pressed="' + (sel?"true":"false") + '">';
+      s += '<circle class="hit" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (r+12) + '" fill="transparent"/>';
+      s += '<circle class="halo" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (r+6) + '" fill="' + col + '"/>';
+      s += '<circle class="focusring" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (r+9) + '" fill="none" stroke="#b03a22" stroke-width="2" stroke-dasharray="2 3" opacity="0"/>';
+      if(closed){
+        s += '<circle class="dot" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="#f3ede0" stroke="' + col + '" stroke-width="1.6" stroke-dasharray="4 3"/>';
+        s += '<text x="' + p.x.toFixed(1) + '" y="' + (p.y+4).toFixed(1) + '" text-anchor="middle" font-size="' + Math.max(10, r).toFixed(0) + '" fill="' + col + '" pointer-events="none">×</text>';
+      } else if(flagged){
+        s += '<circle class="dot" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="#fbeceb" stroke="#b3261e" stroke-width="2"/>';
+        s += '<text x="' + p.x.toFixed(1) + '" y="' + (p.y+3.5).toFixed(1) + '" text-anchor="middle" font-size="11" font-weight="700" fill="#b3261e" pointer-events="none">!</text>';
+      } else {
+        s += '<circle class="dot" cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="' + col + '" fill-opacity=".2" stroke="' + col + '" stroke-width="' + (sel?2.8:2) + '"/>';
+        if(n.state==="current" && n.salience >= 0.85){
+          s += '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (r-4.5).toFixed(1) + '" fill="none" stroke="' + col + '" stroke-width="1" opacity=".7" pointer-events="none"/>';
+        }
+      }
+      if(sel){
+        s += '<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (r+4.5).toFixed(1) + '" fill="none" stroke="#b03a22" stroke-width="1.8"/>';
+      }
+      s += '<text class="nid' + (sel?" sel":"") + '" x="' + p.x.toFixed(1) + '" y="' + (p.y + r + 13).toFixed(1) + '">' + n.id + '</text>';
+      s += '</g>';
+    });
+
+    const sn = state.selected ? NODE_BY_ID[state.selected] : null;
+    if(sn && visible[sn.id] && state.mode==="populated"){
+      const p = POS[sn.id];
+      const title = sn.title.length > 32 ? sn.title.slice(0,31) + "…" : sn.title;
+      const w = title.length * 6.0 + 18;
+      let tx = p.x + radius(sn) + 16;
+      if(tx + w > SVG_W - 8) tx = p.x - radius(sn) - 16 - w;
+      let ty = p.y - 30;
+      if(ty < 40) ty = 40;
+      s += '<g pointer-events="none"><rect x="' + tx.toFixed(1) + '" y="' + ty.toFixed(1) + '" width="' + w.toFixed(1) + '" height="22" rx="6" fill="#fbf8f1" stroke="#bfb194"/><text class="seltitle" x="' + (tx+9).toFixed(1) + '" y="' + (ty+15).toFixed(1) + '">' + esc(title) + '</text></g>';
+    }
+
+    svg.innerHTML = s;
+    renderMinimap(visible);
+    updateCounts(visibleNodes.length, visibleEdges.length);
+  }
+
+  function renderMinimap(visible){
+    const mm = $("minimap"); if(!mm) return;
+    let s = '';
+    const cxm = 60, cym = 60, sc = 118 / (RING.L5 * 2 + 24);
+    LAYERS.forEach(function(l){ s += '<circle cx="60" cy="60" r="' + (RING[l.id]*sc).toFixed(1) + '" fill="none" stroke="#d8cfbc" stroke-width="1"/>'; });
+    EDGES.forEach(function(e){
+      if(!visible[e.from] || !visible[e.to]) return;
+      const a = POS[e.from], b = POS[e.to];
+      s += '<line x1="' + (cxm + (a.x-CX)*sc).toFixed(1) + '" y1="' + (cym + (a.y-CY)*sc).toFixed(1) + '" x2="' + (cxm + (b.x-CX)*sc).toFixed(1) + '" y2="' + (cym + (b.y-CY)*sc).toFixed(1) + '" stroke="#c9bda4" stroke-width=".7"/>';
+    });
+    visibleNodes.forEach(function(n){
+      const p = POS[n.id];
+      s += '<circle cx="' + (cxm + (p.x-CX)*sc).toFixed(1) + '" cy="' + (cym + (p.y-CY)*sc).toFixed(1) + '" r="' + (1.6 + n.salience*1.9).toFixed(1) + '" fill="' + KINDS[n.kind].color + '" opacity="' + (n.state==="superseded" ? ".5" : ".95") + '"/>';
+    });
+    mm.innerHTML = s;
+  }
+
+  function updateCounts(nNodes, nEdges){
+    if(state.mode === "loading"){
+      $("statusCounts").innerHTML = "leyendo catálogo local…";
+      $("visCount").textContent = "…";
+      return;
+    }
+    $("statusCounts").innerHTML = '<b>' + nNodes + '</b> nodos · <b>' + nEdges + '</b> aristas · <b>1</b> conflicto · <b>1</b> invalidadas · <b>1</b> marcadas';
+    $("visCount").textContent = nNodes;
+    $("visEdges").textContent = nEdges;
+  }
+
+  /* ---------------- inspector ---------------- */
+  function renderInspector(){
+    const el = $("inspector");
+    if(state.mode === "loading"){
+      el.innerHTML = '<div class="insp-empty">Cargando procedencia y ventana de validez…</div><div class="sk-bar w60"></div><div class="sk-bar w80"></div><div class="sk-bar w40"></div>';
+      return;
+    }
+    if(state.mode === "nomatch"){
+      el.innerHTML = '<div class="insp-empty">Sin memoria seleccionada: la consulta actual no tiene coincidencias. Limpia la búsqueda o amplía el alcance para volver al grafo.</div>';
+      return;
+    }
+    const n = state.selected ? NODE_BY_ID[state.selected] : null;
+    if(!n){
+      el.innerHTML = '<div class="insp-empty">Ninguna memoria seleccionada. Elige un nodo del grafo o una arista relacionada para ver su contenido, procedencia y ventana de validez.</div>';
+      return;
+    }
+    const kind = KINDS[n.kind];
+    const stateLabel = {current:"vigente", superseded:"superseded", flagged:"flagged"}[n.state];
+    const rels = EDGES.filter(function(e){ return e.from===n.id || e.to===n.id; });
+
+    let h = '<div class="insp-head">';
+    h += '<span class="chip kind" style="color:' + kind.color + '"><span class="dot" style="background:' + kind.color + '"></span>' + n.kind + '</span>';
+    h += '<span class="chip">' + n.layer + ' ' + LAYERS.find(function(l){return l.id===n.layer;}).name + '</span>';
+    h += '<span class="chip state-' + n.state + '">' + stateLabel + '</span>';
+    h += '<span class="insp-id">' + n.id + '</span></div>';
+    h += '<h2>' + esc(n.title) + '</h2>';
+    if(n.state === "flagged"){
+      h += '<p class="flagged-note">Marcada para revisión humana por la pasada de reflexión (veredicto <code>unknown</code>). No se escribe como vigente hasta que una persona decida.</p>';
+    }
+    h += '<p class="insp-content">' + esc(n.content).replace(/`([^`]+)`/g, "<code>$1</code>") + '</p>';
+
+    h += '<div class="metrics">';
+    h += metric("Saliencia", n.salience.toFixed(2), "var(--accent)", n.salience);
+    h += metric("Valencia", valText(n.valence), n.valence >= 0 ? "var(--ok)" : "var(--warn)", Math.abs(n.valence));
+    h += metric("Confianza", n.confidence.toFixed(2), "#6d3fc0", n.confidence);
+    h += metric("Trust", n.trust.toFixed(2), "#a1660a", n.trust);
+    h += '</div>';
+
+    h += '<section><h3>Procedencia</h3><ul class="trail">';
+    h += '<li><span class="tl">source_path</span><code>' + esc(n.source_path) + '</code></li>';
+    h += '<li><span class="tl">ingested_at</span><code>' + n.ingested_at.replace("T"," ").replace("Z"," UTC") + '</code></li>';
+    h += '<li><span class="tl">content hash</span><code>' + n.hash + '</code></li>';
+    h += '<li><span class="tl">recorded_via</span><code>' + esc(n.recorded_via) + '</code></li>';
+    h += '</ul></section>';
+
+    h += '<section><h3>Ventana de validez</h3>';
+    const closed = !!n.invalid_at;
+    h += '<div class="windowbar"><div class="seg-w' + (closed ? " closed" : "") + '"><i style="left:0;width:' + (closed ? "100%" : "80%") + '"></i></div></div>';
+    h += '<div class="window-dates"><span>' + fmtDate(n.valid_from) + '</span><span>' + (closed ? fmtDate(n.invalid_at) + ' · cerrada' : 'vigente') + '</span></div>';
+    h += '<p class="history-note">' + esc(n.history).replace(/`([^`]+)`/g, "<code>$1</code>") + '</p>';
+    h += '</section>';
+
+    h += '<section><h3>Aristas relacionadas · ' + rels.length + '</h3><div class="rel-list">';
+    rels.forEach(function(e){
+      const out = e.from === n.id;
+      const other = out ? e.to : e.from;
+      const dir = out ? "→" : "←";
+      const win = fmtDate(e.valid_from) + " → " + (e.invalid_at ? fmtDate(e.invalid_at) + " (cerrada)" : "vigente") + " · w " + e.weight.toFixed(2);
+      h += '<button class="rel-btn" type="button" data-goto="' + other + '">';
+      h += '<span class="dir" aria-hidden="true">' + dir + '</span><span class="relname">' + e.rel + '</span><span class="relother">' + other + '</span>';
+      h += '<span class="relwin">' + win + (e.verdict ? " · " + e.verdict : "") + '</span></button>';
+    });
+    if(!rels.length) h += '<p class="history-note">Sin aristas registradas: esta memoria es un nodo huérfano.</p>';
+    h += '</div></section>';
+
+    h += '<section><h3>Alcance y etiquetas</h3><div class="tags">';
+    h += '<span class="tag">project=jai-context-retrieval</span><span class="tag">agent=research-agent</span><span class="tag">user=javitxy</span><span class="tag">visibility=private</span>';
+    n.tags.forEach(function(t){ h += '<span class="tag">#' + esc(t) + '</span>'; });
+    h += '</div></section>';
+
+    el.innerHTML = h;
+  }
+  function metric(label, value, color, ratio){
+    return '<div class="metric"><span class="ml">' + label + '</span><span class="mv">' + value + '</span><span class="mbar"><i style="width:' + Math.round(Math.max(0.04, Math.min(1, ratio))*100) + '%;background:' + color + '"></i></span></div>';
+  }
+
+  /* ---------------- overlay ---------------- */
+  function renderOverlay(){
+    const ov = $("overlay");
+    if(state.mode === "populated"){
+      ov.hidden = true; ov.innerHTML = '<div class="overlay-card" role="status" aria-live="polite" id="overlayCard"></div>';
+      return;
+    }
+    ov.hidden = false;
+    const card = $("overlayCard");
+    if(state.mode === "loading"){
+      card.innerHTML = '<h2>Cargando el grafo de memoria…</h2>' +
+        '<p>Leyendo el catálogo local en solo lectura (<code>~/.engram/engram.db</code>) y las relaciones bitemporales.</p>' +
+        '<div class="loading-rings" aria-hidden="true"><span></span><span></span><span></span></div>' +
+        '<div class="sk-bar w60"></div><div class="sk-bar w80"></div><div class="sk-bar w40"></div>' +
+        '<div class="meta" style="margin-top:10px">16 memorias · 15 relaciones · caché de embeddings reutilizada (0 llamadas)</div>' +
+        '<p class="meta" style="margin:6px 0 0">Los paneles conservan su tamaño mientras llegan los datos.</p>';
+    } else {
+      const q = state.query.trim() || "rerank cuántico";
+      card.innerHTML = '<h2>Ninguna memoria coincide con «' + esc(q) + '»</h2>' +
+        '<p>Se conservan tus criterios: alcance <code>project=jai-context-retrieval · agent=research-agent</code>, capas L0–L5 visibles y estado vigente.</p>' +
+        '<div class="meta">16 memorias en el catálogo local · 0 coincidencias para esta consulta</div>' +
+        '<div class="overlay-actions"><button class="btn-primary" type="button" id="ovClear">Limpiar búsqueda</button>' +
+        '<button class="btn-secondary" type="button" id="ovWiden">Ampliar alcance a 16</button></div>';
+      const c = $("ovClear"), w = $("ovWiden");
+      if(c) c.addEventListener("click", function(){ state.query = ""; $("query").value = ""; setMode("populated"); });
+      if(w) w.addEventListener("click", function(){ state.query = ""; $("query").value = ""; state.minSalience = 0; $("salience").value = "0"; $("salOut").textContent = "0.00"; setMode("populated"); });
+    }
+  }
+
+  function buildRail(){
+    const ll = $("layerList");
+    ll.innerHTML = LAYERS.map(function(l, i){
+      const c = NODES.filter(function(n){ return n.layer===l.id; }).length;
+      return '<button class="layer-btn" type="button" data-layer="' + l.id + '" data-ring="' + i + '" aria-pressed="true"><span class="ringglyph" aria-hidden="true"></span><span class="ltag">' + l.id + '</span><span class="lname">' + l.name + '</span><span class="lcount">' + c + '</span></button>';
+    }).join("");
+    ll.addEventListener("click", function(ev){
+      const b = ev.target.closest(".layer-btn"); if(!b) return;
+      const id = b.getAttribute("data-layer");
+      state.layers[id] = !state.layers[id];
+      b.setAttribute("aria-pressed", String(state.layers[id]));
+      afterFilterChange();
+    });
+
+    const kl = $("kindList");
+    kl.innerHTML = Object.keys(KINDS).map(function(k){
+      const c = NODES.filter(function(n){ return n.kind===k; }).length;
+      return '<button class="kind-chip" type="button" data-kind="' + k + '" aria-pressed="true"><span class="kdot" style="background:' + KINDS[k].color + '"></span>' + k + '<span class="kc">' + c + '</span></button>';
+    }).join("");
+    kl.addEventListener("click", function(ev){
+      const b = ev.target.closest(".kind-chip"); if(!b) return;
+      const k = b.getAttribute("data-kind");
+      state.kinds[k] = !state.kinds[k];
+      b.setAttribute("aria-pressed", String(state.kinds[k]));
+      afterFilterChange();
+    });
+
+    const sl = $("stateList");
+    sl.innerHTML = STATES.map(function(st){
+      const c = NODES.filter(function(n){ return n.state===st.id; }).length;
+      return '<label class="facet"><input type="checkbox" checked data-state="' + st.id + '"><span class="state-dot ' + st.id + '"></span>' + st.label + '<span class="fcount">' + c + '</span></label>';
+    }).join("");
+    sl.addEventListener("change", function(ev){
+      const cb = ev.target.closest("input[data-state]"); if(!cb) return;
+      state.states[cb.getAttribute("data-state")] = cb.checked;
+      afterFilterChange();
+    });
+
+    const tl = $("timeline");
+    tl.innerHTML = MONTH_COUNTS.map(function(c, i){
+      const cls = c === 0 ? "" : (c <= 2 ? " c1" : (c <= 7 ? " c2" : " c3"));
+      const h = c === 0 ? 3 : 5 + Math.round(c / 9 * 16);
+      return '<div class="tl-month' + cls + (i===11 ? " inval" : "") + '" title="' + MONTHS[i] + ' 2026 · ' + c + ' registros' + (i===11 ? ' · 02 dic: ventana de mem_0296 cerrada' : '') + '">' +
+        (c>0 ? '<span class="heat">' + c + '</span>' : '') +
+        '<span class="fill" style="height:' + h + 'px"></span><span class="mname">' + MONTHS[i] + '</span></div>';
+    }).join("");
+  }
+
+  function afterFilterChange(){
+    if(state.mode === "loading") return;
+    if(state.mode === "nomatch" && (state.query.trim() !== "" || NODES.some(nodeMatches))){ state.mode = "populated"; syncModeButtons(); }
+    renderGraph(); renderInspector(); renderOverlay();
+  }
+  function syncModeButtons(){
+    document.querySelectorAll("[data-mode]").forEach(function(b){
+      b.setAttribute("aria-pressed", String(b.getAttribute("data-mode") === state.mode));
+    });
+  }
+  function setMode(mode){
+    state.mode = mode;
+    if(mode === "nomatch"){ state.query = "rerank cuántico"; $("query").value = state.query; }
+    else if(mode === "populated" && state.query === "rerank cuántico"){ state.query = ""; $("query").value = ""; }
+    syncModeButtons(); renderGraph(); renderInspector(); renderOverlay();
+  }
+
+  function applyZoom(){
+    const svg = $("graph"), z = state.zoom;
+    const w = SVG_W / z, h = SVG_H / z;
+    svg.setAttribute("viewBox", (SVG_W/2 - w/2).toFixed(1) + " " + (SVG_H/2 - h/2).toFixed(1) + " " + w.toFixed(1) + " " + h.toFixed(1));
+    $("zoomLabel").textContent = Math.round(z*100) + "%";
+    const cap = $("mmCap"); if(cap) cap.textContent = "minimapa · viewport " + Math.round(z*100) + "%";
+  }
+
+  $("query").addEventListener("input", function(){
+    state.query = $("query").value;
+    if(state.mode === "nomatch"){ state.mode = "populated"; syncModeButtons(); }
+    renderGraph(); renderOverlay();
+  });
+  $("salience").addEventListener("input", function(){
+    state.minSalience = Number($("salience").value);
+    $("salOut").textContent = state.minSalience.toFixed(2);
+    afterFilterChange();
+  });
+  $("clearFilters").addEventListener("click", function(){
+    state.query = ""; $("query").value = "";
+    state.minSalience = 0; $("salience").value = "0"; $("salOut").textContent = "0.00";
+    LAYERS.forEach(function(l){ state.layers[l.id] = true; });
+    Object.keys(KINDS).forEach(function(k){ state.kinds[k] = true; });
+    STATES.forEach(function(s){ state.states[s.id] = true; });
+    document.querySelectorAll("#layerList .layer-btn").forEach(function(b){ b.setAttribute("aria-pressed","true"); });
+    document.querySelectorAll("#kindList .kind-chip").forEach(function(b){ b.setAttribute("aria-pressed","true"); });
+    document.querySelectorAll("#stateList input").forEach(function(c){ c.checked = true; });
+    setMode("populated");
+  });
+  document.querySelectorAll("[data-mode]").forEach(function(b){
+    b.addEventListener("click", function(){ setMode(b.getAttribute("data-mode")); });
+  });
+
+  $("graph").addEventListener("click", function(ev){
+    const g = ev.target.closest(".node"); if(!g) return;
+    state.selected = g.getAttribute("data-id");
+    renderGraph(); renderInspector();
+  });
+  $("graph").addEventListener("keydown", function(ev){
+    if(ev.key !== "Enter" && ev.key !== " ") return;
+    const g = ev.target.closest(".node"); if(!g) return;
+    ev.preventDefault();
+    state.selected = g.getAttribute("data-id");
+    renderGraph(); renderInspector();
+    const again = document.querySelector('#graph .node[data-id="' + state.selected + '"]');
+    if(again) again.focus();
+  });
+
+  const tip = $("tip"), wrap = $("canvaswrap");
+  $("graph").addEventListener("mouseover", function(ev){
+    const g = ev.target.closest(".node"); if(!g) return;
+    const n = NODE_BY_ID[g.getAttribute("data-id")]; if(!n) return;
+    tip.innerHTML = '<strong>' + esc(n.title) + '</strong><span class="tmeta">' + n.id + ' · ' + n.kind + ' · ' + n.layer + ' · ' + n.state + '</span><span class="tmeta" style="display:block">saliencia ' + n.salience.toFixed(2) + ' · valencia ' + valText(n.valence) + ' · confianza ' + n.confidence.toFixed(2) + '</span>';
+    tip.hidden = false;
+    const gr = g.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+    let left = gr.left - wr.left + gr.width/2 - 130;
+    let top = gr.top - wr.top - tip.offsetHeight - 8;
+    if(top < 34) top = gr.bottom - wr.top + 8;
+    left = Math.max(8, Math.min(left, wr.width - 270));
+    tip.style.left = left + "px"; tip.style.top = top + "px";
+  });
+  $("graph").addEventListener("mouseout", function(ev){
+    const g = ev.target.closest(".node");
+    if(g && !g.contains(ev.relatedTarget)) tip.hidden = true;
+  });
+  $("inspector").addEventListener("click", function(ev){
+    const b = ev.target.closest(".rel-btn"); if(!b) return;
+    const other = b.getAttribute("data-goto");
+    if(NODE_BY_ID[other]){ state.selected = other; renderGraph(); renderInspector(); }
+  });
+
+  $("zoomIn").addEventListener("click", function(){ state.zoom = Math.min(2.4, state.zoom * 1.2); applyZoom(); });
+  $("zoomOut").addEventListener("click", function(){ state.zoom = Math.max(0.6, state.zoom / 1.2); applyZoom(); });
+  $("zoomFit").addEventListener("click", function(){ state.zoom = 1; applyZoom(); });
+
+  document.querySelector(".compact-btn").addEventListener("click", function(){
+    const btn = this;
+    const on = btn.getAttribute("aria-pressed") !== "true";
+    btn.setAttribute("aria-pressed", String(on));
+    document.querySelector(".rail").style.display = on ? "none" : "flex";
+  });
+
+  buildRail();
+  renderGraph();
+  renderInspector();
+  renderOverlay();
+  applyZoom();
+})();
+</script>
+</body>
+</html>

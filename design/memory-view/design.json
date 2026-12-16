@@ -1,0 +1,28 @@
+{
+  "title": "Memory Brain — explorador de memoria embebible para JAI Context Retrieval",
+  "brief": "Módulo GPUI (Rust) embebible que muestra cada memoria como nodo y sus relaciones bitemporales como aristas: grafo pan/zoom, rail de capas L0–L5, alcances y filtros, inspector con procedencia y ventana de validez, tira temporal, estados vacío/cargando y encuadre de panel embebido en una app host.",
+  "feature": "odd/tasks/brain-memory.md",
+  "artboards": [
+    {
+      "file": "01-observatorio-en-capas.html",
+      "title": "Observatorio en capas",
+      "tradeoff": "La gravedad por capa (columnas L0→L5, Y = saliencia) hace legibles capas y jerarquía de un vistazo y se traduce directo a canvas nativo; las aristas dentro de la misma columna se curvan y las etiquetas pueden cruzarse en grafos densos. Tema oscuro.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "02-corteza-radial.html",
+      "title": "Corteza radial",
+      "tradeoff": "Los anillos concéntricos (radio = capa, ángulo = kind) priorizan la lectura «cerebro» y el orden de consolidación L0→L5, y la ventana de vidrio del host deja claro el encuadre embebible; las aristas que cruzan el centro se agolpan y los anillos exteriores pierden área con muchas memorias. Tema claro editorial.",
+      "width": 1440,
+      "height": 900
+    },
+    {
+      "file": "03-instrumento-embebido.html",
+      "title": "Instrumento embebido",
+      "tradeoff": "Los carriles por kind sobre un eje temporal (fecha de registro) y el panel acoplado en el host muestran de forma explícita el módulo dentro de otra app y la lectura temporal de supersesiones; un panel de 1140 px es el encuadre más estrecho y el eje temporal agrupa nodos cercanos con escalonado determinista. Tema grafito denso.",
+      "width": 1440,
+      "height": 900
+    }
+  ]
+}
