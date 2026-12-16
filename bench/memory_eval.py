@@ -33,9 +33,10 @@ What is evaluated, all through the existing components -- nothing re-implemented
   their exact keys and values;
 * metamemory calibration slice (T32): the ranking's own confidence --
   ``src/metamemory.confidence_from_results`` over the ranked rows of each
-  chain query, scored against the gold top-1 verdict -- reported under the
-  top-level ``calibration`` key with the expected calibration error, the
-  reliability bins and the abstention-confidence check. It adds no key to
+  chain query (enriched read-only with the temporal projection the ranking's
+  recency tie-break read), scored against the gold top-1 verdict -- reported
+  under the top-level ``calibration`` key with the expected calibration error,
+  the reliability bins and the abstention-confidence check. It adds no key to
   ``metrics``: the pinned metrics keep their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
@@ -1002,17 +1003,28 @@ CALIBRATION_LABEL = (
 CALIBRATION_METHOD = (
     "confidence: src/metamemory.confidence_from_results over the ranked rows "
     "of each chain query (hybrid_score, the documented ordering key, with "
-    "keyword_score as fallback); correctness: the gold top-1 verdict -- the "
-    "retrieved first row is the query's current fact; ECE: "
-    "src/metamemory.expected_calibration_error with 10 equal-width bins over "
-    "the four chain-query pairs; abstention check: the same confidence over "
-    "the seed's zero-overlap abstention queries, where the keyword branch "
+    "keyword_score as fallback), enriched read-only with the _temporal "
+    "projection each pool row carries: the returned rows strip that view by "
+    "design (the result contract never grows a key), but the ranking's recency "
+    "tie-break decided the tied top on exactly that projection, so the slice "
+    "hands the evidence reader what actually decided the order. Formula: the "
+    "top strength scales the stronger of the lexical margin or the recency "
+    "edge (winner newer than the runner-up, saturating at a documented 30-day "
+    "prior -- a stated prior, not a fitted parameter). Correctness: the gold "
+    "top-1 verdict -- the retrieved first row is the query's current fact; "
+    "ECE: src/metamemory.expected_calibration_error with 10 equal-width bins "
+    "over the four chain-query pairs; abstention check: the same confidence "
+    "over the seed's zero-overlap abstention queries, where the keyword branch "
     "abstains (T30) and the ranking is empty, so confidence reads the "
-    "abstention floor 0.0. Note the formula's documented edge: when the top "
-    "scores tie (the keyword overlap of the current and the obsolete fact can "
-    "be identical, the recency tie-break deciding the order), the margin is 0 "
-    "and the confidence reads the floor -- an honest statement about the "
-    "lexical evidence, not a retrieval failure. Offline, stdlib only, "
+    "abstention floor 0.0. CAVEAT: this is our own deterministic scenario, "
+    "not LongMemEval (S17), and no comparative percentage claim is made "
+    "against any benchmark (S18); the measured numbers are scenario metrics. "
+    "Measured before the recency evidence term (seed 42): the current and "
+    "obsolete facts tie on keyword_score, the margin is 0, confidence read "
+    "0.0 while every gold top-1 was correct -- confidence_ece 1.0. After: "
+    "the tied winner is 70 days newer than its runner-up (past saturation), "
+    "confidence reads the structural overlap 3/7 and confidence_ece is 4/7 -- "
+    "systematic under-confidence, not error. Offline, stdlib only, "
     "deterministic per seed."
 )
 
@@ -1027,16 +1039,34 @@ def evaluate_calibration(
     ``confidence_from_results`` over the ranked rows and the correctness from
     the gold top-1 verdict (the retrieved first row is the query's current
     fact), so the ECE is plain arithmetic over measured pairs -- no claim
-    without data, and the reliability bins travel beside the number. The
-    abstention queries are measured the same way: the keyword branch abstains
-    on zero-overlap queries (T30), the ranking is empty and the confidence
-    reads the documented abstention floor 0.0.
+    without data, and the reliability bins travel beside the number.
+
+    The ranked rows are enriched read-only with the ``_temporal`` projection of
+    their pool rows: ``smart_retrieval``'s contract funnel strips the temporal
+    view from every returned row (the result contract never grows a key), but
+    the ranking's recency tie-break -- the evidence that decided the tied top
+    on this scenario -- read exactly that projection from the pool rows. The
+    enrichment copies the projection into a local dict; no returned row and no
+    result-contract key is touched. The abstention queries are measured the
+    same way: the keyword branch abstains on zero-overlap queries (T30), the
+    ranking is empty and the confidence reads the documented abstention floor
+    0.0.
     """
     pair_rows: List[Dict[str, Any]] = []
     for query in scenario["queries"]:
         pool = _pool(scenario, query["text"])
+        pool_by_id = {row["id"]: row for row in pool}
         ranked = retriever.smart_search(query["text"], keyword_results=pool, top_k=top_k)
-        confidence = confidence_from_results(ranked)
+        evidence_rows: List[Dict[str, Any]] = []
+        for row in ranked:
+            enriched = dict(row)
+            pool_row = pool_by_id.get(row.get("id"))
+            if pool_row is not None:
+                temporal = pool_row.get(TEMPORAL_METADATA_PREFIX)
+                if temporal is not None:
+                    enriched[TEMPORAL_METADATA_PREFIX] = temporal
+            evidence_rows.append(enriched)
+        confidence = confidence_from_results(evidence_rows)
         correct = (
             1
             if ranked and ranked[0].get("id") == query["relevant_ids"][0]

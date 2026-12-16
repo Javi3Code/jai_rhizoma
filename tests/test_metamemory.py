@@ -141,6 +141,220 @@ def test_confidence_is_deterministic_and_bounded():
     assert 0.0 <= first <= 1.0
 
 
+# --- the recency evidence term (T32 continuation) --------------------------------
+#
+# The measured failure of the raw-margin-only signal: on the bench scenario the
+# current and the obsolete fact TIE on keyword_score and the ranking's recency
+# tie-break decides the order, so the margin is 0 and the confidence read the
+# abstention floor while every gold top-1 was correct (ECE 1.0). The tie-break
+# evidence is real evidence the candidate rows carry (the projected ``_temporal``
+# view the ranking itself read), so the formula gains one documented term:
+# when the winner of the top is strictly newer than the runner-up, the recency
+# edge scales the confidence instead of the (zero) margin. The formula is
+#   clamp01(top) * max(clamp01(margin), recency_term)
+# with recency_term = clamp01(gap_seconds / RECENCY_EVIDENCE_SATURATION_SECONDS),
+# 0.0 when the winner carries no strictly stronger recency instant.
+
+SATURATION = getattr(metamemory, "RECENCY_EVIDENCE_SATURATION_SECONDS", 30 * 24 * 3600)
+assert SATURATION == 30 * 24 * 3600  # the documented 30-day prior
+
+NEWER = "2026-03-17T09:00:00+00:00"   # 70 days after OLDER
+OLDER = "2026-01-06T09:00:00+00:00"
+
+
+def test_tied_top_scores_with_recency_evidence_exceed_the_floor():
+    """The measured failure's repair: a tie decided by recency is evidence.
+
+    Both rows tie on score, so the margin term is 0; the winner carries an
+    instant 70 days newer than the runner-up, past the 30-day saturation, so
+    the recency term is 1.0 and the confidence is the top strength itself --
+    strictly above the zero-margin floor.
+    """
+    rows = [
+        {"hybrid_score": 0.5, "created_at": NEWER},
+        {"hybrid_score": 0.5, "created_at": OLDER},
+    ]
+    value = confidence_from_results(rows)
+    assert value > 0.0, "recency evidence must lift the tie above the floor"
+    assert value == pytest.approx(0.5)  # clamp01(0.5) * max(0, 1.0)
+
+
+def test_tied_top_scores_without_evidence_keep_the_conservative_floor():
+    """A tie with no distinguishing recency evidence stays 0.0, documented."""
+    rows = [{"hybrid_score": 0.5}, {"hybrid_score": 0.5}]
+    assert confidence_from_results(rows) == 0.0
+
+
+def test_winner_older_than_runner_up_gets_no_recency_credit():
+    """The recency prior reads newer-as-current; an older winner earns nothing."""
+    rows = [
+        {"hybrid_score": 0.5, "created_at": OLDER},
+        {"hybrid_score": 0.5, "created_at": NEWER},
+    ]
+    assert confidence_from_results(rows) == 0.0
+
+
+def test_the_winner_is_the_first_top_scoring_row_in_input_order():
+    """Deterministic rule: among tied top scores the winner is the first row.
+
+    The presented ranking is the input order here (the bench enriches the
+    ranked rows in order), so the first tied row is the presented top-1.
+    Reversing the input swaps which row is the winner -- same input, same
+    output, every time.
+    """
+    older_first = [
+        {"hybrid_score": 0.5, "created_at": OLDER},
+        {"hybrid_score": 0.5, "created_at": NEWER},
+    ]
+    newer_first = [
+        {"hybrid_score": 0.5, "created_at": NEWER},
+        {"hybrid_score": 0.5, "created_at": OLDER},
+    ]
+    assert confidence_from_results(older_first) == 0.0
+    assert confidence_from_results(newer_first) == pytest.approx(0.5)
+
+
+def test_recency_term_is_proportional_below_saturation():
+    """A gap below the saturation period counts proportionally, not fully.
+
+    15 days is half of the 30-day saturation: the term is 0.5 and the tied
+    confidence is 0.6 * 0.5 = 0.3, above the zero-margin floor.
+    """
+    rows = [
+        {"hybrid_score": 0.6, "created_at": "2026-01-16T00:00:00+00:00"},
+        {"hybrid_score": 0.6, "created_at": "2026-01-01T00:00:00+00:00"},
+    ]
+    assert confidence_from_results(rows) == pytest.approx(0.3)
+
+
+def test_recency_term_saturates_at_the_documented_period():
+    """Exactly the saturation period gives full evidence; one second less does not."""
+    at_saturation = [
+        {"hybrid_score": 0.5, "created_at": "2026-02-01T00:00:00+00:00"},
+        {"hybrid_score": 0.5, "created_at": "2026-01-02T00:00:00+00:00"},
+    ]  # exactly 30 days
+    assert confidence_from_results(at_saturation) == pytest.approx(0.5)
+    under = [
+        {"hybrid_score": 0.5, "created_at": "2026-01-31T23:59:59+00:00"},
+        {"hybrid_score": 0.5, "created_at": "2026-01-02T00:00:00+00:00"},
+    ]  # 29 days + 23:59:59
+    assert confidence_from_results(under) == pytest.approx(
+        0.5 * ((29 * 86400 + 86399) / SATURATION)
+    )
+
+
+def test_recency_reads_the_temporal_projection_view():
+    """The ``_temporal`` view the ranking itself reads (mapping or object form)."""
+    mapping_rows = [
+        {"hybrid_score": 0.4, "_temporal": {"updated_at": NEWER, "created_at": OLDER}},
+        {"hybrid_score": 0.4, "_temporal": {"created_at": OLDER}},
+    ]
+    assert confidence_from_results(mapping_rows) == pytest.approx(0.4)
+
+    class View:
+        def __init__(self, updated_at, created_at):
+            self.updated_at = updated_at
+            self.created_at = created_at
+
+    object_rows = [
+        {"hybrid_score": 0.4, "_temporal": View(NEWER, NEWER)},
+        {"hybrid_score": 0.4, "_temporal": View(OLDER, OLDER)},
+    ]
+    assert confidence_from_results(object_rows) == pytest.approx(0.4)
+
+
+def test_updated_at_wins_over_created_at():
+    """The read order mirrors the repo's one interpretation: updated_at first."""
+    rows = [
+        # created_at looks newer, but updated_at (the value that counts) is older.
+        {"hybrid_score": 0.5, "updated_at": OLDER, "created_at": NEWER},
+        {"hybrid_score": 0.5, "created_at": OLDER},
+    ]
+    assert confidence_from_results(rows) == 0.0
+
+
+def test_recency_reads_numeric_epochs_and_naive_instants():
+    """Numeric epochs count; naive ISO instants read as UTC, deterministically."""
+    epoch_rows = [
+        {"hybrid_score": 0.5, "timestamp": 1771000000},
+        {"hybrid_score": 0.5, "timestamp": 1767000000},
+    ]  # ~46 days apart: past saturation
+    assert confidence_from_results(epoch_rows) == pytest.approx(0.5)
+    naive_rows = [
+        {"hybrid_score": 0.5, "created_at": "2026-03-17T09:00:00"},
+        {"hybrid_score": 0.5, "created_at": "2026-01-06T09:00:00+00:00"},
+    ]
+    assert confidence_from_results(naive_rows) == pytest.approx(0.5)
+
+
+def test_malformed_instants_never_raise_and_read_as_no_evidence():
+    """Unparseable instants cost the recency term, never the caller."""
+    rows = [
+        {"hybrid_score": 0.5, "created_at": "not-a-date"},
+        {"hybrid_score": 0.5, "created_at": OLDER},
+    ]
+    assert confidence_from_results(rows) == 0.0
+    broken = [
+        {"hybrid_score": 0.5, "created_at": None},
+        {"hybrid_score": 0.5, "created_at": True},
+        {"hybrid_score": 0.5, "created_at": []},
+        {"hybrid_score": 0.5, "created_at": {}},
+        {"hybrid_score": 0.5, "_temporal": "junk"},
+        {"hybrid_score": 0.5, "_temporal": {"updated_at": "nope"}},
+    ]
+    assert confidence_from_results(broken) == 0.0
+
+
+def test_abstention_floor_precedes_recency_evidence():
+    """Zero scores abstain even when the rows carry recency instants."""
+    rows = [
+        {"hybrid_score": 0.0, "created_at": NEWER},
+        {"hybrid_score": 0.0, "created_at": OLDER},
+    ]
+    assert confidence_from_results(rows) == 0.0
+    assert confidence_from_results([]) == 0.0
+
+
+def test_recency_evidence_does_not_mutate_and_stays_monotonic():
+    """The evidence term is read-only and keeps monotonicity in top strength."""
+    rows = [
+        {"hybrid_score": 0.5, "created_at": NEWER},
+        {"hybrid_score": 0.5, "created_at": OLDER},
+    ]
+    snapshot = [dict(row) for row in rows]
+    low = confidence_from_results(rows)
+    assert rows == snapshot
+    stronger = [
+        {"hybrid_score": 0.7, "created_at": NEWER},
+        {"hybrid_score": 0.7, "created_at": OLDER},
+    ]
+    assert confidence_from_results(stronger) > low
+    # A strong margin beats the recency term when the two compete (max of the
+    # two channels): 0.9 * max(0.1, 1.0) -- here the recency wins, but the
+    # margin-only case keeps its exact previous value.
+    margin_only = [
+        {"hybrid_score": 0.8},
+        {"hybrid_score": 0.2},
+    ]
+    assert confidence_from_results(margin_only) == pytest.approx(0.48)
+
+
+def test_single_row_is_unchanged_by_recency():
+    """No runner-up means no challenger: the recency term stays 0.0."""
+    rows = [{"hybrid_score": 0.8, "created_at": NEWER}]
+    assert confidence_from_results(rows) == pytest.approx(0.64)
+
+
+def test_recency_confidence_is_deterministic():
+    rows = [
+        {"hybrid_score": 0.5, "created_at": NEWER},
+        {"hybrid_score": 0.5, "created_at": OLDER},
+    ]
+    first = confidence_from_results(rows)
+    for _ in range(5):
+        assert confidence_from_results(rows) == first
+
+
 # --- expected_calibration_error: the known cases --------------------------------
 
 
@@ -304,7 +518,7 @@ def test_metamemory_is_stdlib_only_and_inert():
             imported.update(part.strip() for part in stripped[7:].split(","))
         elif stripped.startswith("from "):
             imported.add(stripped.split()[1])
-    allowed = {"__future__", "math", "typing", "collections.abc", "collections", "dataclasses"}
+    allowed = {"__future__", "math", "typing", "collections.abc", "collections", "dataclasses", "datetime"}
     assert imported <= allowed, f"metamemory must stay stdlib-only: {sorted(imported)}"
     # No environment read, no clock, no randomness: the value is a pure function.
     for forbidden in ("os.environ", "time.time", "random."):

@@ -455,10 +455,21 @@ def test_calibration_slice_meets_its_documented_shape():
 def test_calibration_numbers_derive_from_the_reported_pairs():
     """No claim without data: the ECE and the bins are arithmetic over ``pairs``.
 
-    Every pair's confidence comes from the ranked rows of its own query and its
-    correctness is the gold top-1 verdict, so the slice cannot drift from the
-    pinned evidence: the same pairs recomputed through ``metamemory`` give the
-    same numbers, and the accuracy equals the pinned ``current_fact_hit@1``.
+    Every pair's confidence comes from the ranked rows of its own query --
+    enriched read-only with the ``_temporal`` projection the ranking's recency
+    tie-break itself read -- and its correctness is the gold top-1 verdict, so
+    the slice cannot drift from the pinned evidence: the same pairs recomputed
+    through ``metamemory`` give the same numbers, and the accuracy equals the
+    pinned ``current_fact_hit@1``.
+
+    Measured before/after the T32 continuation (seed 42): the raw-margin-only
+    signal read confidence 0.0 on every chain query (the current and the
+    obsolete fact tie on keyword_score and the recency tie-break decides the
+    order), giving confidence_ece 1.0 against accuracy 1.0. With the recency
+    evidence term the tied winner -- 70 days newer than its runner-up, past the
+    documented 30-day saturation -- carries confidence 3/7 (the structural
+    keyword overlap 3/7 of the current fact), so confidence_ece is 4/7: the
+    ranking is systematically under-confident, not wrong.
     """
     from memory_eval import run_memory_eval
     from metamemory import expected_calibration_error, reliability_bins
@@ -480,6 +491,13 @@ def test_calibration_numbers_derive_from_the_reported_pairs():
         assert 0.0 <= pair["confidence"] <= 1.0
         assert pair["correct"] in (0, 1)
         assert pair["query"]
+    # The T32 continuation's measured result: the recency evidence lifts every
+    # tied chain query above the zero-margin floor, to the structural overlap
+    # 3/7, and the ECE drops from 1.0 to 4/7 (under-confidence, not error).
+    for pair in cal["pairs"]:
+        assert pair["confidence"] > 0.0, pair
+        assert abs(pair["confidence"] - 3.0 / 7.0) < 1e-12, pair
+    assert abs(cal["confidence_ece"] - 4.0 / 7.0) < 1e-12, cal["confidence_ece"]
 
 
 def test_abstention_confidence_is_zero_on_zero_overlap_queries():
