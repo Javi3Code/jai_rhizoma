@@ -360,12 +360,47 @@ the corpus/session counts. The scenario is seeded (`--seed`, default 42): the sa
 the same documents, queries and expected verdicts; only the latency is a machine measurement. The
 measured numbers of the 2026-12-16 run live in §12 of the local (untracked) `docs/benchmark.md`.
 
+## Dreaming/reflection pass evaluation
+
+`bench/reflection_eval.py` is the measured evidence for the observational reflection/dreaming pass
+(T10, audit S13/S17): a deterministic, offline, stdlib-only scenario — a seeded multi-session
+timeline over the seven resolution families (`new`, `duplicate`, `complementary`, `temporal_change`,
+`contradiction`, `unknown`/flagged, `stale`) driven through `memory_reflection.reflect` with its
+default extractor at a pinned instant, and through `MemoryManager` + `LongTermMemoryAdapter` (in a
+system temp directory the run removes) where persistence and idempotency are proven. No external
+dataset, no network, no API key, no dependency, and no comparative percentage claim (S18).
+
+```bash
+env -u NAN_API_KEY python3 bench/reflection_eval.py            # JSON on stdout
+env -u NAN_API_KEY python3 bench/reflection_eval.py --seed 7
+env -u NAN_API_KEY python3 bench/reflection_eval.py --out /tmp/reflection_eval.json
+```
+
+It measures through the existing components only: resolution via `memory_reflection.reflect` (the
+shipped contradiction rules plus the temporal information), persistence and idempotency via
+`MemoryManager` + `LongTermMemoryAdapter` with a durable read-back through a fresh adapter on the
+same path, and the `tokens_consumed` estimate imported from `run_benchmark`. The JSON carries
+`resolution_accuracy` per family, `idempotent` (a second pass over the same episodes adds zero
+promotions/merges/supersessions; already-recorded episodes are skipped as `already-reflected`),
+`deterministic_repeat` (a third pass reproduces the second exactly), `provenance_retention_rate`
+(derived records carry their originating episode ids, also in the durable store's tags),
+`history_retention_rate` (a superseded record's window closes and it is kept — nothing is deleted),
+`unknown_flag_rate`, `tokens_consumed`, p50/p95 latency and the counts. The scenario is seeded
+(`--seed`, default 42): the same seed rebuilds the same episodes and expected outcomes — the
+lexical patterns the contradiction rules read are name-independent, so a seed changes names and
+values, never verdicts; only the latency is a machine measurement. The measured numbers of the
+2026-12-16 run live in §13 of the local (untracked) `docs/benchmark.md`.
+
 ## Structure
 
 - `run_benchmark.py`: The main benchmark runner.
 - `memory_eval.py`: The own LongMemEval-inspired long-horizon conversational memory evaluation —
   deterministic, offline, stdlib only; no external dataset, no dependency, no comparative
   percentage claims (S17/S18).
+- `reflection_eval.py`: The measured evidence for the observational reflection/dreaming pass —
+  deterministic, offline, stdlib only; resolution families driven through `memory_reflection.reflect`,
+  persistence/idempotency through `MemoryManager`; no external dataset, no dependency, no comparative
+  percentage claims (S13/S17/S18).
 - `paired_eval.py`: The offline paired evaluator — replays recorded rankings through a named fusion and
   reports paired bootstrap deltas. No provider, no network, no new candidate.
 - `engram_engine.py`: A standalone SQLite FTS5 replica of Engram's engine.
@@ -374,4 +409,4 @@ measured numbers of the 2026-12-16 run live in §12 of the local (untracked) `do
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.
   An A/B run writes `ab.md`, `ab-summary.json` and the git-ignored `ab.json` instead of overwriting them.
   The full `*.json` reports carry the per-query records; `*-summary.json` never do.
-- `test_bench.py`, `test_paired_eval.py`, `test_memory_eval.py`: The bench's own tests (see above; part of `testpaths`, and also runnable explicitly).
+- `test_bench.py`, `test_paired_eval.py`, `test_memory_eval.py`, `test_reflection_eval.py`: The bench's own tests (see above; part of `testpaths`, and also runnable explicitly).
