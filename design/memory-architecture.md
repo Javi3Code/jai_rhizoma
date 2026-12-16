@@ -538,13 +538,58 @@ wiki is Markdown + the existing JSON/sqlite sidecars, all readable by other
 tools; `log.md` and the cache journal are append-only text. No existing module
 changes, so nothing depends on the new ones.
 
+## Shipped since this design (audit wave, 2026-12-16)
+
+The 2026-12-16 audit wave (`odd/tasks/audit-improvements.md`) shipped on top of this design, all
+stdlib-only, inert by default, `dependencies = []` unchanged (commits from the tasks table):
+
+- **Functional adapters L0–L5** (`src/memory_stack.py`, `4b10816`): `FUNCTIONAL_LEVELS` —
+  `working` (bounded in-process LRU), `short_term`, `long_term` (path-backed), `knowledge`
+  (read-only documentation view; writes are refused loudly), `episodic` and `relational` — all
+  satisfying the same structural `MemoryPort`. They are **disjoint from `LAYER_ORDER`**
+  (`l1`/`l2`/`ram`/`gpu`/`disk` stays the hardware-cache map; the functional levels name the
+  memory types of S1) and `MemoryStack` never composes them.
+- **Memory manager** (`src/memory_manager.py`, `5387d67`): `MemoryManager` owns the lifecycle over
+  the L0–L5 adapters — `save`/`update`/`delete`/`read` on an ownership ledger with a decision log,
+  and `consolidate(episode_keys)` (S8) merging episodes into durable records deterministically,
+  with provenance and idempotence. It composes adapters by mapping or registry name and never
+  changes their semantics (a read-only level still refuses, through the manager).
+- **Observational reflection / dreaming pass** (`src/memory_reflection.py`, `6192453`):
+  `reflect(episodes, current_records, extractor=None, now=None)` — S12–S16. Candidate durable
+  records are derived from an episode's explicit structured fields only, classified through the
+  shipped `contradiction.decide` vocabulary plus temporal information, and resolved:
+  promote, skip (duplicate / already-reflected / stale), merge (complementary), supersede
+  (contradiction / temporal change — the old record's validity window closes, nothing is
+  physically deleted, original traces are never modified) or flag (`unknown`, for human review).
+  The extractor is injectable (the library never depends on a model); the pass is pure and
+  deterministic, the host owns the writes and any scheduling — no daemon, consistent with
+  Open question 1 below.
+- **Context builder** (`src/context_builder.py`, `5bcefef`, exposed via `247b888`):
+  `build_context(results, max_tokens)` — token-budgeted, priority-ordered assembly (S6), exposed
+  through `ContextRetrieval.context(query, max_tokens, scope, top_k)`, the MCP/Pi `build_context`
+  tool and the settings bridge.
+- **Scope filters and local-only guard** (`c956d67`, `8a14a9f`, `ce3d723`): per-agent/project/user
+  scope filtering (S3) on the retrieval surfaces, and `JAI_CTX_LOCAL_ONLY` rejecting non-loopback
+  embed/rerank endpoints at every construction boundary (S9).
+
+None of these adds a settings-bridge key beyond `localOnly`, none is wired by default, and none
+claims a quality number without a measured one (the measured numbers live in the local-only
+`docs/benchmark.md` §11–§12 and the tracked `design/audit-integration.md`).
+
 ## Open questions
 
 1. Who schedules `digest`? The design keeps it a manual/explicit curation step
    (matching `MemoryGraph.add`'s rule); a scheduler is a host decision, not a
-   library one.
+   library one. **Still open — and reinforced by the audit wave:**
+   `memory_reflection.reflect` ships as an explicit, callable, injectable pass
+   (decision D1: no always-on scheduler or async worker), so scheduling remains
+   a host decision.
 2. Does `l1` need a runtime adapter now, or is it documentation-only until a
    caller asks? Current design: `LAYER_ORDER` names it; no shipped `l1` adapter.
+   **Partially addressed, still open:** the audit wave shipped a functional
+   `working` (L0) adapter in `FUNCTIONAL_LEVELS`, but that is the memory-type
+   vocabulary, disjoint from the hardware-cache `LAYER_ORDER`; the `l1` layer of
+   this map remains documentation-only.
 3. Sync direction between `wiki.json` rows and Markdown pages: one-way
    (rows → Markdown) is specified; two-way sync is not, and would need its own
    idempotence proof.

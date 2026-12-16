@@ -1,6 +1,6 @@
 # JAI Context Retrieval
 
-Semantic retrieval for memories and wikis — embeddings + rerank layered over the candidate lists you already have, with a zero-dependency keyword fallback. It works with Engram today and the provider is a setting, not a requirement. The distribution is `jai-context-retrieval`; the module is `smart_retrieval` (parallel alias `jai_context_retrieval`), and the tools stay `smart_search` / `find_related`.
+Semantic retrieval for memories and wikis — embeddings + rerank layered over the candidate lists you already have, with a zero-dependency keyword fallback. It works with Engram today and the provider is a setting, not a requirement. The distribution is `jai-context-retrieval`; the module is `smart_retrieval` (parallel alias `jai_context_retrieval`), and the published tools are `smart_search`, `find_related` and `build_context`.
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Zero required deps](https://img.shields.io/badge/deps-zero-green.svg)](pyproject.toml)
@@ -52,11 +52,15 @@ Deliberate non-goals: no vector database, no ANN index, no daemon, no required d
 |---|---|---|
 | `smart_search` | `smart_search(query, keyword_results=None, top_k=10)` | your candidates reordered, each with `id`, `title`, `content`, `keyword_score`, `semantic_score`, `rerank_score`, `fusion_score`, `hybrid_score`, `provider`, `tier`, plus `degraded_reason` when the semantic provider was lost |
 | `find_related` | `find_related(obs_id, content=None, corpus=None, top_k=5)` | `[{"id", "title", "similarity"}, ...]` sorted by semantic closeness |
+| `build_context` | `build_context(query, max_tokens, scope=None, top_k=None)` | one packed context: `text`, `items`, `dropped`, `tokens_used`, `max_tokens` — the same retrieval as `smart_search`, packed into a strict `max_tokens` budget, ordered by relevance, trust and recency, deduplicated by id and content |
 
 **When to use:**
 
 - `smart_search`: use *after* `mem_search` on a broad or ambiguous topic, or when `mem_search` returned too many plausible hits. For the first stage, pass **3-8 distinctive terms** (not a sentence).
 - `find_related`: with a semantic provider, give it an `obs_id` and it resolves the observation and its candidate pool from Engram itself — useful exactly when you do *not* have candidates in hand. Pass `content` or `corpus` to supply your own instead; fetching then covers only what is missing. An empty result means no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — it is not proof that nothing related exists.
+- `build_context`: when a prompt needs one packed context instead of a ranked list. It runs the same retrieval as `smart_search` and packs the results into a strict `max_tokens` budget (`src/context_builder.py`, stdlib token heuristic by default, injectable counter); it is read-only in both context modes and always loaded — the two tool switches cannot hide it.
+
+**Agent-contextual scope filtering** (opt-in per call): `smart_search`, `find_related`, `ContextRetrieval.search`/`context` and the MCP tools accept a `scope` mapping — `kind`, `project`, `user`, `agent` and `visibility` match exactly, `min_trust` requires the item's trust to be at least the value, `since`/`until` are inclusive on `created_at` (`candidate_store.scope_matches`). A scope is a filter, not a rewrite: it removes candidates that do not belong to this agent, project or user, so a programming agent does not pull a research agent's context. Absent or empty scope changes nothing — the default behaviour is untouched.
 
 `tier` is `smart`, `soft`, `weak` or `keyword`. The first three are **relative to the query** — a z-score plus top-1 margin computed over that result set (`src/tiering.py`), not fixed cuts: `smart` means "clear outlier here", not "good in absolute terms", and a two-row result set collapses to `weak`. `keyword` means the fallback ran. Scores are equally local: `hybrid_score` is not comparable across queries, and on the keyword path it is a raw term-match count (0..8), not a similarity.
 
@@ -129,6 +133,9 @@ Provider-neutral names are `JAI_CTX_*`; the legacy `NAN_*` names keep working fi
 | retry wait cap (s) | `JAI_CTX_MAX_RETRY_WAIT` | `NAN_MAX_RETRY_WAIT` | `5` |
 | provider | `JAI_CTX_PROVIDER` | `NAN_PROVIDER` | `auto` (`auto` / `nan` / `keyword` / `openai`) |
 | strict | `JAI_CTX_STRICT` | `NAN_STRICT` | off (only the literal `1` enables it) |
+| local-only guard | `JAI_CTX_LOCAL_ONLY` | — (no legacy name) | off; truthy values (`1`/`true`/`yes`/`on`) require loopback embed/rerank endpoints |
+
+The local-only guard is the privacy switch for a fully local suite: with it on, a stated non-loopback embed or rerank endpoint raises `ValueError` naming the setting, and the guard is enforced at every construction boundary — resolution, directly built `ProviderConfig` objects and every client build path, `OPENAI_BASE_URL` included — so no injected configuration can reach a remote endpoint while the guard is on. A capability left on the shipped remote default *without* a credential is not refused: nothing would send anywhere, and the keyword fallback stays available. Auto-selection degrades to the keyword pool under a rejected configuration instead of failing retrieval (the recorded reason is `local_only_rejected`); explicit construction keeps raising the named error, and strict mode raises like any other lost semantic arm. The MCP openai probe answers `False` for a rejected configuration, offline — a URL classification, never a network probe. Plugin setting `localOnly` (boolean).
 
 NaN's embeddings and rerank consume **zero credits** (unmetered). The remaining variables keep their `NAN_*` spelling:
 
@@ -213,6 +220,7 @@ jaiTimeoutSeconds→JAI_CTX_TIMEOUT   jaiMaxRetries→JAI_CTX_MAX_RETRIES
 jaiMaxRetryWaitSeconds→JAI_CTX_MAX_RETRY_WAIT   jaiStrict→JAI_CTX_STRICT
 enableSmartSearch→JAI_CTX_ENABLE_SMART_SEARCH   enableFindRelated→JAI_CTX_ENABLE_FIND_RELATED
 jaiContextMode→JAI_CTX_MODE   jaiWikiPath→JAI_CTX_WIKI_PATH   jaiSidecarPath→JAI_CTX_SIDECAR_PATH
+localOnly→JAI_CTX_LOCAL_ONLY
 ```
 
 Load the key from the OS keychain with `export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"` (or set `NAN_EMBED_API_KEY` / `NAN_RERANK_API_KEY` to give one capability its own credential). The module only reads variables from the environment; it never touches the keychain itself and never reads a credential from a settings file. A timeout is always set, because a hang is not graceful degradation.
@@ -284,7 +292,7 @@ python3 tools/telemetry/telemetry_tool.py purge --yes               # remove eve
 
 ## Benchmarks
 
-Measured, not claimed. `bench/` is the in-repo lab — 70 Engram-style memories, with every arm ranking **the same candidate pool** from the same inputs. The published tables below are the committed 75-query measurement record (25 lexical / 25 paraphrase / 25 conceptual, `bench/results/latest.md`); the current corpus in `bench/queries.jsonl` has 79 queries — those 75 plus 4 judged scenarios (duplicadas, temporal, contradictorias, abstention). The full record with method, error bars, caveats and per-test evidence lives in the local (untracked) `docs/benchmark.md`; the lab's own rules and options are in [bench/README.md](bench/README.md). Regenerate everything with one command:
+Measured, not claimed. `bench/` is the in-repo lab — 70 Engram-style memories, with every arm ranking **the same candidate pool** from the same inputs. The published tables below are the committed 75-query measurement record (25 lexical / 25 paraphrase / 25 conceptual, `bench/results/latest.md`); the current corpus in `bench/queries.jsonl` has 79 queries — those 75 plus 4 judged scenarios (duplicadas, temporal, contradictorias, abstention). The full record with method, error bars, caveats and per-test evidence lives in the local (untracked) `docs/benchmark.md`; the lab's own rules and options are in [bench/README.md](bench/README.md). Its §11 adds the permanent evaluation metrics (tokens consumed, irrelevant injected, missed) and the linear-scan scaling measurement, and §12 records the own long-horizon conversational memory scenario (`bench/memory_eval.py` — LongMemEval-inspired, deterministic, offline, no external dataset and no comparative percentage claims); the figures, the adopt/adapt/defer decisions and the honest caveats are mapped in [design/audit-integration.md](design/audit-integration.md). Regenerate everything with one command:
 
 ```bash
 export NAN_API_KEY="$(security find-generic-password -s NAN_KEY -w)"   # optional
@@ -372,22 +380,27 @@ Small composable pieces, each independently testable:
 | Tiering | `src/tiering.py` | `smart`/`soft`/`weak` from the per-query score distribution |
 | `MemoryFactors` | `src/memory.py` | optional recency decay and trust weighting; the instant comes from the candidate's `_temporal` view (`updated_at` first) through an injectable clock |
 | `EngramSource` | `src/sources.py` | read-only access to `~/.engram/engram.db`; projects `created_at`/`updated_at` into `TemporalFields` when the schema declares them |
-| `ContextRetrieval` | `src/jai_context_retrieval.py` | the context memory/wiki facade: delegates both tools unchanged and adds `JAI_CTX_MODE=read` (default, writes nothing) / `full` (writes only its own wiki and provenance sidecars), plus three side channels: `provenance()` (with `source_path` and both timestamps), `context_links()` (backlinks and 3+ term unlinked mentions) and `record_invalidations()` (`supersedes: <id>` markers → `invalidations.json`) |
+| `ContextRetrieval` | `src/jai_context_retrieval.py` | the context memory/wiki facade: delegates both tools unchanged and adds `JAI_CTX_MODE=read` (default, writes nothing) / `full` (writes only its own wiki and provenance sidecars), `context(query, max_tokens, scope, top_k)` for the token-budgeted bundle, and three side channels: `provenance()` (with `source_path` and both timestamps), `context_links()` (backlinks and 3+ term unlinked mentions) and `record_invalidations()` (`supersedes: <id>` markers → `invalidations.json`) |
+| `ContextBuilder` | `src/context_builder.py` | token-budgeted, priority-ordered context assembly: sections ordered by relevance, trust and recency, deduplicated by id and content, packed into a strict `max_tokens` budget; stdlib token heuristic by default, injectable `token_counter` for a real tokenizer |
+| `MemoryManager` | `src/memory_manager.py` | the lifecycle owner over the L0–L5 adapters: `save`/`update`/`delete`/`read` on an ownership ledger with a decision log, and `consolidate(episode_keys)` turning episodes into durable records with provenance — deterministic and idempotent |
+| `memory_reflection` | `src/memory_reflection.py` | the explicit "dreaming" pass: `reflect(episodes, current_records, extractor=None, now=None)` classifies candidate records through `contradiction` plus temporal information and resolves them — promote, skip, merge, supersede or flag for human review; provenance kept, original traces never modified, no scheduler |
 | MCP server | `tools/mcp/jai_context_retrieval_mcp.py` | stdio server exposing both tools to Pi / Gentle Shell |
 
 `SMART_THRESHOLD` / `SOFT_THRESHOLD` still exist as constructor arguments so existing callers keep working, but they are **deprecated and unused**: a fixed absolute cut is exactly the failure mode the per-query tiering replaced, and setting them changes nothing. Deliberate non-goals are the ones in [How it fits together](#how-it-fits-together), and no required dependency at any scale — the `openai` SDK is optional because the fallback is pure standard library.
 
 ## Composition surface: layered memory, wiki form, graph ports
 
-Three opt-in, stdlib-only modules extend the retriever without touching its result contract. All are inert by default: with no env set, nothing is resolved, written or imported into a search path. `dependencies = []` is unchanged, the keyword fallback still needs no API key, no settings-bridge key was added, and no quality number is claimed.
+Opt-in, stdlib-only modules extend the retriever without touching its result contract. All are inert by default: with no env set, nothing is resolved, written or imported into a search path. `dependencies = []` is unchanged, the keyword fallback still needs no API key, and no quality number is claimed.
 
 | Module | Surface | Env knob |
 | --- | --- | --- |
-| `src/memory_stack.py` | `MemoryPort` (structural: `name`, `read`, `write`), `LAYER_ORDER` (`l1`, `l2`, `ram`, `gpu`, `disk`), `register_adapter` / `resolve_adapter` / `configured_adapters`, `MemoryStack` / `stack_from_env` | `JAI_CTX_MEMORY_LAYERS`: comma-separated layer names; blank, `off` or `-` means an empty stack; duplicates keep their first occurrence; an unknown name raises `ValueError` |
+| `src/memory_stack.py` | `MemoryPort` (structural: `name`, `read`, `write`), `LAYER_ORDER` (`l1`, `l2`, `ram`, `gpu`, `disk`), `register_adapter` / `resolve_adapter` / `configured_adapters`, `MemoryStack` / `stack_from_env`; plus the functional memory levels `FUNCTIONAL_LEVELS` — L0–L5 (`working`, `short_term`, `long_term`, `knowledge`, `episodic`, `relational`) stdlib adapters, disjoint from `LAYER_ORDER` and composed by `MemoryManager` | `JAI_CTX_MEMORY_LAYERS`: comma-separated layer names; blank, `off` or `-` means an empty stack; duplicates keep their first occurrence; an unknown name raises `ValueError` |
 | `src/wiki_form.py` | Markdown `[[wikilinks]]` + backlinks as a neutral interchange format: `extract_wikilinks`, `emit_wikilink`, `derive_backlinks`, `LintReport` / `lint`, `ContextDelta` / `capture` / `apply_deltas` / `digest`, `index_md` / `log_md`, `write_index` / `append_log` | `JAI_CTX_WIKI_DIR` (default `~/.jai-context/wiki`): deltas are append-only, deterministic and idempotent — never a monolithic rewrite |
 | `src/graph_ports.py` | `GraphPort`, `InMemoryGraphAdapter`, `SqliteCTEAdapter` (stdlib `sqlite3` recursive CTE, cycle-safe, budgeted; read-only never creates or writes), `adapt_relations`, `register_graph_adapter` / `resolve_graph_adapter` / `configured_graph_adapter` | `JAI_CTX_GRAPH_ADAPTER`: blank, `off` or `-` resolves to `None`; an unknown name raises `ValueError` |
 
 `ExpandPortAdapter(port, depth=1)` (`src/graph_ports.py`) is the **opt-in** bridge to `SmartRetrieval(relationships=...)`: it satisfies `relationships.expand(facts)` over `port.traverse` and is never wired by default — `depth=1` reproduces the one-hop semantics, `depth>1` is an explicit caller choice.
+
+The memory-lifecycle modules sit on the same seam: `MemoryManager` owns what is saved, updated, deleted and kept across the L0–L5 levels and consolidates episodes into durable records; `memory_reflection.reflect` is the explicit observational pass that promotes, merges, supersedes or flags candidate records from episodic traces (the extractor is injectable — the library never depends on a model — and the host owns the writes and any scheduling); `context_builder.build_context` packs ranked results into the definitive token-budgeted context. All three are explicit callable steps: no scheduler, no daemon, no background worker.
 
 The layer names' brain analogy is a metaphor for orientation, never a biological claim. **Local Neo4j is supported as an opt-in adapter**: `src/neo4j_port.py` exposes a `neo4j`-named `GraphPort` that a caller registers explicitly with `register_neo4j_adapter()`; the default registry stays stdlib-only, `dependencies = []` is unchanged, and the driver is imported lazily on first query. See [design/neo4j-local-support.md](design/neo4j-local-support.md).
 
@@ -397,7 +410,7 @@ The layer names' brain analogy is a metaphor for orientation, never a biological
 .venv/bin/python -m pytest
 ```
 
-**1184 passed, 185 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered.
+**1491 passed, 186 subtests passed — and 5 failures pre-existing at this commit (HEAD `b162b83`).** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered. The five failures are stale test surfaces, not library defects: two `tests/test_pool_width.py` fakes predate the `scope` kwarg added to the tool path, one `tools/e2e` assertion predates the third tool `build_context`, and two `tests/test_installed_extension_sync.py` cases fail because the installed extension copies are stale (refresh them with `python3 tools/settings/sync_installed_extension.py`). Fix units are tracked separately; the count above is the observed one, not an aspirational one.
 
 ## License
 
