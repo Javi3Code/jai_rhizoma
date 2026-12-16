@@ -672,6 +672,184 @@ def test_keyword_retrieval_prefers_the_current_fact_over_the_obsolete_one():
     assert metrics["obsolete_recovered@1"] == 0.0
 
 
+# --- the prospective memory slice (T33) ----------------------------------------
+
+
+def test_prospective_slice_meets_its_documented_shape():
+    """The T33 slice: intentions at the pinned instant, labelled honestly.
+
+    The slice is our own deterministic scenario measurement (S17/S18): the
+    label must say it is a scenario metric and not LongMemEval, the disclaimer
+    must carry the exact quality-claim boundary, and every documented key must
+    be present.
+    """
+    from memory_eval import NOW_ISO, run_memory_eval
+
+    report = run_memory_eval(42)
+    assert "prospective" in report, "the prospective slice rides as a top-level key"
+    pro = report["prospective"]
+    for key in (
+        "label",
+        "disclaimer",
+        "method",
+        "now",
+        "intention_count",
+        "metrics",
+        "gold_due_ids",
+        "due_ids",
+        "expected_due_order",
+        "event",
+        "triggered_ids",
+        "upcoming_ids",
+        "rows",
+    ):
+        assert key in pro, f"missing prospective key {key}"
+    assert set(pro["metrics"]) == {
+        "due_recall",
+        "due_precision",
+        "event_trigger_accuracy",
+        "completion_idempotence",
+        "determinism",
+    }
+    assert pro["now"] == NOW_ISO, "the slice reads the scenario's pinned instant"
+    assert "not LongMemEval" in pro["label"]
+    assert "S18" in pro["label"]
+    assert "T33" in pro["label"]
+    assert (
+        "deterministic scenario metrics, not a quality claim"
+        in pro["disclaimer"].lower()
+    )
+
+
+def test_prospective_metrics_are_exact_and_pinned():
+    """Every prospective metric is exact over the seeded scenario (seed 42).
+
+    The gold due set is the three pending time-triggered intentions due at or
+    before the pinned instant -- including the boundary one due exactly at now
+    and the equal-due pair that pins the (due, created, id) total order; the
+    future one is upcoming, not due; the event surface returns exactly the
+    matching pending event intention; completion is idempotent; the order is
+    insertion-order independent.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    pro = report["prospective"]
+    metrics = pro["metrics"]
+    assert metrics["due_recall"] == 1.0
+    assert metrics["due_precision"] == 1.0
+    assert metrics["event_trigger_accuracy"] == 1.0
+    assert metrics["completion_idempotence"] is True
+    assert metrics["determinism"] is True
+    assert pro["due_ids"] == [
+        "prospective-due-past",
+        "prospective-due-past-b",
+        "prospective-due-exact",
+    ]
+    assert pro["expected_due_order"] == pro["due_ids"]
+    assert pro["gold_due_ids"] == [
+        "prospective-due-exact",
+        "prospective-due-past",
+        "prospective-due-past-b",
+    ]
+    assert pro["event"] == "deploy-freeze"
+    assert pro["triggered_ids"] == ["prospective-event-match"]
+    assert pro["upcoming_ids"] == ["prospective-due-future"]
+
+
+def test_prospective_rows_derive_from_the_seeded_intentions():
+    """No claim without data: the rows are plain facts about the seeded intentions.
+
+    Each row's ``expected_due`` is the documented rule (pending, time-triggered,
+    ``due_at <= now``) recomputed from the intention itself, and
+    ``observed_due`` is membership in the slice's measured ``due_ids``, so the
+    slice cannot drift from the evidence it reports.
+    """
+    from datetime import datetime
+
+    from memory_eval import build_prospective_intentions, run_memory_eval
+
+    report = run_memory_eval(42)
+    pro = report["prospective"]
+    intentions = build_prospective_intentions(42)
+    assert pro["intention_count"] == len(intentions) == 8
+    assert len(pro["rows"]) == 8
+    by_id = {i.id: i for i in intentions}
+    now = datetime.fromisoformat(pro["now"])
+    gold = set(pro["gold_due_ids"])
+    observed = set(pro["due_ids"])
+    for row in pro["rows"]:
+        intention = by_id[row["id"]]
+        assert row["trigger_kind"] == intention.trigger_kind
+        assert row["status"] == intention.status
+        assert row["due_at"] == intention.due_at
+        expected = (
+            intention.status == "pending"
+            and intention.trigger_kind == "at"
+            and datetime.fromisoformat(intention.due_at) <= now
+        )
+        assert row["expected_due"] == expected, row
+        assert row["expected_due"] == (row["id"] in gold), row
+        assert row["observed_due"] == (row["id"] in observed), row
+        assert row["observed_due"] == row["expected_due"], row
+    # The non-due statuses are excluded by the status filter, not by time.
+    statuses = {row["id"]: row["status"] for row in pro["rows"]}
+    assert statuses["prospective-done"] == "done"
+    assert statuses["prospective-cancelled"] == "cancelled"
+    for closed in ("prospective-done", "prospective-cancelled"):
+        row = next(r for r in pro["rows"] if r["id"] == closed)
+        assert row["expected_due"] is False and row["observed_due"] is False, row
+
+
+def test_prospective_intentions_are_seeded_and_deterministic():
+    """The builder is seeded like the scenario: same seed, same intentions.
+
+    The structure (ids, kinds, statuses, instants) is fixed by the slice; only
+    the content names come from the seed's stream, so a different seed draws
+    different names while every metric stays the same.
+    """
+    from memory_eval import build_prospective_intentions
+
+    first = build_prospective_intentions(42)
+    assert first == build_prospective_intentions(42)
+    other = build_prospective_intentions(7)
+    assert [i.id for i in other] == [i.id for i in first], (
+        "the slice's structure is seed-independent"
+    )
+    assert [i.content for i in other] != [i.content for i in first], (
+        "a different seed must draw different content names"
+    )
+
+
+def test_prospective_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
+    """The slice is a function of the scenario and folds nothing into ``metrics``.
+
+    Same seed, same prospective numbers; the new top-level key never appears
+    inside the pinned ``metrics`` mapping (S3: the result contract is frozen).
+    """
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert first["prospective"] == second["prospective"]
+    assert "prospective" not in first["metrics"]
+    assert set(first["metrics"]) == {
+        "current_fact_hit@1",
+        "current_fact_hit@5",
+        "current_fact_hit@10",
+        "obsolete_recovered@1",
+        "obsolete_recovered@5",
+        "obsolete_recovered@10",
+        "missed",
+        "missed_mean",
+        "tokens_consumed",
+        "tokens_consumed_mean",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "conflict_resolved",
+    }
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

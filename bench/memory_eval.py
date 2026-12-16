@@ -37,7 +37,13 @@ What is evaluated, all through the existing components -- nothing re-implemented
   recency tie-break read), scored against the gold top-1 verdict -- reported
   under the top-level ``calibration`` key with the expected calibration error,
   the reliability bins and the abstention-confidence check. It adds no key to
-  ``metrics``: the pinned metrics keep their exact keys and values.
+  ``metrics``: the pinned metrics keep their exact keys and values;
+* prospective memory slice (T33): ``src/memory_prospective``'s pure functions
+  over seeded intentions -- time-due (including the exact boundary and an
+  equal-due pair), time-future, event-matching, event-nonmatching, completed
+  and cancelled -- measured at the pinned instant; reported under the
+  top-level ``prospective`` key with exact, pinned scenario metrics. It adds
+  no key to ``metrics``: the pinned metrics keep their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -60,8 +66,10 @@ the corpus/session counts -- plus the per-query records, the conflict table, the
 temporal table, the graph expansion result, the scope check, the
 ``ability_slices`` breakdown (the five ability slices; the pinned metrics keep
 their shape and values, and the slice numbers are derived from the same
-structures the pinned metrics are measured over) and the ``calibration`` slice
-(the metamemory confidence of the ranking, measured with ECE on this scenario).
+structures the pinned metrics are measured over), the ``calibration`` slice
+(the metamemory confidence of the ranking, measured with ECE on this scenario)
+and the ``prospective`` slice (the seeded intentions measured at the pinned
+instant, T33).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -96,6 +104,14 @@ from contradiction import (  # noqa: E402
 )
 from memory import MemoryFactors  # noqa: E402
 from memory_graph import RELATION_KINDS, MemoryGraph  # noqa: E402
+from memory_prospective import (  # noqa: E402
+    Intention,
+    complete_intention,
+    due_intentions,
+    pending_intentions,
+    trigger_event,
+    upcoming_intentions,
+)
 from metamemory import (  # noqa: E402
     confidence_from_results,
     expected_calibration_error,
@@ -1029,6 +1045,235 @@ CALIBRATION_METHOD = (
 )
 
 
+# --- the prospective memory slice (T33) ------------------------------------------
+#
+# The "remembering to remember" surface of S6, measured on this scenario's own
+# deterministic construction: seeded intentions covering time-due (including
+# the exact boundary and an equal-due pair that pins the total order),
+# time-future, event-matching, event-nonmatching, completed and cancelled,
+# measured through src/memory_prospective's pure functions at the pinned
+# instant. Every metric is exact arithmetic over the seeded intentions -- no
+# quality claim (S4), no result-contract key added (S3), and the slice is our
+# own scenario, not LongMemEval (S17/S18).
+
+# The queried event name: part of the slice's structure, seed-independent.
+PROSPECTIVE_EVENT = "deploy-freeze"
+
+PROSPECTIVE_LABEL = (
+    "own deterministic scenario prospective slice (T33/S6): intentions with "
+    "time and event triggers, measured through src/memory_prospective's pure "
+    "functions at the pinned instant. Deterministic scenario metrics, not a "
+    "quality claim; not LongMemEval (S17), and no comparative percentage "
+    "claim against any benchmark (S18)."
+)
+
+PROSPECTIVE_DISCLAIMER = (
+    "Deterministic scenario metrics, not a quality claim: every number here "
+    "is exact arithmetic over this scenario's own seeded intentions at the "
+    "pinned instant, measured through the shipped module's pure functions."
+)
+
+PROSPECTIVE_METHOD = (
+    "src/memory_prospective pure functions over the seeded intentions: "
+    "due_intentions (pending time-triggered, due_at <= now, boundary "
+    "inclusive), trigger_event (pending event-triggered, exact event-name "
+    "match), complete_intention (idempotent, the original completed_at "
+    "preserved), pending_intentions and upcoming_intentions. The clock is "
+    "injected: now is the scenario's pinned NOW_ISO. Offline, stdlib only, "
+    "deterministic per seed."
+)
+
+
+def build_prospective_intentions(seed: int = DEFAULT_SEED) -> Tuple[Intention, ...]:
+    """The slice's seeded intentions: the structure is fixed, the names are seeded.
+
+    Eight intentions covering the whole status/trigger space -- two pending
+    time-triggered due in the past (the equal-due pair whose created_at pins
+    the total order), one pending due exactly at the pinned instant (the
+    inclusive boundary), one pending due in the future, one pending
+    event-triggered matching the queried event, one pending event-triggered
+    not matching, one done with its original completion stamp, and one
+    cancelled. Only the content names come from the seed's stream (a separate
+    ``random.Random(seed)`` stream from ``build_scenario``'s, so the scenario
+    is untouched); ids, kinds, statuses and instants are fixed, so every
+    metric is seed-independent.
+    """
+    rng = random.Random(seed)
+    projects = rng.sample(PROJECT_POOL, 3)
+    return (
+        Intention(
+            id="prospective-due-past",
+            content=f"Send the {projects[0]} status update.",
+            trigger_kind="at",
+            due_at="2026-07-01T00:00:00+00:00",
+            created_at="2026-06-20T09:00:00+00:00",
+        ),
+        Intention(
+            id="prospective-due-past-b",
+            content=f"Draft the {projects[1]} migration note.",
+            trigger_kind="at",
+            due_at="2026-07-01T00:00:00+00:00",
+            created_at="2026-06-22T09:00:00+00:00",
+        ),
+        Intention(
+            id="prospective-due-exact",
+            content=f"Review the {projects[2]} budget.",
+            trigger_kind="at",
+            due_at=NOW_ISO,
+            created_at="2026-06-25T09:00:00+00:00",
+        ),
+        Intention(
+            id="prospective-due-future",
+            content=f"Schedule the {projects[0]} retrospective.",
+            trigger_kind="at",
+            due_at="2026-08-01T00:00:00+00:00",
+            created_at="2026-06-28T09:00:00+00:00",
+        ),
+        Intention(
+            id="prospective-event-match",
+            content=f"Freeze the {projects[1]} release train.",
+            trigger_kind="event",
+            event=PROSPECTIVE_EVENT,
+            created_at="2026-06-18T09:00:00+00:00",
+        ),
+        Intention(
+            id="prospective-event-other",
+            content=f"Cut the {projects[2]} branch.",
+            trigger_kind="event",
+            event="release-cut",
+            created_at="2026-06-19T09:00:00+00:00",
+        ),
+        Intention(
+            id="prospective-done",
+            content=f"Archive the {projects[0]} audit.",
+            trigger_kind="at",
+            due_at="2026-06-15T00:00:00+00:00",
+            status="done",
+            completed_at="2026-06-15T12:00:00+00:00",
+            created_at="2026-06-10T09:00:00+00:00",
+        ),
+        Intention(
+            id="prospective-cancelled",
+            content=f"Cancel the {projects[1]} pilot.",
+            trigger_kind="at",
+            due_at="2026-06-25T00:00:00+00:00",
+            status="cancelled",
+            created_at="2026-06-12T09:00:00+00:00",
+        ),
+    )
+
+
+def evaluate_prospective(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The prospective slice: the pure functions over the seeded intentions.
+
+    The gold due set is the three pending time-triggered intentions due at or
+    before the pinned instant; the gold event match is the single pending
+    event-triggered intention carrying the queried event. Completion
+    idempotence is measured twice -- once on the already-done intention (its
+    original ``completed_at`` must survive) and once on a fresh pending one
+    (the stamp must be the injected ``now`` and survive a second completion).
+    Determinism is measured over two insertion orders and two builds: every
+    result must be identical. All five metrics are exact over this scenario.
+    """
+    intentions = build_prospective_intentions(seed)
+    now = NOW_ISO
+    due = due_intentions(intentions, now=now)
+    upcoming = upcoming_intentions(intentions, now=now)
+    triggered = trigger_event(intentions, PROSPECTIVE_EVENT, now=now)
+    pending = pending_intentions(intentions)
+
+    gold_due = {
+        "prospective-due-past",
+        "prospective-due-past-b",
+        "prospective-due-exact",
+    }
+    expected_due_order = [
+        "prospective-due-past",
+        "prospective-due-past-b",
+        "prospective-due-exact",
+    ]
+    due_ids = [item.id for item in due]
+    due_recall = len(gold_due & set(due_ids)) / len(gold_due)
+    due_precision = (
+        len(gold_due & set(due_ids)) / len(due_ids) if due_ids else 0.0
+    )
+
+    event_pending = [
+        item
+        for item in intentions
+        if item.status == "pending" and item.trigger_kind == "event"
+    ]
+    triggered_ids = {item.id for item in triggered}
+    event_correct = sum(
+        1
+        for item in event_pending
+        if (item.event == PROSPECTIVE_EVENT) == (item.id in triggered_ids)
+    )
+    event_trigger_accuracy = event_correct / len(event_pending)
+
+    # Completion idempotence: the done intention keeps its original stamp, and
+    # a fresh completion stamps the injected now and survives a second call.
+    first = complete_intention(intentions, "prospective-done", now=now)
+    second = complete_intention(first, "prospective-done", now=now)
+    done_by_id = {item.id: item for item in first}
+    done_preserved = (
+        first == second
+        and done_by_id["prospective-done"].completed_at == "2026-06-15T12:00:00+00:00"
+    )
+    fresh = complete_intention(intentions, "prospective-due-future", now=now)
+    fresh_again = complete_intention(fresh, "prospective-due-future", now=now)
+    fresh_by_id = {item.id: item for item in fresh}
+    stamp_preserved = (
+        fresh == fresh_again
+        and fresh_by_id["prospective-due-future"].status == "done"
+        and fresh_by_id["prospective-due-future"].completed_at == now
+    )
+    completion_idempotence = done_preserved and stamp_preserved
+
+    # Determinism: two insertion orders and two builds give the same results.
+    reversed_order = tuple(reversed(intentions))
+    determinism = (
+        build_prospective_intentions(seed) == intentions
+        and due_intentions(reversed_order, now=now) == due
+        and trigger_event(reversed_order, PROSPECTIVE_EVENT, now=now) == triggered
+        and pending_intentions(reversed_order) == pending
+        and upcoming_intentions(reversed_order, now=now) == upcoming
+    )
+
+    rows = [
+        {
+            "id": item.id,
+            "trigger_kind": item.trigger_kind,
+            "status": item.status,
+            "due_at": item.due_at,
+            "expected_due": item.id in gold_due,
+            "observed_due": item.id in set(due_ids),
+        }
+        for item in intentions
+    ]
+    return {
+        "label": PROSPECTIVE_LABEL,
+        "disclaimer": PROSPECTIVE_DISCLAIMER,
+        "method": PROSPECTIVE_METHOD,
+        "now": now,
+        "intention_count": len(intentions),
+        "metrics": {
+            "due_recall": due_recall,
+            "due_precision": due_precision,
+            "event_trigger_accuracy": event_trigger_accuracy,
+            "completion_idempotence": completion_idempotence,
+            "determinism": determinism,
+        },
+        "gold_due_ids": sorted(gold_due),
+        "due_ids": due_ids,
+        "expected_due_order": expected_due_order,
+        "event": PROSPECTIVE_EVENT,
+        "triggered_ids": [item.id for item in triggered],
+        "upcoming_ids": [item.id for item in upcoming],
+        "rows": rows,
+    }
+
+
 def evaluate_calibration(
     scenario: Dict[str, Any], top_k: int, retriever: SmartRetrieval
 ) -> Dict[str, Any]:
@@ -1168,6 +1413,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
     )
     slices = compute_ability_slices(conflicts, temporal, rows, abstention, top_k)
     calibration = evaluate_calibration(scenario, top_k, retriever)
+    prospective = evaluate_prospective(seed)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -1196,6 +1442,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         "metrics": metrics,
         "ability_slices": slices,
         "calibration": calibration,
+        "prospective": prospective,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],

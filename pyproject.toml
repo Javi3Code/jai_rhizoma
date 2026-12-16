@@ -51,6 +51,7 @@ py-modules = [
   "memory_stack",
   "memory_manager",
   "memory_reflection",
+  "memory_prospective",
   "metamemory",
   "wiki_form",
   "graph_ports",
