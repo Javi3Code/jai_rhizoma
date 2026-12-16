@@ -554,11 +554,26 @@ def test_import_pulls_no_forbidden_dependency_and_needs_no_api_key():
 
 def test_import_is_repeatable_and_standard_library_only():
     before = set(sys.modules)
+    # Sibling test modules hold from-imported references to this module's
+    # public objects, and reload rebinds every module-level name to a fresh
+    # object. Frozen dataclass equality and exception identity are per-class,
+    # so a test module that imported before this reload would otherwise
+    # compare against or catch the wrong objects. Snapshot the namespace
+    # before reloading and restore it after the assertions below, keeping
+    # the suite order-independent.
+    saved = dict(vars(memory_stack))
     reloaded = importlib.reload(memory_stack)
     after = set(sys.modules)
     assert reloaded is memory_stack
     new_roots = {name.split(".")[0] for name in after - before}
     assert new_roots.isdisjoint(FORBIDDEN_ROOTS)
+    namespace = vars(memory_stack)
+    namespace.clear()
+    namespace.update(saved)
+    # Pin the restore: every name is bound again to the very object a
+    # from-import holder captured, regardless of test order.
+    for name, value in saved.items():
+        assert getattr(memory_stack, name) is value
 
 
 def test_no_socket_is_opened_by_the_composition(monkeypatch):
