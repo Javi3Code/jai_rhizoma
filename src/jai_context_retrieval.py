@@ -80,6 +80,7 @@ from contradiction import (
     RELATION_FOR_VERDICT,
     VERDICT_WEIGHTS,
     EdgeDecision,
+    InvalidationStage,
     invalidations_from_decisions,
     load_invalidations,
     resolve_invalidations_path,
@@ -87,6 +88,7 @@ from contradiction import (
 )
 from context_builder import build_context
 from dedup import normalize_tokens
+from memory_graph import MemoryGraph, resolve_memory_graph_path
 from smart_retrieval import SmartRetrieval
 
 __all__ = [
@@ -616,9 +618,11 @@ class ContextRetrieval:
 
     Args:
         retrieval: The retriever to delegate to. ``None`` constructs the default
-            ``SmartRetrieval()``, which is what a host that just wants the
-            shipped behaviour gets; a caller that already built one passes it,
-            and then the facade adds nothing between the caller and it.
+            ``SmartRetrieval()``, wired to the recorded state this facade owns
+            -- the invalidation sidecar (T22) and a memory graph on disk --
+            which is what a host that just wants the shipped behaviour gets;
+            a caller that already built one passes it, and then the facade
+            adds nothing between the caller and it.
         mode: ``read`` or ``full``. ``None`` resolves ``JAI_CTX_MODE``. An
             explicit argument wins over the environment, like every other
             setting in this repository, and an unknown value raises.
@@ -680,9 +684,36 @@ class ContextRetrieval:
         self.invalidations_path: Optional[str] = (
             str(resolved_invalidations) if resolved_invalidations else None
         )
-        self.retrieval: SmartRetrieval = (
-            SmartRetrieval() if retrieval is None else retrieval
-        )
+        if retrieval is not None:
+            # A caller that built its own retriever keeps full control: the
+            # facade adds nothing between the caller and it.
+            self.retrieval: SmartRetrieval = retrieval
+        else:
+            # The default retriever wires the recorded state this facade owns
+            # (T22 / S15): the invalidation sidecar ``record_invalidations()``
+            # writes is read by an ``InvalidationStage``, inert -- every factor
+            # 1.0 -- while nothing is recorded, and a memory graph that exists
+            # on disk is opened read-only for ``find_related``'s one-hop
+            # expansion. With neither recorded the retriever behaves exactly
+            # like an unwired one.
+            resolved_graph = resolve_memory_graph_path(
+                self.env, embedding_cache_path=self.sidecar_path
+            )
+            graph_path = (
+                str(resolved_graph)
+                if resolved_graph and Path(str(resolved_graph)).is_file()
+                else None
+            )
+            self.retrieval: SmartRetrieval = SmartRetrieval(
+                invalidations=(
+                    InvalidationStage(path=self.invalidations_path)
+                    if self.invalidations_path
+                    else None
+                ),
+                relationships=(
+                    MemoryGraph(graph_path, read_only=True) if graph_path else None
+                ),
+            )
 
     # -- the two tools, delegated verbatim --------------------------------
 

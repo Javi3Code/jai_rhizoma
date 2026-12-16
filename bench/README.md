@@ -350,7 +350,9 @@ env -u NAN_API_KEY python3 bench/memory_eval.py --out /tmp/memory_eval.json
 ```
 
 It measures through the existing components only: retrieval ordering via `SmartRetrieval` +
-`KeywordProvider` (the offline keyword path), contradiction/invalidation via `contradiction.decide`
+`KeywordProvider` (the offline keyword path; the pool rows carry the same `_temporal` projection
+real `EngramSource` candidates carry, so the evaluated path ranks rows exactly the way the
+production keyword path does), contradiction/invalidation via `contradiction.decide`
 + `invalidations_from_decisions` + `resolve_invalidations`, supersede edges via
 `memory_graph.MemoryGraph`, temporal relevance via `memory.MemoryFactors` with a pinned injected
 clock, and the `smart_search` scope filter. The JSON carries `current_fact_hit@k`,
@@ -358,7 +360,9 @@ clock, and the `smart_search` scope filter. The JSON carries `current_fact_hit@k
 documented stdlib whitespace-split estimate, imported from `run_benchmark`), p50/p95 latency and
 the corpus/session counts. The scenario is seeded (`--seed`, default 42): the same seed rebuilds
 the same documents, queries and expected verdicts; only the latency is a machine measurement. The
-measured numbers of the 2026-12-16 run live in §12 of the local (untracked) `docs/benchmark.md`.
+measured numbers of the 2026-12-16 run live in §12 of the local (untracked) `docs/benchmark.md`,
+and the measured before/after of the T22 obsolete-recovery ordering fix (§12's
+`obsolete_recovered@1 = 1.0` failure) in §14.
 
 ## Dreaming/reflection pass evaluation
 

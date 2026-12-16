@@ -687,15 +687,51 @@ def test_smart_search_never_writes_an_existing_sidecar(tmp_path):
     assert path.read_bytes() == before
 
 
-def test_the_keyword_fallback_path_is_unchanged_by_the_stage(tmp_path):
-    """PRESERVE: the keyword path has no fusion stage for this one to sit behind."""
+def test_the_keyword_fallback_path_applies_the_stage_when_supplied(tmp_path):
+    """T22 / S15: the keyword branch runs the same opt-in stage as the semantic one.
+
+    The pre-T22 pin was that a supplied stage left the keyword output
+    byte-identical — "the keyword path has no fusion stage for this one to sit
+    behind" — which is exactly the measured failure T22 repairs: on the keyword
+    path a superseded fact beat its current replacement (docs/benchmark.md §12,
+    ``obsolete_recovered@1 = 1.0``). Now an in-force-invalidated item is scored
+    ``0.0`` there too — kept in the pool, never filtered, and sinking below its
+    replacement — while the raw signals stay readable and the frozen keys do
+    not move. The off-by-default pin
+    (``test_invalidations_are_off_by_default_and_nothing_is_written``) and the
+    neutral passthrough (``test_a_passthrough_stage_reproduces_the_default_output_exactly``)
+    keep theirs: with no stage, or a stage multiplying 1.0, nothing moves.
+    """
     stage = _stage(tmp_path, [{"id": 4, "kind": "temporal_change", "invalid_at": NOW - DAY}])
     baseline = _retriever(provider=KeywordProvider()).smart_search(QUERY, POOL, top_k=10)
     injected = _retriever(invalidations=stage, provider=KeywordProvider()).smart_search(
         QUERY, POOL, top_k=10
     )
-    assert injected == baseline
+    # Off-by-default behaviour is untouched: without a stage the keyword order is
+    # the keyword-score order (3.0, 2.0, 1.0).
+    assert [r["id"] for r in baseline] == [4, 5, 6]
     assert all(r["tier"] == "keyword" for r in baseline)
+
+    # With the stage supplied the invalidated memory is scored, not deleted.
+    assert len(injected) == len(baseline) == 3, "an invalidated item is scored, not deleted"
+    assert {r["id"] for r in injected} == {4, 5, 6}, "it stays retrievable"
+    zeroed = next(r for r in injected if r["id"] == 4)
+    assert zeroed["hybrid_score"] == 0.0
+    assert zeroed["keyword_score"] == 3.0, (
+        "the raw signals stay readable for the audit; only the ordering key moves"
+    )
+    assert [r["id"] for r in injected] == [5, 6, 4], (
+        "it sinks below its replacement instead of disappearing"
+    )
+    for result in injected:
+        assert set(result) == CONTRACT_KEYS, "the stage must not add or drop a key"
+    scores = [r["hybrid_score"] for r in injected]
+    assert scores == sorted(scores, reverse=True)
+    # The non-invalidated memories keep the score they had on the default path.
+    for other in (5, 6):
+        before = next(r for r in baseline if r["id"] == other)
+        after = next(r for r in injected if r["id"] == other)
+        assert after["hybrid_score"] == pytest.approx(before["hybrid_score"])
 
 
 def test_the_staged_path_is_deterministic_across_runs(tmp_path):

@@ -80,6 +80,7 @@ from memory_graph import RELATION_KINDS, MemoryGraph  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
 from run_benchmark import estimate_tokens, keyword_score  # noqa: E402
 from smart_retrieval import SmartRetrieval  # noqa: E402
+from sources import TEMPORAL_METADATA_PREFIX, TemporalFields  # noqa: E402
 
 DEFAULT_SEED = 42
 DEFAULT_TOP_K = 10
@@ -557,17 +558,29 @@ def _pool(scenario: Dict[str, Any], query: str) -> List[Dict[str, Any]]:
 
     The scorer is ``run_benchmark``'s own ``keyword_score`` -- the same class of
     scorer the shipped keyword fallback uses, reused instead of re-implemented.
+
+    Each row also carries the same ``_temporal`` projection real ``EngramSource``
+    candidates carry (``sources.TemporalFields``, ``updated_at`` before
+    ``created_at``), so the evaluated path ranks rows exactly the way the
+    production keyword path does -- the recency tie-break reads this view.
     """
-    return [
-        {
-            "id": doc["id"],
-            "title": doc.get("title", ""),
-            "content": doc.get("content", ""),
-            "scope": doc.get("scope") or {},
-            "keyword_score": keyword_score(query, doc),
-        }
-        for doc in scenario["documents"]
-    ]
+    rows: List[Dict[str, Any]] = []
+    for doc in scenario["documents"]:
+        view = doc.get("_temporal") or {}
+        rows.append(
+            {
+                "id": doc["id"],
+                "title": doc.get("title", ""),
+                "content": doc.get("content", ""),
+                "scope": doc.get("scope") or {},
+                "keyword_score": keyword_score(query, doc),
+                TEMPORAL_METADATA_PREFIX: TemporalFields(
+                    created_at=view.get("created_at"),
+                    updated_at=view.get("updated_at"),
+                ),
+            }
+        )
+    return rows
 
 
 def evaluate_retrieval(

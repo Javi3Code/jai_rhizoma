@@ -262,6 +262,66 @@ def test_cli_refuses_a_non_positive_top_k():
     assert "top" in (proc.stderr + proc.stdout).lower()
 
 
+def test_pool_rows_carry_the_production_temporal_view():
+    """The evaluated pool has the shape of real ``EngramSource`` candidates.
+
+    Every pool row carries the ``_temporal`` projection -- a
+    ``sources.TemporalFields`` built from the document's own ``created_at`` /
+    ``updated_at`` -- so the evaluated path ranks rows exactly the way the
+    production keyword path does; the rest of the row shape is unchanged.
+    """
+    from memory_eval import _pool, build_scenario
+    from sources import TEMPORAL_METADATA_PREFIX, TemporalFields
+
+    scenario = build_scenario(42)
+    query = scenario["queries"][0]["text"]
+    rows = _pool(scenario, query)
+    assert len(rows) == len(scenario["documents"])
+    docs = {doc["id"]: doc for doc in scenario["documents"]}
+    for row in rows:
+        temporal = row.get(TEMPORAL_METADATA_PREFIX)
+        assert isinstance(temporal, TemporalFields), (
+            "the pool row must carry the same projection EngramSource attaches"
+        )
+        view = docs[row["id"]].get("_temporal") or {}
+        assert temporal.created_at == view.get("created_at")
+        assert temporal.updated_at == view.get("updated_at")
+        assert set(row) == {
+            "id", "title", "content", "scope", "keyword_score",
+            TEMPORAL_METADATA_PREFIX,
+        }
+
+
+def test_keyword_retrieval_prefers_the_current_fact_over_the_obsolete_one():
+    """The measured failure and its repair, through the evaluated path.
+
+    The superseded fact no longer leads the query that asks for the current
+    language: the current fact comes back first on every query and the
+    obsolete one is ranked below it, still retrievable inside the window.
+    """
+    from memory_eval import (
+        _pool,
+        aggregate,
+        build_scenario,
+        evaluate_retrieval,
+    )
+    from providers import KeywordProvider
+    from smart_retrieval import SmartRetrieval
+
+    scenario = build_scenario(42)
+    retriever = SmartRetrieval(provider=KeywordProvider(), strict=False)
+    rows = evaluate_retrieval(scenario, 10, retriever)
+    for row in rows:
+        assert row["retrieved"][0] == row["relevant"][0], row
+        assert row["obsolete"][0] in row["retrieved"], row
+        assert row["retrieved"].index(row["relevant"][0]) < row["retrieved"].index(
+            row["obsolete"][0]
+        ), row
+    metrics = aggregate(rows, 10)
+    assert metrics["current_fact_hit@1"] == 1.0
+    assert metrics["obsolete_recovered@1"] == 0.0
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

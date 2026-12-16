@@ -126,6 +126,45 @@ def resolve_scope_filter(
     return merged
 
 
+# The project's one interpretation of a stored timestamp (ISO-8601 text or
+# numeric epoch), reused from the recency factor instead of re-implemented --
+# the same reuse ``contradiction`` makes for its own date reading.
+_TIMESTAMP_READER = MemoryFactors()
+
+
+def _row_instant(item: Mapping[str, Any]) -> Optional[float]:
+    """The comparable recency instant of a candidate row, or ``None``.
+
+    Reads the projected ``_temporal`` view exactly like ``MemoryFactors.boost``
+    does (``updated_at`` before ``created_at``, in the ``TemporalFields``
+    projection or in a plain mapping), then falls back to the bare
+    ``timestamp`` / ``updated_at`` / ``created_at`` keys a caller may carry on
+    the row. An absent or unparseable value is ``None``: the keyword tie-break
+    keeps the previous arrival order instead of inventing a date.
+    """
+    value: Any = None
+    temporal = item.get(TEMPORAL_METADATA_PREFIX)
+    if isinstance(temporal, Mapping):
+        updated = temporal.get("updated_at")
+        value = updated if updated is not None else temporal.get("created_at")
+    elif temporal is not None:
+        effective = getattr(temporal, "effective", None)
+        if callable(effective):
+            value = effective()
+    if value is None:
+        for key in ("timestamp", "updated_at", "created_at"):
+            value = item.get(key)
+            if value is not None:
+                break
+    if value is None:
+        return None
+    try:
+        parsed = _TIMESTAMP_READER._parse_timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
 class SmartRetrieval:
     """
     Main class. Two components: smart_search and find_related.
@@ -194,13 +233,15 @@ class SmartRetrieval:
                 read the ``invalidations.json`` sidecar once per search; the
                 stage filters entries by id and by whether the superseding window
                 has opened, and never writes the file (``smart_search`` must not
-                create state). Because the factor multiplies ``hybrid_score``
+                create state). Because the factor multiplies the ordering score
                 before dedup and before tiers, an invalidated memory sinks to the
                 end of the pool and drops out of a narrow ``top_k`` by scoring,
                 not by removal. Like ``fusion`` and ``dedup`` it is an object with
                 one method (``factors``), so a caller can supply its own rule. It
-                applies to the semantic path only: the keyword fallback has no
-                fusion score for it to scale.
+                applies to the semantic path, and -- since T22 -- to the keyword
+                fallback too, where it scales the keyword score the ordering key
+                holds: an explicitly invalidated record must lose to its current
+                replacement there as well.
             relationships: Lightweight relationship sidecar (T17 / P2-15),
                 extending ``find_related`` with **one** budgeted expansion hop.
                 ``None`` (the default) runs no expansion: every result is a direct
@@ -505,32 +546,69 @@ class SmartRetrieval:
 
         # If provider is KeywordProvider, we just rank the results (already keyword-scored)
         if isinstance(self.provider, KeywordProvider):
+            # Bi-temporal invalidation (opt-in), the same stage and the same
+            # multiplier the semantic branch runs: an invalidated memory is
+            # scored 0.0 and stays in the pool, never filtered out. With
+            # ``invalidations=None`` (the default) the factor is 1.0 for every
+            # candidate and this step moves nothing.
+            invalidation_factors = [1.0] * len(keyword_results)
+            if self.invalidations is not None:
+                invalidation_factors = list(
+                    self.invalidations.factors(
+                        [
+                            {"id": r.get("id"), "content": r.get("content", "")}
+                            for r in keyword_results
+                        ]
+                    )
+                )
+            # The tie-break instants, read from the rows before the contract
+            # funnel strips the temporal view: ``None`` when the row carries no
+            # usable instant, which keeps the previous arrival order.
+            instants = [_row_instant(r) for r in keyword_results]
             ranked = []
-            for r in keyword_results:
+            for r, instant, factor in zip(keyword_results, instants, invalidation_factors):
                 new_r = self._apply_contract_keys(r)
                 new_r["provider"] = self.provider.name()
                 new_r["tier"] = "keyword"
-                new_r["hybrid_score"] = new_r["keyword_score"]
+                # The ordering key: the keyword score scaled by the opt-in
+                # invalidation factor. With the stage off the factor is 1.0 and
+                # the multiplication is exact, so this is byte-identical to the
+                # bare keyword score; ``keyword_score`` itself never moves.
+                new_r["hybrid_score"] = new_r["keyword_score"] * factor
                 new_r["fusion_score"] = new_r["hybrid_score"]
                 if self._auto_fallback_reason:
                     new_r["degraded_reason"] = self._auto_fallback_reason
                 # No semantic, fusion or boost stage runs on this path, so the
-                # explanation says exactly that: one signal, identity
-                # multipliers, and a fused score equal to the keyword score the
-                # ordering key already holds.
+                # explanation says exactly that: one signal, the invalidation
+                # multiplier the stage produced (1.0 when it is off), and a
+                # fused score equal to the pre-multiplier keyword score.
                 new_r = self._explained(new_r, {
                     "keyword": new_r["keyword_score"],
                     "semantic": 0.0,
                     "rerank": 0.0,
-                    "fusion": new_r["hybrid_score"],
+                    "fusion": new_r["keyword_score"],
                     "memory_boost": 1.0,
-                    "invalidation": 1.0,
+                    "invalidation": factor,
                     "hybrid": new_r["hybrid_score"],
                 })
-                ranked.append(new_r)
-            
-            ranked.sort(key=lambda r: r["keyword_score"], reverse=True)
-            return ranked[:k_top]
+                ranked.append((new_r, instant))
+
+            # Primary sort by the ordering key -- the keyword score itself while
+            # the invalidation stage is off, which is the default -- and on ties
+            # the more recent record leads. The measured failure was a superseded
+            # fact beating its current replacement on a tie because stable
+            # arrival order won. Rows without a usable instant sort as
+            # ``-inf``: among themselves they keep the previous arrival order
+            # (the sort is stable), and a dated row outranks an undated one on a
+            # tie.
+            ranked.sort(
+                key=lambda pair: (
+                    pair[0]["hybrid_score"],
+                    pair[1] if pair[1] is not None else float("-inf"),
+                ),
+                reverse=True,
+            )
+            return [new_r for new_r, _ in ranked[:k_top]]
 
         # Attempt semantic enhancement
         try:
