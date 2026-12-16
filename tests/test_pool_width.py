@@ -87,10 +87,14 @@ class _RecordingRetriever:
 
     def __init__(self):
         self.top_ks = []
+        self.scopes = []
         self.provider = KeywordProvider()
 
-    def smart_search(self, query, keyword_results=None, top_k=None):
+    def smart_search(self, query, keyword_results=None, top_k=None, scope=None):
+        # The transport forwards ``scope`` (audit S3 / T2, c956d67); the fake
+        # must accept the real call shape so the tests exercise the real path.
         self.top_ks.append(top_k)
+        self.scopes.append(scope)
         return [dict(r) for r in (keyword_results or [])]
 
 
@@ -225,6 +229,7 @@ def test_degraded_fallback_never_exceeds_top_k(isolated, monkeypatch):
     assert error is None
     assert engram.widths == [60]
     assert retriever.top_ks == [5]
+    assert retriever.scopes == [None]  # no scope given: the fake saw the real call
     assert len(results) == 5
 
 

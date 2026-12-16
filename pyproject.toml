@@ -43,6 +43,7 @@ py-modules = [
   "telemetry",
   "contradiction",
   "query_features",
+  "provider_config",
   "late_interaction",
   "candidate_store",
   "parallel",

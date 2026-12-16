@@ -1,0 +1,59 @@
+"""Enforce the repository packaging rule for every shipped src/ module.
+
+Spec: odd/tasks/audit-improvements.md, T19 (S16 "ligero, optimizado y
+probado") and the repo hard rule: every module shipped from ``src/`` must be
+registered in ``pyproject.toml`` ``[tool.setuptools] py-modules``, and the
+zero-dependency contract (``dependencies = []``) must never drift.
+
+The defect this pins: ``src/provider_config.py`` ships and is imported by the
+retrieval path, but was never listed in ``py-modules``, so an installed wheel
+would omit it while the tests kept passing against the source tree.
+"""
+
+import os
+import tomllib
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _pyproject():
+    with open(os.path.join(REPO, "pyproject.toml"), "rb") as fh:
+        return tomllib.load(fh)
+
+
+def test_every_src_module_is_registered_in_py_modules():
+    """Every .py file directly under src/ (except __init__.py) is a py-module."""
+    src_dir = os.path.join(REPO, "src")
+    on_disk = {
+        os.path.splitext(name)[0]
+        for name in os.listdir(src_dir)
+        if name.endswith(".py") and name != "__init__.py"
+    }
+    registered = set(_pyproject()["tool"]["setuptools"]["py-modules"])
+    missing = sorted(on_disk - registered)
+    assert not missing, (
+        f"src/ modules missing from pyproject py-modules: {missing}; "
+        "an installed package would omit them"
+    )
+
+
+def test_py_modules_contains_no_stale_entries():
+    """No registered module may point at a file that no longer exists."""
+    src_dir = os.path.join(REPO, "src")
+    on_disk = {
+        os.path.splitext(name)[0]
+        for name in os.listdir(src_dir)
+        if name.endswith(".py") and name != "__init__.py"
+    }
+    stale = sorted(set(_pyproject()["tool"]["setuptools"]["py-modules"]) - on_disk)
+    assert not stale, f"py-modules entries without a src file: {stale}"
+
+
+def test_provider_config_is_shipped_by_the_package():
+    """The specific regression: provider_config must be installable."""
+    assert "provider_config" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
+def test_dependencies_stay_empty():
+    """The zero-dependency contract is unchanged."""
+    assert _pyproject()["project"]["dependencies"] == []
