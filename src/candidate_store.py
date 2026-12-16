@@ -47,8 +47,10 @@ that says no.
 """
 
 import os
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
 
 from sources import TEMPORAL_METADATA_PREFIX, EngramSource
@@ -556,7 +558,232 @@ def resolve_candidate_source(
     return CANDIDATE_SOURCES[resolve_candidate_name(name, environ=environ)](**kwargs)
 
 
+# --- source taxonomy and scope (audit S2) ---------------------------------
+
+# The seven kinds the audit names for separating memory from knowledge: a
+# source is one of these, and each needs its own retrieval rules, permissions
+# and expiry. ``VISIBILITY_LEVELS`` is the permission axis a scope carries.
+SOURCE_KINDS: Tuple[str, ...] = (
+    "personal",
+    "project",
+    "technical",
+    "documentation",
+    "conversation",
+    "agent",
+    "external",
+)
+VISIBILITY_LEVELS: Tuple[str, ...] = ("private", "shared", "public")
+
+# The keys a normalized scope has, in contract order. Kept as one tuple so the
+# extraction below and the result assembly below cannot drift apart.
+_SCOPE_FIELDS: Tuple[str, ...] = (
+    "kind",
+    "project",
+    "user",
+    "agent",
+    "visibility",
+    "trust",
+    "created_at",
+    "expires_at",
+)
+
+
+def _normalize_identity(value: Any) -> Optional[str]:
+    """A scope identity: stripped, empty or blank becomes ``None``."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_timestamp(value: Any) -> Optional[float]:
+    """An epoch number or an ISO-8601 instant, as float epoch seconds.
+
+    A naive ISO string is read as UTC -- the store's timestamps are UTC by
+    contract -- and an unparseable value stays ``None`` rather than becoming a
+    made-up instant: a scope must never invent a date the source did not give.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _extract_scope_mapping(value: Any) -> Mapping[str, Any]:
+    """The scope mapping inside *value*: a scope itself, or an item's nested one.
+
+    Accepts a ``Candidate`` (its ``metadata``), a scope mapping (recognized by
+    its own keys), an item mapping carrying ``scope``, and an item mapping
+    whose ``metadata`` carries ``scope`` or the scope keys themselves.
+    """
+    if isinstance(value, Candidate):
+        value = value.metadata
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            f"expected a scope/item mapping, got {type(value).__name__}"
+        )
+    if any(key in value for key in _SCOPE_FIELDS):
+        return value
+    scope = value.get("scope")
+    if isinstance(scope, Mapping):
+        return scope
+    meta = value.get("metadata")
+    if isinstance(meta, Mapping):
+        scope = meta.get("scope")
+        if isinstance(scope, Mapping):
+            return scope
+        if any(key in meta for key in _SCOPE_FIELDS):
+            return meta
+    return {}
+
+
+def normalize_scope(value: Any) -> Dict[str, Any]:
+    """The normalized scope of *value*, with exactly the eight contract keys.
+
+    *value* is a scope mapping, a ``Candidate``, or a candidate/item mapping
+    carrying a nested ``scope`` and/or ``metadata`` (the scope may sit directly
+    under ``metadata``). String identities are stripped and empty becomes
+    ``None``; ``trust`` is a float clamped to ``[0.0, 1.0]``; ``created_at`` and
+    ``expires_at`` accept epoch numbers or ISO-8601 strings (UTC) and normalize
+    to float epoch seconds. An unknown ``kind`` or ``visibility`` raises
+    ``ValueError`` naming the allowed values: a typo must not look like a
+    working scope.
+    """
+    source = _extract_scope_mapping(value)
+    kind = _normalize_identity(source.get("kind"))
+    if kind is not None and kind not in SOURCE_KINDS:
+        raise ValueError(
+            f"unknown scope kind {kind!r}; expected one of "
+            + ", ".join(repr(k) for k in SOURCE_KINDS)
+        )
+    visibility = _normalize_identity(source.get("visibility"))
+    if visibility is not None and visibility not in VISIBILITY_LEVELS:
+        raise ValueError(
+            f"unknown scope visibility {visibility!r}; expected one of "
+            + ", ".join(repr(v) for v in VISIBILITY_LEVELS)
+        )
+    raw_trust = source.get("trust")
+    trust: Optional[float] = None
+    if raw_trust is not None and not isinstance(raw_trust, bool):
+        try:
+            trust = float(raw_trust)
+        except (TypeError, ValueError):
+            trust = None
+        if trust is not None:
+            trust = min(1.0, max(0.0, trust))
+    return {
+        "kind": kind,
+        "project": _normalize_identity(source.get("project")),
+        "user": _normalize_identity(source.get("user")),
+        "agent": _normalize_identity(source.get("agent")),
+        "visibility": visibility,
+        "trust": trust,
+        "created_at": _normalize_timestamp(source.get("created_at")),
+        "expires_at": _normalize_timestamp(source.get("expires_at")),
+    }
+
+
+def scope_matches(
+    item: Any,
+    scope_filter: Optional[Mapping[str, Any]] = None,
+    *,
+    now: Optional[float] = None,
+) -> bool:
+    """Whether *item* passes *scope_filter*, every provided field, wildcard else.
+
+    *item* is a ``Candidate``, a row mapping or a scope mapping (the same shapes
+    ``normalize_scope`` accepts). Filter fields: ``kind``, ``project``, ``user``,
+    ``agent`` and ``visibility`` match exactly; ``min_trust`` requires the item's
+    trust to be at least the value (an item without trust fails it); ``since``
+    and ``until`` are inclusive on ``created_at`` and apply only when the item
+    carries one; ``include_private`` and ``include_expired`` are booleans.
+    ``None`` or an empty filter matches plain items.
+
+    Expiry: an item whose ``expires_at`` is at or before *now* is excluded
+    unless ``include_expired`` is true. ``now`` defaults to ``time.time()``.
+
+    Permission: a ``private`` item matches only when the filter carries the same
+    ``agent`` as the item's declared agent or the same ``user`` as the item's
+    declared user; an item declaring neither identity matches only when
+    ``include_private`` is true. ``shared``, ``public`` and no visibility are
+    visible to any matching filter.
+    """
+    reference = time.time() if now is None else float(now)
+    item_scope = normalize_scope(item)
+    if scope_filter is None:
+        scope_filter = {}
+    if not isinstance(scope_filter, Mapping):
+        raise TypeError(
+            f"expected a scope filter mapping, got {type(scope_filter).__name__}"
+        )
+
+    # Exact fields: a provided value must equal the item's; absent is wildcard.
+    for field in ("kind", "project", "user", "agent", "visibility"):
+        wanted = scope_filter.get(field)
+        if wanted is not None and item_scope[field] != wanted:
+            return False
+
+    min_trust = scope_filter.get("min_trust")
+    if min_trust is not None:
+        if item_scope["trust"] is None or item_scope["trust"] < float(min_trust):
+            return False
+
+    # Date window: inclusive, and only against an item that carries created_at.
+    created = item_scope["created_at"]
+    if created is not None:
+        for bound, inclusive in (("since", "ge"), ("until", "le")):
+            raw = scope_filter.get(bound)
+            if raw is None:
+                continue
+            instant = _normalize_timestamp(raw)
+            if instant is None:
+                # A filter the code cannot read must not silently match all.
+                return False
+            if inclusive == "ge" and created < instant:
+                return False
+            if inclusive == "le" and created > instant:
+                return False
+
+    # Expiry: expires_at <= now is expired, unless the filter says otherwise.
+    expires = item_scope["expires_at"]
+    if expires is not None and expires <= reference:
+        if not scope_filter.get("include_expired", False):
+            return False
+
+    # The private rule.
+    if item_scope["visibility"] == "private":
+        item_agent = item_scope["agent"]
+        item_user = item_scope["user"]
+        if item_agent is not None and scope_filter.get("agent") == item_agent:
+            pass
+        elif item_user is not None and scope_filter.get("user") == item_user:
+            pass
+        elif (
+            item_agent is None
+            and item_user is None
+            and scope_filter.get("include_private", False)
+        ):
+            pass
+        else:
+            return False
+    return True
+
+
 __all__ = [
+    "SOURCE_KINDS",
+    "VISIBILITY_LEVELS",
     "candidate_row",
     "resolve_candidate_name",
     "CANDIDATE_SOURCES",
@@ -573,7 +800,9 @@ __all__ = [
     "InMemoryCandidateStore",
     "ReadOnlyCandidateStoreError",
     "keyword_score",
+    "normalize_scope",
     "query_terms",
     "register_candidate_source",
     "resolve_candidate_source",
+    "scope_matches",
 ]
