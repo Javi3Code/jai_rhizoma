@@ -50,6 +50,13 @@ What is evaluated, all through the existing components -- nothing re-implemented
   determinism -- reported under the top-level ``procedural`` key with exact,
   pinned scenario metrics. It adds no key to ``metrics``: the pinned metrics
   keep their exact keys and values.
+* retention memory slice (T35): ``src/memory_retention``'s pure functions
+  over seeded items -- the adaptive forgetting/retention policy (append-only
+  archival and validity, never physical deletion) measured on fresh
+  high-salience, old-unused, recently-accessed, invalidated and
+  already-archived items -- reported under the top-level ``retention`` key
+  with exact, pinned scenario metrics. It adds no key to ``metrics``: the
+  pinned metrics keep their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -76,7 +83,8 @@ structures the pinned metrics are measured over), the ``calibration`` slice
 (the metamemory confidence of the ranking, measured with ECE on this scenario)
 and the ``prospective`` slice (the seeded intentions measured at the pinned
 instant, T33) and the ``procedural`` slice (the seeded procedures measured
-through the module's pure functions, T34).
+through the module's pure functions, T34) and the ``retention`` slice (the
+seeded retention items measured through the module's pure functions, T35).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -125,6 +133,13 @@ from memory_procedural import (  # noqa: E402
     rank_procedures,
     record_outcome,
     success_rate,
+)
+from memory_retention import (  # noqa: E402
+    DEFAULT_HALF_LIFE_DAYS,
+    RetentionItem,
+    archive_items,
+    classify_retention,
+    retention_score,
 )
 from metamemory import (  # noqa: E402
     confidence_from_results,
@@ -1542,6 +1557,248 @@ def evaluate_procedural(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     }
 
 
+# --- the retention memory slice (T35) --------------------------------------------------
+#
+# The adaptive forgetting/retention surface of S8, measured on this scenario's
+# own deterministic construction: seeded items covering the whole policy space
+# -- fresh high-salience, old unused, recently accessed despite age,
+# invalidated and already archived -- measured through src/memory_retention's
+# pure functions: the decay score, the retain/archive classification and the
+# append-only archival that is the forgetting mechanism (physical deletion is
+# never performed). Every metric is exact arithmetic over the seeded items --
+# no quality claim (S4), no result-contract key added (S3), and the slice is
+# our own scenario, not LongMemEval (S17/S18).
+
+# The policy threshold the classification reads: part of the slice's
+# structure, seed-independent.
+RETENTION_THRESHOLD = 0.5
+
+RETENTION_LABEL = (
+    "own deterministic scenario retention slice (T35/S8): adaptive "
+    "forgetting and retention policy -- append-only archival and validity, "
+    "never physical deletion -- measured through src/memory_retention's pure "
+    "functions. Deterministic scenario metrics, not a quality claim; not "
+    "LongMemEval (S17), and no comparative percentage claim against any "
+    "benchmark (S18)."
+)
+
+RETENTION_DISCLAIMER = (
+    "Deterministic scenario metrics, not a quality claim: every number here "
+    "is exact arithmetic over this scenario's own seeded retention items, "
+    "measured through the shipped module's pure functions."
+)
+
+RETENTION_METHOD = (
+    "src/memory_retention pure functions over the seeded items: "
+    "retention_score (Ebbinghaus decay from the last evidence instant, "
+    "boosted by access count and salience, clamped to [0.0, 1.0]; invalidated "
+    "items score 0.0), classify_retention (score >= threshold retains, the "
+    "rest are archive candidates; total order score desc then id asc) and "
+    "archive_items (append-only: stamps archived_at, preserves every other "
+    "field verbatim, never drops an id, idempotent). The clock is injected: "
+    "now is the scenario's pinned NOW_ISO. Offline, stdlib only, "
+    "deterministic per seed."
+)
+
+
+def build_retention_items(seed: int = DEFAULT_SEED) -> Tuple[RetentionItem, ...]:
+    """The slice's seeded items: the structure is fixed, the names are seeded.
+
+    Five items covering the whole policy space -- a fresh high-salience item
+    (retained), an old unused item (an archive candidate), a recently
+    accessed item whose creation is old but whose last evidence instant is
+    recent (retained despite the age), an invalidated item (the validity
+    surface: scored 0.0, archived) and an already-archived item (the
+    passthrough: excluded from the classification, its original stamp kept).
+    Only the content names come from the seed's stream (a separate
+    ``random.Random(seed)`` stream from ``build_scenario``'s, the prospective
+    and procedural builders', so all three are untouched); ids, instants,
+    counters, salience and flags are fixed, so every metric is seed-independent.
+    """
+    rng = random.Random(seed)
+    projects = rng.sample(PROJECT_POOL, 3)
+    return (
+        RetentionItem(
+            id="retention-fresh-salient",
+            content=f"Record the {projects[0]} onboarding decision.",
+            created_at="2026-07-12T09:00:00+00:00",
+            access_count=2,
+            salience=1.0,
+        ),
+        RetentionItem(
+            id="retention-old-unused",
+            content=f"Note the {projects[1]} capacity plan.",
+            created_at="2026-01-20T09:00:00+00:00",
+            access_count=0,
+            salience=0.0,
+        ),
+        RetentionItem(
+            id="retention-recently-accessed",
+            content=f"Recall the {projects[2]} incident timeline.",
+            created_at="2026-02-01T09:00:00+00:00",
+            last_accessed_at="2026-07-14T12:00:00+00:00",
+            access_count=5,
+            salience=0.3,
+        ),
+        RetentionItem(
+            id="retention-invalidated",
+            content=f"Retire the {projects[0]} credential rotation.",
+            created_at="2026-07-10T09:00:00+00:00",
+            salience=1.0,
+            invalidated=True,
+        ),
+        RetentionItem(
+            id="retention-already-archived",
+            content=f"Archive the {projects[1]} audit trail.",
+            created_at="2026-03-01T09:00:00+00:00",
+            access_count=1,
+            archived_at="2026-06-01T00:00:00+00:00",
+        ),
+    )
+
+
+def evaluate_retention(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The retention slice: the pure functions over the seeded items.
+
+    Classification: the gold decisions are the documented rule -- the fresh
+    high-salience item and the recently accessed one retain, the old unused
+    and the invalidated one are archive candidates, the already-archived item
+    is a passthrough excluded from the classification. Archival is measured
+    append-only: archiving the gold archive ids at the pinned instant stamps
+    ``archived_at``, preserves every other field verbatim, never drops an id,
+    keeps the already-archived item's original stamp and is idempotent under a
+    re-archive. Determinism is measured over two insertion orders and two
+    builds: every result must be identical. All six metrics are exact over
+    this scenario.
+    """
+    items = build_retention_items(seed)
+    now = NOW_ISO
+    retained, archive_candidates = classify_retention(
+        items, now=now, threshold=RETENTION_THRESHOLD
+    )
+
+    gold_retain = {"retention-fresh-salient", "retention-recently-accessed"}
+    gold_archive = {"retention-old-unused", "retention-invalidated"}
+    retained_ids = [item.id for item in retained]
+    archive_candidate_ids = [item.id for item in archive_candidates]
+
+    # Decision accuracy: every classified (active) item's observed decision
+    # must equal its gold one.
+    classified = gold_retain | gold_archive
+    decision_correct = sum(
+        1
+        for item_id in classified
+        if (item_id in gold_retain) == (item_id in set(retained_ids))
+    )
+    retention_decision_accuracy = decision_correct / len(classified)
+
+    # Archive recall/precision over the active items' observed archive set.
+    observed_archive = set(archive_candidate_ids)
+    archived_recall = len(gold_archive & observed_archive) / len(gold_archive)
+    archived_precision = (
+        len(gold_archive & observed_archive) / len(observed_archive)
+        if observed_archive
+        else 0.0
+    )
+
+    # Append-only archival of the gold archive ids at the pinned instant.
+    archived = archive_items(items, tuple(sorted(gold_archive)), now=now)
+    archived_by_id = {item.id: item for item in archived}
+    original_by_id = {item.id: item for item in items}
+    no_item_deleted = (
+        len(archived) == len(items)
+        and set(archived_by_id) == set(original_by_id)
+    )
+    preserves_fields = True
+    for item_id in gold_archive:
+        before = original_by_id[item_id]
+        after = archived_by_id[item_id]
+        preserves_fields = preserves_fields and (
+            after.archived_at == now
+            and after.content == before.content
+            and after.created_at == before.created_at
+            and after.last_accessed_at == before.last_accessed_at
+            and after.access_count == before.access_count
+            and after.salience == before.salience
+            and after.invalidated == before.invalidated
+            and after.scope == before.scope
+        )
+    # Passthrough: the already-archived item keeps its original stamp, and a
+    # re-archive at a later instant is idempotent.
+    passthrough = (
+        archived_by_id["retention-already-archived"].archived_at
+        == "2026-06-01T00:00:00+00:00"
+    )
+    re_archived = archive_items(
+        archived, ("retention-already-archived",), now="2026-07-16T00:00:00+00:00"
+    )
+    archive_preserves_fields = preserves_fields and passthrough and re_archived == archived
+
+    # Determinism: two builds and two insertion orders give the same results.
+    reversed_order = tuple(reversed(items))
+    retained_r, archive_r = classify_retention(
+        reversed_order, now=now, threshold=RETENTION_THRESHOLD
+    )
+    archived_r = archive_items(reversed_order, tuple(sorted(gold_archive)), now=now)
+    determinism = (
+        build_retention_items(seed) == items
+        and (retained_r, archive_r) == (retained, archive_candidates)
+        and {item.id: item for item in archived_r} == archived_by_id
+    )
+
+    retained_set = set(retained_ids)
+    rows: List[Dict[str, Any]] = []
+    for item in items:
+        if item.archived_at is not None:
+            expected = "passthrough"
+        elif item.id in gold_retain:
+            expected = "retain"
+        else:
+            expected = "archive"
+        if item.archived_at is not None:
+            observed = "passthrough"
+        elif item.id in retained_set:
+            observed = "retain"
+        else:
+            observed = "archive"
+        rows.append(
+            {
+                "id": item.id,
+                "created_at": item.created_at,
+                "last_accessed_at": item.last_accessed_at,
+                "access_count": item.access_count,
+                "salience": item.salience,
+                "invalidated": item.invalidated,
+                "archived_at": item.archived_at,
+                "retention_score": retention_score(item, now=now),
+                "expected_decision": expected,
+                "observed_decision": observed,
+            }
+        )
+    return {
+        "label": RETENTION_LABEL,
+        "disclaimer": RETENTION_DISCLAIMER,
+        "method": RETENTION_METHOD,
+        "now": now,
+        "threshold": RETENTION_THRESHOLD,
+        "half_life_days": DEFAULT_HALF_LIFE_DAYS,
+        "item_count": len(items),
+        "metrics": {
+            "retention_decision_accuracy": retention_decision_accuracy,
+            "archived_recall": archived_recall,
+            "archived_precision": archived_precision,
+            "archive_preserves_fields": archive_preserves_fields,
+            "no_item_deleted": no_item_deleted,
+            "determinism": determinism,
+        },
+        "gold_retain_ids": sorted(gold_retain),
+        "gold_archive_ids": sorted(gold_archive),
+        "retained_ids": retained_ids,
+        "archive_candidate_ids": archive_candidate_ids,
+        "rows": rows,
+    }
+
+
 def evaluate_calibration(
     scenario: Dict[str, Any], top_k: int, retriever: SmartRetrieval
 ) -> Dict[str, Any]:
@@ -1683,6 +1940,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
     calibration = evaluate_calibration(scenario, top_k, retriever)
     prospective = evaluate_prospective(seed)
     procedural = evaluate_procedural(seed)
+    retention = evaluate_retention(seed)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -1713,6 +1971,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         "calibration": calibration,
         "prospective": prospective,
         "procedural": procedural,
+        "retention": retention,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],

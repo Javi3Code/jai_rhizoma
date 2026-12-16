@@ -1015,6 +1015,192 @@ def test_procedural_slice_is_deterministic_and_leaves_pinned_metrics_untouched()
     }
 
 
+# --- the retention memory slice (T35) ----------------------------------------------
+
+
+def test_retention_slice_meets_its_documented_shape():
+    """The T35 slice: seeded items measured through the pure functions.
+
+    The slice is our own deterministic scenario measurement (S17/S18): the
+    label must say it is a scenario metric and not LongMemEval, the disclaimer
+    must carry the exact quality-claim boundary, and every documented key must
+    be present.
+    """
+    from memory_eval import NOW_ISO, RETENTION_THRESHOLD, run_memory_eval
+
+    report = run_memory_eval(42)
+    assert "retention" in report, "the retention slice rides as a top-level key"
+    ret = report["retention"]
+    for key in (
+        "label",
+        "disclaimer",
+        "method",
+        "now",
+        "threshold",
+        "half_life_days",
+        "item_count",
+        "metrics",
+        "gold_retain_ids",
+        "gold_archive_ids",
+        "retained_ids",
+        "archive_candidate_ids",
+        "rows",
+    ):
+        assert key in ret, f"missing retention key {key}"
+    assert set(ret["metrics"]) == {
+        "retention_decision_accuracy",
+        "archived_recall",
+        "archived_precision",
+        "archive_preserves_fields",
+        "no_item_deleted",
+        "determinism",
+    }
+    assert ret["now"] == NOW_ISO, "the slice reads the scenario's pinned instant"
+    assert ret["threshold"] == RETENTION_THRESHOLD
+    assert "not LongMemEval" in ret["label"]
+    assert "S18" in ret["label"]
+    assert "T35" in ret["label"]
+    assert (
+        "deterministic scenario metrics, not a quality claim"
+        in ret["disclaimer"].lower()
+    )
+
+
+def test_retention_metrics_are_exact_and_pinned():
+    """Every retention metric is exact over the seeded scenario (seed 42).
+
+    The gold decisions are the slice's documented rule: the fresh high-salience
+    item and the recently-accessed one (despite its age) are retained; the old
+    unused item and the invalidated one are archive candidates; the
+    already-archived item is a passthrough. Archiving the gold archive ids is
+    append-only: every id survives, every other field is verbatim, the
+    already-archived id keeps its original stamp, and re-archiving is
+    idempotent. Determinism holds across builds and insertion orders.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    ret = report["retention"]
+    metrics = ret["metrics"]
+    assert metrics["retention_decision_accuracy"] == 1.0
+    assert metrics["archived_recall"] == 1.0
+    assert metrics["archived_precision"] == 1.0
+    assert metrics["archive_preserves_fields"] is True
+    assert metrics["no_item_deleted"] is True
+    assert metrics["determinism"] is True
+    assert ret["gold_retain_ids"] == [
+        "retention-fresh-salient",
+        "retention-recently-accessed",
+    ]
+    assert ret["gold_archive_ids"] == [
+        "retention-invalidated",
+        "retention-old-unused",
+    ]
+    # Score desc, id asc: both retained items saturate at 1.0, so the tie
+    # breaks by id; the archive candidates follow the same order.
+    assert ret["retained_ids"] == [
+        "retention-fresh-salient",
+        "retention-recently-accessed",
+    ]
+    assert ret["archive_candidate_ids"] == [
+        "retention-old-unused",
+        "retention-invalidated",
+    ]
+
+
+def test_retention_rows_derive_from_the_seeded_items():
+    """No claim without data: the rows are plain facts about the seeded items.
+
+    Each row carries the item's own field values and the score the shipped
+    formula gives it; ``expected_decision`` is the documented rule recomputed
+    from the row itself (invalidated -> archive, archived -> passthrough,
+    otherwise score >= threshold retains) and ``observed_decision`` is the
+    slice's measured decision, so the slice cannot drift from the evidence.
+    """
+    from memory_eval import (
+        RETENTION_THRESHOLD,
+        build_retention_items,
+        run_memory_eval,
+    )
+    from memory_retention import retention_score
+
+    report = run_memory_eval(42)
+    ret = report["retention"]
+    items = build_retention_items(42)
+    assert ret["item_count"] == len(items) == 5
+    assert len(ret["rows"]) == 5
+    by_id = {item.id: item for item in items}
+    now = ret["now"]
+    for row in ret["rows"]:
+        item = by_id[row["id"]]
+        assert row["created_at"] == item.created_at
+        assert row["last_accessed_at"] == item.last_accessed_at
+        assert row["access_count"] == item.access_count
+        assert row["salience"] == item.salience
+        assert row["invalidated"] is item.invalidated
+        assert row["archived_at"] == item.archived_at
+        assert row["retention_score"] == retention_score(item, now=now)
+        if item.archived_at is not None:
+            expected = "passthrough"
+        elif item.invalidated:
+            expected = "archive"
+        elif row["retention_score"] >= RETENTION_THRESHOLD:
+            expected = "retain"
+        else:
+            expected = "archive"
+        assert row["expected_decision"] == expected, row
+        assert row["observed_decision"] == expected, row
+
+
+def test_retention_items_are_seeded_and_deterministic():
+    """The builder is seeded like the scenario: same seed, same items.
+
+    The structure (ids, instants, counters, salience, flags) is fixed by the
+    slice; only the content names come from the seed's stream, so a different
+    seed draws different names while every metric stays the same.
+    """
+    from memory_eval import build_retention_items
+
+    first = build_retention_items(42)
+    assert first == build_retention_items(42)
+    other = build_retention_items(7)
+    assert [item.id for item in other] == [item.id for item in first], (
+        "the slice's structure is seed-independent"
+    )
+    assert [item.content for item in other] != [item.content for item in first], (
+        "a different seed must draw different content names"
+    )
+
+
+def test_retention_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
+    """The slice is a function of the scenario and folds nothing into ``metrics``.
+
+    Same seed, same retention numbers; the new top-level key never appears
+    inside the pinned ``metrics`` mapping (S3: the result contract is frozen).
+    """
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert first["retention"] == second["retention"]
+    assert "retention" not in first["metrics"]
+    assert set(first["metrics"]) == {
+        "current_fact_hit@1",
+        "current_fact_hit@5",
+        "current_fact_hit@10",
+        "obsolete_recovered@1",
+        "obsolete_recovered@5",
+        "obsolete_recovered@10",
+        "missed",
+        "missed_mean",
+        "tokens_consumed",
+        "tokens_consumed_mean",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "conflict_resolved",
+    }
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
