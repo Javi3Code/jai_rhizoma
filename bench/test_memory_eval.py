@@ -1355,6 +1355,163 @@ def test_activation_slice_is_deterministic_and_leaves_pinned_metrics_untouched()
     }
 
 
+# --- the schema memory slice (T37) ----------------------------------------------
+
+
+def test_schema_slice_meets_its_documented_shape():
+    """The T37 slice: seeded episodes measured through the pure functions.
+
+    The slice is our own deterministic scenario measurement (S17/S18): the
+    label must say it is a scenario metric and not LongMemEval, the disclaimer
+    must carry the exact quality-claim boundary, and every documented key must
+    be present.
+    """
+    from memory_eval import DEFAULT_MAX_GIST_TOKENS, DEFAULT_MIN_SUPPORT, run_memory_eval
+
+    report = run_memory_eval(42)
+    assert "schema" in report, "the schema slice rides as a top-level key"
+    sch = report["schema"]
+    for key in (
+        "label",
+        "disclaimer",
+        "method",
+        "min_support",
+        "max_gist_tokens",
+        "episode_count",
+        "topics",
+        "metrics",
+        "rows",
+    ):
+        assert key in sch, f"missing schema key {key}"
+    assert set(sch["metrics"]) == {
+        "schema_count",
+        "gist_coverage",
+        "compression_ratio",
+        "determinism",
+    }
+    assert sch["min_support"] == DEFAULT_MIN_SUPPORT
+    assert sch["max_gist_tokens"] == DEFAULT_MAX_GIST_TOKENS
+    assert "not LongMemEval" in sch["label"]
+    assert "S18" in sch["label"]
+    assert "T37" in sch["label"]
+    assert (
+        "deterministic scenario metrics, not a quality claim"
+        in sch["disclaimer"].lower()
+    )
+
+
+def test_schema_metrics_are_exact_and_pinned():
+    """Every schema metric is exact over the seeded scenario (seed 42).
+
+    The slice's own construction pins the numbers: three "deployment" episodes
+    share every token but their own seeded project name, one "monitoring"
+    episode is below the support boundary and one episode is untagged -- both
+    skipped. The derived gist carries six of the group's tokens: coverage is
+    16 covered occurrences of 18 source occurrences and compression is 6 schema
+    tokens over 18 episode tokens -- honestly below 1.0, stated as measured,
+    not tuned.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    sch = report["schema"]
+    metrics = sch["metrics"]
+    assert metrics["schema_count"] == 1
+    assert sch["topics"] == ["deployment"]
+    assert metrics["gist_coverage"] == 16 / 18
+    assert metrics["compression_ratio"] == 6 / 18
+    assert metrics["compression_ratio"] < 1.0
+    assert metrics["determinism"] is True
+
+
+def test_schema_rows_derive_from_the_seeded_episodes():
+    """No claim without data: the rows are plain facts about the seeded episodes.
+
+    Each row's gist, coverage and compression ratio are recomputed through the
+    shipped module over the slice's own episodes, and the skipped groups leave
+    no trace: no "monitoring" schema and no untagged source.
+    """
+    from memory_eval import build_schema_episodes, run_memory_eval
+    from memory_schema import compression_ratio, derive_schemas, gist_coverage
+
+    report = run_memory_eval(42)
+    sch = report["schema"]
+    episodes = build_schema_episodes(42)
+    schemas = derive_schemas(episodes)
+    assert sch["episode_count"] == len(episodes) == 5
+    assert len(sch["rows"]) == len(schemas) == 1
+    assert sch["topics"] == [record.topic for record in schemas] == ["deployment"]
+    for row, record in zip(sch["rows"], schemas):
+        assert row["id"] == record.id
+        assert row["topic"] == record.topic
+        assert row["gist"] == record.gist
+        assert row["source_ids"] == list(record.source_ids)
+        assert row["tags"] == list(record.tags)
+        assert row["token_count"] == record.token_count
+        assert row["coverage"] == gist_coverage(episodes, record)
+        assert row["compression_ratio"] == compression_ratio(episodes, record)
+    row = sch["rows"][0]
+    assert row["source_ids"] == [
+        "schema-ep-deploy-1",
+        "schema-ep-deploy-2",
+        "schema-ep-deploy-3",
+    ]
+    assert row["gist"].startswith("deployment ")
+    assert "monitoring" not in sch["topics"], (
+        "the below-min_support group must not derive a schema"
+    )
+
+
+def test_schema_builder_is_seeded_and_deterministic():
+    """The builder is seeded like the scenario: same seed, same episodes.
+
+    The structure (ids, tags, the support boundary) is fixed by the slice, so
+    every metric is seed-independent; the content names come from the seed's
+    stream, so a different seed draws different names while the structure stays
+    identical.
+    """
+    from memory_eval import build_schema_episodes
+
+    first = build_schema_episodes(42)
+    assert first == build_schema_episodes(42)
+    other = build_schema_episodes(7)
+    assert [(ep.id, tuple(ep.tags)) for ep in other] == [
+        (ep.id, tuple(ep.tags)) for ep in first
+    ], "the slice's structure is seed-independent"
+    assert [ep.content for ep in other] != [ep.content for ep in first], (
+        "a different seed must draw different content names"
+    )
+
+
+def test_schema_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
+    """The slice is a function of the scenario and folds nothing into ``metrics``.
+
+    Same seed, same schema numbers; the new top-level key never appears
+    inside the pinned ``metrics`` mapping (S3: the result contract is frozen).
+    """
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert first["schema"] == second["schema"]
+    assert "schema" not in first["metrics"]
+    assert set(first["metrics"]) == {
+        "current_fact_hit@1",
+        "current_fact_hit@5",
+        "current_fact_hit@10",
+        "obsolete_recovered@1",
+        "obsolete_recovered@5",
+        "obsolete_recovered@10",
+        "missed",
+        "missed_mean",
+        "tokens_consumed",
+        "tokens_consumed_mean",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "conflict_resolved",
+    }
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

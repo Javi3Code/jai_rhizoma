@@ -79,6 +79,11 @@ def test_memory_activation_is_shipped_by_the_package():
     assert "memory_activation" in _pyproject()["tool"]["setuptools"]["py-modules"]
 
 
+def test_memory_schema_is_shipped_by_the_package():
+    """The T37 pin: the schema/generalization module must be installable with the wheel."""
+    assert "memory_schema" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
 def test_dependencies_stay_empty():
     """The zero-dependency contract is unchanged."""
     assert _pyproject()["project"]["dependencies"] == []

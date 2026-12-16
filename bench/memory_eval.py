@@ -65,6 +65,12 @@ What is evaluated, all through the existing components -- nothing re-implemented
   budget respected and determinism -- reported under the top-level
   ``activation`` key with exact, pinned scenario metrics. It adds no key to
   ``metrics``: the pinned metrics keep their exact keys and values.
+* schema memory slice (T37): ``src/memory_schema``'s pure functions over
+  seeded episodes -- deterministic episode-to-schema gist extraction measured
+  for compression vs coverage on two tag groups (one at the support boundary,
+  one below) plus an untagged episode -- reported under the top-level
+  ``schema`` key with exact, pinned scenario metrics. It adds no key to
+  ``metrics``: the pinned metrics keep their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -94,7 +100,8 @@ instant, T33) and the ``procedural`` slice (the seeded procedures measured
 through the module's pure functions, T34) and the ``retention`` slice (the
 seeded retention items measured through the module's pure functions, T35) and
 the ``activation`` slice (the seeded relation graph spread through the
-activation module's pure functions, T36).
+activation module's pure functions, T36) and the ``schema`` slice (the seeded
+episodes generalized through the schema module's pure functions, T37).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -160,6 +167,14 @@ from memory_retention import (  # noqa: E402
     classify_retention,
     retention_score,
 )
+from memory_schema import (  # noqa: E402
+    DEFAULT_MAX_GIST_TOKENS,
+    DEFAULT_MIN_SUPPORT,
+    compression_ratio,
+    derive_schemas,
+    gist_coverage_all,
+)
+from memory_stack import Observation  # noqa: E402
 from metamemory import (  # noqa: E402
     confidence_from_results,
     expected_calibration_error,
@@ -2026,6 +2041,156 @@ def evaluate_activation(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     }
 
 
+# --- the schema memory slice (T37) --------------------------------------------------
+#
+# The schema/generalization surface of S10, measured on this scenario's own
+# deterministic construction: seeded episodes in two tag groups -- one at the
+# support boundary, one below -- plus an untagged episode, measured through
+# src/memory_schema's pure functions: the derived schema count and topics, the
+# gist coverage and the compression ratio. Every metric is exact arithmetic
+# over the seeded episodes -- no quality claim (S4), no result-contract key
+# added (S3), and the slice is our own scenario, not LongMemEval (S17/S18).
+# The extraction is deterministic over explicit structured fields: no LLM, no
+# inference engine, explicit curation only, and nothing on the default
+# retrieval path.
+
+SCHEMA_LABEL = (
+    "own deterministic scenario schema slice (T37/S10): deterministic "
+    "episode-to-schema gist extraction -- compression vs coverage -- measured "
+    "through src/memory_schema's pure functions. Deterministic scenario "
+    "metrics, not a quality claim; not LongMemEval (S17), and no comparative "
+    "percentage claim against any benchmark (S18)."
+)
+
+SCHEMA_DISCLAIMER = (
+    "Deterministic scenario metrics, not a quality claim: every number here "
+    "is exact arithmetic over this scenario's own seeded episodes, measured "
+    "through the shipped module's pure functions. The extraction is "
+    "deterministic over explicit structured fields -- no LLM, no inference "
+    "engine, explicit curation only."
+)
+
+SCHEMA_METHOD = (
+    "src/memory_schema pure functions over the seeded episodes: "
+    "derive_schemas (episodes grouped by tag slug, groups below min_support "
+    "skipped, untagged episodes skipped, gist tokens by frequency desc then "
+    "first-seen over id-ordered members, limited by max_gist_tokens), "
+    "gist_coverage (source content token occurrences covered by the gist) and "
+    "compression_ratio (schema tokens / episode tokens). Offline, stdlib "
+    "only, deterministic per seed."
+)
+
+# The shared sentence of the deployment group: every member carries the same
+# words but its own seeded project name, so the group's shared tokens and the
+# per-member tokens are fixed by the structure, not by the seed.
+_SCHEMA_DEPLOY_TEMPLATE = (
+    "The {project} deployment runbook was reviewed by the platform team."
+)
+
+
+def build_schema_episodes(seed: int = DEFAULT_SEED) -> Tuple[Observation, ...]:
+    """The slice's seeded episodes: the structure is fixed, the names are seeded.
+
+    Five episodes: three in the ``deployment`` tag group (above the
+    ``min_support`` boundary), one in the ``monitoring`` tag group (below the
+    boundary -- skipped) and one untagged episode (skipped: the documented
+    bucket rule). Only the content names come from the seed's stream (a
+    separate ``random.Random(seed)`` stream from ``build_scenario``'s, the
+    prospective, procedural, retention and activation builders', so all of
+    those are untouched); ids and tags are fixed, so every metric is
+    seed-independent.
+    """
+    rng = random.Random(seed)
+    projects = rng.sample(PROJECT_POOL, 4)
+    return (
+        Observation(
+            id="schema-ep-deploy-1",
+            title="Deployment runbook review",
+            content=_SCHEMA_DEPLOY_TEMPLATE.format(project=projects[0]),
+            tags=("deployment",),
+        ),
+        Observation(
+            id="schema-ep-deploy-2",
+            title="Deployment runbook review",
+            content=_SCHEMA_DEPLOY_TEMPLATE.format(project=projects[1]),
+            tags=("deployment",),
+        ),
+        Observation(
+            id="schema-ep-deploy-3",
+            title="Deployment runbook review",
+            content=_SCHEMA_DEPLOY_TEMPLATE.format(project=projects[2]),
+            tags=("deployment",),
+        ),
+        Observation(
+            id="schema-ep-monitor-1",
+            title="Monitoring dashboard audit",
+            content=f"The {projects[3]} monitoring dashboard was audited by the ops team.",
+            tags=("monitoring",),
+        ),
+        Observation(
+            id="schema-ep-untagged",
+            title="Ops runbook note",
+            content=f"The {projects[3]} ops runbook was updated by the platform team.",
+            tags=(),
+        ),
+    )
+
+
+def evaluate_schema(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The schema slice: the pure functions over the seeded episodes.
+
+    The deployment group derives one schema (its three episodes meet
+    ``min_support=2``); the monitoring group is below the boundary and the
+    untagged episode is skipped. Coverage and compression are exact over the
+    seeded episodes: the gist carries the group's shared tokens plus the first
+    member's seeded project name, so the measured numbers are the honest
+    trade-off of the construction -- stated priors, not tuned. Determinism is
+    measured over two insertion orders and a rebuild.
+    """
+    episodes = build_schema_episodes(seed)
+    schemas = derive_schemas(episodes)
+    coverage = gist_coverage_all(episodes, schemas)
+    reversed_episodes = tuple(reversed(episodes))
+    determinism = (
+        derive_schemas(reversed_episodes) == schemas
+        and build_schema_episodes(seed) == episodes
+    )
+    rows: List[Dict[str, Any]] = []
+    for schema, schema_coverage in zip(schemas, coverage):
+        rows.append(
+            {
+                "id": schema.id,
+                "topic": schema.topic,
+                "gist": schema.gist,
+                "source_ids": list(schema.source_ids),
+                "tags": list(schema.tags),
+                "token_count": schema.token_count,
+                "coverage": schema_coverage,
+                "compression_ratio": compression_ratio(episodes, schema),
+            }
+        )
+    return {
+        "label": SCHEMA_LABEL,
+        "disclaimer": SCHEMA_DISCLAIMER,
+        "method": SCHEMA_METHOD,
+        "min_support": DEFAULT_MIN_SUPPORT,
+        "max_gist_tokens": DEFAULT_MAX_GIST_TOKENS,
+        "episode_count": len(episodes),
+        "topics": [schema.topic for schema in schemas],
+        "metrics": {
+            "schema_count": len(schemas),
+            "gist_coverage": sum(coverage) / len(coverage) if coverage else 0.0,
+            "compression_ratio": (
+                sum(row["compression_ratio"] for row in rows) / len(rows)
+                if rows
+                else 0.0
+            ),
+            "determinism": determinism,
+        },
+        "rows": rows,
+    }
+
+
 def evaluate_calibration(
     scenario: Dict[str, Any], top_k: int, retriever: SmartRetrieval
 ) -> Dict[str, Any]:
@@ -2169,6 +2334,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
     procedural = evaluate_procedural(seed)
     retention = evaluate_retention(seed)
     activation = evaluate_activation(seed)
+    schema = evaluate_schema(seed)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -2201,6 +2367,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         "procedural": procedural,
         "retention": retention,
         "activation": activation,
+        "schema": schema,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],
