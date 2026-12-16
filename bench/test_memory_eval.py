@@ -850,6 +850,171 @@ def test_prospective_slice_is_deterministic_and_leaves_pinned_metrics_untouched(
     }
 
 
+# --- the procedural memory slice (T34) ------------------------------------------
+
+
+def test_procedural_slice_meets_its_documented_shape():
+    """The T34 slice: seeded procedures measured through the pure functions.
+
+    The slice is our own deterministic scenario measurement (S17/S18): the
+    label must say it is a scenario metric and not LongMemEval, the disclaimer
+    must carry the exact quality-claim boundary, and every documented key must
+    be present.
+    """
+    from memory_eval import NOW_ISO, run_memory_eval
+
+    report = run_memory_eval(42)
+    assert "procedural" in report, "the procedural slice rides as a top-level key"
+    proc = report["procedural"]
+    for key in (
+        "label",
+        "disclaimer",
+        "method",
+        "now",
+        "procedure_count",
+        "metrics",
+        "queries",
+        "rows",
+    ):
+        assert key in proc, f"missing procedural key {key}"
+    assert set(proc["metrics"]) == {
+        "selection_accuracy",
+        "success_rate_accuracy",
+        "outcome_recorded",
+        "determinism",
+    }
+    assert proc["now"] == NOW_ISO, "the slice reads the scenario's pinned instant"
+    assert "not LongMemEval" in proc["label"]
+    assert "S18" in proc["label"]
+    assert "T34" in proc["label"]
+    assert (
+        "deterministic scenario metrics, not a quality claim"
+        in proc["disclaimer"].lower()
+    )
+
+
+def test_procedural_metrics_are_exact_and_pinned():
+    """Every procedural metric is exact over the seeded scenario (seed 42).
+
+    Selection: the two seeded queries each name the tokens of exactly one
+    procedure's name/tags/steps, and the documented total order (overlap desc,
+    success_rate desc, id asc) puts that procedure on top. Success rates are
+    the seeded counters' exact arithmetic. Outcome recording bumps one counter
+    by one and stamps the injected now. Determinism holds across builds and
+    insertion orders.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    proc = report["procedural"]
+    metrics = proc["metrics"]
+    assert metrics["selection_accuracy"] == 1.0
+    assert metrics["success_rate_accuracy"] == 1.0
+    assert metrics["outcome_recorded"] is True
+    assert metrics["determinism"] is True
+    by_query = {row["query"]: row for row in proc["queries"]}
+    assert by_query["deploy rollback"]["gold_id"] == "procedural-deploy-rollback"
+    assert by_query["deploy rollback"]["ranked_ids"][0] == "procedural-deploy-rollback"
+    # The full order pins the tie-breaks: canary carries one query token;
+    # the zero-overlap procedures follow by success_rate desc, then id asc.
+    assert by_query["deploy rollback"]["ranked_ids"] == [
+        "procedural-deploy-rollback",
+        "procedural-deploy-canary",
+        "procedural-db-migrate",
+        "procedural-backup-verify",
+        "procedural-cache-warm",
+        "procedural-log-rotate",
+    ]
+    assert by_query["database migration"]["gold_id"] == "procedural-db-migrate"
+    assert by_query["database migration"]["ranked_ids"][0] == "procedural-db-migrate"
+
+
+def test_procedural_rows_derive_from_the_seeded_procedures():
+    """No claim without data: the rows are plain facts about the seeded procedures.
+
+    Each row's counters and rate are the procedure's own field values and the
+    documented success_rate arithmetic, and ``expected_success_rate`` is the
+    seeded counter pair's pinned ratio, so the slice cannot drift from the
+    evidence it reports.
+    """
+    from memory_eval import build_procedural_procedures, run_memory_eval
+
+    report = run_memory_eval(42)
+    proc = report["procedural"]
+    procedures = build_procedural_procedures(42)
+    assert proc["procedure_count"] == len(procedures) == 6
+    assert len(proc["rows"]) == 6
+    by_id = {p.id: p for p in procedures}
+    expected_rates = {
+        "procedural-deploy-rollback": 8 / 9,
+        "procedural-deploy-canary": 1 / 5,
+        "procedural-db-migrate": 1.0,
+        "procedural-cache-warm": 0.5,
+        "procedural-log-rotate": 0.0,
+        "procedural-backup-verify": 0.5,
+    }
+    for row in proc["rows"]:
+        procedure = by_id[row["id"]]
+        assert row["name"] == procedure.name
+        assert row["tags"] == list(procedure.tags)
+        assert row["successes"] == procedure.successes
+        assert row["failures"] == procedure.failures
+        trials = procedure.successes + procedure.failures
+        rate = procedure.successes / trials if trials else 0.0
+        assert row["success_rate"] == rate, row
+        assert row["expected_success_rate"] == expected_rates[row["id"]], row
+        assert row["success_rate"] == row["expected_success_rate"], row
+
+
+def test_procedural_procedures_are_seeded_and_deterministic():
+    """The builder is seeded like the scenario: same seed, same procedures.
+
+    The structure (ids, steps, counters) is fixed by the slice; only the name
+    tokens come from the seed's stream, so a different seed draws different
+    names while every metric stays the same.
+    """
+    from memory_eval import build_procedural_procedures
+
+    first = build_procedural_procedures(42)
+    assert first == build_procedural_procedures(42)
+    other = build_procedural_procedures(7)
+    assert [p.id for p in other] == [p.id for p in first], (
+        "the slice's structure is seed-independent"
+    )
+    assert [p.name for p in other] != [p.name for p in first], (
+        "a different seed must draw different name tokens"
+    )
+
+
+def test_procedural_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
+    """The slice is a function of the scenario and folds nothing into ``metrics``.
+
+    Same seed, same procedural numbers; the new top-level key never appears
+    inside the pinned ``metrics`` mapping (S3: the result contract is frozen).
+    """
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert first["procedural"] == second["procedural"]
+    assert "procedural" not in first["metrics"]
+    assert set(first["metrics"]) == {
+        "current_fact_hit@1",
+        "current_fact_hit@5",
+        "current_fact_hit@10",
+        "obsolete_recovered@1",
+        "obsolete_recovered@5",
+        "obsolete_recovered@10",
+        "missed",
+        "missed_mean",
+        "tokens_consumed",
+        "tokens_consumed_mean",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "conflict_resolved",
+    }
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

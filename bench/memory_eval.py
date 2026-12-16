@@ -43,7 +43,13 @@ What is evaluated, all through the existing components -- nothing re-implemented
   equal-due pair), time-future, event-matching, event-nonmatching, completed
   and cancelled -- measured at the pinned instant; reported under the
   top-level ``prospective`` key with exact, pinned scenario metrics. It adds
-  no key to ``metrics``: the pinned metrics keep their exact keys and values.
+  no key to ``metrics``: the pinned metrics keep their exact keys and values;
+* procedural memory slice (T34): ``src/memory_procedural``'s pure functions
+  over seeded procedures -- ordered steps, prior success/failure records,
+  query selection, success-rate arithmetic, outcome recording and
+  determinism -- reported under the top-level ``procedural`` key with exact,
+  pinned scenario metrics. It adds no key to ``metrics``: the pinned metrics
+  keep their exact keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -69,7 +75,8 @@ their shape and values, and the slice numbers are derived from the same
 structures the pinned metrics are measured over), the ``calibration`` slice
 (the metamemory confidence of the ranking, measured with ECE on this scenario)
 and the ``prospective`` slice (the seeded intentions measured at the pinned
-instant, T33).
+instant, T33) and the ``procedural`` slice (the seeded procedures measured
+through the module's pure functions, T34).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -111,6 +118,13 @@ from memory_prospective import (  # noqa: E402
     pending_intentions,
     trigger_event,
     upcoming_intentions,
+)
+from memory_procedural import (  # noqa: E402
+    Procedure,
+    Step,
+    rank_procedures,
+    record_outcome,
+    success_rate,
 )
 from metamemory import (  # noqa: E402
     confidence_from_results,
@@ -1274,6 +1288,260 @@ def evaluate_prospective(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     }
 
 
+# --- the procedural memory slice (T34) ------------------------------------------
+#
+# The "how to do it" surface of S7, measured on this scenario's own
+# deterministic construction: seeded procedures with ordered steps and prior
+# success/failure records, measured through src/memory_procedural's pure
+# functions -- query selection under the documented total order, success-rate
+# arithmetic, outcome recording and determinism. Every metric is exact
+# arithmetic over the seeded procedures -- no quality claim (S4), no
+# result-contract key added (S3), and the slice is our own scenario, not
+# LongMemEval (S17/S18).
+
+# The seeded queries and the gold procedure each one selects: part of the
+# slice's structure, seed-independent.
+PROCEDURAL_QUERIES: Tuple[Tuple[str, str], ...] = (
+    ("deploy rollback", "procedural-deploy-rollback"),
+    ("database migration", "procedural-db-migrate"),
+)
+
+# The seeded counters' pinned success rates, one per procedure id.
+PROCEDURAL_EXPECTED_RATES: Dict[str, float] = {
+    "procedural-deploy-rollback": 8 / 9,
+    "procedural-deploy-canary": 1 / 5,
+    "procedural-db-migrate": 1.0,
+    "procedural-cache-warm": 0.5,
+    "procedural-log-rotate": 0.0,
+    "procedural-backup-verify": 0.5,
+}
+
+PROCEDURAL_LABEL = (
+    "own deterministic scenario procedural slice (T34/S7): procedure records "
+    "with ordered steps and success feedback, measured through "
+    "src/memory_procedural's pure functions. Deterministic scenario metrics, "
+    "not a quality claim; not LongMemEval (S17), and no comparative "
+    "percentage claim against any benchmark (S18)."
+)
+
+PROCEDURAL_DISCLAIMER = (
+    "Deterministic scenario metrics, not a quality claim: every number here "
+    "is exact arithmetic over this scenario's own seeded procedures, "
+    "measured through the shipped module's pure functions."
+)
+
+PROCEDURAL_METHOD = (
+    "src/memory_procedural pure functions over the seeded procedures: "
+    "rank_procedures (keyword overlap over name/tags/step instructions, "
+    "tokenised with the bench keyword baseline's convention; total order "
+    "overlap desc, success_rate desc, id asc), success_rate "
+    "(successes/(successes+failures), 0.0 with no trials) and "
+    "record_outcome (one trial bumps one counter and stamps the injected "
+    "now). The clock is injected: now is the scenario's pinned NOW_ISO. "
+    "Offline, stdlib only, deterministic per seed."
+)
+
+
+def build_procedural_procedures(seed: int = DEFAULT_SEED) -> Tuple[Procedure, ...]:
+    """The slice's seeded procedures: the structure is fixed, the names are seeded.
+
+    Six procedures covering the measured space -- a high-success rollback
+    procedure and a low-success canary procedure that both carry the "deploy"
+    token (the selection tie-break), a perfect-rate migration procedure, a
+    half-rate cache procedure, a never-tried logging procedure (the 0.0
+    success-rate boundary) and a half-rate backup procedure. Only the name
+    tokens come from the seed's stream (a separate ``random.Random(seed)``
+    stream from ``build_scenario``'s and ``build_prospective_intentions``'s,
+    so both are untouched); ids, steps, tags and counters are fixed, so every
+    metric is seed-independent.
+    """
+    rng = random.Random(seed)
+    projects = rng.sample(PROJECT_POOL, 3)
+    return (
+        Procedure(
+            id="procedural-deploy-rollback",
+            name=f"Roll back the {projects[0]} deploy",
+            tags=("deploy", "rollback"),
+            steps=(
+                Step(1, f"Freeze traffic to {projects[0]}.", tool="traffic"),
+                Step(2, "Restore the previous deploy image.", tool="deploy"),
+                Step(3, "Verify the rollback health probes.", tool="health"),
+            ),
+            created_at="2026-06-01T09:00:00+00:00",
+            successes=8,
+            failures=1,
+        ),
+        Procedure(
+            id="procedural-deploy-canary",
+            name=f"Canary the {projects[1]} deploy",
+            tags=("deploy", "canary"),
+            steps=(
+                Step(1, f"Shift a small share of traffic to {projects[1]}."),
+                Step(2, "Watch the canary error budget."),
+            ),
+            created_at="2026-06-02T09:00:00+00:00",
+            successes=1,
+            failures=4,
+        ),
+        Procedure(
+            id="procedural-db-migrate",
+            name=f"Migrate the {projects[2]} database",
+            tags=("database", "migration"),
+            steps=(
+                Step(1, "Snapshot the database before migrating."),
+                Step(2, "Run the migration and verify the row counts."),
+            ),
+            created_at="2026-06-03T09:00:00+00:00",
+            successes=5,
+            failures=0,
+        ),
+        Procedure(
+            id="procedural-cache-warm",
+            name=f"Warm the {projects[0]} cache",
+            tags=("cache",),
+            steps=(
+                Step(1, f"Prime the {projects[0]} cache from the store."),
+            ),
+            created_at="2026-06-04T09:00:00+00:00",
+            successes=2,
+            failures=2,
+        ),
+        Procedure(
+            id="procedural-log-rotate",
+            name=f"Rotate the {projects[1]} service logs",
+            tags=("logging",),
+            steps=(
+                Step(1, "Compress and ship yesterday's logs."),
+            ),
+            created_at="2026-06-05T09:00:00+00:00",
+            successes=0,
+            failures=0,
+        ),
+        Procedure(
+            id="procedural-backup-verify",
+            name=f"Verify the {projects[2]} backup",
+            tags=("backup",),
+            steps=(
+                Step(1, "Restore the backup into the sandbox."),
+                Step(2, "Check the restored rows against the manifest."),
+            ),
+            created_at="2026-06-06T09:00:00+00:00",
+            successes=3,
+            failures=3,
+        ),
+    )
+
+
+def evaluate_procedural(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The procedural slice: the pure functions over the seeded procedures.
+
+    Selection: each seeded query carries the tokens of exactly one procedure's
+    name/tags/steps, and the documented total order (overlap desc,
+    success_rate desc, id asc) must put that gold procedure on top -- the full
+    ranked order is reported so the tie-breaks are auditable. Success-rate
+    correctness: ``success_rate`` must equal the seeded counters' pinned ratio
+    for every procedure, including the never-tried 0.0 boundary. Outcome
+    recording: one success and one failure each bump exactly one counter and
+    stamp the injected ``now``, leaving the original tuple untouched.
+    Determinism: two builds and two insertion orders give identical results.
+    All four metrics are exact over this scenario.
+    """
+    procedures = build_procedural_procedures(seed)
+    now = NOW_ISO
+
+    # Selection: the top of the ranking must be each query's gold procedure.
+    query_rows: List[Dict[str, Any]] = []
+    selection_correct = 0
+    for query, gold_id in PROCEDURAL_QUERIES:
+        ranked = rank_procedures(procedures, query=query)
+        ranked_ids = [procedure.id for procedure in ranked]
+        query_rows.append(
+            {"query": query, "gold_id": gold_id, "ranked_ids": ranked_ids}
+        )
+        if ranked and ranked[0].id == gold_id:
+            selection_correct += 1
+    selection_accuracy = selection_correct / len(PROCEDURAL_QUERIES)
+
+    # Success-rate correctness: the pure function against the pinned ratios.
+    rate_correct = 0
+    for procedure in procedures:
+        if success_rate(procedure) == PROCEDURAL_EXPECTED_RATES[procedure.id]:
+            rate_correct += 1
+    success_rate_accuracy = rate_correct / len(procedures)
+
+    # Outcome recording: one success and one failure at the injected now, and
+    # the original tuple must be untouched by both.
+    after_success = record_outcome(
+        procedures, "procedural-deploy-canary", success=True, now=now
+    )
+    after_failure = record_outcome(
+        after_success, "procedural-deploy-rollback", success=False, now=now
+    )
+    recorded = {procedure.id: procedure for procedure in after_failure}
+    original = {procedure.id: procedure for procedure in procedures}
+    outcome_recorded = (
+        recorded["procedural-deploy-canary"].successes == 2
+        and recorded["procedural-deploy-canary"].failures == 4
+        and recorded["procedural-deploy-canary"].last_outcome_at == now
+        and recorded["procedural-deploy-rollback"].successes == 8
+        and recorded["procedural-deploy-rollback"].failures == 2
+        and recorded["procedural-deploy-rollback"].last_outcome_at == now
+        and original["procedural-deploy-canary"].successes == 1
+        and original["procedural-deploy-canary"].last_outcome_at is None
+        and original["procedural-deploy-rollback"].failures == 1
+        and original["procedural-deploy-rollback"].last_outcome_at is None
+    )
+
+    # Determinism: two builds and two insertion orders give the same results.
+    reversed_order = tuple(reversed(procedures))
+    determinism = build_procedural_procedures(seed) == procedures
+    for query, _gold_id in PROCEDURAL_QUERIES:
+        determinism = determinism and rank_procedures(
+            reversed_order, query=query
+        ) == rank_procedures(procedures, query=query)
+    forward_outcome = {
+        procedure.id: procedure
+        for procedure in record_outcome(
+            procedures, "procedural-deploy-canary", success=True, now=now
+        )
+    }
+    reversed_outcome = {
+        procedure.id: procedure
+        for procedure in record_outcome(
+            reversed_order, "procedural-deploy-canary", success=True, now=now
+        )
+    }
+    determinism = determinism and forward_outcome == reversed_outcome
+
+    rows = [
+        {
+            "id": procedure.id,
+            "name": procedure.name,
+            "tags": list(procedure.tags),
+            "successes": procedure.successes,
+            "failures": procedure.failures,
+            "success_rate": success_rate(procedure),
+            "expected_success_rate": PROCEDURAL_EXPECTED_RATES[procedure.id],
+        }
+        for procedure in procedures
+    ]
+    return {
+        "label": PROCEDURAL_LABEL,
+        "disclaimer": PROCEDURAL_DISCLAIMER,
+        "method": PROCEDURAL_METHOD,
+        "now": now,
+        "procedure_count": len(procedures),
+        "metrics": {
+            "selection_accuracy": selection_accuracy,
+            "success_rate_accuracy": success_rate_accuracy,
+            "outcome_recorded": outcome_recorded,
+            "determinism": determinism,
+        },
+        "queries": query_rows,
+        "rows": rows,
+    }
+
+
 def evaluate_calibration(
     scenario: Dict[str, Any], top_k: int, retriever: SmartRetrieval
 ) -> Dict[str, Any]:
@@ -1414,6 +1682,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
     slices = compute_ability_slices(conflicts, temporal, rows, abstention, top_k)
     calibration = evaluate_calibration(scenario, top_k, retriever)
     prospective = evaluate_prospective(seed)
+    procedural = evaluate_procedural(seed)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -1443,6 +1712,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         "ability_slices": slices,
         "calibration": calibration,
         "prospective": prospective,
+        "procedural": procedural,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],
