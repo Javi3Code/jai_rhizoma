@@ -48,6 +48,7 @@ py-modules = [
   "parallel",
   "jai_context_retrieval",
   "memory_stack",
+  "memory_manager",
   "wiki_form",
   "graph_ports",
   "neo4j_port",
