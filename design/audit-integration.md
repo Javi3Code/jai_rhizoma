@@ -25,11 +25,11 @@ library (`pyproject.toml` `dependencies = []`).
 | S10 | Own benchmarks before critical adoption | in-repo bench lab, scaling measurement, own memory scenario | `cd75bc7`, `d074e06` | shipped |
 | S11 | Integration audit (adopt / adapt / build, no duplicated functionality) | this document | T7 (commit 8) | shipped here |
 | S12 | When to remember, when to modify, avoid degradation (conflict resolution, temporal graphs, original-record consultation) | `src/memory_reflection.py` — classification through `contradiction` + temporal info; supersede closes the old validity window; original traces never modified | `6192453` | shipped as an explicit callable pass (no background observer, decision D1) |
-| S13 | Dreaming (review experiences, reorganise, correct errors) | `memory_reflection.reflect(episodes, current_records, extractor=None, now=None)` — injectable extractor, no LLM inside the library | `6192453` | shipped |
+| S13 | Dreaming (review experiences, reorganise, correct errors) | `memory_reflection.reflect(episodes, current_records, extractor=None, now=None)` — injectable extractor, no LLM inside the library; measured offline by `bench/reflection_eval.py` | `6192453`, `cd2a13e` | shipped |
 | S14 | Episodic Trace Formation → Semantic Consolidation → Reconstructive Recollection | episodes ingested as episodic records → `MemoryManager.consolidate` → retrieval over retained records (`smart_search` / `find_related`) | `5387d67`, `6192453` | shipped mapping — **inferred** (our reading of EverMemOS processes onto shipped modules; not a claim that the modules implement EverMemOS) |
 | S15 | Memory evolution (what deserves remembering, what is obsolete, resolving contradictions) | reflection promote/skip/merge/supersede/flag + `contradiction` verdicts + temporal relevance | `6192453` | shipped; `unknown` verdicts are flagged for human review, never silently accepted |
-| S16 | Light, optimised, tested | zero dependencies, stdlib-only modules, test-first delivery, order-independence fix | `8643adc` (+ all task commits) | shipped; suite observed in §5 |
-| S17 | Long-term memory evaluation | `bench/memory_eval.py` — own deterministic offline scenario, LongMemEval-inspired | `d074e06` | shipped — not LongMemEval: no external dataset, no dependency |
+| S16 | Light, optimised, tested | zero dependencies, stdlib-only modules, test-first delivery, order-independence fix, packaging coverage test (`tests/test_packaging.py`: every `src/` module in `py-modules`, `provider_config` included) | `8643adc`, `639e1ef` (+ all task commits) | shipped; suite observed green in §5 and README |
+| S17 | Long-term memory evaluation | `bench/memory_eval.py` — own deterministic offline scenario, LongMemEval-inspired; reflection pass measured by `bench/reflection_eval.py` | `d074e06`, `cd2a13e` | shipped — not LongMemEval: no external dataset, no dependency |
 | S18 | No cross-benchmark percentage comparison | enforced in `bench/README.md`, this document and the scorecard: no comparative percentage claims anywhere | — | shipped as discipline |
 
 Pre-audit components the audit recommended incorporating directly were already shipped and stay
@@ -88,7 +88,7 @@ Reopen conditions (each needs a measured trigger, not a preference):
 ## 5. Measured numbers (from the local record)
 
 `docs/benchmark.md` is the **local-only (untracked) evidence record**; the figures below are copied
-from its §11 and §12 and are **measured in this repository** on 2026-12-16 — one machine,
+from its §11, §12 and §13 and are **measured in this repository** on 2026-12-16 — one machine,
 offline/subset runs, one run each, no spread. They move no published figure.
 
 ### 5.1 Permanent evaluation metrics (§11.1, offline run, keyword arm only, 79 queries, 0 requests)
@@ -124,6 +124,20 @@ migrated fact 0.0630 against the obsolete 0.0125 (ordering correct 4/4); the sup
 records 5 edges and recovers each successor 4/4; the project-scoped query returns only that
 project's documents.
 
+### 5.4 Reflection / dreaming pass evidence (§13, `bench/reflection_eval.py`, seed 42)
+
+Twelve episodes over six sessions plus one seed record, driven through `memory_reflection.reflect`
+with its default extractor at a pinned instant; three passes (initial, repeat, determinism repeat).
+Measured: resolution_accuracy **1.0** (7/7 families — promoted / merged / superseded / skipped /
+flagged all resolve to their expected outcome through the shipped rules); pass-1 counts
+6/1/2/2/1 (promoted/merged/superseded/skipped/flagged over 12 candidates); idempotency — pass 2
+adds **0** promotions, merges or supersessions, the 9 already-recorded episodes skip as
+`already-reflected`, and pass 3 reproduces pass 2 exactly; provenance retention **1.0** (9/9 derived
+records carry their episode ids; manager read-back 6/6 with the `reflected` tag); history retention
+**2/2** supersessions closed and kept, **0** records deleted; unknown flag rate 0.083 (exactly the
+unknown family, never silently accepted); tokens consumed 73 (stdlib estimate); latency p50 0.098 ms
+/ p95 0.252 ms. Limits: one 12-episode scenario, one machine, one run; only the latency varies.
+
 ## 6. Honest caveats
 
 - **`obsolete_recovered` 1.0 on keyword-only retrieval is a real measured limitation.** On every
@@ -148,6 +162,12 @@ project's documents.
   mode still raises, and the MCP openai probe answers `False` offline (a URL classification, never
   a network probe). Its tests pass in the suite; the tasks table row still shows no commit, so the
   parent should record `b162b83` against T16.
+- **Follow-up units after T7 (committed):** T17 measured reflection evidence
+  (`bench/reflection_eval.py`, `cd2a13e`, §5.4 above); T18 the offline e2e integration scenario
+  (`tools/e2e/e2e_agentic.py --offline` → PASS 13/13 checks, workspace-local; the harness is
+  local-only material, tasks-table commit slot "15"); T19 the test-side repairs and packaging
+  coverage (`639e1ef`: pool-width scope fakes, `provider_config` in `py-modules`,
+  `tests/test_packaging.py`). With them the full suite is green: **1515 passed, 186 subtests**.
 
 ## 7. Where this leaves the suite
 

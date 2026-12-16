@@ -570,11 +570,18 @@ stdlib-only, inert by default, `dependencies = []` unchanged (commits from the t
   tool and the settings bridge.
 - **Scope filters and local-only guard** (`c956d67`, `8a14a9f`, `ce3d723`): per-agent/project/user
   scope filtering (S3) on the retrieval surfaces, and `JAI_CTX_LOCAL_ONLY` rejecting non-loopback
-  embed/rerank endpoints at every construction boundary (S9).
+  embed/rerank endpoints at every construction boundary (S9), with auto-selection degrading to
+  keyword under a rejected configuration (`b162b83`).
+- **Measured reflection evidence** (`bench/reflection_eval.py`, `cd2a13e`): the dreaming pass
+  measured offline and deterministically — resolution accuracy 1.0 (7/7 families), idempotent
+  second pass, provenance and history retention 1.0, nothing deleted (§13 of the local-only
+  `docs/benchmark.md`, mapped in `design/audit-integration.md`).
 
 None of these adds a settings-bridge key beyond `localOnly`, none is wired by default, and none
 claims a quality number without a measured one (the measured numbers live in the local-only
-`docs/benchmark.md` §11–§12 and the tracked `design/audit-integration.md`).
+`docs/benchmark.md` §11–§13 and the tracked `design/audit-integration.md`). The full suite is green
+at the review date: 1515 passed, 186 subtests, with packaging coverage pinned by
+`tests/test_packaging.py` (`639e1ef`).
 
 ## Open questions
 
