@@ -73,6 +73,7 @@ from memory_manager import (  # noqa: E402
     MemoryManager,
     MemoryManagerError,
     SkippedEntry,
+    SourceRecord,
 )
 
 
@@ -1085,6 +1086,183 @@ def test_apply_reflection_supersession_carries_candidate_values_and_retains_old(
     assert (record.salience, record.valence) == (0.2, -0.5)
     closed = manager.history("long_term", "lenguaje")[0]
     assert (closed.salience, closed.valence) == (0.9, 0.5)
+
+
+# --- source-monitoring provenance query (T39, S12) ---------------------------
+
+
+def sources_fixture(tmp_path, clock=None):
+    clock = clock if clock is not None else FakeClock(0.0)
+    episodic = EpisodicMemoryAdapter(clock=clock)
+    target = SpyPort("long_term")
+    manager = MemoryManager(
+        {"episodic": episodic, "long_term": target}, clock=clock
+    )
+    return clock, episodic, target, manager
+
+
+def test_sources_for_reports_the_current_record_of_a_saved_key():
+    target = SpyPort("short_term")
+    manager = MemoryManager({"short_term": target})
+    record = obs("a", content="first")
+    manager.save("short_term", [record])
+    assert manager.sources_for("short_term", "a") == (
+        SourceRecord(
+            source="owner-ledger",  # the record carries no source of its own
+            action="current",
+            at=None,
+            item_id="a",
+            valid_from=None,
+        ),
+    )
+
+
+def test_sources_for_carries_the_current_records_own_source_and_valid_from():
+    target = SpyPort("short_term")
+    manager = MemoryManager({"short_term": target})
+    record = Observation(
+        id="a", title="ta", content="ca", source="run-1",
+        valid_from="2026-01-01T00:00:00+00:00",
+    )
+    manager.save("short_term", [record])
+    assert manager.sources_for("short_term", "a") == (
+        SourceRecord(
+            source="run-1",
+            action="current",
+            at="2026-01-01T00:00:00+00:00",
+            item_id="a",
+            valid_from="2026-01-01T00:00:00+00:00",
+        ),
+    )
+
+
+def test_sources_for_lists_consolidated_contributions_before_the_current_record(tmp_path):
+    clock, episodic, target, manager = sources_fixture(tmp_path)
+    episodic.write([obs("e1", source="run-1", content="first")])
+    clock.advance(10.0)
+    episodic.write([obs("e2", source="run-1", content="second")])
+    manager.consolidate(["run-1"])
+    record = manager.read("long_term", "run-1")[0]
+    assert manager.sources_for("long_term", "run-1") == (
+        SourceRecord(
+            source="run-1", action="consolidated", at=iso(0.0),
+            item_id="e1", valid_from=iso(0.0),
+        ),
+        SourceRecord(
+            source="run-1", action="consolidated", at=iso(10.0),
+            item_id="e2", valid_from=iso(10.0),
+        ),
+        SourceRecord(
+            source="run-1", action="current", at=record.valid_from,
+            item_id="run-1", valid_from=record.valid_from,
+        ),
+    )
+    # The existing provenance() contract is untouched by the new query.
+    assert manager.provenance("long_term", "run-1") == (
+        ("e1", iso(0.0)),
+        ("e2", iso(10.0)),
+    )
+
+
+def test_sources_for_puts_retained_superseded_records_first():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save("long_term", [{"id": "k", "content": "first"}])
+    closed = Record(
+        key="old-k", value="first", subject="run-1", timestamp=TR,
+        deprecated=True, superseded_by="k", invalid_at=TR1,
+    )
+    new_record = Record(key="k", value="second", timestamp=TR1)
+    report = ReflectionReport(superseded=(ReflectionEntry(
+        key="k",
+        candidate=CandidateRecord(key="k", value="second"),
+        record=new_record,
+        superseded=closed,
+    ),))
+    manager.apply_reflection(report)
+    current = manager.read("long_term", "k")[0]
+    assert manager.sources_for("long_term", "k") == (
+        SourceRecord(
+            source="run-1", action="superseded", at=iso(TR1),
+            item_id="k", valid_from=iso(TR),
+        ),
+        SourceRecord(
+            source=current.source or "owner-ledger", action="current",
+            at=current.valid_from, item_id="k", valid_from=current.valid_from,
+        ),
+    )
+    # The retained closed record is still served by the untouched history().
+    assert manager.history("long_term", "k") == (closed,)
+
+
+def test_sources_for_is_read_only_and_never_mutates(tmp_path):
+    clock, episodic, target, manager = sources_fixture(tmp_path)
+    episodic.write([obs("e1", source="run-1", content="first")])
+    manager.consolidate(["run-1"])
+    decisions_before = manager.decisions
+    writes_before = list(target.write_calls)
+    first = manager.sources_for("long_term", "run-1")
+    second = manager.sources_for("long_term", "run-1")
+    assert first == second
+    assert manager.decisions == decisions_before
+    assert target.write_calls == writes_before
+    assert manager.read("long_term", "run-1") == manager.read("long_term", "run-1")
+
+
+def test_sources_for_rejects_unknown_layers_and_keys_loudly():
+    manager = MemoryManager({"short_term": SpyPort("short_term")})
+    with pytest.raises(MemoryManagerError, match=r"gpu"):
+        manager.sources_for("gpu", "a")
+    with pytest.raises(MemoryManagerError, match=r"'missing'"):
+        manager.sources_for("short_term", "missing")
+
+
+def test_origin_chain_names_the_superseded_keys_then_the_current_key():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save("long_term", [{"id": "k", "content": "first"}])
+    closed = Record(
+        key="old-k", value="first", timestamp=TR,
+        deprecated=True, superseded_by="k", invalid_at=TR1,
+    )
+    new_record = Record(key="k", value="second", timestamp=TR1)
+    report = ReflectionReport(superseded=(ReflectionEntry(
+        key="k",
+        candidate=CandidateRecord(key="k", value="second"),
+        record=new_record,
+        superseded=closed,
+    ),))
+    manager.apply_reflection(report)
+    assert manager.origin_chain("long_term", "k") == ("old-k", "k")
+    # A key with no history chains to itself alone.
+    manager.save("long_term", [{"id": "fresh", "content": "x"}])
+    assert manager.origin_chain("long_term", "fresh") == ("fresh",)
+
+
+def test_origin_chain_survives_a_delete_and_rejects_unknown_layers_and_keys():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save("long_term", [{"id": "k", "content": "first"}])
+    closed = Record(
+        key="old-k", value="first", timestamp=TR,
+        deprecated=True, superseded_by="k", invalid_at=TR1,
+    )
+    new_record = Record(key="k", value="second", timestamp=TR1)
+    report = ReflectionReport(superseded=(ReflectionEntry(
+        key="k",
+        candidate=CandidateRecord(key="k", value="second"),
+        record=new_record,
+        superseded=closed,
+    ),))
+    manager.apply_reflection(report)
+    assert manager.delete("long_term", "k") is True
+    # The retained history still chains, even though the ledger owns nothing.
+    assert manager.origin_chain("long_term", "k") == ("old-k",)
+    assert manager.sources_for("long_term", "k")[0].action == "superseded"
+    with pytest.raises(MemoryManagerError, match=r"gpu"):
+        manager.origin_chain("gpu", "k")
+    with pytest.raises(MemoryManagerError, match=r"'missing'"):
+        manager.origin_chain("long_term", "missing")
 
 
 # --- module hygiene and packaging ------------------------------------------

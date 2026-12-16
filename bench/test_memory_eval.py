@@ -1681,6 +1681,180 @@ def test_transactive_slice_is_deterministic_and_leaves_pinned_metrics_untouched(
     }
 
 
+# --- the executive memory slice (T39) -----------------------------------------
+
+
+def test_executive_slice_meets_its_documented_shape():
+    """The T39 slice: executive working-memory ops + source monitoring, labelled.
+
+    The slice is our own deterministic scenario measurement (S17/S18): the
+    label must say it is a scenario metric and not LongMemEval, the disclaimer
+    must carry the exact quality-claim boundary, and every documented key must
+    be present.
+    """
+    from memory_eval import (
+        EXECUTIVE_WORKING_CAPACITY,
+        NOW_ISO,
+        run_memory_eval,
+    )
+
+    report = run_memory_eval(42)
+    assert "executive" in report, "the executive slice rides as a top-level key"
+    exe = report["executive"]
+    for key in (
+        "label",
+        "disclaimer",
+        "method",
+        "now",
+        "capacity",
+        "metrics",
+        "working",
+        "provenance",
+    ):
+        assert key in exe, f"missing executive key {key}"
+    assert set(exe["metrics"]) == {
+        "capacity_respected",
+        "lru_evicted_correctly",
+        "update_in_place",
+        "inhibit_reversible",
+        "evicted_not_inhibited",
+        "source_monitoring_accuracy",
+        "determinism",
+    }
+    assert exe["capacity"] == EXECUTIVE_WORKING_CAPACITY
+    assert exe["now"] == NOW_ISO, "the slice reads the scenario's pinned instant"
+    assert "not LongMemEval" in exe["label"]
+    assert "S18" in exe["label"]
+    assert "T39" in exe["label"]
+    assert "S12" in exe["label"]
+    assert (
+        "deterministic scenario metrics, not a quality claim"
+        in exe["disclaimer"].lower()
+    )
+
+
+def test_executive_metrics_are_exact_and_pinned():
+    """Every executive metric is exact over the seeded scenario (seed 42)."""
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    metrics = report["executive"]["metrics"]
+    assert metrics["capacity_respected"] is True
+    assert metrics["lru_evicted_correctly"] is True
+    assert metrics["update_in_place"] is True
+    assert metrics["inhibit_reversible"] is True
+    assert metrics["evicted_not_inhibited"] is True
+    assert metrics["source_monitoring_accuracy"] == 1.0
+    assert metrics["determinism"] is True
+
+
+def test_executive_working_rows_derive_from_the_seeded_sequence():
+    """No claim without data: the rows are plain facts about the seeded sequence.
+
+    The sequence's structure is fixed by the slice (a capacity-3 working
+    memory, two in-place updates whose position the first overflow's victim
+    proves, a read refresh whose effect the second overflow's victim proves,
+    an inhibit/release pair and a loud refusal on an evicted id), so every
+    row's gold expectation is a literal of the construction and the observed
+    value is the measured adapter state.
+    """
+    from memory_eval import (
+        EXECUTIVE_WORKING_CAPACITY,
+        build_executive_working_items,
+        run_memory_eval,
+    )
+
+    report = run_memory_eval(42)
+    working = report["executive"]["working"]
+    items = build_executive_working_items(42)
+    assert working["capacity"] == EXECUTIVE_WORKING_CAPACITY
+    assert working["item_count"] == len(items) == 5
+    assert [row["step"] for row in working["rows"]] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    for row in working["rows"]:
+        assert row["expected"] is True, row
+        assert row["observed"] is True, row
+    assert working["evicted_ids"] == ["executive-w1", "executive-w3"]
+    assert working["final_active_ids"] == [
+        "executive-w4",
+        "executive-w2",
+        "executive-w5",
+    ]
+    by_id = {item.id: item for item in items}
+    for row in working["rows"]:
+        assert row["id"] in by_id, row
+
+
+def test_executive_provenance_records_match_sources_for():
+    """The provenance scenario: save -> update -> history, measured honestly.
+
+    The manager lifecycle (save an episode, consolidate, update the record,
+    supersede it through a reflection report so the history retains the closed
+    record) feeds ``sources_for``, and every measured ``SourceRecord`` must
+    equal the seeded expectation: the superseded line first, then the
+    consolidated contribution, then the current record.
+    """
+    from memory_eval import run_memory_eval
+
+    report = run_memory_eval(42)
+    prov = report["executive"]["provenance"]
+    assert prov["source_monitoring_accuracy"] == 1.0
+    assert len(prov["records"]) == len(prov["expected_records"]) == 3
+    actions = [record["action"] for record in prov["records"]]
+    assert actions == ["superseded", "consolidated", "current"]
+    assert prov["records"] == prov["expected_records"]
+    assert prov["origin_chain"] == ["run-executive-obsolete", "run-executive"]
+    assert prov["applied"]["superseded"] == 1
+
+
+def test_executive_builders_are_seeded_and_deterministic():
+    """The builders are seeded like the scenario: same seed, same items.
+
+    The structure (ids, capacity, sequence steps) is fixed by the slice, so a
+    different seed draws different content names while every metric stays the
+    same.
+    """
+    from memory_eval import build_executive_working_items
+
+    first = build_executive_working_items(42)
+    assert first == build_executive_working_items(42)
+    other = build_executive_working_items(7)
+    assert [item.id for item in other] == [
+        item.id for item in first
+    ], "the slice's structure is seed-independent"
+    assert [item.content for item in other] != [
+        item.content for item in first
+    ], "a different seed must draw different content names"
+
+
+def test_executive_slice_is_deterministic_and_leaves_pinned_metrics_untouched():
+    """The slice is a function of the scenario and folds nothing into ``metrics``.
+
+    Same seed, same executive numbers; the new top-level key never appears
+    inside the pinned ``metrics`` mapping (S3: the result contract is frozen).
+    """
+    from memory_eval import run_memory_eval
+
+    first = run_memory_eval(42)
+    second = run_memory_eval(42)
+    assert first["executive"] == second["executive"]
+    assert "executive" not in first["metrics"]
+    assert set(first["metrics"]) == {
+        "current_fact_hit@1",
+        "current_fact_hit@5",
+        "current_fact_hit@10",
+        "obsolete_recovered@1",
+        "obsolete_recovered@5",
+        "obsolete_recovered@10",
+        "missed",
+        "missed_mean",
+        "tokens_consumed",
+        "tokens_consumed_mean",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "conflict_resolved",
+    }
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

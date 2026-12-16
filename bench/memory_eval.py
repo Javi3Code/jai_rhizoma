@@ -78,6 +78,16 @@ What is evaluated, all through the existing components -- nothing re-implemented
   respected and determinism -- reported under the top-level ``transactive``
   key with exact, pinned scenario metrics. It adds no key to ``metrics``: the
   pinned metrics keep their exact keys and values.
+* executive memory slice (T39): the executive working-memory operations of
+  the L0 ``WorkingMemoryAdapter`` (update in place, inhibit/release as
+  reversible suppression) measured on a seeded sequence -- writes beyond
+  capacity, an LRU refresh, an overflow eviction, an in-place update whose
+  preserved position the next eviction proves, and a loud refusal on an
+  evicted id -- plus the source-monitoring query ``MemoryManager.sources_for``
+  measured on a manager lifecycle (save -> consolidate -> update -> history),
+  reported under the top-level ``executive`` key with exact, pinned scenario
+  metrics. It adds no key to ``metrics``: the pinned metrics keep their exact
+  keys and values.
 
 Determinism. The scenario is built from ``--seed`` (default 42): the same seed
 builds the same documents, the same queries and the same expected verdicts. The
@@ -110,7 +120,9 @@ the ``activation`` slice (the seeded relation graph spread through the
 activation module's pure functions, T36) and the ``schema`` slice (the seeded
 episodes generalized through the schema module's pure functions, T37) and the
 ``transactive`` slice (the seeded multi-agent records indexed as who-knows-what,
-T38).
+T38) and the ``executive`` slice (the seeded working-memory sequence measured
+through the L0 adapter's executive operations and the manager's
+source-monitoring query, T39).
 
 Usage:
     env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -188,7 +200,19 @@ from memory_transactive import (  # noqa: E402
     build_index,
     who_knows,
 )
-from memory_stack import Observation  # noqa: E402
+from memory_stack import (  # noqa: E402
+    EpisodicMemoryAdapter,
+    Observation,
+    ShortTermMemoryAdapter,
+    WorkingMemoryAdapter,
+)
+from memory_manager import MemoryManager, SourceRecord  # noqa: E402
+from memory_reflection import (  # noqa: E402
+    CandidateRecord,
+    Record,
+    ReflectionEntry,
+    ReflectionReport,
+)
 from metamemory import (  # noqa: E402
     confidence_from_results,
     expected_calibration_error,
@@ -2361,6 +2385,369 @@ def evaluate_transactive(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     }
 
 
+# --- the executive memory slice (T39) --------------------------------------------------
+#
+# The executive working-memory surface of S12 and the source-monitoring query
+# of the metamemory family, measured on this scenario's own deterministic
+# construction: the L0 ``WorkingMemoryAdapter``'s executive operations (update
+# in place, inhibit/release as reversible suppression) over a seeded sequence,
+# and ``MemoryManager.sources_for`` over a manager lifecycle (save ->
+# consolidate -> update -> history). Every metric is exact arithmetic over the
+# seeded construction -- no quality claim (S4), no result-contract key added
+# (S3), and the slice is our own scenario, not LongMemEval (S17/S18).
+
+# The working memory's fixed capacity: part of the slice's structure,
+# seed-independent. Capacity 3 keeps every eviction victim observable.
+EXECUTIVE_WORKING_CAPACITY = 3
+
+EXECUTIVE_LABEL = (
+    "own deterministic scenario executive slice (T39/S12): executive "
+    "working-memory operations (update in place, inhibit/release as reversible "
+    "suppression) over the L0 WorkingMemoryAdapter, and the source-monitoring "
+    "query MemoryManager.sources_for over a manager lifecycle. Deterministic "
+    "scenario metrics, not a quality claim; not LongMemEval (S17), and no "
+    "comparative percentage claim against any benchmark (S18)."
+)
+
+EXECUTIVE_DISCLAIMER = (
+    "Deterministic scenario metrics, not a quality claim: every number here "
+    "is exact arithmetic over this scenario's own seeded working-memory "
+    "sequence and manager lifecycle, measured through the shipped modules."
+)
+
+EXECUTIVE_METHOD = (
+    "WorkingMemoryAdapter executive operations over the seeded sequence: "
+    "write beyond capacity (LRU eviction; a read refreshes recency), update "
+    "an existing item in place (position and LRU recency preserved, capacity "
+    "unchanged), inhibit/release as reversible suppression (inhibited slots "
+    "still count toward capacity and the eviction order) and a loud refusal "
+    "on an evicted id; MemoryManager.sources_for/origin_chain over save -> "
+    "consolidate -> update -> apply_reflection (the history retains the "
+    "closed record), derived read-only from the ledger, provenance and "
+    "history. The clocks are injected and pinned to the scenario's instants. "
+    "Offline, stdlib only, deterministic per seed."
+)
+
+
+def build_executive_working_items(seed: int = DEFAULT_SEED) -> Tuple[Observation, ...]:
+    """The slice's seeded working-memory items: the structure is fixed, the names seeded.
+
+    Five items for the capacity-3 adapter: the sequence fills, updates two
+    items in place (the oldest one's eviction proves the position was
+    preserved; the other's read proves the content), overflows twice (the
+    second victim proves the read refresh), inhibits and releases one item,
+    and refuses an evicted id. Only the content names come from the seed's
+    stream (a separate ``random.Random(seed)`` stream from ``build_scenario``'s
+    and the other slice builders', so all of those are untouched); ids are
+    fixed, so every metric is seed-independent.
+    """
+    rng = random.Random(seed)
+    projects = rng.sample(PROJECT_POOL, 5)
+    return tuple(
+        Observation(
+            id=f"executive-w{index + 1}",
+            title=f"Working slot {index + 1}",
+            content=f"Hold the {projects[index]} fact in working memory.",
+            source="executive-slice",
+        )
+        for index in range(5)
+    )
+
+
+def _run_executive_working_sequence(seed: int) -> Dict[str, Any]:
+    """One deterministic run of the executive working-memory sequence.
+
+    The sequence's structure is fixed by the slice and every gold expectation
+    is a literal of the construction; the observed values are the measured
+    adapter state at each step, so the rows cannot drift from the evidence.
+    One rule shapes the sequence: a ``read`` refreshes the entry's recency,
+    so the position proof comes from the eviction victim (the updated oldest
+    item is evicted first; a recency-refreshing update would have evicted a
+    different item), and the content proof comes from a read of a different,
+    still-stored updated item.
+    """
+    items = build_executive_working_items(seed)
+    w1, w2, w3, w4, w5 = items
+    working = WorkingMemoryAdapter(capacity=EXECUTIVE_WORKING_CAPACITY)
+    rows: List[Dict[str, Any]] = []
+
+    def record(step: int, item_id: str, action: str, expected: bool, observed: bool) -> None:
+        rows.append(
+            {"step": step, "id": item_id, "action": action,
+             "expected": expected, "observed": observed}
+        )
+
+    # Step 1: fill the capacity.
+    working.write([w1, w2, w3])
+    capacity_respected = len(working) == EXECUTIVE_WORKING_CAPACITY
+    record(1, w3.id, "fill-capacity", True, capacity_respected)
+
+    # Step 2: update w1 -- the oldest entry -- in place, without reading it:
+    # the eviction in step 4 is the observation that proves the position was
+    # preserved (a recency-refreshing update would have made w2 the oldest).
+    first_replacement = Observation(
+        id=w1.id, title=w1.title, content=w1.content + " (updated in place).",
+        source=w1.source,
+    )
+    working.update(w1.id, first_replacement)
+    capacity_respected = (
+        capacity_respected and len(working) == EXECUTIVE_WORKING_CAPACITY
+    )
+    record(2, w1.id, "update-oldest-in-place", True, capacity_respected)
+
+    # Step 3: update w2 in place too -- its content is read in step 5, while
+    # it is still stored.
+    replacement = Observation(
+        id=w2.id, title=w2.title, content=w2.content + " (updated in place).",
+        source=w2.source,
+    )
+    working.update(w2.id, replacement)
+    capacity_respected = (
+        capacity_respected and len(working) == EXECUTIVE_WORKING_CAPACITY
+    )
+    record(3, w2.id, "update-second-in-place", True, capacity_respected)
+
+    # Step 4: write w4 -- the overflow evicts the least-recently-used entry:
+    # the updated w1, which kept its oldest position. A recency-refreshing
+    # update would have evicted w2 instead, so this victim pins that the
+    # update preserved position and capacity.
+    working.write([w4])
+    evicted_w1 = (
+        working.read(w1.id) == ()
+        and w1.id not in working.active_ids()
+        and w2.id in working.active_ids()
+        and len(working) == EXECUTIVE_WORKING_CAPACITY
+    )
+    capacity_respected = capacity_respected and evicted_w1
+    record(4, w1.id, "overflow-evicts-updated-oldest", True, evicted_w1)
+
+    # Step 5: the content check of the second update: the stored w2 is the
+    # replacement, served verbatim. The read also refreshes w2's recency, so
+    # the order becomes [w3, w4, w2] -- which step 6 reads.
+    updated_ok = working.read(w2.id) == (replacement,)
+    record(5, w2.id, "update-content-served", True, updated_ok)
+
+    # Step 6: write w5 -- the overflow now evicts w3, the oldest: without the
+    # step-5 refresh the oldest would still have been the updated w2, so this
+    # victim pins that a read refreshes recency (the L0 adapter's documented
+    # behaviour) and that the second overflow stayed inside capacity.
+    working.write([w5])
+    evicted_w3 = (
+        working.read(w3.id) == ()
+        and w3.id not in working.active_ids()
+        and w2.id in working.active_ids()
+        and len(working) == EXECUTIVE_WORKING_CAPACITY
+    )
+    capacity_respected = capacity_respected and evicted_w3
+    lru_evicted_correctly = evicted_w1 and evicted_w3
+    record(6, w3.id, "refreshed-oldest-survives-second-overflow", True, evicted_w3)
+
+    # Step 7: inhibit w5 -- excluded from read and active_ids, but the slot
+    # still counts toward capacity.
+    working.inhibit(w5.id)
+    inhibited_ok = (
+        working.read(w5.id) == ()
+        and w5.id not in working.active_ids()
+        and len(working) == EXECUTIVE_WORKING_CAPACITY
+    )
+    record(7, w5.id, "inhibit-excludes-from-read", True, inhibited_ok)
+
+    # Step 8: release w5 -- reversible suppression, not deletion: the item is
+    # back exactly as it was.
+    working.release(w5.id)
+    released_ok = working.read(w5.id) == (w5,) and w5.id in working.active_ids()
+    inhibit_reversible = inhibited_ok and released_ok
+    record(8, w5.id, "release-restores", True, released_ok)
+
+    # Step 9: inhibiting an evicted id refuses loudly -- inhibition applies
+    # only to stored items; an evicted id is gone, never inhibited.
+    refused = False
+    try:
+        working.inhibit(w1.id)
+    except ValueError:
+        refused = True
+    evicted_not_inhibited = refused and w1.id not in working.active_ids()
+    record(
+        9, w1.id, "inhibit-evicted-refuses-loudly", True,
+        refused and w1.id not in working.active_ids(),
+    )
+
+    return {
+        "capacity": EXECUTIVE_WORKING_CAPACITY,
+        "item_count": len(items),
+        "rows": rows,
+        "evicted_ids": [w1.id, w3.id],
+        "final_active_ids": list(working.active_ids()),
+        "capacity_respected": capacity_respected,
+        "lru_evicted_correctly": lru_evicted_correctly,
+        "update_in_place": updated_ok and evicted_w1,
+        "inhibit_reversible": inhibit_reversible,
+        "evicted_not_inhibited": evicted_not_inhibited,
+    }
+
+
+def evaluate_executive_working(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The working-memory half of the executive slice.
+
+    The seeded sequence is run twice: same seed, same rows, same evictions,
+    same final active ids and the same metrics, so determinism is measured,
+    not assumed.
+    """
+    first = _run_executive_working_sequence(seed)
+    second = _run_executive_working_sequence(seed)
+    determinism = (
+        build_executive_working_items(seed) == build_executive_working_items(seed)
+        and all(first[key] == second[key] for key in first)
+    )
+    result = dict(first)
+    result["determinism"] = determinism
+    return result
+
+
+def _run_executive_provenance(seed: int) -> Tuple[Tuple[SourceRecord, ...], Tuple[str, ...], Dict[str, int]]:
+    """One deterministic run of the manager source-monitoring lifecycle.
+
+    Save an episode, consolidate it into the durable layer, update the
+    consolidated record, then supersede it through a reflection report so the
+    history retains the closed record -- the save -> update -> history lifecycle
+    the source-monitoring query reads. Returns the measured ``sources_for``
+    tuple, the ``origin_chain`` and the apply counts.
+    """
+    rng = random.Random(seed)
+    projects = rng.sample(PROJECT_POOL, 3)
+    epoch = _now_epoch()
+    tr0 = epoch - 3 * 86400
+    tr1 = epoch - 2 * 86400
+    tr2 = epoch - 86400
+    clock = lambda: tr0  # noqa: E731 - the pinned instant of the slice
+    episodic = EpisodicMemoryAdapter(clock=clock)
+    long_term = ShortTermMemoryAdapter(ttl_seconds=10 ** 9, clock=clock)
+    manager = MemoryManager(
+        {"episodic": episodic, "long_term": long_term}, clock=clock
+    )
+
+    episode = Observation(
+        id="executive-e1", title="episode",
+        content=f"The {projects[0]} runbook was reviewed.",
+        source="run-executive",
+    )
+    manager.save("episodic", [episode])
+    manager.consolidate(["run-executive"])
+    updated = Observation(
+        id="run-executive", title="run-executive",
+        content=f"The {projects[1]} runbook was revised.",
+        source="run-executive", valid_from=_iso_of(tr1),
+    )
+    manager.update("long_term", "run-executive", updated)
+    closed = Record(
+        key="run-executive-obsolete", value=updated.content,
+        subject="run-executive", timestamp=tr1,
+        deprecated=True, superseded_by="run-executive", invalid_at=tr2,
+    )
+    superseding = Record(
+        key="run-executive",
+        value=f"The {projects[2]} runbook was finalized.",
+        subject="run-executive", timestamp=tr2, episode_ids=(),
+    )
+    report = ReflectionReport(superseded=(ReflectionEntry(
+        key="run-executive",
+        candidate=CandidateRecord(key="run-executive", value=superseding.value),
+        record=superseding,
+        superseded=closed,
+    ),))
+    applied = manager.apply_reflection(report, layer="long_term")
+
+    return (
+        manager.sources_for("long_term", "run-executive"),
+        manager.origin_chain("long_term", "run-executive"),
+        applied.counts,
+    )
+
+
+def evaluate_executive_provenance(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The provenance half of the executive slice: ``sources_for`` measured.
+
+    The expected evidence is a literal of the seeded construction -- the
+    superseded line first (the retained closed record), then the consolidated
+    contribution, then the current record -- and ``source_monitoring_accuracy``
+    is the exact fraction of expected lines the measured query reproduces.
+    Determinism: a second, independent manager gives the same evidence.
+    """
+    measured, origin_chain, counts = _run_executive_provenance(seed)
+    epoch = _now_epoch()
+    tr0 = epoch - 3 * 86400
+    tr1 = epoch - 2 * 86400
+    tr2 = epoch - 86400
+    expected = (
+        SourceRecord(
+            source="run-executive", action="superseded", at=_iso_of(tr2),
+            item_id="run-executive", valid_from=_iso_of(tr1),
+        ),
+        SourceRecord(
+            source="run-executive", action="consolidated", at=_iso_of(tr0),
+            item_id="executive-e1", valid_from=_iso_of(tr0),
+        ),
+        SourceRecord(
+            source="run-executive", action="current", at=_iso_of(tr2),
+            item_id="run-executive", valid_from=_iso_of(tr2),
+        ),
+    )
+    source_monitoring_accuracy = (
+        sum(1 for m, e in zip(measured, expected) if m == e) / len(expected)
+        if len(measured) == len(expected)
+        else 0.0
+    )
+
+    measured_again, chain_again, counts_again = _run_executive_provenance(seed)
+    determinism = (
+        measured_again == measured
+        and chain_again == origin_chain
+        and counts_again == counts
+    )
+
+    def row(record: SourceRecord) -> Dict[str, Any]:
+        return {
+            "source": record.source,
+            "action": record.action,
+            "at": record.at,
+            "item_id": record.item_id,
+            "valid_from": record.valid_from,
+        }
+
+    return {
+        "applied": counts,
+        "records": [row(record) for record in measured],
+        "expected_records": [row(record) for record in expected],
+        "origin_chain": list(origin_chain),
+        "source_monitoring_accuracy": source_monitoring_accuracy,
+        "determinism": determinism,
+    }
+
+
+def evaluate_executive(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The executive slice: the working-memory sequence plus the provenance query."""
+    working = evaluate_executive_working(seed)
+    provenance = evaluate_executive_provenance(seed)
+    return {
+        "label": EXECUTIVE_LABEL,
+        "disclaimer": EXECUTIVE_DISCLAIMER,
+        "method": EXECUTIVE_METHOD,
+        "now": NOW_ISO,
+        "capacity": EXECUTIVE_WORKING_CAPACITY,
+        "metrics": {
+            "capacity_respected": working["capacity_respected"],
+            "lru_evicted_correctly": working["lru_evicted_correctly"],
+            "update_in_place": working["update_in_place"],
+            "inhibit_reversible": working["inhibit_reversible"],
+            "evicted_not_inhibited": working["evicted_not_inhibited"],
+            "source_monitoring_accuracy": provenance["source_monitoring_accuracy"],
+            "determinism": working["determinism"] and provenance["determinism"],
+        },
+        "working": working,
+        "provenance": provenance,
+    }
+
+
 def evaluate_calibration(
     scenario: Dict[str, Any], top_k: int, retriever: SmartRetrieval
 ) -> Dict[str, Any]:
@@ -2506,6 +2893,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
     activation = evaluate_activation(seed)
     schema = evaluate_schema(seed)
     transactive = evaluate_transactive(seed)
+    executive = evaluate_executive(seed)
     metrics = aggregate(rows, top_k)
     metrics["conflict_resolved"] = conflicts["conflict_resolved"]
     families: Dict[str, int] = {}
@@ -2540,6 +2928,7 @@ def run_memory_eval(seed: int = DEFAULT_SEED, top_k: int = DEFAULT_TOP_K) -> Dic
         "activation": activation,
         "schema": schema,
         "transactive": transactive,
+        "executive": executive,
         "per_query": rows,
         "conflicts": conflicts["conflicts"],
         "invalidation_factors": conflicts["factors"],

@@ -48,6 +48,7 @@ from memory_stack import (  # noqa: E402
     MemoryStack,
     MemoryStackError,
     Observation,
+    WorkingMemoryAdapter,
     configured_adapters,
     register_adapter,
     resolve_adapter,
@@ -712,6 +713,120 @@ def test_long_term_adapter_reads_rows_with_invalid_affective_values_as_unusable(
     )
     reader = LongTermMemoryAdapter(path=path)
     assert reader.read("k") == ()
+
+
+# --- executive working-memory operations (T39, S12) -------------------------
+
+
+def test_working_memory_preserves_lru_eviction_and_read_refresh_without_executive_calls():
+    # PRESERVE: an adapter that never sees an executive call behaves exactly
+    # as it shipped -- bounded by capacity, LRU eviction on overflow, and a
+    # read refreshes the entry's recency.
+    working = WorkingMemoryAdapter(capacity=3)
+    working.write([OBS_A, OBS_B, OBS_C])
+    assert len(working) == 3
+    working.read(OBS_B.id)  # refresh B: A becomes the least-recently-used
+    working.write([OBS_D])  # overflow evicts the oldest entry, A
+    assert working.read(OBS_A.id) == ()
+    assert [obs.id for obs in working.read(OBS_B.id)] == ["b"]
+    assert [obs.id for obs in working.read(OBS_C.id)] == ["c"]
+    assert [obs.id for obs in working.read(OBS_D.id)] == ["d"]
+
+
+def test_update_replaces_the_stored_item_in_place_preserving_position_and_capacity():
+    working = WorkingMemoryAdapter(capacity=3)
+    working.write([OBS_A, OBS_B, OBS_C])
+    working.read(OBS_B.id)  # B most recent; A the oldest
+    replacement = Observation(id="a", title="Alpha", content="updated in place")
+    assert working.update("a", replacement) is None
+    assert len(working) == 3  # capacity unchanged: the slot was already counted
+    # Position preserved: the update is not a fresh use, so the next overflow
+    # still evicts the oldest entry, a -- not c, which a refresh would have.
+    # (No read of a between the update and the overflow: a read would refresh
+    # the entry and destroy the very evidence being pinned.)
+    working.write([OBS_D])
+    assert working.read("a") == ()
+    assert [obs.id for obs in working.read("c")] == ["c"]
+    # The content check rides on a different item, after the eviction, so it
+    # cannot refresh the updated entry before the proof above.
+    replacement_b = Observation(id="b", title="Beta", content="second updated")
+    working.update("b", replacement_b)
+    assert working.read("b") == (replacement_b,)
+
+
+def test_update_rejects_unknown_ids_and_invalid_items_loudly_and_touches_nothing():
+    working = WorkingMemoryAdapter(capacity=3)
+    working.write([OBS_A, OBS_B])
+    with pytest.raises(ValueError, match=r"no stored item with id 'zzz'"):
+        working.update("zzz", OBS_A_VARIANT)
+    with pytest.raises(ValueError, match=r"needs an Observation"):
+        working.update("a", "not an observation")
+    with pytest.raises(ValueError, match=r"does not match the requested id"):
+        working.update("a", OBS_B_VARIANT)
+    with pytest.raises(ValueError, match=r"non-empty string item id"):
+        working.update("", OBS_A)
+    with pytest.raises(ValueError, match=r"non-empty string item id"):
+        working.update(5, OBS_A)
+    # Every rejected update left the store exactly as it was.
+    assert working.read("a") == (OBS_A,)
+    assert working.read("b") == (OBS_B,)
+    assert len(working) == 2
+
+
+def test_update_on_an_inhibited_item_preserves_the_inhibition_state():
+    working = WorkingMemoryAdapter(capacity=3)
+    working.write([OBS_A])
+    working.inhibit("a")
+    working.update("a", Observation(id="a", title="Alpha", content="updated"))
+    assert working.read("a") == ()  # still suppressed while inhibited
+    working.release("a")
+    assert working.read("a")[0].content == "updated"
+
+
+def test_inhibit_excludes_an_item_from_read_while_retaining_it_in_storage():
+    working = WorkingMemoryAdapter(capacity=3)
+    working.write([OBS_A, OBS_B, OBS_C])
+    working.inhibit("b")
+    assert working.read("b") == ()
+    assert working.active_ids() == ("a", "c")
+    # The inhibited slot still counts toward capacity: len is unchanged and
+    # the next overflow still evicts the oldest stored entry.
+    assert len(working) == 3
+    working.write([OBS_D])
+    assert working.read("a") == ()  # a evicted as the oldest stored entry
+    assert working.read("b") == ()  # b still inhibited
+    # The inhibited entry is excluded from active_ids while it still occupies
+    # a capacity slot: the active ids are c and d, in stored order.
+    assert working.active_ids() == ("c", "d")
+
+
+def test_inhibit_and_release_are_idempotent_and_reversible():
+    working = WorkingMemoryAdapter(capacity=3)
+    working.write([OBS_A, OBS_B])
+    working.inhibit("a")
+    working.inhibit("a")  # idempotent
+    assert working.read("a") == ()
+    working.release("a")
+    working.release("a")  # idempotent
+    assert working.active_ids() == ("a", "b")
+    # Reversible suppression, not deletion: the item is back exactly as it
+    # was (checked after the active_ids assertion, because this read
+    # refreshes the entry's recency).
+    assert working.read("a") == (OBS_A,)
+
+
+def test_inhibit_and_release_reject_unknown_ids_loudly_and_touch_nothing():
+    working = WorkingMemoryAdapter(capacity=3)
+    working.write([OBS_A, OBS_B])
+    with pytest.raises(ValueError, match=r"no stored item with id 'zzz'"):
+        working.inhibit("zzz")
+    with pytest.raises(ValueError, match=r"no stored item with id 'zzz'"):
+        working.release("zzz")
+    with pytest.raises(ValueError, match=r"non-empty string item id"):
+        working.inhibit(5)
+    assert working.read("a") == (OBS_A,)
+    assert working.read("b") == (OBS_B,)
+    assert working.active_ids() == ("a", "b")
 
 
 def test_no_socket_is_opened_by_the_composition(monkeypatch):

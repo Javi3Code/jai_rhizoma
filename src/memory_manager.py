@@ -59,6 +59,13 @@ imported lazily inside those methods, so importing ``memory_manager`` never pull
 the contradiction/sources stack into the import graph of callers that never
 reflect.
 
+Source monitoring (T39, S12): ``sources_for(layer, key)`` and
+``origin_chain(layer, key)`` are read-only queries derived from the same
+ledger, provenance and history ``provenance`` and ``history`` expose -- no
+new storage file, no ledger format change and no change to the existing
+query semantics; they never mutate and raise loudly on an unknown layer or
+key.
+
 Every mutating operation appends one line to the decision log (``decisions``)
 and an optional injected ``log`` callable receives the same lines, so the
 caller always knows what was stored, modified, removed and kept. The clock is
@@ -103,6 +110,7 @@ __all__ = [
     "MemoryManager",
     "MemoryManagerError",
     "SkippedEntry",
+    "SourceRecord",
 ]
 
 
@@ -121,6 +129,30 @@ class SkippedEntry:
 
     key: str
     reason: str
+
+
+@dataclass(frozen=True)
+class SourceRecord:
+    """One source-monitoring evidence line behind a managed key (T39, S12).
+
+    Derived read-only from the ledger, provenance and history the manager
+    already keeps -- no new storage file, no ledger format change. ``source``
+    is the origin of the evidence (the retained record's subject, the episode
+    source key for a consolidated contribution, the current record's source,
+    or ``"owner-ledger"`` when the record carries no source of its own);
+    ``action`` is one of ``"superseded"``, ``"consolidated"`` or
+    ``"current"``; ``at`` is the ISO instant the evidence was recorded or
+    closed (``None`` when the ledger carries none); ``item_id`` is the
+    contributing episode id for a consolidated line and the key otherwise;
+    and ``valid_from`` is the ISO validity start of the evidence (``None``
+    when the ledger carries none).
+    """
+
+    source: str
+    action: str
+    at: Optional[str]
+    item_id: str
+    valid_from: Optional[str]
 
 
 @dataclass(frozen=True)
@@ -557,6 +589,95 @@ class MemoryManager:
         """The ``(episode id, timestamp)`` pairs behind a consolidated record."""
         layer_key = self._require_layer(layer)
         return tuple(self._provenance.get((layer_key, key), ()))
+
+    # --- source monitoring (T39, S12) ---------------------------------------
+
+    def sources_for(self, layer: str, key: str) -> Tuple[SourceRecord, ...]:
+        """The source-monitoring evidence behind *key*, in deterministic order.
+
+        Read-only: every line is derived from the ledger, provenance and
+        history the manager already keeps -- nothing is written, no decision
+        line is appended, no adapter is touched, and the existing
+        ``provenance``/``history``/ledger semantics are unchanged. The order
+        is the origin order: retained superseded records first (history
+        order), then the contributing episodes of a consolidation (recorded
+        order), then the current record last.
+
+        An unknown layer raises the manager's layer error; a key with no
+        record, no provenance and no history in the layer raises a loud
+        ``MemoryManagerError`` naming the key.
+        """
+        layer_key = self._require_layer(layer)
+        owned = self._records[layer_key]
+        history = self._history.get(layer_key, {}).get(key, ())
+        pairs = self._provenance.get((layer_key, key), ())
+        record = owned.get(key)
+        if not history and not pairs and record is None:
+            raise MemoryManagerError(
+                f"layer {layer_key!r} holds no source records for key {key!r}"
+            )
+        records: List[SourceRecord] = []
+        for closed in history:
+            records.append(
+                SourceRecord(
+                    source=closed.subject or key,
+                    action="superseded",
+                    at=(
+                        _iso(closed.invalid_at)
+                        if closed.invalid_at is not None
+                        else None
+                    ),
+                    item_id=key,
+                    valid_from=(
+                        _iso(closed.timestamp)
+                        if closed.timestamp is not None
+                        else None
+                    ),
+                )
+            )
+        for episode_id, timestamp in pairs:
+            records.append(
+                SourceRecord(
+                    source=key,
+                    action="consolidated",
+                    at=timestamp or None,
+                    item_id=episode_id,
+                    valid_from=timestamp or None,
+                )
+            )
+        if record is not None:
+            records.append(
+                SourceRecord(
+                    source=record.source or "owner-ledger",
+                    action="current",
+                    at=record.valid_from,
+                    item_id=record.id,
+                    valid_from=record.valid_from,
+                )
+            )
+        return tuple(records)
+
+    def origin_chain(self, layer: str, key: str) -> Tuple[str, ...]:
+        """The chain of item ids that produced *key*: superseded keys first.
+
+        The retained history's keys in order, then the current record's id
+        when the ledger still owns the key. A deleted key keeps its chain --
+        the retained history is the evidence, and nothing is physically
+        deleted. Unknown layers and keys raise the same loud errors as
+        ``sources_for``.
+        """
+        layer_key = self._require_layer(layer)
+        owned = self._records[layer_key]
+        history = self._history.get(layer_key, {}).get(key, ())
+        record = owned.get(key)
+        if not history and record is None:
+            raise MemoryManagerError(
+                f"layer {layer_key!r} holds no origin chain for key {key!r}"
+            )
+        chain = [closed.key for closed in history]
+        if record is not None:
+            chain.append(record.id)
+        return tuple(chain)
 
     # --- reflection application (T21: S7/S8/S13 glue) -----------------------
 

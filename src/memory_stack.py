@@ -63,6 +63,7 @@ from typing import (
     List,
     Optional,
     Protocol,
+    Set,
     Tuple,
     Union,
     runtime_checkable,
@@ -262,6 +263,12 @@ class WorkingMemoryAdapter:
     least-recently-used entry first; reading an observation marks it recently
     used. Observations are addressed by ``id``: ``read(key)`` returns the
     observations written under that id, in write order.
+
+    The executive surface (T39, S12) adds three explicit operations on top of
+    the port protocol -- ``update``, ``inhibit``/``release`` and the
+    ``active_ids`` query -- each with loud validation and exact error
+    messages. An adapter that never sees an executive call behaves exactly as
+    it shipped: no default, registry or ``MemoryStack`` behaviour changes.
     """
 
     def __init__(self, name: str = "working", *, capacity: int = 128) -> None:
@@ -272,6 +279,7 @@ class WorkingMemoryAdapter:
         self._name = name
         self._capacity = capacity
         self._entries: "OrderedDict[int, Tuple[str, Observation]]" = OrderedDict()
+        self._inhibited: Set[int] = set()
         self._seq = 0
 
     @property
@@ -290,6 +298,8 @@ class WorkingMemoryAdapter:
         for entry_id in list(self._entries):
             entry_key, observation = self._entries[entry_id]
             if entry_key == key:
+                if entry_id in self._inhibited:
+                    continue
                 self._entries.move_to_end(entry_id)
                 matched.append(observation)
         return tuple(matched)
@@ -300,8 +310,100 @@ class WorkingMemoryAdapter:
             self._seq += 1
             self._entries[self._seq] = (observation.id, observation)
         while len(self._entries) > self._capacity:
-            self._entries.popitem(last=False)
+            entry_id, _ = self._entries.popitem(last=False)
+            self._inhibited.discard(entry_id)
         return len(batch)
+
+    # --- executive operations (T39, S12) ----------------------------------
+
+    def _require_stored_entry_ids(self, item_id: object, *, op: str) -> List[int]:
+        """The stored entry ids addressed by *item_id*, or a loud refusal.
+
+        One validation for every executive operation: a non-string or blank
+        item id, and an id the store does not hold, are both ``ValueError``s
+        raised before any mutation, so a rejected call touches nothing.
+        """
+        if not isinstance(item_id, str) or not item_id:
+            raise ValueError(
+                f"working memory {op} needs a non-empty string item id, "
+                f"got {item_id!r}"
+            )
+        entry_ids = [
+            entry_id
+            for entry_id, (stored_id, _) in self._entries.items()
+            if stored_id == item_id
+        ]
+        if not entry_ids:
+            raise ValueError(
+                f"working memory {op}: no stored item with id {item_id!r}"
+            )
+        return entry_ids
+
+    def update(self, item_id: str, item: Observation) -> None:
+        """Replace the stored item with *item_id*, in place.
+
+        The first stored entry with that id (the oldest one, when an id was
+        written more than once) is replaced and keeps its position and its LRU
+        recency: an update is a correction of what is held, not a fresh use,
+        so the eviction order is unchanged. Capacity is unchanged -- the slot
+        was already counted -- and the slot's inhibition state is preserved.
+
+        Loud refusals, all before any mutation: a non-string or blank *item_id*
+        (``"working memory update needs a non-empty string item id, got ..."``),
+        an unknown id (``"working memory update: no stored item with id ..."``),
+        a non-``Observation`` item (``"working memory update needs an
+        Observation, got ..."``) and an item whose id does not match
+        *item_id* (``"working memory update: item id ... does not match the
+        requested id ..."``).
+        """
+        entry_ids = self._require_stored_entry_ids(item_id, op="update")
+        if not isinstance(item, Observation):
+            raise ValueError(
+                f"working memory update needs an Observation, "
+                f"got {type(item).__name__}"
+            )
+        if item.id != item_id:
+            raise ValueError(
+                f"working memory update: item id {item.id!r} does not match "
+                f"the requested id {item_id!r}"
+            )
+        entry_id = entry_ids[0]
+        stored_key, _ = self._entries[entry_id]
+        self._entries[entry_id] = (stored_key, item)
+
+    def inhibit(self, item_id: str) -> None:
+        """Mark every stored entry with *item_id* as inhibited (idempotent).
+
+        An inhibited entry is retained in storage -- it still counts toward
+        capacity, still participates in the eviction order, and ``len`` still
+        counts it -- but ``read`` excludes it while the inhibition holds and
+        ``active_ids`` leaves it out. Inhibition is reversible suppression,
+        like executive control, never deletion: ``release`` brings the item
+        back exactly as it was. An unknown, non-string or blank id is a loud
+        ``ValueError`` (``"working memory inhibit: no stored item with id
+        ..."`` / ``"working memory inhibit needs a non-empty string item id,
+        got ..."``) and touches nothing.
+        """
+        for entry_id in self._require_stored_entry_ids(item_id, op="inhibit"):
+            self._inhibited.add(entry_id)
+
+    def release(self, item_id: str) -> None:
+        """Lift the inhibition on every stored entry with *item_id*.
+
+        Idempotent: releasing a non-inhibited stored entry changes nothing.
+        The same loud refusals as ``inhibit`` apply, with ``release`` in the
+        message (``"working memory release: no stored item with id ..."``).
+        """
+        for entry_id in self._require_stored_entry_ids(item_id, op="release"):
+            self._inhibited.discard(entry_id)
+
+    def active_ids(self) -> Tuple[str, ...]:
+        """The ids of the non-inhibited stored entries, oldest (LRU) first."""
+        return tuple(
+            observation.id
+            for entry_id, (_, observation) in self._entries.items()
+            if entry_id not in self._inhibited
+        )
 
 
 class ShortTermMemoryAdapter:
