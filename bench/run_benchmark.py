@@ -176,6 +176,108 @@ METRICS = {
 }
 
 
+# --- evaluation metrics (permanent evaluation, audit S5) ----------------------
+#
+# Rank quality is not the whole question: a run also has to say how much text
+# the retrieved set consumed, how much of it was irrelevant to the query, and
+# how much judged relevant material the ranking missed. These keys sit beside
+# the rank metrics and never replace them.
+#
+# ``tokens_consumed`` is a documented stdlib heuristic, not a model tokenizer:
+# a whitespace split of each retrieved document's title and content. It is
+# deterministic, dependency-free and comparable run over run, which is what a
+# permanent metric needs; it estimates the size of the result set, not the
+# exact token count any model would bill.
+
+
+def estimate_tokens(text: str) -> int:
+    """Deterministic token estimate: whitespace-delimited words (stdlib only)."""
+    return len(text.split())
+
+
+def evaluation_metrics(relevant: list[int], retrieved: list[int], docs_by_id: dict) -> dict:
+    """The three evaluation facts of one ranked (arm, query) row.
+
+    * ``tokens_consumed`` -- estimated tokens of the retrieved documents
+      (title + content), joined by id against the candidate pool; a retrieved
+      id outside the pool contributes nothing, because there is no text to
+      estimate.
+    * ``irrelevant_injected`` / ``irrelevant_injected_rate`` -- how many of the
+      returned items are not relevant to the query, and what share of the
+      returned set that is (0.0 for an empty ranking).
+    * ``missed`` -- how many judged relevant items the ranking did not return.
+    """
+    relevant_set = set(relevant)
+    retrieved_ids = list(retrieved)
+    irrelevant = len([i for i in retrieved_ids if i not in relevant_set])
+    missed = len(relevant_set - set(retrieved_ids))
+    tokens = sum(
+        estimate_tokens(
+            f"{docs_by_id[i].get('title', '')} {docs_by_id[i].get('content', '')}"
+        )
+        for i in retrieved_ids
+        if i in docs_by_id
+    )
+    return {
+        "tokens_consumed": tokens,
+        "irrelevant_injected": irrelevant,
+        "irrelevant_injected_rate": (irrelevant / len(retrieved_ids)) if retrieved_ids else 0.0,
+        "missed": missed,
+    }
+
+
+# The judged scenario classes that ask a memory question beyond rank quality:
+# a current-state question (did the run recover the current value instead of
+# leaving the obsolete one in charge?) and a conflicting one (did it surface
+# the document that states the preference?). Labels are reported next to the
+# numbers so the artifact says what each scenario checked.
+SCENARIO_CLASS_LABELS = {
+    "temporal": "obsolete recovered",
+    "contradictorias": "contradiction detected",
+}
+
+
+def scenario_report(rows: list[dict], arm_names: list[str]) -> dict:
+    """Explicit reporting for the judged temporal and contradiction scenarios.
+
+    Computed from the run's own rows, never invented: for each scenario class
+    the run actually contains, one entry per (arm, query) with the judged
+    target ids, the ranking, whether a judged target was retrieved, and at
+    which ranks. A class the run does not contain gets no entry, so an empty
+    result is an honest "not measured here", not an empty section.
+    """
+    out: dict = {}
+    for cls, label in SCENARIO_CLASS_LABELS.items():
+        entries = []
+        for r in rows:
+            if r.get("class") != cls or r.get("error") is not None:
+                continue
+            retrieved = list(r.get("retrieved") or [])
+            targets = list(r.get("relevant") or [])
+            target_set = set(targets)
+            entries.append(
+                {
+                    "arm": r["arm"],
+                    "query": r["query"],
+                    "judged_target_ids": targets,
+                    "retrieved": retrieved,
+                    "target_retrieved": bool(target_set & set(retrieved)),
+                    "target_ranks": [
+                        [rid, rank]
+                        for rank, rid in enumerate(retrieved, start=1)
+                        if rid in target_set
+                    ],
+                }
+            )
+        if entries:
+            out[cls] = {
+                "label": label,
+                "queries": len({e["query"] for e in entries}),
+                "entries": entries,
+            }
+    return out
+
+
 # --- bootstrap ---------------------------------------------------------------
 
 
@@ -425,6 +527,12 @@ def row_for_query(
         # (relevant, retrieved) -- order matters; swapped args silently divide by
         # the corpus size instead of the target count.
         row[name] = fn(query_spec["relevant_ids"], ids)
+    # The evaluation metrics join the same row: the candidate pool carries the
+    # text of every id, so the retrieved set can be priced without a second
+    # corpus read. Error and degraded rows above keep no evaluation keys: they
+    # ranked nothing, and a zero there would be fabricated.
+    docs_by_id = {c["id"]: c for c in candidates}
+    row.update(evaluation_metrics(query_spec["relevant_ids"], ids, docs_by_id))
     return row
 
 
@@ -1110,6 +1218,13 @@ def per_query_records(rows: list[dict]) -> list[dict]:
             "retrieved": list(row.get("retrieved") or []),
             "latency_ms": row.get("latency_ms"),
             "error": row.get("error"),
+            # Evaluation metrics (S5): present on every measured row, null on
+            # the error and degraded rows that ranked nothing, so the record
+            # shape never depends on the outcome.
+            "tokens_consumed": row.get("tokens_consumed"),
+            "irrelevant_injected": row.get("irrelevant_injected"),
+            "irrelevant_injected_rate": row.get("irrelevant_injected_rate"),
+            "missed": row.get("missed"),
         }
         for row in rows
     ]
@@ -1138,6 +1253,28 @@ def summarize(rows: list[dict], arm_names: list[str], metric_names: list[str], c
         lat = sorted(r["latency_ms"] for r in arm_rows)
         out["arms"][arm]["p50_latency_ms"] = lat[len(lat) // 2]
         out["arms"][arm]["p95_latency_ms"] = lat[int(len(lat) * 0.95)]
+
+        # Evaluation metrics (S5). Only rows that carry them are averaged: a
+        # historical row shape without the keys must not be fabricated into a
+        # zero, and a row that never ranked carries none at all.
+        eval_rows = [r for r in arm_rows if "tokens_consumed" in r]
+        if eval_rows:
+            out["arms"][arm]["tokens_consumed_mean"] = statistics.fmean(
+                r["tokens_consumed"] for r in eval_rows
+            )
+            out["arms"][arm]["tokens_consumed_total"] = sum(
+                r["tokens_consumed"] for r in eval_rows
+            )
+            out["arms"][arm]["irrelevant_injected_mean"] = statistics.fmean(
+                r["irrelevant_injected"] for r in eval_rows
+            )
+            out["arms"][arm]["irrelevant_injected_rate_mean"] = statistics.fmean(
+                r["irrelevant_injected_rate"] for r in eval_rows
+            )
+            out["arms"][arm]["missed_mean"] = statistics.fmean(
+                r["missed"] for r in eval_rows
+            )
+            out["arms"][arm]["missed_total"] = sum(r["missed"] for r in eval_rows)
         
         # By class
         out["arms"][arm]["by_class"] = {}
@@ -1168,6 +1305,9 @@ def summarize(rows: list[dict], arm_names: list[str], metric_names: list[str], c
     pool_data, total_unjudged = get_pooling_report(rows)
     out["pooling_report"] = pool_data
     out["total_unjudged_count"] = total_unjudged
+
+    # The judged temporal/contradiction scenarios, from these rows themselves.
+    out["scenario_classes"] = scenario_report(rows, arm_names)
 
     if engram_ceiling is not None:
         out["engram_first_stage_reachability@40"] = engram_ceiling
@@ -1802,6 +1942,59 @@ def render_markdown(report: dict) -> str:
                     cells.append("n/a")
             out.append(f"| {cls} | {a} | " + " | ".join(cells) + " |")
     out.append("")
+
+    # Evaluation metrics (S5): what the retrieved set cost, how much of it was
+    # irrelevant, and how much judged material was missed. Printed only when
+    # the run's rows carry them -- a historical artifact keeps its shape.
+    eval_keys = (
+        ("tokens consumed (mean)", "tokens_consumed_mean", ".1f"),
+        ("tokens consumed (total)", "tokens_consumed_total", ".0f"),
+        ("irrelevant injected (mean)", "irrelevant_injected_mean", ".2f"),
+        ("irrelevant injected rate (mean)", "irrelevant_injected_rate_mean", ".3f"),
+        ("missed (mean)", "missed_mean", ".2f"),
+        ("missed (total)", "missed_total", ".0f"),
+    )
+    if any(any(k in arms[a] for _, k, _ in eval_keys) for a in arm_names):
+        out.append("## Evaluation metrics")
+        out.append("")
+        out.append(
+            "`tokens consumed` is a deterministic stdlib estimate (whitespace split of the "
+            "retrieved documents' title and content), not a model tokenizer count."
+        )
+        out.append("")
+        out.append("| Metric | " + " | ".join(arm_names) + " |")
+        out.append("| :--- | " + " | ".join("---:" for _ in arm_names) + " |")
+        for label, key, fmt in eval_keys:
+            cells = [
+                (format(arms[a][key], fmt) if key in arms[a] else "n/a") for a in arm_names
+            ]
+            out.append(f"| {label} | " + " | ".join(cells) + " |")
+        out.append("")
+
+    # The judged temporal/contradiction scenarios, from the run's own rows.
+    scenarios = report.get("scenario_classes") or {}
+    if scenarios:
+        out.append("## Judged scenario classes")
+        out.append("")
+        out.append(
+            "The judged temporal and contradiction scenarios, reported from this run's "
+            "own rows: `target retrieved` says whether a judged target came back, and "
+            "`target ranks` at which positions."
+        )
+        out.append("")
+        out.append("| Class | What it checks | Arm | Query | Target retrieved | Target ranks |")
+        out.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
+        for cls in SCENARIO_CLASS_LABELS:
+            block = scenarios.get(cls)
+            if not block:
+                continue
+            for entry in block["entries"]:
+                ranks = ", ".join(f"{rid}@{rank}" for rid, rank in entry["target_ranks"]) or "none"
+                out.append(
+                    f"| {cls} | {block['label']} | {entry['arm']} | {entry['query']} | "
+                    f"{'yes' if entry['target_retrieved'] else 'no'} | {ranks} |"
+                )
+        out.append("")
 
     # Pooling Report
     if report.get("pooling_report"):

@@ -1412,8 +1412,23 @@ def test_the_full_report_carries_a_per_query_record_for_every_arm_and_query():
         (a, q["query"]) for a in arms for q in queries
     }, "a query or an arm is missing from per_query"
 
-    # 2. The shape: ids and ranks, never document contents.
-    expected_keys = {"arm", "query", "class", "relevant", "retrieved", "latency_ms", "error"}
+    # 2. The shape: ids and ranks, never document contents. The evaluation
+    #    metrics (S5) join the record: every existing key keeps its name and
+    #    meaning, and the new keys describe the retrieved set, not the
+    #    documents' text.
+    expected_keys = {
+        "arm",
+        "query",
+        "class",
+        "relevant",
+        "retrieved",
+        "latency_ms",
+        "error",
+        "tokens_consumed",
+        "irrelevant_injected",
+        "irrelevant_injected_rate",
+        "missed",
+    }
     class_of = {q["query"]: q["class"] for q in queries}
     relevant_of = {q["query"]: q["relevant_ids"] for q in queries}
     top_k = full["metadata"]["top_k"]
@@ -1425,6 +1440,15 @@ def test_the_full_report_carries_a_per_query_record_for_every_arm_and_query():
         assert len(record["retrieved"]) <= top_k, record
         assert all(isinstance(i, int) for i in record["retrieved"]), record
         assert not any("content" in key or "title" in key for key in record), record
+        # A measured row carries the evaluation metrics; an error row keeps the
+        # keys with null values, so the shape never depends on the outcome.
+        if record["error"] is None:
+            assert isinstance(record["tokens_consumed"], int), record
+            assert isinstance(record["irrelevant_injected"], int), record
+            assert isinstance(record["missed"], int), record
+            assert 0.0 <= record["irrelevant_injected_rate"] <= 1.0, record
+        else:
+            assert record["tokens_consumed"] is None, record
 
     # 3. The record is enough to recompute the aggregate, for any k, without
     #    re-running -- and it excludes the rows the aggregate excludes (errors).
@@ -2312,3 +2336,220 @@ def test_audit_queries_accepts_the_extended_corpus_without_a_key_error():
         assert f"{cls}: " in proc.stdout, f"{cls} missing from audit output:\n{proc.stdout}"
     assert "abstention: 1 queries" in proc.stdout, proc.stdout
     assert "No paraphrase leaks detected." in proc.stdout, proc.stdout
+
+
+# --- S5: permanent evaluation metrics -----------------------------------------
+
+
+def _fixed_rank_retriever(ids):
+    """A retriever that always ranks *ids*, for deterministic evaluation rows."""
+
+    class Fixed:
+        def smart_search(self, query, keyword_results=None, top_k=None):
+            return [{"id": i} for i in ids]
+
+    return Fixed()
+
+
+def test_evaluation_metrics_describe_the_retrieved_set():
+    """tokens_consumed, irrelevant_injected and missed come from the real ranking.
+
+    The token figure is the documented stdlib heuristic -- a whitespace split of
+    each retrieved document's title and content -- so the test recomputes it the
+    same documented way and pins the join (only retrieved documents count) and
+    the ground-truth arithmetic (irrelevant = retrieved minus relevant, missed =
+    relevant minus retrieved).
+    """
+    from run_benchmark import estimate_tokens, row_for_query
+
+    # The heuristic itself: whitespace-delimited words, deterministic, stdlib.
+    assert estimate_tokens("one two  three\nfour") == 4
+    assert estimate_tokens("") == 0
+
+    candidates = _candidates()  # ids 1 and 2 with title+content
+    docs_text = {c["id"]: f"{c['title']} {c['content']}" for c in candidates}
+
+    spec = {"query": "worktree", "class": "lexical", "relevant_ids": [1]}
+
+    # Target retrieved plus one irrelevant document.
+    row = row_for_query(
+        "keyword", spec, _fixed_rank_retriever([1, 2]), candidates, 10
+    )
+    assert row["error"] is None
+    assert row["tokens_consumed"] == sum(
+        len(docs_text[i].split()) for i in (1, 2)
+    ), row
+    assert row["irrelevant_injected"] == 1, row  # id 2 is not relevant
+    assert row["irrelevant_injected_rate"] == 0.5, row
+    assert row["missed"] == 0, row
+
+    # Only the irrelevant document: everything returned is injected, everything
+    # relevant was missed.
+    row = row_for_query(
+        "keyword", spec, _fixed_rank_retriever([2]), candidates, 10
+    )
+    assert row["irrelevant_injected"] == 1
+    assert row["irrelevant_injected_rate"] == 1.0
+    assert row["missed"] == 1
+    assert row["tokens_consumed"] == len(docs_text[2].split())
+
+    # Nothing retrieved: nothing consumed, nothing injected, one missed.
+    row = row_for_query(
+        "keyword", spec, _fixed_rank_retriever([]), candidates, 10
+    )
+    assert row["tokens_consumed"] == 0
+    assert row["irrelevant_injected"] == 0
+    assert row["irrelevant_injected_rate"] == 0.0
+    assert row["missed"] == 1
+
+    # An abstention query (no judged target): every returned item is irrelevant,
+    # nothing is missed -- the measured consequence of an empty ground truth.
+    abstain = {"query": "no answer here", "class": "abstention", "relevant_ids": []}
+    row = row_for_query(
+        "keyword", abstain, _fixed_rank_retriever([1, 2]), candidates, 10
+    )
+    assert row["irrelevant_injected"] == 2
+    assert row["irrelevant_injected_rate"] == 1.0
+    assert row["missed"] == 0
+
+    # Error and degraded rows keep no evaluation keys: they ranked nothing.
+    def explode(*args, **kwargs):
+        raise ConnectionError("endpoint refused")
+
+    failed = row_for_query("semantic", spec, explode, candidates, 10)
+    assert "tokens_consumed" not in failed and "missed" not in failed
+    degraded = _degraded_retriever()
+    deg = row_for_query("semantic", spec, degraded, candidates, 10)
+    assert deg["error"].startswith("degraded:")
+    assert "tokens_consumed" not in deg
+
+
+def test_evaluation_aggregates_reach_the_summary_without_touching_old_keys():
+    """The arm block grows the evaluation aggregates; every pinned key stays."""
+    from run_benchmark import METRICS, row_for_query, summarize
+
+    candidates = _candidates()
+    spec = {"query": "worktree", "class": "lexical", "relevant_ids": [1]}
+
+    rows = [
+        row_for_query(
+            arm, spec, _fixed_rank_retriever([1] if arm == "semantic" else [1, 2]),
+            candidates, 10,
+        )
+        for arm in ("keyword", "semantic")
+    ]
+    # keyword: retrieved [1, 2]; semantic: retrieved [1].
+    import run_benchmark as rb
+
+    saved_bootstrap = rb.bootstrap_metrics
+    rb.bootstrap_metrics = lambda *args, **kwargs: {}
+    try:
+        report = summarize(rows, ["keyword", "semantic"], list(METRICS), ["lexical"])
+    finally:
+        rb.bootstrap_metrics = saved_bootstrap
+
+    kw = report["arms"]["keyword"]
+    sem = report["arms"]["semantic"]
+    # Existing keys: unchanged shapes.
+    for name in METRICS:
+        assert name in kw and name in sem
+    assert kw["p50_latency_ms"] >= 0.0 and sem["p50_latency_ms"] >= 0.0
+    # New aggregates: keyword injected one irrelevant item and consumed both
+    # documents; semantic injected none and missed nothing.
+    assert kw["tokens_consumed_mean"] == kw["tokens_consumed_total"]
+    assert kw["irrelevant_injected_mean"] == 1.0
+    assert kw["irrelevant_injected_rate_mean"] == 0.5
+    assert kw["missed_mean"] == 0.0 and kw["missed_total"] == 0
+    assert sem["irrelevant_injected_mean"] == 0.0
+    assert sem["irrelevant_injected_rate_mean"] == 0.0
+    assert sem["missed_mean"] == 0.0
+
+    # Backward compatibility: rows without the new keys (the historical shape)
+    # still summarize -- the old metric keys are computed exactly as before and
+    # the new aggregates are simply absent rather than fabricated as zeros.
+    legacy = [
+        {
+            "arm": "keyword",
+            "query": "worktree",
+            "class": "lexical",
+            "relevant": [1],
+            "retrieved": [1, 2],
+            "latency_ms": 1.0,
+            "error": None,
+            **{name: fn([1], [1, 2]) for name, fn in METRICS.items()},
+        }
+    ]
+    rb.bootstrap_metrics = lambda *args, **kwargs: {}
+    try:
+        legacy_report = summarize(legacy, ["keyword"], list(METRICS), ["lexical"])
+    finally:
+        rb.bootstrap_metrics = saved_bootstrap
+    block = legacy_report["arms"]["keyword"]
+    assert "tokens_consumed_mean" not in block
+    assert "missed_total" not in block
+    assert block["recall@1"] == 1.0
+
+
+def test_scenario_classes_report_the_real_rows_for_temporal_and_contradiction():
+    """The judged temporal/contradiction scenarios get explicit reporting.
+
+    Computed from the run's own rows: for each scenario class present, one
+    entry per (arm, query) saying whether a judged target was retrieved and at
+    which ranks -- the run's output, never an invented number.
+    """
+    from run_benchmark import METRICS, row_for_query, scenario_report, summarize
+
+    temporal = {
+        "query": "What rerank score threshold is currently recommended?",
+        "class": "temporal",
+        "relevant_ids": [3],
+    }
+    contradiction = {
+        "query": "Should I rebase or merge to keep a clean project history?",
+        "class": "contradictorias",
+        "relevant_ids": [24],
+    }
+    candidates = _candidates()
+
+    def ranked(ids):
+        return _fixed_rank_retriever(ids)
+
+    rows = [
+        row_for_query("keyword", temporal, ranked([3]), candidates, 10),
+        row_for_query("semantic", temporal, ranked([24]), candidates, 10),
+        row_for_query("keyword", contradiction, ranked([70]), candidates, 10),
+        row_for_query("keyword", {"query": "lexical q", "class": "lexical", "relevant_ids": [1]},
+                      ranked([1]), candidates, 10),
+    ]
+
+    report = scenario_report(rows, ["keyword", "semantic"])
+    assert set(report) == {"temporal", "contradictorias"}, report
+    assert report["temporal"]["label"] == "obsolete recovered"
+    assert report["contradictorias"]["label"] == "contradiction detected"
+
+    temporal_entries = {(e["arm"]): e for e in report["temporal"]["entries"]}
+    # keyword retrieved the judged current-state document; semantic did not.
+    assert temporal_entries["keyword"]["target_retrieved"] is True
+    assert temporal_entries["keyword"]["target_ranks"] == [[3, 1]]
+    assert temporal_entries["semantic"]["target_retrieved"] is False
+    assert temporal_entries["semantic"]["target_ranks"] == []
+    assert temporal_entries["semantic"]["judged_target_ids"] == [3]
+
+    contradiction_entries = {(e["arm"]): e for e in report["contradictorias"]["entries"]}
+    assert contradiction_entries["keyword"]["target_retrieved"] is False
+    assert contradiction_entries["keyword"]["retrieved"] == [70]
+
+    # A run without those classes reports nothing rather than empty sections.
+    assert scenario_report(rows[3:], ["keyword"]) == {}
+
+    # The report carries the section, and summary-shaped consumers see it.
+    import run_benchmark as rb
+
+    saved_bootstrap = rb.bootstrap_metrics
+    rb.bootstrap_metrics = lambda *args, **kwargs: {}
+    try:
+        full = summarize(rows, ["keyword", "semantic"], list(METRICS), ["lexical", "temporal", "contradictorias"])
+    finally:
+        rb.bootstrap_metrics = saved_bootstrap
+    assert set(full["scenario_classes"]) == {"temporal", "contradictorias"}
+    assert full["scenario_classes"]["temporal"]["queries"] == 1
