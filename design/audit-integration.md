@@ -17,19 +17,19 @@ library (`pyproject.toml` `dependencies = []`).
 | S2 | Separate memory from knowledge (per-source rules) | `src/candidate_store.py` source-kind taxonomy, scope normalization, visibility/permission matching | `315e49c` | shipped |
 | S3 | Agent-contextual retrieval (per-agent filters) | scope filters (`kind`, `project`, `user`, `agent`, `visibility`, `min_trust`, `since`/`until` over `created_at`) on `smart_search`, `find_related`, `ContextRetrieval`, MCP tools, settings bridge and Pi | `c956d67` | shipped |
 | S4 | Large-corpus retrieval: measure before adding a vector index | `bench/scaling_bench.py` linear-scan measurement | `cd75bc7` | measured (§5.2); vector index deferred with the measurement attached |
-| S5 | Permanent evaluation (correct memory? obsolete? contradictions? irrelevant? tokens? time? missed?) | permanent evaluation metrics (tokens consumed, irrelevant injected, missed) + judged scenario classes | `cd75bc7`, `ab0fb39` | shipped (bench); obsolete/contradiction coverage via §5.3 |
+| S5 | Permanent evaluation (correct memory? obsolete? contradictions? irrelevant? tokens? time? missed?) | permanent evaluation metrics (tokens consumed, irrelevant injected, missed) + judged scenario classes | `cd75bc7`, `ab0fb39` | shipped (bench); obsolete/contradiction coverage via §5.3 and §5.5 |
 | S6 | Context builder (definitive context, token limits, priorities) | `src/context_builder.py`; facade `ContextRetrieval.context(query, max_tokens, scope, top_k)`; MCP/Pi tool `build_context` | `5bcefef`, `247b888` | shipped |
-| S7 | Memory manager (owner of save/update/delete/keep) | `src/memory_manager.py` `MemoryManager` with ownership ledger and decision log | `5387d67` | shipped |
+| S7 | Memory manager (owner of save/update/delete/keep) | `src/memory_manager.py` `MemoryManager` with ownership ledger and decision log; `apply_reflection(report)` persists a dreaming-pass report through the same lifecycle rules | `5387d67`, `5df138d` | shipped |
 | S8 | Memory consolidation (conversations/experiences → durable knowledge) | `MemoryManager.consolidate(episode_keys)` — deterministic merge, provenance, idempotent | `5387d67` | shipped |
 | S9 | Local-first (local endpoints, local caches, no leakage) | `JAI_CTX_LOCAL_ONLY` guard rejecting non-loopback embed/rerank endpoints (`8a14a9f`), enforced at every construction boundary including directly built `ProviderConfig` and `OPENAI_BASE_URL` (`ce3d723`), `localOnly` settings-bridge passthrough; auto-selection degrades to keyword under a rejected config (`b162b83`, T16) | `8a14a9f`, `ce3d723`, `b162b83` | shipped |
 | S10 | Own benchmarks before critical adoption | in-repo bench lab, scaling measurement, own memory scenario | `cd75bc7`, `d074e06` | shipped |
 | S11 | Integration audit (adopt / adapt / build, no duplicated functionality) | this document | T7 (commit 8) | shipped here |
 | S12 | When to remember, when to modify, avoid degradation (conflict resolution, temporal graphs, original-record consultation) | `src/memory_reflection.py` — classification through `contradiction` + temporal info; supersede closes the old validity window; original traces never modified | `6192453` | shipped as an explicit callable pass (no background observer, decision D1) |
-| S13 | Dreaming (review experiences, reorganise, correct errors) | `memory_reflection.reflect(episodes, current_records, extractor=None, now=None)` — injectable extractor, no LLM inside the library; measured offline by `bench/reflection_eval.py` | `6192453`, `cd2a13e` | shipped |
+| S13 | Dreaming (review experiences, reorganise, correct errors) | `memory_reflection.reflect(episodes, current_records, extractor=None, now=None)` — injectable extractor, no LLM inside the library; measured offline by `bench/reflection_eval.py`; `MemoryManager.apply_reflection` persists reports through the lifecycle rules | `6192453`, `cd2a13e`, `5df138d` | shipped |
 | S14 | Episodic Trace Formation → Semantic Consolidation → Reconstructive Recollection | episodes ingested as episodic records → `MemoryManager.consolidate` → retrieval over retained records (`smart_search` / `find_related`) | `5387d67`, `6192453` | shipped mapping — **inferred** (our reading of EverMemOS processes onto shipped modules; not a claim that the modules implement EverMemOS) |
-| S15 | Memory evolution (what deserves remembering, what is obsolete, resolving contradictions) | reflection promote/skip/merge/supersede/flag + `contradiction` verdicts + temporal relevance | `6192453` | shipped; `unknown` verdicts are flagged for human review, never silently accepted |
+| S15 | Memory evolution (what deserves remembering, what is obsolete, resolving contradictions) | reflection promote/skip/merge/supersede/flag + `contradiction` verdicts + temporal relevance; keyword score ties now break toward the more recent record, and the invalidation stage applies on the keyword branch with facade wiring | `6192453`, `83435c4` | shipped; `unknown` verdicts are flagged for human review, never silently accepted; obsolete-recovery ordering measured in §5.5 |
 | S16 | Light, optimised, tested | zero dependencies, stdlib-only modules, test-first delivery, order-independence fix, packaging coverage test (`tests/test_packaging.py`: every `src/` module in `py-modules`, `provider_config` included) | `8643adc`, `639e1ef` (+ all task commits) | shipped; suite observed green in §5 and README |
-| S17 | Long-term memory evaluation | `bench/memory_eval.py` — own deterministic offline scenario, LongMemEval-inspired; reflection pass measured by `bench/reflection_eval.py` | `d074e06`, `cd2a13e` | shipped — not LongMemEval: no external dataset, no dependency |
+| S17 | Long-term memory evaluation | `bench/memory_eval.py` — own deterministic offline scenario, LongMemEval-inspired; reflection pass measured by `bench/reflection_eval.py`; obsolete-recovery before/after measured in §14 | `d074e06`, `cd2a13e`, `83435c4` | shipped — not LongMemEval: no external dataset, no dependency |
 | S18 | No cross-benchmark percentage comparison | enforced in `bench/README.md`, this document and the scorecard: no comparative percentage claims anywhere | — | shipped as discipline |
 
 Pre-audit components the audit recommended incorporating directly were already shipped and stay
@@ -88,7 +88,7 @@ Reopen conditions (each needs a measured trigger, not a preference):
 ## 5. Measured numbers (from the local record)
 
 `docs/benchmark.md` is the **local-only (untracked) evidence record**; the figures below are copied
-from its §11, §12 and §13 and are **measured in this repository** on 2026-12-16 — one machine,
+from its §11–§14 and are **measured in this repository** on 2026-12-16 — one machine,
 offline/subset runs, one run each, no spread. They move no published figure.
 
 ### 5.1 Permanent evaluation metrics (§11.1, offline run, keyword arm only, 79 queries, 0 requests)
@@ -138,14 +138,46 @@ records carry their episode ids; manager read-back 6/6 with the `reflected` tag)
 unknown family, never silently accepted); tokens consumed 73 (stdlib estimate); latency p50 0.098 ms
 / p95 0.252 ms. Limits: one 12-episode scenario, one machine, one run; only the latency varies.
 
+### 5.5 Obsolete-recovery ranking fix, measured before/after (§14, `bench/memory_eval.py`, seed 42)
+
+The §5.3 failure measured by T22 repaired: on the offline keyword path the obsolete and migrated
+facts tied on keyword overlap and stable arrival order put the obsolete end of every chain first.
+The fix keeps the primary sort by score and, on equal scores, prefers the more recent record read
+from the row's own temporal view; rows without dates keep arrival order, `keyword_score` never
+moves, and the frozen ten-key contract does not grow. The opt-in invalidation stage now also
+applies on the keyword branch (scored `0.0`, never filtered), and the `ContextRetrieval` facade
+wires its recorded invalidation sidecar into the default retriever it constructs.
+
+| metric | before | after |
+| --- | ---: | ---: |
+| current_fact_hit@1 | 0.0 | **1.0** |
+| obsolete_recovered@1 | 1.0 | **0.0** |
+| obsolete_recovered@5 / @10 | 1.0 | 1.0 (unchanged — honest: the superseded fact is still in the window at rank 2; it is scored, not deleted, and the metric counts presence) |
+| current_fact_hit@5 / @10 | 1.0 / 1.0 | 1.0 / 1.0 |
+| conflict_resolved | 1.0 | 1.0 |
+| missed | 0 / 0.0 | 0 / 0.0 |
+| tokens_consumed (total / mean) | 436 / 109.0 | 432 / 108.0 (the head of the ranking moved) |
+| latency p50 / p95 | 0.125 / 0.188 ms | 0.087 / 0.128 ms (machine values, vary run to run) |
+
+Limits: one scenario, one seed, one machine, one run per side; the bench's synthetic rows now carry
+the same `_temporal` projection real `EngramSource` candidates carry, so the evaluated path ranks
+like the production keyword path. The fix is measured on the keyword path of our own scenario —
+the pinned 75-query baseline (`bench/results/summary.json`) is untouched and the semantic path's
+ordering is unchanged by this work. The invalidation stage and facade wiring are not exercised by
+this bench (they have their own pins in `tests/test_contradiction.py` and
+`tests/test_obsolete_ranking.py`), so the figures are evidence for the ordering fix alone.
+No comparative percentage claim (S18).
+
 ## 6. Honest caveats
 
-- **`obsolete_recovered` 1.0 on keyword-only retrieval is a real measured limitation.** On every
-  query the obsolete and migrated facts tie on keyword overlap and the stable sort keeps arrival
-  order, so the obsolete fact ranks first (§5.3). The component-level evidence shows conflict
-  resolution works when invalidation, temporal relevance, the supersede graph and the scope filter
-  are in the loop — but the keyword-only retrieval order itself still ranks the obsolete fact
-  first. Fixing that ordering is future work and is not claimed here.
+- **The `obsolete_recovered` limitation of §5.3 was real and is now repaired on the keyword path.**
+  §5.3 measured the obsolete fact ranking first on keyword-only retrieval (keyword ties broken by
+  arrival order). T22 (`83435c4`) repairs the ordering — tie-break toward the more recent record,
+  invalidation stage applied on the keyword branch, facade wiring of recorded invalidations — and
+  §5.5 measures the before/after: `current_fact_hit@1` 0.0 → 1.0, `obsolete_recovered@1` 1.0 →
+  0.0. The honest residue: `obsolete_recovered@5/@10` stay 1.0 because a superseded record is
+  scored, never deleted, and the metric counts presence in the window (rank 2 on every query). The
+  semantic path's ordering is unchanged, and the published 75-query baseline is untouched.
 - **No cross-benchmark percentage comparison (S18).** Mastra's 94.87 % (LongMemEval), EverMemOS's
   93 % (LoCoMo) and the unconfirmed 95.6 % attributed to Agent Zero are different tests on
   different models; they are recorded as `documented` claims and are never compared here, and none
@@ -167,12 +199,14 @@ unknown family, never silently accepted); tokens consumed 73 (stdlib estimate); 
   (`tools/e2e/e2e_agentic.py --offline` → PASS 13/13 checks, workspace-local; the harness is
   local-only material, tasks-table commit slot "15"); T19 the test-side repairs and packaging
   coverage (`639e1ef`: pool-width scope fakes, `provider_config` in `py-modules`,
-  `tests/test_packaging.py`). With them the full suite is green: **1515 passed, 186 subtests**.
-  T20 then adds the independent verifier's durable regression test
-  (`tests/test_local_only.py`: under the guard, a non-guard config error such as
-  a malformed `JAI_CTX_TIMEOUT` still raises from `SmartRetrieval` auto-selection —
-  only the guard's own named error degrades to keyword), bringing the observed
-  suite to **1516 passed, 186 subtests**.
+  `tests/test_packaging.py`). Then T21 the `MemoryManager.apply_reflection` + `reflect` glue
+  between the dreaming pass and the lifecycle owner (`5df138d`, 15 new manager tests); T22 the
+  obsolete-recovery ranking fix with measured before/after (`83435c4`, §5.5 above,
+  `tests/test_obsolete_ranking.py`); and T23 this docs/evidence refresh. T20 (`8631464`) added the
+  independent verifier's durable regression test (`tests/test_local_only.py`: under the guard, a
+  non-guard config error such as a malformed `JAI_CTX_TIMEOUT` still raises from `SmartRetrieval`
+  auto-selection — only the guard's own named error degrades to keyword). With all of them the full
+  suite is green: **1543 passed, 186 subtests**.
 
 ## 7. Where this leaves the suite
 

@@ -576,11 +576,23 @@ stdlib-only, inert by default, `dependencies = []` unchanged (commits from the t
   measured offline and deterministically — resolution accuracy 1.0 (7/7 families), idempotent
   second pass, provenance and history retention 1.0, nothing deleted (§13 of the local-only
   `docs/benchmark.md`, mapped in `design/audit-integration.md`).
+- **Reflection glue** (`MemoryManager.apply_reflection` + `reflect`, `5df138d`): the pure dreaming
+  pass persists through the lifecycle owner — promoted entries go through `save`'s validation and
+  no-silent-overwrite rule, merged entries replace the anchor via `update`, superseded entries
+  retain the closed old record in the per-key history ledger and write the new current record,
+  skipped/flagged entries are never written; every entry is resolved against the ledger before the
+  first write and applying the same report twice is idempotent (`already-applied`).
+- **Measured ranking fix** (`83435c4`): the §12 keyword-path failure (superseded fact beating its
+  current replacement on score ties) is repaired — keyword ties break toward the more recent record
+  read from the row's temporal view, the invalidation stage applies on the keyword branch, and the
+  facade wires recorded invalidations into its default retriever; measured before/after in §14 of
+  the local record (`current_fact_hit@1` 0.0 → 1.0, `obsolete_recovered@1` 1.0 → 0.0; superseded
+  records scored, never deleted), pinned by `tests/test_obsolete_ranking.py`.
 
 None of these adds a settings-bridge key beyond `localOnly`, none is wired by default, and none
 claims a quality number without a measured one (the measured numbers live in the local-only
-`docs/benchmark.md` §11–§13 and the tracked `design/audit-integration.md`). The full suite is green
-at the review date: 1515 passed, 186 subtests, with packaging coverage pinned by
+`docs/benchmark.md` §11–§14 and the tracked `design/audit-integration.md`). The full suite is green
+at the review date: 1543 passed, 186 subtests, with packaging coverage pinned by
 `tests/test_packaging.py` (`639e1ef`).
 
 ## Open questions
