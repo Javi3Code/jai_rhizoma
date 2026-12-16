@@ -300,14 +300,23 @@ class MemoryManager:
             raise MemoryManagerError(
                 f"{context}: valid_from must be a string or None when present"
             )
-        return Observation(
-            id=identifier,
-            title=title,
-            content=content,
-            source=str(item.get("source") or ""),
-            tags=tuple(tags),
-            valid_from=valid_from,
-        )
+        try:
+            return Observation(
+                id=identifier,
+                title=title,
+                content=content,
+                source=str(item.get("source") or ""),
+                tags=tuple(tags),
+                valid_from=valid_from,
+                salience=item.get("salience", 0.0),
+                valence=item.get("valence", 0.0),
+            )
+        except ValueError as exc:
+            # The affective validation of ``Observation`` (T31) is the one
+            # interpretation of the ranges; the manager reports it as its own
+            # lifecycle refusal, with the context, instead of letting the
+            # bare ValueError escape.
+            raise MemoryManagerError(f"{context}: {exc}") from exc
 
     # --- lifecycle: save / update / delete / read ---------------------------
 
@@ -433,6 +442,15 @@ class MemoryManager:
         twice does not duplicate records; empty-content entries are rejected
         into the report, never written. Layers are validated before any
         adapter is read.
+
+        Affective metadata (T31, S1/S5) aggregates over every valid
+        contributing episode of the key, with the documented rule: ``salience``
+        is the max of the contributing episodes' saliences and ``valence`` is
+        the mean of their valences. The rule is deterministic given the source
+        state and leaves the provenance, tags and ``valid_from`` semantics
+        exactly as they were; episodes without the fields aggregate the zero
+        defaults, so an episode set predating the fields consolidates
+        identically to before.
         """
         source_key = self._require_layer(
             source_layer if source_layer is not None else DEFAULT_SOURCE_LAYER
@@ -500,6 +518,11 @@ class MemoryManager:
                 e.valid_from or "" for e in new_episodes
             ]
             earliest = min((ts for ts in timestamps if ts), default="")
+            # The documented T31 aggregation rule: salience = max of the
+            # contributing episodes, valence = mean of their valences, over
+            # every valid episode of the key (earlier and new alike).
+            salience = max(episode.salience for episode in valid)
+            valence = sum(episode.valence for episode in valid) / len(valid)
             record = Observation(
                 id=key,
                 title=key,
@@ -507,6 +530,8 @@ class MemoryManager:
                 source=key,
                 tags=(CONSOLIDATED_TAG, *sorted(all_ids)),
                 valid_from=earliest if earliest else _iso(self._clock()),
+                salience=salience,
+                valence=valence,
             )
             target_port.write([record])
             self._records[target_key][key] = record
@@ -677,6 +702,8 @@ class MemoryManager:
                     for tag in record.tags
                     if tag and tag != memory_reflection.REFLECTED_TAG
                 ],
+                "salience": record.salience,
+                "valence": record.valence,
             }
             for key, record in self._records[layer_key].items()
         ]

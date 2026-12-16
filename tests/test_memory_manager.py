@@ -884,6 +884,209 @@ def test_manager_reflect_convenience_accepts_explicit_episodes_and_a_target_laye
         manager.reflect([], layer="nope")
 
 
+# --- affective salience/valence metadata (T31, S1/S3/S5) -------------------
+
+
+def test_save_read_and_update_preserve_salience_and_valence():
+    target = SpyPort("short_term")
+    manager = MemoryManager({"short_term": target})
+    record = Observation(
+        id="a", title="ta", content="ca", salience=0.75, valence=-0.5
+    )
+    assert manager.save("short_term", [record]) == 1
+    assert manager.read("short_term", "a")[0] == record
+    updated = Observation(
+        id="a", title="ta", content="ca2", salience=0.25, valence=0.5
+    )
+    returned = manager.update("short_term", "a", updated)
+    assert returned == updated
+    assert manager.read("short_term", "a")[0].valence == 0.5
+    assert manager.read("short_term", "a")[0].salience == 0.25
+
+
+def test_mapping_records_default_affective_fields_to_zero_and_carry_present_ones():
+    target = SpyPort("short_term")
+    manager = MemoryManager({"short_term": target})
+    manager.save(
+        "short_term",
+        [
+            {"id": "m1", "content": "text"},
+            {"id": "m2", "content": "text", "salience": 0.5, "valence": -0.25},
+        ],
+    )
+    plain = manager.read("short_term", "m1")[0]
+    assert (plain.salience, plain.valence) == (0.0, 0.0)
+    valued = manager.read("short_term", "m2")[0]
+    assert (valued.salience, valued.valence) == (0.5, -0.25)
+
+
+@pytest.mark.parametrize(
+    "bad_item,expected",
+    [
+        ({"id": "a", "content": "x", "salience": 5}, r"salience must be within"),
+        ({"id": "a", "content": "x", "salience": -0.5}, r"salience must be within"),
+        ({"id": "a", "content": "x", "valence": 2}, r"valence must be within"),
+        ({"id": "a", "content": "x", "salience": "0.5"}, r"salience must be a finite number"),
+        ({"id": "a", "content": "x", "valence": float("nan")}, r"valence must be a finite number"),
+    ],
+)
+def test_save_rejects_invalid_affective_metadata_and_writes_nothing(bad_item, expected):
+    target = SpyPort("short_term")
+    manager = MemoryManager({"short_term": target})
+    with pytest.raises(MemoryManagerError, match=expected):
+        manager.save("short_term", [obs("ok"), bad_item])
+    assert target.write_calls == []
+    assert manager.read("short_term", "ok") == ()
+
+
+def test_consolidate_aggregates_salience_and_valence_with_the_documented_rule(tmp_path):
+    clock, episodic, target, manager = consolidation_fixture(tmp_path)
+    # Seeded nonzero affective values, all exact in binary floating point.
+    first = Observation(
+        id="e1", title="t", content="first", source="run-1",
+        salience=0.25, valence=0.5,
+    )
+    second = Observation(
+        id="e2", title="t", content="second", source="run-1",
+        salience=0.9, valence=0.25,
+    )
+    third = Observation(
+        id="e3", title="t", content="third", source="run-1",
+        salience=0.4, valence=0.0,
+    )
+    episodic.write([first, second, third])
+
+    report = manager.consolidate(["run-1"])
+    assert report.promoted == ("run-1",)
+    record = manager.read("long_term", "run-1")[0]
+    # The documented rule: salience = max of contributing episodes,
+    # valence = mean of contributing episodes' valences.
+    assert record.salience == 0.9
+    assert record.valence == (0.5 + 0.25 + 0.0) / 3
+    # Provenance, tags and valid_from semantics are unchanged.
+    assert record.valid_from == iso(0.0)
+    assert record.tags[0] == "consolidated"
+    assert set(record.tags) >= {"e1", "e2", "e3"}
+    assert manager.provenance("long_term", "run-1") == (
+        ("e1", iso(0.0)),
+        ("e2", iso(0.0)),
+        ("e3", iso(0.0)),
+    )
+
+    # Idempotence: the same episodes again write nothing and change nothing.
+    second_report = manager.consolidate(["run-1"])
+    assert second_report.skipped == (SkippedEntry("run-1", "already-consolidated"),)
+    assert len(target.write_calls) == 1
+    assert manager.read("long_term", "run-1") == (record,)
+
+    # A merge aggregates over every contributing episode: max stays, mean covers all.
+    clock.advance(10.0)
+    fourth = Observation(
+        id="e4", title="t", content="fourth", source="run-1",
+        salience=0.1, valence=-0.5,
+    )
+    episodic.write([fourth])
+    merge_report = manager.consolidate(["run-1"])
+    assert merge_report.merged == ("run-1",)
+    merged = manager.read("long_term", "run-1")[0]
+    assert merged.salience == 0.9
+    assert merged.valence == (0.5 + 0.25 + 0.0 + (-0.5)) / 4
+    assert len(target.write_calls) == 2
+    assert manager.provenance("long_term", "run-1") == (
+        ("e1", iso(0.0)),
+        ("e2", iso(0.0)),
+        ("e3", iso(0.0)),
+        ("e4", iso(10.0)),
+    )
+
+
+def test_consolidate_defaults_affective_metadata_to_zero_without_episodes_fields(tmp_path):
+    # PRESERVE: episodes without the fields aggregate to the zero defaults,
+    # exactly as before the fields existed.
+    clock, episodic, target, manager = consolidation_fixture(tmp_path)
+    episodic.write([obs("e1", source="run-1", content="first")])
+    manager.consolidate(["run-1"])
+    record = manager.read("long_term", "run-1")[0]
+    assert (record.salience, record.valence) == (0.0, 0.0)
+
+
+def test_apply_reflection_carries_candidate_affective_metadata():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+
+    def extractor(item):
+        return [CandidateRecord(key="tone", value="warm", salience=0.75, valence=-0.25)]
+
+    report = reflection_pass([{"id": "e1"}], [], extractor=extractor, now=TR)
+    assert report.promoted[0].record.salience == 0.75
+    assert report.promoted[0].record.valence == -0.25
+    applied = manager.apply_reflection(report)
+    assert applied.promoted == ("tone",)
+    record = manager.read("long_term", "tone")[0]
+    assert (record.salience, record.valence) == (0.75, -0.25)
+
+
+def test_apply_reflection_merge_aggregates_affective_metadata():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save("long_term", [{
+        "id": "ruta",
+        "content": "El proyecto Alpha usa la ruta /srv/alpha/config.py.",
+    }])
+    current = [{
+        "key": "ruta", "value": "/srv/alpha/config.py",
+        "subject": "proyecto alpha",
+        "content": "El proyecto Alpha usa la ruta /srv/alpha/config.py.",
+        "timestamp": TR,
+        "salience": 0.25, "valence": -0.25,
+    }]
+    episodes = [ref_episode("e1", [ref_obs(
+        "ruta", "/srv/beta/config.py", subject="proyecto beta", timestamp=TR1,
+        content="El proyecto Beta usa la ruta /srv/beta/config.py.",
+    )])]
+    # The episode observation carries its own affective metadata; the default
+    # extractor reads the explicit fields and the pass aggregates them.
+    episodes[0]["observations"][0]["salience"] = 0.75
+    episodes[0]["observations"][0]["valence"] = 0.5
+    report = reflection_pass(episodes, current, now=TR1)
+    assert len(report.merged) == 1
+    assert report.merged[0].record.salience == 0.75
+    assert report.merged[0].record.valence == (-0.25 + 0.5) / 2
+    manager.apply_reflection(report)
+    record = manager.read("long_term", "ruta")[0]
+    assert record.salience == 0.75
+    assert record.valence == (-0.25 + 0.5) / 2
+
+
+def test_apply_reflection_supersession_carries_candidate_values_and_retains_old():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save("long_term", [{"id": "lenguaje", "content": "El usuario trabaja con Python."}])
+    current = [{
+        "key": "lenguaje", "value": "Python",
+        "content": "El usuario trabaja con Python.", "timestamp": TR,
+        "salience": 0.9, "valence": 0.5,
+    }]
+    episodes = [ref_episode("e1", [ref_obs(
+        "lenguaje", "TypeScript", timestamp=TR1,
+        content="El usuario ha migrado a TypeScript.",
+    )])]
+    episodes[0]["observations"][0]["salience"] = 0.2
+    episodes[0]["observations"][0]["valence"] = -0.5
+    report = reflection_pass(episodes, current, now=TR1)
+    assert len(report.superseded) == 1
+    assert report.superseded[0].record.salience == 0.2
+    assert report.superseded[0].record.valence == -0.5
+    assert report.superseded[0].superseded.salience == 0.9
+    assert report.superseded[0].superseded.valence == 0.5
+
+    manager.apply_reflection(report)
+    record = manager.read("long_term", "lenguaje")[0]
+    assert (record.salience, record.valence) == (0.2, -0.5)
+    closed = manager.history("long_term", "lenguaje")[0]
+    assert (closed.salience, closed.valence) == (0.9, 0.5)
+
+
 # --- module hygiene and packaging ------------------------------------------
 
 

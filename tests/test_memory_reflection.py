@@ -79,7 +79,8 @@ class FixedClock:
         return self.value
 
 
-def obs(key, value, *, subject=None, timestamp=None, content=None):
+def obs(key, value, *, subject=None, timestamp=None, content=None,
+        salience=None, valence=None):
     """One structured observation as an episode carries it."""
     item = {"key": key, "value": value}
     if subject is not None:
@@ -88,6 +89,10 @@ def obs(key, value, *, subject=None, timestamp=None, content=None):
         item["timestamp"] = timestamp
     if content is not None:
         item["content"] = content
+    if salience is not None:
+        item["salience"] = salience
+    if valence is not None:
+        item["valence"] = valence
     return item
 
 
@@ -97,7 +102,7 @@ def episode(id_, observations):
 
 def current(key, value, *, subject=None, timestamp=None, episode_ids=(),
             content=None, record_id=None, deprecated=False, superseded_by=None,
-            invalid_at=None):
+            invalid_at=None, salience=None, valence=None):
     """One current durable record, as a host hands reflection its state."""
     item = {"key": key, "value": value}
     if subject is not None:
@@ -116,6 +121,10 @@ def current(key, value, *, subject=None, timestamp=None, episode_ids=(),
         item["superseded_by"] = superseded_by
     if invalid_at is not None:
         item["invalid_at"] = invalid_at
+    if salience is not None:
+        item["salience"] = salience
+    if valence is not None:
+        item["valence"] = valence
     return item
 
 
@@ -652,6 +661,226 @@ def test_an_extractor_returning_garbage_is_rejected():
         reflect([{"id": "e1"}], [], extractor=lambda item: 42, now=T0)
     with pytest.raises(ReflectionError):
         reflect([{"id": "e1"}], [], extractor=lambda item: [42], now=T0)
+
+
+# --- affective salience/valence metadata (T31, S1/S3/S5) --------------------
+
+
+def test_candidate_and_record_default_affective_fields_to_zero():
+    candidate = CandidateRecord(key="k", value="v")
+    assert (candidate.salience, candidate.valence) == (0.0, 0.0)
+    record = Record(key="k", value="v")
+    assert (record.salience, record.valence) == (0.0, 0.0)
+    # Appended after the existing fields: positional construction is preserved.
+    positional = CandidateRecord("k", "v", None, None, None, ())
+    assert (positional.salience, positional.valence) == (0.0, 0.0)
+    positional_record = Record("k", "v", None, None, None, (), None, False, None, None)
+    assert (positional_record.salience, positional_record.valence) == (0.0, 0.0)
+
+
+def test_default_extractor_keeps_the_zero_defaults_when_episodes_carry_no_fields():
+    candidates = default_extractor(episode("e1", [obs("k", "v")]))
+    assert (candidates[0].salience, candidates[0].valence) == (0.0, 0.0)
+    flat = default_extractor({"id": "e2", "key": "k", "value": "v"})
+    assert (flat[0].salience, flat[0].valence) == (0.0, 0.0)
+
+
+def test_default_extractor_carries_affective_fields_from_explicit_episode_fields():
+    # The fields travel only through the episode's explicit structured fields,
+    # validated like every other one -- never guessed out of unstructured text.
+    candidates = default_extractor(
+        episode("e1", [obs("k", "v", salience=0.75, valence=-0.25)])
+    )
+    assert (candidates[0].salience, candidates[0].valence) == (0.75, -0.25)
+    flat = default_extractor(
+        {"id": "e2", "key": "k", "value": "v", "salience": 0.5, "valence": 0.25}
+    )
+    assert (flat[0].salience, flat[0].valence) == (0.5, 0.25)
+
+
+def test_observation_episode_carries_its_affective_metadata():
+    trace = Observation(
+        id="o1",
+        title="trace",
+        content="El usuario trabaja con Python.",
+        source="run-1",
+        valid_from=iso(T0),
+        salience=0.8,
+        valence=0.6,
+    )
+    report = reflect([trace], [], now=T0)
+    record = report.promoted[0].record
+    assert (record.salience, record.valence) == (0.8, 0.6)
+
+
+def test_promoted_record_carries_candidate_affective_metadata_and_round_trips():
+    def extractor(item):
+        return [CandidateRecord(key="tone", value="warm", salience=0.75, valence=-0.25)]
+
+    report = reflect([{"id": "e1"}], [], extractor=extractor, now=T0)
+    record = report.promoted[0].record
+    assert (record.salience, record.valence) == (0.75, -0.25)
+    observation = record.to_observation()
+    assert (observation.salience, observation.valence) == (0.75, -0.25)
+    mapping = record.to_mapping()
+    assert mapping["salience"] == 0.75
+    assert mapping["valence"] == -0.25
+    # The mapping is accepted back as current state with its metadata intact.
+    again = reflect([{"id": "e2"}], [mapping], extractor=extractor, now=T1)
+    # Same key and the candidate's episode ids differ, so the second pass
+    # resolves against the carried record instead of duplicating provenance.
+    assert again.promoted == () or again.promoted[0].record.salience == 0.75
+
+
+def test_merge_aggregates_salience_as_max_and_valence_as_mean():
+    current_records = [
+        current(
+            "ruta",
+            "/srv/alpha/config.py",
+            subject="proyecto alpha",
+            content="El proyecto Alpha usa la ruta /srv/alpha/config.py.",
+            timestamp=T0,
+            episode_ids=("e0",),
+            record_id="r0",
+            salience=0.25,
+            valence=-0.25,
+        )
+    ]
+    episodes = [
+        episode(
+            "e1",
+            [
+                obs(
+                    "ruta",
+                    "/srv/beta/config.py",
+                    subject="proyecto beta",
+                    content="El proyecto Beta usa la ruta /srv/beta/config.py.",
+                    timestamp=T1,
+                    salience=0.75,
+                    valence=0.5,
+                )
+            ],
+        )
+    ]
+    report = reflect(episodes, current_records, now=T1)
+    assert len(report.merged) == 1
+    merged = report.merged[0].record
+    assert merged.salience == 0.75  # max of the two contributing records
+    assert merged.valence == (-0.25 + 0.5) / 2  # mean of the two valences
+    assert merged.record_id == "r0"  # the anchor identity is still kept
+
+
+def test_supersession_carries_candidate_values_and_the_old_record_keeps_its_own():
+    current_records = [
+        current(
+            "lenguaje",
+            "Python",
+            content="El usuario trabaja con Python.",
+            timestamp=T0,
+            episode_ids=("e0",),
+            salience=0.9,
+            valence=0.5,
+        )
+    ]
+    episodes = [
+        episode(
+            "e1",
+            [
+                obs(
+                    "lenguaje",
+                    "TypeScript",
+                    content="El usuario ha migrado su proyecto a TypeScript.",
+                    timestamp=T1,
+                    salience=0.2,
+                    valence=-0.5,
+                )
+            ],
+        )
+    ]
+    report = reflect(episodes, current_records, now=T1)
+    assert len(report.superseded) == 1
+    entry = report.superseded[0]
+    assert (entry.record.salience, entry.record.valence) == (0.2, -0.5)
+    assert (entry.superseded.salience, entry.superseded.valence) == (0.9, 0.5)
+    assert entry.superseded.deprecated is True
+
+
+def test_a_current_record_mapping_without_affective_fields_defaults_to_zero():
+    # PRESERVE: hosts that hand mappings without the fields keep the zero
+    # defaults, and a merge over two such records aggregates zeros to zeros.
+    current_records = [
+        current(
+            "ruta",
+            "/srv/alpha/config.py",
+            subject="proyecto alpha",
+            content="El proyecto Alpha usa la ruta /srv/alpha/config.py.",
+            timestamp=T0,
+            episode_ids=("e0",),
+            record_id="r0",
+        )
+    ]
+    episodes = [
+        episode(
+            "e1",
+            [
+                obs(
+                    "ruta",
+                    "/srv/beta/config.py",
+                    subject="proyecto beta",
+                    content="El proyecto Beta usa la ruta /srv/beta/config.py.",
+                    timestamp=T1,
+                )
+            ],
+        )
+    ]
+    report = reflect(episodes, current_records, now=T1)
+    assert len(report.merged) == 1
+    merged = report.merged[0].record
+    assert (merged.salience, merged.valence) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [1.5, -0.5, float("nan"), "0.5", True],
+)
+def test_candidate_affective_metadata_is_validated_loudly(bad):
+    def extractor(item):
+        return [CandidateRecord(key="k", value="v", salience=bad)]
+
+    with pytest.raises(ReflectionError, match=r"candidate salience must be"):
+        reflect([{"id": "e1"}], [], extractor=extractor, now=T0)
+
+
+@pytest.mark.parametrize("bad", [1.5, -1.5, float("inf"), None])
+def test_candidate_valence_is_validated_loudly(bad):
+    def extractor(item):
+        return [CandidateRecord(key="k", value="v", valence=bad)]
+
+    with pytest.raises(ReflectionError, match=r"candidate valence must be"):
+        reflect([{"id": "e1"}], [], extractor=extractor, now=T0)
+
+
+def test_current_record_affective_metadata_is_validated_loudly():
+    bad_record = current("k", "v", salience=5)
+    with pytest.raises(ReflectionError, match=r"salience must be within"):
+        reflect([], [bad_record], now=T0)
+    bad_valence = current("k", "v", valence=2)
+    with pytest.raises(ReflectionError, match=r"valence must be within"):
+        reflect([], [bad_valence], now=T0)
+
+
+def test_extractor_output_mappings_with_affective_fields_are_carried_and_validated():
+    def extractor(item):
+        return [{"key": "k", "value": "v", "salience": 0.6, "valence": -0.4}]
+
+    report = reflect([{"id": "e1"}], [], extractor=extractor, now=T0)
+    assert (report.promoted[0].record.salience, report.promoted[0].record.valence) == (0.6, -0.4)
+
+    def bad_extractor(item):
+        return [{"key": "k", "value": "v", "salience": "high"}]
+
+    with pytest.raises(ReflectionError, match=r"candidate salience must be a finite number"):
+        reflect([{"id": "e1"}], [], extractor=bad_extractor, now=T0)
 
 
 # --- module hygiene and packaging ------------------------------------------------

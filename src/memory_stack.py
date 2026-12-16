@@ -48,6 +48,7 @@ process environment or the filesystem outside the injected path.
 """
 
 import json
+import math
 import os
 import time
 from collections import OrderedDict
@@ -80,6 +81,16 @@ class Observation:
     rewriting it behind the caller's back. ``tags`` is normalized to a tuple in
     ``__post_init__`` so a list passed by a caller cannot make the value
     unhashable later.
+
+    Affective metadata (T31, S1/S5): ``salience`` in ``[0.0, 1.0]`` and
+    ``valence`` in ``[-1.0, 1.0]`` are optional, defaulted to ``0.0`` and
+    appended after the existing fields, so positional construction stays
+    compatible. Both are validated in ``__post_init__``: a finite number only
+    (bools refused), salience within ``[0.0, 1.0]``, valence within
+    ``[-1.0, 1.0]``; an invalid value raises ``ValueError`` with the exact
+    text ``"Observation <field> must be a finite number, got <value!r>"`` or
+    ``"Observation <field> must be within [<low>, <high>], got <value!r>"``.
+    Absent fields leave every existing observation and output unchanged.
     """
 
     id: str
@@ -88,10 +99,50 @@ class Observation:
     source: str = ""
     tags: Tuple[str, ...] = ()
     valid_from: Optional[str] = None
+    salience: float = 0.0
+    valence: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.tags, tuple):
             object.__setattr__(self, "tags", tuple(self.tags))
+        object.__setattr__(
+            self,
+            "salience",
+            _validate_affective(self.salience, "salience", low=0.0, high=1.0),
+        )
+        object.__setattr__(
+            self,
+            "valence",
+            _validate_affective(self.valence, "valence", low=-1.0, high=1.0),
+        )
+
+
+def _validate_affective(
+    value: object, field: str, *, low: float, high: float,
+    subject: str = "Observation",
+) -> float:
+    """The one validation for every affective metadata field.
+
+    Finite numbers only (``bool`` refused, as the adapters refuse it for their
+    numeric knobs), inside ``[low, high]``; anything else is a loud
+    ``ValueError`` naming the field and the offending value. Used by
+    ``Observation`` and by ``memory_reflection`` for its candidate and record
+    mappings, so there is exactly one interpretation of the ranges.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+        raise ValueError(
+            f"{subject} {field} must be a finite number, got {value!r}"
+        )
+    number = float(value)
+    if number < low or number > high:
+        raise ValueError(
+            f"{subject} {field} must be within [{low}, {high}], got {value!r}"
+        )
+    return number
 
 
 @dataclass(frozen=True)
@@ -321,6 +372,8 @@ def _observation_to_row(observation: Observation) -> Dict[str, object]:
         "source": observation.source,
         "tags": list(observation.tags),
         "valid_from": observation.valid_from,
+        "salience": observation.salience,
+        "valence": observation.valence,
     }
 
 
@@ -338,6 +391,14 @@ def _row_to_observation(row: object) -> Optional[Observation]:
     tags = row.get("tags") or ()
     if not isinstance(tags, (list, tuple)):
         return None
+    try:
+        salience = _validate_affective(row.get("salience", 0.0), "salience", low=0.0, high=1.0)
+        valence = _validate_affective(row.get("valence", 0.0), "valence", low=-1.0, high=1.0)
+    except ValueError:
+        # A row whose affective metadata is malformed is unusable, exactly
+        # like a row with a malformed id: the damaged file costs the
+        # long-term memory, never the caller.
+        return None
     return Observation(
         id=identifier,
         title=title,
@@ -345,6 +406,8 @@ def _row_to_observation(row: object) -> Optional[Observation]:
         source=str(row.get("source") or ""),
         tags=tuple(str(tag) for tag in tags),
         valid_from=row.get("valid_from"),
+        salience=salience,
+        valence=valence,
     )
 
 

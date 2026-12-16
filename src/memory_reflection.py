@@ -60,6 +60,17 @@ does not depend on the order the episodes arrive in. The reflection instant
 is injectable (a number or a zero-argument clock callable) and stamps records
 that carry no timestamp of their own.
 
+Affective metadata (T31, S1/S5): ``CandidateRecord`` and ``Record`` carry
+optional ``salience`` (``[0.0, 1.0]``) and ``valence`` (``[-1.0, 1.0]``),
+defaulted to ``0.0`` and appended after the existing fields. The values travel
+only through the episode's explicit structured fields, are validated with the
+same loud rule as every other field, and resolve deterministically: promoted
+and superseding records carry the candidate's values, merged records aggregate
+them with the documented rule -- salience = max of the two contributing
+records, valence = mean of their valences -- and ``to_observation`` /
+``to_mapping`` preserve them. With every value at its ``0.0`` default, every
+outcome is exactly what it was before the fields existed.
+
 Deliberate limits, stated so they are not mistaken for coverage (S16): there
 is no background scheduler, no thread, no network and no LLM in this library.
 The observer pass is an explicit, callable step the host may schedule
@@ -89,7 +100,7 @@ from typing import (
 )
 
 import contradiction
-from memory_stack import Observation
+from memory_stack import Observation, _validate_affective
 
 __all__ = [
     "FLAG_REASONS",
@@ -131,7 +142,10 @@ class CandidateRecord:
     ``key`` is the predicate key current records are grouped by, ``value`` the
     asserted value and ``content`` the lexical text classification reads (the
     value when there is none). ``timestamp`` is POSIX seconds, ``episode_ids``
-    the originating episodic traces.
+    the originating episodic traces. ``salience`` (``[0.0, 1.0]``) and
+    ``valence`` (``[-1.0, 1.0]``) are optional affective metadata (T31, S1/S5),
+    defaulted to ``0.0`` and appended after the existing fields; the pass
+    validates them loudly like every other explicit field.
     """
 
     key: str
@@ -140,6 +154,8 @@ class CandidateRecord:
     subject: Optional[str] = None
     timestamp: Optional[float] = None
     episode_ids: Tuple[str, ...] = ()
+    salience: float = 0.0
+    valence: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.episode_ids, tuple):
@@ -158,7 +174,12 @@ class Record:
     ``deprecated``/``superseded_by``/``invalid_at`` are the bi-temporal window
     of a superseded record: the fact stays retained as history (never deleted)
     while ``invalid_at`` marks where its window closes and ``superseded_by``
-    names the record that took over.
+    names the record that took over. ``salience`` (``[0.0, 1.0]``) and
+    ``valence`` (``[-1.0, 1.0]``) are optional affective metadata (T31,
+    S1/S5), defaulted to ``0.0`` and appended after the existing fields; a
+    promoted or superseding record carries the candidate's values, a merged
+    record aggregates them with the documented rule -- salience = max of the
+    two contributing records, valence = mean of their valences.
     """
 
     key: str
@@ -171,6 +192,8 @@ class Record:
     deprecated: bool = False
     superseded_by: Optional[str] = None
     invalid_at: Optional[float] = None
+    salience: float = 0.0
+    valence: float = 0.0
 
     def __post_init__(self) -> None:
         if not isinstance(self.episode_ids, tuple):
@@ -195,6 +218,8 @@ class Record:
             source=self.subject or "",
             tags=(REFLECTED_TAG, *self.episode_ids),
             valid_from=_iso(self.timestamp) if self.timestamp is not None else None,
+            salience=self.salience,
+            valence=self.valence,
         )
 
     def to_mapping(self) -> Dict[str, Any]:
@@ -210,6 +235,8 @@ class Record:
             "deprecated": self.deprecated,
             "superseded_by": self.superseded_by,
             "invalid_at": self.invalid_at,
+            "salience": self.salience,
+            "valence": self.valence,
         }
 
 
@@ -406,6 +433,17 @@ def _candidate_from_mapping(item: Mapping, *, context: str) -> CandidateRecord:
         raise ReflectionError(
             f"{context}: content must be a string or None, got {type(content).__name__}"
         )
+    try:
+        salience = _validate_affective(
+            item.get("salience", 0.0), "salience", low=0.0, high=1.0,
+            subject="candidate",
+        )
+        valence = _validate_affective(
+            item.get("valence", 0.0), "valence", low=-1.0, high=1.0,
+            subject="candidate",
+        )
+    except ValueError as exc:
+        raise ReflectionError(f"{context}: {exc}") from exc
     return CandidateRecord(
         key=key,
         value=value,
@@ -417,6 +455,8 @@ def _candidate_from_mapping(item: Mapping, *, context: str) -> CandidateRecord:
         episode_ids=_normalize_episode_ids(
             item.get("episode_ids"), context=context
         ),
+        salience=salience,
+        valence=valence,
     )
 
 
@@ -464,6 +504,15 @@ def _coerce_candidate(raw: Any, *, context: str) -> CandidateRecord:
                 f"{context}: episode ids must be non-empty strings, "
                 f"got {episode_id!r}"
             )
+    try:
+        _validate_affective(
+            candidate.salience, "salience", low=0.0, high=1.0, subject="candidate"
+        )
+        _validate_affective(
+            candidate.valence, "valence", low=-1.0, high=1.0, subject="candidate"
+        )
+    except ValueError as exc:
+        raise ReflectionError(f"{context}: {exc}") from exc
     return candidate
 
 
@@ -491,6 +540,8 @@ def _coerce_record(item: Any) -> Record:
             timestamp=_parse_instant(item.valid_from),
             episode_ids=(item.id,),
             record_id=item.id,
+            salience=item.salience,
+            valence=item.valence,
         )
     if isinstance(item, Mapping):
         key = item.get("key")
@@ -531,6 +582,17 @@ def _coerce_record(item: Any) -> Record:
             timestamp = _parse_field_instant(
                 item.get("valid_from"), context=context, field="valid_from"
             )
+        try:
+            salience = _validate_affective(
+                item.get("salience", 0.0), "salience", low=0.0, high=1.0,
+                subject="record",
+            )
+            valence = _validate_affective(
+                item.get("valence", 0.0), "valence", low=-1.0, high=1.0,
+                subject="record",
+            )
+        except ValueError as exc:
+            raise ReflectionError(f"{context}: {exc}") from exc
         record_id_raw = item.get("id")
         return Record(
             key=key,
@@ -551,6 +613,8 @@ def _coerce_record(item: Any) -> Record:
             invalid_at=_parse_field_instant(
                 item.get("invalid_at"), context=context, field="invalid_at"
             ),
+            salience=salience,
+            valence=valence,
         )
     raise ReflectionError(
         f"a current record must be a Record, an Observation or a mapping, "
@@ -578,6 +642,12 @@ def default_extractor(episode: Any) -> Tuple[CandidateRecord, ...]:
     field -- a blank key or value, a timestamp that carries no instant -- is
     a loud ``ReflectionError``, because this is an explicit curation step and
     a silent guess is exactly what S12 warns against.
+
+    Affective metadata (T31, S1/S5): a candidate carries ``salience``/``valence``
+    ``0.0`` unless the episode's explicit structured fields carry them --
+    an observation mapping with the keys, or an ``Observation`` trace's own
+    fields -- validated with the same loud rule as every other explicit field.
+    Episodes predating the fields keep the zero defaults byte for byte.
     """
     if isinstance(episode, Observation):
         if not isinstance(episode.id, str) or not episode.id.strip():
@@ -593,6 +663,8 @@ def default_extractor(episode: Any) -> Tuple[CandidateRecord, ...]:
                 content=episode.content,
                 timestamp=_parse_instant(episode.valid_from),
                 episode_ids=(episode.id,),
+                salience=episode.salience,
+                valence=episode.valence,
             ),
         )
     if isinstance(episode, Mapping):
@@ -726,6 +798,8 @@ def _resolve_candidate(
             subject=candidate.subject,
             timestamp=candidate.timestamp if candidate.timestamp is not None else now,
             episode_ids=candidate.episode_ids,
+            salience=candidate.salience,
+            valence=candidate.valence,
         )
         working.append(record)
         return "promoted", ReflectionEntry(key=key, candidate=candidate, record=record)
@@ -750,7 +824,9 @@ def _resolve_candidate(
     if verdict == "complementary":
         # Merge deterministically, preserving both: the anchor keeps its
         # identity and value, both lexical texts survive, both provenances
-        # accumulate and the earliest instant leads.
+        # accumulate and the earliest instant leads. The affective metadata
+        # aggregates with the documented T31 rule: salience = max of the two
+        # contributing records, valence = mean of their valences.
         merged = Record(
             key=key,
             value=old.value,
@@ -768,6 +844,8 @@ def _resolve_candidate(
             ),
             episode_ids=tuple(dict.fromkeys(old.episode_ids + candidate.episode_ids)),
             record_id=old.record_id,
+            salience=max(old.salience, candidate.salience),
+            valence=(old.valence + candidate.valence) / 2,
         )
         _replace(working, old, merged)
         return "merged", ReflectionEntry(key=key, candidate=candidate, record=merged)
@@ -775,7 +853,9 @@ def _resolve_candidate(
     if verdict in contradiction.INVALIDATING_VERDICTS:
         # Supersede: the old record's window closes -- deprecated, named as
         # superseded and given an invalid_at instant -- and it is retained as
-        # history. Nothing is physically deleted.
+        # history. Nothing is physically deleted. The new current record
+        # carries the candidate's affective metadata; the closed record keeps
+        # its own (``replace`` preserves every field it does not name).
         new = Record(
             key=key,
             value=candidate.value,
@@ -783,6 +863,8 @@ def _resolve_candidate(
             subject=candidate.subject,
             timestamp=candidate.timestamp if candidate.timestamp is not None else now,
             episode_ids=candidate.episode_ids,
+            salience=candidate.salience,
+            valence=candidate.valence,
         )
         closed = replace(
             old,

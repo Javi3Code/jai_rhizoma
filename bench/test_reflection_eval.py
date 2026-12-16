@@ -306,6 +306,101 @@ def test_cli_writes_the_out_file_and_needs_no_key():
         assert len(report["families"]) == 7
 
 
+def test_affective_scenario_is_seeded_and_exact():
+    """The affective slice is a deterministic scenario with seeded nonzero values."""
+    from reflection_eval import build_affective_scenario
+
+    scenario = build_affective_scenario(42)
+    episodes = scenario["consolidation_episodes"]
+    assert len(episodes) == 3
+    saliences = [episode["salience"] for episode in episodes]
+    valences = [episode["valence"] for episode in episodes]
+    # Seeded nonzero values, drawn from the exact-binary pools: every value is
+    # a finite float and at least the saliences are strictly nonzero.
+    assert all(isinstance(s, float) and s > 0.0 for s in saliences)
+    assert any(v != 0.0 for v in valences)
+    consolidation = scenario["consolidation"]
+    assert consolidation["expected_salience"] == max(saliences)
+    assert consolidation["expected_valence"] == sum(valences) / len(valences)
+    merge = scenario["merge_episode"]
+    assert consolidation["merged_salience"] == max(saliences + [merge["salience"]])
+    assert consolidation["merged_valence"] == (
+        sum(valences + [merge["valence"]]) / (len(valences) + 1)
+    )
+    # The reflection slice carries concrete seeded values too.
+    reflection = scenario["reflection"]
+    assert reflection["promote"]["salience"] > 0.0
+    # A different seed picks different values: the slice is seeded, not fixed.
+    other = build_affective_scenario(7)
+    assert json.dumps(other) != json.dumps(scenario)
+    assert build_affective_scenario(42) == scenario
+
+
+def test_affective_slice_is_measured_and_deterministic():
+    """Every affective check passes and the slice is repeatable."""
+    from reflection_eval import run_reflection_eval
+
+    report = run_reflection_eval(42)
+    affective = report["affective"]
+    assert affective["checks_total"] == 13
+    assert affective["checks_ok"] == 13
+    assert affective["accuracy"] == 1.0
+    assert all(row["ok"] for row in affective["checks"])
+    assert affective["deterministic"] is True
+    assert affective["idempotence_preserved"] is True
+    from reflection_eval import build_affective_scenario
+
+    scenario = build_affective_scenario(42)
+    consolidation = affective["consolidation"]
+    assert consolidation["salience_observed"] == scenario["consolidation"]["expected_salience"]
+    assert consolidation["valence_observed"] == scenario["consolidation"]["expected_valence"]
+    assert consolidation["merged_salience_observed"] == scenario["consolidation"]["merged_salience"]
+    assert consolidation["merged_valence_observed"] == scenario["consolidation"]["merged_valence"]
+    # The existing metrics stay intact next to the new slice.
+    metrics = report["metrics"]
+    assert metrics["affective_metadata_accuracy"] == 1.0
+    assert metrics["resolution_accuracy"] == 1.0
+    assert metrics["flagged"] == 1
+    assert metrics["provenance_retention_rate"] == 1.0
+    assert metrics["manager_provenance_rate"] == 1.0
+    assert metrics["history_retention_rate"] == 1.0
+    assert metrics["records_deleted"] == 0
+    assert metrics["idempotent"] is True
+    assert metrics["deterministic_repeat"] is True
+    assert report["passes"][0]["counts"] == PASS_ONE_COUNTS
+
+
+def test_cli_report_carries_the_affective_section():
+    """The offline CLI prints the affective slice with its disclaimer."""
+    first = subprocess.run(
+        [sys.executable, "bench/reflection_eval.py", "--seed", "42"],
+        cwd=str(REPO_ROOT),
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert first.returncode == 0, f"the offline reflection eval failed:\n{first.stderr}"
+    report = json.loads(first.stdout)
+    affective = report["affective"]
+    assert affective["accuracy"] == 1.0
+    assert affective["checks_total"] == 13
+    disclaimer = affective["disclaimer"].lower()
+    assert "deterministic scenario metrics" in disclaimer
+    assert "quality claim" in disclaimer
+    assert report["metrics"]["affective_metadata_accuracy"] == 1.0
+    second = subprocess.run(
+        [sys.executable, "bench/reflection_eval.py", "--seed", "42"],
+        cwd=str(REPO_ROOT),
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert second.returncode == 0, second.stderr
+    assert _stable(json.loads(second.stdout)) == _stable(report)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

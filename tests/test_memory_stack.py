@@ -23,6 +23,8 @@ Rules pinned here, through the public interface only:
 
 import dataclasses
 import importlib
+import json
+import math
 import os
 import subprocess
 import sys
@@ -41,6 +43,7 @@ from memory_stack import (  # noqa: E402
     LAYERS,
     MEMORY_LAYERS_ENV,
     LayerSpec,
+    LongTermMemoryAdapter,
     MemoryPort,
     MemoryStack,
     MemoryStackError,
@@ -574,6 +577,141 @@ def test_import_is_repeatable_and_standard_library_only():
     # from-import holder captured, regardless of test order.
     for name, value in saved.items():
         assert getattr(memory_stack, name) is value
+
+
+# --- affective salience/valence metadata (T31, S1/S3/S5) -------------------
+
+
+def test_observation_appends_defaulted_affective_fields_after_the_existing_ones():
+    names = [field.name for field in dataclasses.fields(Observation)]
+    assert names[-2:] == ["salience", "valence"]
+    obs = Observation(id="1", title="t", content="c")
+    assert obs.salience == 0.0
+    assert obs.valence == 0.0
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        obs.salience = 0.5
+
+
+def test_observation_positional_construction_still_works_with_and_without_affective_fields():
+    legacy = Observation("1", "t", "c", "src", ("x",), "2026-01-01T00:00:00+00:00")
+    assert (legacy.salience, legacy.valence) == (0.0, 0.0)
+    full = Observation(
+        "1", "t", "c", "src", ("x",), "2026-01-01T00:00:00+00:00", 0.75, -0.5
+    )
+    assert (full.salience, full.valence) == (0.75, -0.5)
+    assert full == Observation(
+        id="1",
+        title="t",
+        content="c",
+        source="src",
+        tags=("x",),
+        valid_from="2026-01-01T00:00:00+00:00",
+        salience=0.75,
+        valence=-0.5,
+    )
+
+
+def test_observation_accepts_the_affective_boundaries_and_coerces_ints_to_floats():
+    top = Observation(id="1", title="t", content="c", salience=1, valence=-1)
+    assert top.salience == 1.0 and isinstance(top.salience, float)
+    assert top.valence == -1.0 and isinstance(top.valence, float)
+    zero = Observation(id="1", title="t", content="c", salience=0.0, valence=0.0)
+    assert (zero.salience, zero.valence) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [-0.1, 1.1, float("nan"), float("inf"), float("-inf"), "0.5", None, True],
+)
+def test_observation_rejects_invalid_salience_loudly(bad):
+    # The documented rule: non-finite or non-numeric values get the finite
+    # message, in-range-check failures get the range message, both loud.
+    if isinstance(bad, (int, float)) and not isinstance(bad, bool) and math.isfinite(bad):
+        with pytest.raises(
+            ValueError,
+            match=r"Observation salience must be within \[0\.0, 1\.0\], got",
+        ):
+            Observation(id="1", title="t", content="c", salience=bad)
+    else:
+        with pytest.raises(
+            ValueError,
+            match=r"Observation salience must be a finite number, got",
+        ):
+            Observation(id="1", title="t", content="c", salience=bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [-1.1, 1.1, float("nan"), float("inf"), "-0.5", None, True],
+)
+def test_observation_rejects_invalid_valence_loudly(bad):
+    if isinstance(bad, (int, float)) and not isinstance(bad, bool) and math.isfinite(bad):
+        with pytest.raises(
+            ValueError,
+            match=r"Observation valence must be within \[-1\.0, 1\.0\], got",
+        ):
+            Observation(id="1", title="t", content="c", valence=bad)
+    else:
+        with pytest.raises(
+            ValueError,
+            match=r"Observation valence must be a finite number, got",
+        ):
+            Observation(id="1", title="t", content="c", valence=bad)
+
+
+def test_long_term_adapter_round_trips_affective_metadata(tmp_path):
+    path = tmp_path / "long.json"
+    writer = LongTermMemoryAdapter(path=path)
+    writer.write(
+        [Observation(id="k", title="t", content="c", salience=0.8, valence=-0.25)]
+    )
+    reader = LongTermMemoryAdapter(path=path)
+    (observed,) = reader.read("k")
+    assert (observed.salience, observed.valence) == (0.8, -0.25)
+
+
+def test_long_term_adapter_reads_rows_without_affective_fields_as_defaults(tmp_path):
+    path = tmp_path / "legacy.json"
+    path.write_text(
+        json.dumps(
+            {
+                "k": {
+                    "id": "k",
+                    "title": "t",
+                    "content": "c",
+                    "source": "",
+                    "tags": [],
+                    "valid_from": None,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    reader = LongTermMemoryAdapter(path=path)
+    (observed,) = reader.read("k")
+    assert (observed.salience, observed.valence) == (0.0, 0.0)
+
+
+def test_long_term_adapter_reads_rows_with_invalid_affective_values_as_unusable(tmp_path):
+    # A damaged file costs the long-term memory, never the caller: an
+    # out-of-range affective value makes the row unusable, exactly like a
+    # malformed id or content, and the read stays empty instead of raising.
+    path = tmp_path / "damaged.json"
+    path.write_text(
+        json.dumps(
+            {
+                "k": {
+                    "id": "k",
+                    "title": "t",
+                    "content": "c",
+                    "salience": 5.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    reader = LongTermMemoryAdapter(path=path)
+    assert reader.read("k") == ()
 
 
 def test_no_socket_is_opened_by_the_composition(monkeypatch):

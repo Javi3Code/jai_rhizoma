@@ -45,7 +45,13 @@ re-implemented:
   into a ``LongTermMemoryAdapter`` in a system temp directory; a fresh
   adapter opened on the same path must read every record back with its
   provenance tags -- and the idempotent second pass writes nothing at all
-  (the manager's decision log is unchanged).
+  (the manager's decision log is unchanged);
+* affective salience/valence metadata (T31, S5): a separate deterministic
+  slice measures propagation fidelity across consolidate and reflect and
+  aggregation accuracy (salience = max, valence = mean) under seeded nonzero
+  values, with idempotence preserved and the whole slice repeatable. These
+  are deterministic scenario metrics of our own construction -- never a
+  quality claim and never a comparative benchmark.
 
 The scenario shape. Six sessions over 2026-01-06..2026-06-30, twelve
 episodes (one structured observation each), one seed record the store starts
@@ -89,9 +95,9 @@ REPO_ROOT = BENCH_DIR.parent
 sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from memory_manager import MemoryManager  # noqa: E402
+from memory_manager import MemoryManager, SkippedEntry  # noqa: E402
 from memory_reflection import REFLECTED_TAG, reflect  # noqa: E402
-from memory_stack import LongTermMemoryAdapter  # noqa: E402
+from memory_stack import EpisodicMemoryAdapter, LongTermMemoryAdapter, Observation  # noqa: E402
 from run_benchmark import estimate_tokens  # noqa: E402
 
 DEFAULT_SEED = 42
@@ -187,7 +193,10 @@ _METHOD = (
     "idempotency: MemoryManager + LongTermMemoryAdapter in a system temp "
     "directory, read back through a fresh adapter on the same path; tokens: "
     "the documented stdlib whitespace-split estimate from run_benchmark over "
-    "every text the pass reads. Offline, no API key, stdlib only."
+    "every text the pass reads; affective: deterministic scenario slice "
+    "measuring propagation fidelity and aggregation accuracy under seeded "
+    "nonzero values through MemoryManager consolidation and "
+    "memory_reflection.reflect. Offline, no API key, stdlib only."
 )
 
 
@@ -452,6 +461,406 @@ def _reasons(entries: Sequence[Any]) -> Dict[str, int]:
     return {reason: counts[reason] for reason in sorted(counts)}
 
 
+# --- the affective salience/valence slice (T31, S5) -------------------------------
+
+# Exact-binary pools: every value is a float whose arithmetic stays exact, so
+# the measured expectations are exact equalities, never tolerance windows. A
+# seed picks different values from the pools while the structure stays fixed.
+SALIENCE_POOL = (0.25, 0.5, 0.75, 0.9, 1.0)
+VALENCE_POOL = (-0.5, -0.25, 0.0, 0.25, 0.5)
+
+
+def build_affective_scenario(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
+    """The deterministic affective scenario: seeded nonzero values, exact expectations.
+
+    Same seed, same scenario, byte for byte; a different seed picks different
+    values from the pools. The consolidation slice writes three episodes with
+    seeded salience/valence, expects the documented aggregation rule (salience
+    = max, valence = mean) and then merges a fourth episode. The reflection
+    slice carries the seeded values through promote, merge and supersede and
+    through the observation/mapping/durable round trips.
+    """
+    rng = random.Random(f"{seed}:affective")
+
+    consolidation_episodes = [
+        {
+            "id": f"ae-{index + 1}",
+            "source": "run-affective",
+            "salience": rng.choice(SALIENCE_POOL),
+            "valence": rng.choice(VALENCE_POOL),
+        }
+        for index in range(3)
+    ]
+    merge_episode = {
+        "id": "ae-4",
+        "source": "run-affective",
+        "salience": rng.choice(SALIENCE_POOL),
+        "valence": rng.choice(VALENCE_POOL),
+    }
+    saliences = [episode["salience"] for episode in consolidation_episodes]
+    valences = [episode["valence"] for episode in consolidation_episodes]
+    consolidation = {
+        "expected_salience": max(saliences),
+        "expected_valence": sum(valences) / len(valences),
+        "merged_salience": max(saliences + [merge_episode["salience"]]),
+        "merged_valence": sum(valences + [merge_episode["valence"]])
+        / (len(valences) + 1),
+    }
+
+    promote = {
+        "salience": rng.choice(SALIENCE_POOL),
+        "valence": rng.choice(VALENCE_POOL),
+    }
+    merge_old = {"salience": rng.choice(SALIENCE_POOL), "valence": rng.choice(VALENCE_POOL)}
+    merge_candidate = {
+        "salience": rng.choice(SALIENCE_POOL),
+        "valence": rng.choice(VALENCE_POOL),
+    }
+    supersede_old = {
+        "salience": rng.choice(SALIENCE_POOL),
+        "valence": rng.choice(VALENCE_POOL),
+    }
+    supersede_candidate = {
+        "salience": rng.choice(SALIENCE_POOL),
+        "valence": rng.choice(VALENCE_POOL),
+    }
+    reflection = {
+        "promote": promote,
+        "merge_old": merge_old,
+        "merge_candidate": merge_candidate,
+        "merge_expected_salience": max(merge_old["salience"], merge_candidate["salience"]),
+        "merge_expected_valence": (merge_old["valence"] + merge_candidate["valence"]) / 2,
+        "supersede_old": supersede_old,
+        "supersede_candidate": supersede_candidate,
+    }
+
+    return {
+        "seed": seed,
+        "consolidation_episodes": consolidation_episodes,
+        "merge_episode": merge_episode,
+        "consolidation": consolidation,
+        "reflection": reflection,
+    }
+
+
+def _measure_affective(seed: int) -> Dict[str, Any]:
+    """One full run of the affective slice: every check, every summary.
+
+    Pure measurement over the shipped components -- ``MemoryManager``
+    consolidation, ``memory_reflection.reflect`` and the durable adapter -- in
+    a system temp directory the caller removes. No clock, no network and no
+    randomness beyond the seeded scenario, so two runs are identical.
+    """
+    scenario = build_affective_scenario(seed)
+    consolidation_spec = scenario["consolidation"]
+    reflection_spec = scenario["reflection"]
+    now = _epoch(NOW_ISO)
+    checks: List[Dict[str, Any]] = []
+
+    def check(name: str, expected: Any, observed: Any) -> None:
+        checks.append(
+            {"check": name, "expected": expected, "observed": observed, "ok": expected == observed}
+        )
+
+    tmp_dir = tempfile.mkdtemp(prefix="reflection-eval-affective-")
+    try:
+        store_path = Path(tmp_dir) / "affective_long.json"
+        clock = lambda: now - 86400.0  # the pinned clock: a day before "now"
+        manager = MemoryManager(
+            adapters={
+                "episodic": EpisodicMemoryAdapter(clock=clock),
+                "long_term": LongTermMemoryAdapter(path=store_path),
+            },
+            clock=clock,
+        )
+
+        # --- consolidation: propagation and the documented aggregation rule ---
+        manager.save(
+            "episodic",
+            [
+                Observation(
+                    id=episode["id"],
+                    title=episode["id"],
+                    content=f"The affective episode {episode['id']}.",
+                    source=episode["source"],
+                    salience=episode["salience"],
+                    valence=episode["valence"],
+                )
+                for episode in scenario["consolidation_episodes"]
+            ],
+        )
+        manager.consolidate(["run-affective"])
+        record = manager.read("long_term", "run-affective")[0]
+        check(
+            "consolidate-salience-max",
+            consolidation_spec["expected_salience"],
+            record.salience,
+        )
+        check(
+            "consolidate-valence-mean",
+            consolidation_spec["expected_valence"],
+            record.valence,
+        )
+
+        # Idempotence: the same episodes again write nothing and change nothing.
+        second = manager.consolidate(["run-affective"])
+        idempotent = (
+            second.promoted == ()
+            and second.merged == ()
+            and second.skipped == (SkippedEntry("run-affective", "already-consolidated"),)
+            and manager.read("long_term", "run-affective")[0] == record
+        )
+        check("consolidate-idempotent", True, idempotent)
+
+        # A merge aggregates over every contributing episode: max stays, mean covers all.
+        manager.save(
+            "episodic",
+            [
+                Observation(
+                    id=scenario["merge_episode"]["id"],
+                    title=scenario["merge_episode"]["id"],
+                    content=f"The affective episode {scenario['merge_episode']['id']}.",
+                    source=scenario["merge_episode"]["source"],
+                    salience=scenario["merge_episode"]["salience"],
+                    valence=scenario["merge_episode"]["valence"],
+                )
+            ],
+        )
+        manager.consolidate(["run-affective"])
+        merged = manager.read("long_term", "run-affective")[0]
+        check(
+            "consolidate-merge-salience-max",
+            consolidation_spec["merged_salience"],
+            merged.salience,
+        )
+        check(
+            "consolidate-merge-valence-mean",
+            consolidation_spec["merged_valence"],
+            merged.valence,
+        )
+        provenance = manager.provenance("long_term", "run-affective")
+        provenance_ok = (
+            len(provenance) == 4
+            and all(
+                isinstance(pair, tuple)
+                and len(pair) == 2
+                and isinstance(pair[0], str)
+                and isinstance(pair[1], str)
+                for pair in provenance
+            )
+            and merged.tags[0] == "consolidated"
+            and {episode["id"] for episode in scenario["consolidation_episodes"]} | {
+                scenario["merge_episode"]["id"]
+            } <= set(merged.tags)
+        )
+        check("consolidate-provenance-unchanged", True, provenance_ok)
+
+        # --- reflection: propagation through promote, merge, supersede ---------
+        promote_spec = reflection_spec["promote"]
+        promote_observation = Observation(
+            id="re-1",
+            title="tone",
+            content="warm",
+            source="",
+            salience=promote_spec["salience"],
+            valence=promote_spec["valence"],
+        )
+        promote_report = reflect(
+            [{"id": "re-1", "key": "tone", "value": "warm",
+              "salience": promote_spec["salience"], "valence": promote_spec["valence"]}],
+            [],
+            now=now,
+        )
+        promoted = promote_report.promoted[0].record
+        check(
+            "reflect-promote-carries",
+            (promote_spec["salience"], promote_spec["valence"]),
+            (promoted.salience, promoted.valence),
+        )
+        observation = promoted.to_observation()
+        check(
+            "reflect-to-observation-preserves",
+            (promote_spec["salience"], promote_spec["valence"]),
+            (observation.salience, observation.valence),
+        )
+        mapping = promoted.to_mapping()
+        check(
+            "reflect-to-mapping-preserves",
+            (promote_spec["salience"], promote_spec["valence"]),
+            (mapping["salience"], mapping["valence"]),
+        )
+
+        # Durable readback: a fresh adapter on the same path keeps the fields.
+        durable_path = Path(tmp_dir) / "affective_durable.json"
+        LongTermMemoryAdapter(path=durable_path).write([observation])
+        (read_back,) = LongTermMemoryAdapter(path=durable_path).read("tone")
+        check(
+            "reflect-durable-readback",
+            (promote_spec["salience"], promote_spec["valence"]),
+            (read_back.salience, read_back.valence),
+        )
+
+        # Idempotence preserved: the same episodes again add nothing.
+        repeat = reflect(
+            [{"id": "re-1", "key": "tone", "value": "warm",
+              "salience": promote_spec["salience"], "valence": promote_spec["valence"]}],
+            [mapping],
+            now=now,
+        )
+        repeat_ok = (
+            repeat.counts["promoted"] == 0
+            and repeat.counts["merged"] == 0
+            and repeat.counts["superseded"] == 0
+            and len(repeat.skipped) == 1
+            and repeat.skipped[0].reason == "already-reflected"
+        )
+        check("reflect-idempotent-second-pass", True, repeat_ok)
+
+        # Merge aggregates with the same documented rule (max salience, mean valence).
+        merge_old = reflection_spec["merge_old"]
+        merge_candidate = reflection_spec["merge_candidate"]
+        merge_current = [
+            {
+                "key": "report_duties",
+                "value": "The alpha writes the daily report.",
+                "timestamp": now - 172800.0,
+                "salience": merge_old["salience"],
+                "valence": merge_old["valence"],
+            }
+        ]
+        merge_report = reflect(
+            [
+                {
+                    "id": "re-2",
+                    "observations": [
+                        {
+                            "key": "report_duties",
+                            "value": "The beta writes the weekly digest.",
+                            "timestamp": now - 86400.0,
+                            "salience": merge_candidate["salience"],
+                            "valence": merge_candidate["valence"],
+                        }
+                    ],
+                }
+            ],
+            merge_current,
+            now=now,
+        )
+        merged_record = merge_report.merged[0].record if merge_report.merged else None
+        check(
+            "reflect-merge-aggregates",
+            (
+                reflection_spec["merge_expected_salience"],
+                reflection_spec["merge_expected_valence"],
+            ),
+            (merged_record.salience, merged_record.valence) if merged_record else None,
+        )
+
+        # Supersession: the new current record carries the candidate's values;
+        # the closed record keeps its own.
+        supersede_old = reflection_spec["supersede_old"]
+        supersede_candidate = reflection_spec["supersede_candidate"]
+        supersede_current = [
+            {
+                "key": "project_language",
+                "value": "The project harbor runs on zig.",
+                "timestamp": now - 172800.0,
+                "salience": supersede_old["salience"],
+                "valence": supersede_old["valence"],
+            }
+        ]
+        supersede_report = reflect(
+            [
+                {
+                    "id": "re-3",
+                    "observations": [
+                        {
+                            "key": "project_language",
+                            "value": "The project harbor migrated to rust.",
+                            "timestamp": now - 86400.0,
+                            "salience": supersede_candidate["salience"],
+                            "valence": supersede_candidate["valence"],
+                        }
+                    ],
+                }
+            ],
+            supersede_current,
+            now=now,
+        )
+        superseded_entry = (
+            supersede_report.superseded[0] if supersede_report.superseded else None
+        )
+        check(
+            "reflect-supersede-carries",
+            (
+                (supersede_candidate["salience"], supersede_candidate["valence"]),
+                (supersede_old["salience"], supersede_old["valence"]),
+            ),
+            (
+                (superseded_entry.record.salience, superseded_entry.record.valence),
+                (
+                    superseded_entry.superseded.salience,
+                    superseded_entry.superseded.valence,
+                ),
+            )
+            if superseded_entry
+            else None,
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    checks_ok = sum(1 for row in checks if row["ok"])
+    return {
+        "checks": checks,
+        "checks_total": len(checks),
+        "checks_ok": checks_ok,
+        "accuracy": checks_ok / len(checks),
+        "consolidation": {
+            "salience_expected": consolidation_spec["expected_salience"],
+            "salience_observed": record.salience,
+            "valence_expected": consolidation_spec["expected_valence"],
+            "valence_observed": record.valence,
+            "merged_salience": consolidation_spec["merged_salience"],
+            "merged_salience_observed": merged.salience,
+            "merged_valence": consolidation_spec["merged_valence"],
+            "merged_valence_observed": merged.valence,
+        },
+        "idempotence_checks": [
+            row["ok"]
+            for row in checks
+            if row["check"] in ("consolidate-idempotent", "reflect-idempotent-second-pass")
+        ],
+    }
+
+
+def _affective_section(seed: int) -> Dict[str, Any]:
+    """The affective slice of the report, measured twice for determinism."""
+    first = _measure_affective(seed)
+    second = _measure_affective(seed)
+    checks_ok = sum(1 for row in first["checks"] if row["ok"])
+    return {
+        "label": (
+            "affective salience/valence metadata slice (S5): propagation fidelity "
+            "across consolidate/reflect and aggregation accuracy (salience = max, "
+            "valence = mean) under seeded nonzero values"
+        ),
+        "disclaimer": (
+            "Deterministic scenario metrics of our own construction (S5): no "
+            "external dataset, no quality claim, no comparative benchmark and no "
+            "fabricated performance number -- every check is an exact equality "
+            "over a seeded, repeatable scenario."
+        ),
+        "seed": seed,
+        "checks": first["checks"],
+        "checks_total": first["checks_total"],
+        "checks_ok": checks_ok,
+        "accuracy": checks_ok / first["checks_total"],
+        "deterministic": first == second,
+        "idempotence_preserved": all(first["idempotence_checks"]),
+        "consolidation": dict(first["consolidation"]),
+    }
+
+
 # --- the measurement --------------------------------------------------------------
 
 
@@ -566,6 +975,7 @@ def run_reflection_eval(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
     seed_tokens = sum(estimate_tokens(record["value"]) for record in seed_records)
 
     latencies = [pass_one_latency, pass_two_latency, pass_three_latency]
+    affective = _affective_section(seed)
 
     def pass_row(index: int, report: Any, latency: float) -> Dict[str, Any]:
         return {
@@ -602,6 +1012,7 @@ def run_reflection_eval(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
             "tokens_consumed": episode_tokens + seed_tokens,
             "p50_latency_ms": _percentile(latencies, 0.50),
             "p95_latency_ms": _percentile(latencies, 0.95),
+            "affective_metadata_accuracy": affective["accuracy"],
             "idempotency": {
                 "idempotent": idempotent,
                 "already_reflected": already_reflected,
@@ -643,6 +1054,7 @@ def run_reflection_eval(seed: int = DEFAULT_SEED) -> Dict[str, Any]:
             "durable_readback": sum(1 for rows in durable_rows.values() if rows),
             "provenance_tags_ok": tags_ok,
         },
+        "affective": affective,
         "method": _METHOD,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
