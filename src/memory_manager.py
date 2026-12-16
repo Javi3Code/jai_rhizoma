@@ -40,6 +40,25 @@ twice, so consolidating the same episodes twice does not duplicate records.
 Episodes with empty content are rejected into the report's skipped entries,
 never written. The report names every promoted, merged and skipped key.
 
+Reflection application (T21 -- S7/S8/S13 glue): ``apply_reflection(report, layer=...)``
+is the one-call bridge between the pure ``memory_reflection`` pass and this manager.
+Promoted records are persisted through ``save``'s own validation and no-overwrite
+rules (the derived record's provenance tags and instant survive); merged records
+replace the anchor through ``update``, keeping its identity; supersessions are
+applied by retaining the closed old record in a per-key history ledger -- nothing
+is physically deleted, so consultation of the original records stays possible --
+and writing the new current record through ``save``/``update``. Skips (duplicate,
+stale, already-reflected) and flagged unknowns are never written, and ``ApplyReport``
+names every outcome with its counts. Applying the same report twice is idempotent:
+an entry the ledger already holds is skipped as ``already-applied``, with no second
+write and no duplicate history entry. The optional ``reflect`` convenience runs
+``memory_reflection.reflect`` over the manager's episodic ledger records (or
+caller-supplied episodes) and the target layer's current records, then applies the
+report -- the whole dreaming lifecycle in one call. ``memory_reflection`` is
+imported lazily inside those methods, so importing ``memory_manager`` never pulls
+the contradiction/sources stack into the import graph of callers that never
+reflect.
+
 Every mutating operation appends one line to the decision log (``decisions``)
 and an optional injected ``log`` callable receives the same lines, so the
 caller always knows what was stored, modified, removed and kept. The clock is
@@ -53,7 +72,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Tuple
 
 import memory_stack
 from memory_stack import (
@@ -69,10 +88,14 @@ from memory_stack import (
 DEFAULT_SOURCE_LAYER: str = "episodic"
 DEFAULT_TARGET_LAYER: str = "long_term"
 
+if TYPE_CHECKING:  # pragma: no cover - typing only; the runtime import is lazy
+    import memory_reflection
+
 # The tag every consolidated record carries, alongside its episode ids.
 CONSOLIDATED_TAG: str = "consolidated"
 
 __all__ = [
+    "ApplyReport",
     "CONSOLIDATED_TAG",
     "ConsolidationReport",
     "DEFAULT_SOURCE_LAYER",
@@ -109,6 +132,35 @@ class ConsolidationReport:
     skipped: Tuple[SkippedEntry, ...] = ()
 
 
+@dataclass(frozen=True)
+class ApplyReport:
+    """What one ``apply_reflection`` call decided, per reflection entry.
+
+    ``promoted``/``merged``/``superseded`` name the keys written through the
+    manager's own rules. ``skipped`` and ``flagged`` carry ``(key, reason)``
+    pairs: the pass's skips (``duplicate``, ``stale``, ``already-reflected``),
+    its flagged unknowns, and entries the ledger already holds
+    (``already-applied``, the idempotency skip). ``counts`` summarises the
+    five categories.
+    """
+
+    promoted: Tuple[str, ...] = ()
+    merged: Tuple[str, ...] = ()
+    superseded: Tuple[str, ...] = ()
+    skipped: Tuple[Tuple[str, str], ...] = ()
+    flagged: Tuple[Tuple[str, str], ...] = ()
+
+    @property
+    def counts(self) -> Dict[str, int]:
+        return {
+            "promoted": len(self.promoted),
+            "merged": len(self.merged),
+            "superseded": len(self.superseded),
+            "skipped": len(self.skipped),
+            "flagged": len(self.flagged),
+        }
+
+
 def _iso(epoch: float) -> str:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
 
@@ -138,6 +190,7 @@ class MemoryManager:
         self._log = log
         self._adapters: Dict[str, MemoryPort] = {}
         self._records: Dict[str, Dict[str, Observation]] = {}
+        self._history: Dict[str, Dict[str, List["memory_reflection.Record"]]] = {}
         self._provenance: Dict[
             Tuple[str, str], Tuple[Tuple[str, str], ...]
         ] = {}
@@ -145,6 +198,7 @@ class MemoryManager:
         for name, adapter in self._resolve_adapters(adapters).items():
             self._adapters[name] = adapter
             self._records[name] = {}
+            self._history[name] = {}
 
     # --- composition -------------------------------------------------------
 
@@ -478,3 +532,187 @@ class MemoryManager:
         """The ``(episode id, timestamp)`` pairs behind a consolidated record."""
         layer_key = self._require_layer(layer)
         return tuple(self._provenance.get((layer_key, key), ()))
+
+    # --- reflection application (T21: S7/S8/S13 glue) -----------------------
+
+    def apply_reflection(
+        self, report: "memory_reflection.ReflectionReport", *, layer: str = DEFAULT_TARGET_LAYER
+    ) -> ApplyReport:
+        """Persist one ``memory_reflection`` report through the manager's rules.
+
+        This is the glue that turns the pure dreaming pass into lifecycle
+        decisions without changing the pass or any adapter:
+
+        * **promoted** entries are stored with ``save``'s own validation and
+          its no-silent-overwrite rule -- a key the ledger already holds under
+          a different record is refused loudly, never overwritten;
+        * **merged** entries replace the anchor record with ``update``, keeping
+          the anchor's identity and accumulating both provenances;
+        * **superseded** entries retain the closed old record in the per-key
+          history ledger (``history``) -- deprecated, named as ``superseded_by``
+          and stamped ``invalid_at`` -- so nothing is physically deleted, and
+          write the new current record through ``update`` (or ``save`` when the
+          key is unowned);
+        * **skipped** and **flagged** entries are never written; their reasons
+          travel into the report.
+
+        Every entry is resolved against the ledger before the first write, so a
+        conflicting report touches no adapter. Applying the same report twice is
+        idempotent: an entry the ledger already holds is skipped as
+        ``already-applied``, with no second write and no duplicate history.
+        """
+        import memory_reflection
+
+        if not isinstance(report, memory_reflection.ReflectionReport):
+            raise MemoryManagerError(
+                "apply_reflection needs a memory_reflection.ReflectionReport, "
+                f"got {type(report).__name__}"
+            )
+        layer_key = self._require_layer(layer)
+        owned = self._records[layer_key]
+
+        # Resolve every record-bearing entry before the first write, so a
+        # conflicting report touches no adapter (the all-or-nothing rule
+        # ``save`` follows per batch).
+        plan: List[Tuple[str, str, Observation, Optional["memory_reflection.Record"]]] = []
+        skipped: List[Tuple[str, str]] = []
+        for category, entries in (
+            ("promoted", report.promoted),
+            ("merged", report.merged),
+            ("superseded", report.superseded),
+        ):
+            for entry in entries:
+                if entry.record is None:
+                    raise MemoryManagerError(
+                        f"a {category} reflection entry for key {entry.key!r} "
+                        "carries no record"
+                    )
+                observation = entry.record.to_observation()
+                existing = owned.get(observation.id)
+                if existing == observation:
+                    skipped.append((observation.id, "already-applied"))
+                    continue
+                if category == "promoted" and existing is not None:
+                    raise MemoryManagerError(
+                        f"layer {layer_key!r} already holds a different record "
+                        f"for key {observation.id!r}; apply_reflection never "
+                        "silently overwrites -- use update(layer, key, item)"
+                    )
+                closed: Optional["memory_reflection.Record"] = None
+                if category == "superseded":
+                    if entry.superseded is None:
+                        raise MemoryManagerError(
+                            f"a superseded reflection entry for key "
+                            f"{entry.key!r} carries no superseded record"
+                        )
+                    closed = entry.superseded
+                plan.append((category, observation.id, observation, closed))
+
+        promoted: List[str] = []
+        merged: List[str] = []
+        superseded: List[str] = []
+        for category, key, observation, closed in plan:
+            if closed is not None:
+                history = self._history[layer_key].setdefault(key, [])
+                if closed not in history:
+                    history.append(closed)
+            if key in owned:
+                self.update(layer_key, key, observation)
+            else:
+                self.save(layer_key, [observation])
+            if category == "promoted":
+                promoted.append(key)
+            elif category == "merged":
+                merged.append(key)
+            else:
+                superseded.append(key)
+
+        for entry in report.skipped:
+            skipped.append((entry.key, entry.reason or "skipped"))
+        flagged = [(entry.key, entry.reason or "unknown") for entry in report.flagged]
+
+        self._record_decision(
+            f"applied reflection report to layer {layer_key!r}: "
+            f"promoted={len(promoted)}, merged={len(merged)}, "
+            f"superseded={len(superseded)}, skipped={len(skipped)}, "
+            f"flagged={len(flagged)}"
+        )
+        return ApplyReport(
+            promoted=tuple(promoted),
+            merged=tuple(merged),
+            superseded=tuple(superseded),
+            skipped=tuple(skipped),
+            flagged=tuple(flagged),
+        )
+
+    def history(self, layer: str, key: str) -> Tuple["memory_reflection.Record", ...]:
+        """The closed records retained behind *key* in *layer*, in order.
+
+        Superseded records are never physically deleted: ``apply_reflection``
+        retains each closed ``memory_reflection.Record`` -- deprecated, named
+        as ``superseded_by`` and stamped ``invalid_at`` -- so consultation of
+        the original records always remains possible (S12/S15).
+        """
+        layer_key = self._require_layer(layer)
+        return tuple(self._history.get(layer_key, {}).get(key, ()))
+
+    def _current_records(self, layer_key: str) -> List[Dict[str, object]]:
+        """The layer's ledger records as reflection-shaped mappings.
+
+        Provenance travels in the tags: every tag except the reflection marker
+        is an originating episode id, so a second pass recognises its own
+        episodes behind each key instead of duplicating the record.
+        """
+        import memory_reflection
+
+        return [
+            {
+                "key": key,
+                "id": record.id,
+                "value": record.content,
+                "content": record.content,
+                "valid_from": record.valid_from,
+                "episode_ids": [
+                    tag
+                    for tag in record.tags
+                    if tag and tag != memory_reflection.REFLECTED_TAG
+                ],
+            }
+            for key, record in self._records[layer_key].items()
+        ]
+
+    def reflect(
+        self,
+        episodes: Optional[Iterable] = None,
+        *,
+        source_layer: Optional[str] = None,
+        layer: str = DEFAULT_TARGET_LAYER,
+        extractor: Optional[Callable] = None,
+        now: Optional[object] = None,
+    ) -> Tuple["memory_reflection.ReflectionReport", ApplyReport]:
+        """One dreaming lifecycle call: reflect over traces, then apply.
+
+        Runs ``memory_reflection.reflect`` -- the pure pass -- over *episodes*
+        (the manager's ``episodic`` ledger records by default, or caller
+        traces) and the current records of *layer* (``long_term`` by default),
+        then applies the report through ``apply_reflection``. Returns the
+        ``(report, applied)`` pair. The reflection instant defaults to the
+        manager's injected clock, so a manager with a pinned clock reflects
+        deterministically; ``now`` overrides it.
+        """
+        import memory_reflection
+
+        layer_key = self._require_layer(layer)
+        if episodes is None:
+            source_key = self._require_layer(
+                source_layer if source_layer is not None else DEFAULT_SOURCE_LAYER
+            )
+            episodes = tuple(self._records[source_key].values())
+        report = memory_reflection.reflect(
+            episodes,
+            self._current_records(layer_key),
+            extractor=extractor,
+            now=self._clock if now is None else now,
+        )
+        applied = self.apply_reflection(report, layer=layer_key)
+        return report, applied

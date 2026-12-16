@@ -55,10 +55,20 @@ from memory_stack import (  # noqa: E402
     register_adapter,
 )
 
+import memory_reflection  # noqa: E402
+from memory_reflection import (  # noqa: E402
+    CandidateRecord,
+    Record,
+    ReflectionEntry,
+    ReflectionReport,
+    reflect as reflection_pass,
+)
+
 import memory_manager  # noqa: E402
 from memory_manager import (  # noqa: E402
     DEFAULT_SOURCE_LAYER,
     DEFAULT_TARGET_LAYER,
+    ApplyReport,
     ConsolidationReport,
     MemoryManager,
     MemoryManagerError,
@@ -602,6 +612,276 @@ def test_consolidate_records_a_decision_line(tmp_path):
         "consolidated episodes into layer 'long_term'" in line
         for line in manager.decisions
     )
+
+
+# --- apply_reflection: reflection -> manager glue (T21, S7/S8/S13) ---------
+
+TR = 1_700_000_000.0
+TR1 = TR + 3600.0
+
+
+def ref_episode(id_, observations):
+    """One structured episode, as ``memory_reflection`` reads it."""
+    return {"id": id_, "observations": observations}
+
+
+def ref_obs(key, value, *, subject=None, timestamp=None, content=None):
+    """One structured observation inside an episode."""
+    item = {"key": key, "value": value}
+    if subject is not None:
+        item["subject"] = subject
+    if timestamp is not None:
+        item["timestamp"] = timestamp
+    if content is not None:
+        item["content"] = content
+    return item
+
+
+def test_apply_reflection_promotes_a_new_fact_through_the_save_rules():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    episodes = [
+        ref_episode("e1", [ref_obs("model", "qwen", subject="inference", timestamp=TR)])
+    ]
+    report = reflection_pass(episodes, [], now=TR)
+    assert len(report.promoted) == 1
+
+    applied = manager.apply_reflection(report)
+    assert isinstance(applied, ApplyReport)
+    assert applied.counts == {
+        "promoted": 1, "merged": 0, "superseded": 0, "skipped": 0, "flagged": 0,
+    }
+    assert applied.promoted == ("model",)
+    record = manager.read("long_term", "model")[0]
+    assert record.content == "qwen"
+    assert record.source == "inference"
+    assert record.valid_from == iso(TR)
+    assert memory_reflection.REFLECTED_TAG in record.tags
+    assert "e1" in record.tags  # provenance survives the manager's save
+    assert target.write_calls == [(record,)]
+    assert manager.history("long_term", "model") == ()
+    assert any("applied reflection" in line for line in manager.decisions)
+
+
+def test_apply_reflection_supersede_retains_the_old_record_and_writes_the_new():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save(
+        "long_term",
+        [{"id": "lenguaje", "content": "El usuario trabaja con Python."}],
+    )
+    current = [{
+        "key": "lenguaje", "value": "Python",
+        "content": "El usuario trabaja con Python.", "id": "lenguaje", "timestamp": TR,
+    }]
+    episodes = [ref_episode("e1", [ref_obs(
+        "lenguaje", "TypeScript", timestamp=TR1,
+        content="El usuario ha migrado a TypeScript.",
+    )])]
+    report = reflection_pass(episodes, current, now=TR1)
+    assert len(report.superseded) == 1
+
+    applied = manager.apply_reflection(report)
+    assert applied.counts["superseded"] == 1
+    assert applied.superseded == ("lenguaje",)
+
+    # The ledger serves the new current record through the manager's update rule.
+    record = manager.read("long_term", "lenguaje")[0]
+    assert record.content == "El usuario ha migrado a TypeScript."
+    assert "e1" in record.tags
+
+    # The old record is closed and retained -- never physically deleted.
+    history = manager.history("long_term", "lenguaje")
+    assert len(history) == 1
+    closed = history[0]
+    assert closed.content == "El usuario trabaja con Python."
+    assert closed.deprecated is True
+    assert closed.superseded_by == "lenguaje"
+    assert closed.invalid_at == TR1
+
+    # The adapter saw exactly the original save and the update: nothing else.
+    assert len(target.write_calls) == 2
+    assert any("updated key 'lenguaje'" in line for line in manager.decisions)
+
+
+def test_apply_reflection_merge_updates_the_anchor_and_preserves_both_facts():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save("long_term", [{
+        "id": "ruta",
+        "content": "El proyecto Alpha usa la ruta /srv/alpha/config.py.",
+    }])
+    current = [{
+        "key": "ruta", "value": "/srv/alpha/config.py",
+        "subject": "proyecto alpha",
+        "content": "El proyecto Alpha usa la ruta /srv/alpha/config.py.",
+        "timestamp": TR,
+    }]
+    episodes = [ref_episode("e1", [ref_obs(
+        "ruta", "/srv/beta/config.py", subject="proyecto beta", timestamp=TR1,
+        content="El proyecto Beta usa la ruta /srv/beta/config.py.",
+    )])]
+    report = reflection_pass(episodes, current, now=TR1)
+    assert len(report.merged) == 1
+
+    applied = manager.apply_reflection(report)
+    assert applied.counts["merged"] == 1
+    record = manager.read("long_term", "ruta")[0]
+    # Both facts survive in the anchor record, and the provenance accumulates.
+    assert "El proyecto Alpha usa la ruta /srv/alpha/config.py." in record.content
+    assert "El proyecto Beta usa la ruta /srv/beta/config.py." in record.content
+    assert "e1" in record.tags
+    assert len(target.write_calls) == 2  # the original save and the update
+    assert manager.history("long_term", "ruta") == ()
+
+
+def test_apply_reflection_skips_duplicate_and_flagged_entries_without_writing():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    report = ReflectionReport(
+        skipped=(ReflectionEntry(
+            key="lenguaje",
+            candidate=CandidateRecord(key="lenguaje", value="PYTHON"),
+            reason="duplicate",
+        ),),
+        flagged=(ReflectionEntry(
+            key="oficina",
+            candidate=CandidateRecord(key="oficina", value="Barcelona"),
+            reason="unknown",
+        ),),
+    )
+    applied = manager.apply_reflection(report)
+    assert applied.counts == {
+        "promoted": 0, "merged": 0, "superseded": 0, "skipped": 1, "flagged": 1,
+    }
+    assert applied.skipped == (("lenguaje", "duplicate"),)
+    assert applied.flagged == (("oficina", "unknown"),)
+    assert target.write_calls == []
+    assert manager.read("long_term", "lenguaje") == ()
+    assert manager.history("long_term", "oficina") == ()
+
+
+def test_apply_reflection_skips_a_duplicate_fact_reported_by_the_pass():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    current = [{
+        "key": "lenguaje", "value": "Python",
+        "content": "El usuario trabaja con Python.", "timestamp": TR,
+    }]
+    episodes = [ref_episode("e1", [ref_obs("lenguaje", "PYTHON", timestamp=TR1)])]
+    report = reflection_pass(episodes, current, now=TR1)
+    assert report.skipped and report.skipped[0].reason == "duplicate"
+    applied = manager.apply_reflection(report)
+    assert applied.counts["skipped"] == 1
+    assert applied.skipped == (("lenguaje", "duplicate"),)
+    assert target.write_calls == []
+
+
+def test_apply_reflection_is_idempotent_when_the_same_report_is_applied_twice():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save("long_term", [{"id": "model", "content": "llama"}])
+    current = [{"key": "model", "value": "llama", "id": "model", "timestamp": TR}]
+    episodes = [
+        ref_episode("e1", [ref_obs("model", "qwen", timestamp=TR1)]),
+        ref_episode("e2", [ref_obs("cache", "redis", timestamp=TR1)]),
+    ]
+    report = reflection_pass(episodes, current, now=TR1)
+    assert len(report.promoted) == 1 and len(report.superseded) == 1
+
+    first = manager.apply_reflection(report)
+    assert first.counts == {
+        "promoted": 1, "merged": 0, "superseded": 1, "skipped": 0, "flagged": 0,
+    }
+    model_after_first = manager.read("long_term", "model")
+    cache_after_first = manager.read("long_term", "cache")
+    history_after_first = manager.history("long_term", "model")
+    writes_after_first = len(target.write_calls)
+    assert history_after_first  # the closed llama record is retained
+
+    second = manager.apply_reflection(report)
+    assert second.counts == {
+        "promoted": 0, "merged": 0, "superseded": 0, "skipped": 2, "flagged": 0,
+    }
+    assert all(reason == "already-applied" for _, reason in second.skipped)
+    assert manager.read("long_term", "model") == model_after_first
+    assert manager.read("long_term", "cache") == cache_after_first
+    assert manager.history("long_term", "model") == history_after_first
+    assert len(target.write_calls) == writes_after_first
+
+
+def test_apply_reflection_never_silently_overwrites_a_conflicting_key():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    manager.save("long_term", [{"id": "model", "content": "algo muy distinto"}])
+    report = ReflectionReport(promoted=(ReflectionEntry(
+        key="model",
+        candidate=CandidateRecord(key="model", value="qwen"),
+        record=Record(key="model", value="qwen", timestamp=TR),
+    ),))
+    with pytest.raises(MemoryManagerError, match=r"'model'"):
+        manager.apply_reflection(report)
+    # No silent overwrite: the existing record is untouched and no second write.
+    assert manager.read("long_term", "model")[0].content == "algo muy distinto"
+    assert len(target.write_calls) == 1
+
+
+@pytest.mark.parametrize("bad", [42, None, "report", ConsolidationReport()])
+def test_apply_reflection_rejects_anything_that_is_not_a_reflection_report(bad):
+    manager = MemoryManager({"long_term": SpyPort("long_term")})
+    with pytest.raises(MemoryManagerError):
+        manager.apply_reflection(bad)
+
+
+def test_apply_reflection_validates_the_layer_before_touching_any_adapter():
+    target = SpyPort("long_term")
+    manager = MemoryManager({"long_term": target})
+    with pytest.raises(MemoryManagerError, match=r"gpu"):
+        manager.apply_reflection(ReflectionReport(), layer="gpu")
+    assert target.write_calls == []
+
+
+def test_manager_reflect_convenience_reflects_traces_and_applies_the_report():
+    # A non-zero pinned clock: memory_reflection reads only positive epochs,
+    # so an epoch-0 stamp would be "no instant" by its own rule.
+    clock = FakeClock(TR)
+    episodic = EpisodicMemoryAdapter(clock=clock)
+    long_term = SpyPort("long_term")
+    manager = MemoryManager(
+        {"episodic": episodic, "long_term": long_term}, clock=clock
+    )
+    manager.save("episodic", [Observation(
+        id="e1", title="trace", content="El usuario trabaja con Python.", source="run-1",
+    )])
+
+    report, applied = manager.reflect()
+    assert isinstance(report, ReflectionReport)
+    assert applied.counts["promoted"] == 1
+    record = manager.read("long_term", "e1")[0]
+    assert record.content == "El usuario trabaja con Python."
+    assert memory_reflection.REFLECTED_TAG in record.tags
+    assert len(long_term.write_calls) == 1
+    assert manager.history("long_term", "e1") == ()
+
+    # The same pass again: the episode is already reflected behind its key.
+    report_again, applied_again = manager.reflect()
+    assert applied_again.counts["promoted"] == 0
+    assert applied_again.counts["skipped"] == 1
+    assert applied_again.skipped == (("e1", "already-reflected"),)
+    assert len(long_term.write_calls) == 1
+
+
+def test_manager_reflect_convenience_accepts_explicit_episodes_and_a_target_layer():
+    short = SpyPort("short_term")
+    manager = MemoryManager({"short_term": short}, clock=FakeClock(5.0))
+    episodes = [{"id": "x1", "key": "lang", "value": "rust"}]
+    report, applied = manager.reflect(episodes, layer="short_term")
+    assert applied.counts["promoted"] == 1
+    record = manager.read("short_term", "lang")[0]
+    assert record.content == "rust"
+    assert record.valid_from == iso(5.0)  # the manager's clock stamps the instant
+    with pytest.raises(MemoryManagerError, match=r"nope"):
+        manager.reflect([], layer="nope")
 
 
 # --- module hygiene and packaging ------------------------------------------
