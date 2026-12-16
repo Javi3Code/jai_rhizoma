@@ -168,6 +168,11 @@ unknown family, never silently accepted); tokens consumed 73 (stdlib estimate); 
   local-only material, tasks-table commit slot "15"); T19 the test-side repairs and packaging
   coverage (`639e1ef`: pool-width scope fakes, `provider_config` in `py-modules`,
   `tests/test_packaging.py`). With them the full suite is green: **1515 passed, 186 subtests**.
+  T20 then adds the independent verifier's durable regression test
+  (`tests/test_local_only.py`: under the guard, a non-guard config error such as
+  a malformed `JAI_CTX_TIMEOUT` still raises from `SmartRetrieval` auto-selection —
+  only the guard's own named error degrades to keyword), bringing the observed
+  suite to **1516 passed, 186 subtests**.
 
 ## 7. Where this leaves the suite
 

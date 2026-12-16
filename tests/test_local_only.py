@@ -50,6 +50,12 @@ remote call:
 * the MCP openai probe answers ``False`` for a configuration the guard would
   reject instead of ``True`` for a build that can never exist, and it answers
   offline: a URL classification, never a network probe.
+
+T20 pins the verifier's durable regression test (D2's one gap): under the guard,
+a configuration error that is not the guard's own -- a malformed ``JAI_CTX_TIMEOUT``
+-- still raises from ``SmartRetrieval`` auto-selection instead of degrading to
+keyword; only the guard's named error (``JAI_CTX_LOCAL_ONLY`` in the message)
+takes the degradation path.
 """
 
 import json
@@ -81,6 +87,7 @@ PROVIDER_VARS = (
     "JAI_CTX_EMBED_BASE_URL",
     "JAI_CTX_EMBED_API_KEY",
     "JAI_CTX_EMBED_MODEL",
+    "JAI_CTX_TIMEOUT",
     "JAI_CTX_RERANK_BASE_URL",
     "JAI_CTX_RERANK_API_KEY",
     "JAI_CTX_RERANK_MODEL",
@@ -783,3 +790,30 @@ def test_disabled_keeps_the_openai_probe_credential_only(clean_provider_env):
     clean_provider_env.setenv("OPENAI_BASE_URL", "https://openai.example/v1")
 
     assert mcp.semantic_provider_available() is True
+
+
+# --- T20: the verifier's durable regression test ------------------------------
+
+
+def test_enabled_non_guard_config_error_still_raises_under_auto(
+    clean_provider_env, no_network
+):
+    """Only the guard's own named error degrades; a config typo elsewhere raises.
+
+    D2's gap: under ``JAI_CTX_LOCAL_ONLY=1``, a malformed ``JAI_CTX_TIMEOUT``
+    is a configuration error that names its own variable, never
+    ``JAI_CTX_LOCAL_ONLY``, so auto-selection must keep raising it instead of
+    settling for the keyword pool. The degradation check is
+    ``LOCAL_ONLY_ENV in str(exc)``; degrading every ``ValueError`` would let
+    an unrelated misconfiguration pass silently through the guard's escape
+    hatch. The spy pins that no network call was attempted on the way.
+    """
+    clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
+    clean_provider_env.setenv("JAI_CTX_TIMEOUT", "abc")
+
+    with pytest.raises(ValueError) as excinfo:
+        sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
+
+    message = str(excinfo.value)
+    assert "JAI_CTX_TIMEOUT" in message
+    assert "JAI_CTX_LOCAL_ONLY" not in message, "the guard error must not be the one raised"
