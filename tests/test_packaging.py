@@ -125,6 +125,11 @@ def test_jai_ctx_console_script_is_declared():
     assert scripts.get("jai-ctx") == "jai_cli:main"
 
 
+def test_keyword_index_is_shipped_by_the_package():
+    """The P3b pin: the exact keyword inverted index must be installable."""
+    assert "keyword_index" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
 def test_dependencies_stay_empty():
     """The zero-dependency contract is unchanged."""
     assert _pyproject()["project"]["dependencies"] == []
