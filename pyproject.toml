@@ -60,6 +60,7 @@ py-modules = [
   "memory_view_export",
   "memory_scope_guard",
   "memory_envelope",
+  "memory_backup",
   "metamemory",
   "wiki_form",
   "graph_ports",

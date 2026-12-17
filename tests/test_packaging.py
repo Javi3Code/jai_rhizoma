@@ -104,6 +104,11 @@ def test_memory_envelope_is_shipped_by_the_package():
     assert "memory_envelope" in _pyproject()["tool"]["setuptools"]["py-modules"]
 
 
+def test_memory_backup_is_shipped_by_the_package():
+    """The T50 pin: the backup/restore + sidecar migration module must be installable."""
+    assert "memory_backup" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
 def test_dependencies_stay_empty():
     """The zero-dependency contract is unchanged."""
     assert _pyproject()["project"]["dependencies"] == []
