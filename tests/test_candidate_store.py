@@ -357,6 +357,36 @@ def test_expired_items_are_excluded_unless_include_expired():
     assert scope_matches(expired, {"include_expired": True}, now=now) is True
 
 
+def test_private_visibility_rule_through_the_public_interface():
+    """The private rule via ``scope_matches``: an identity-bearing private item
+    matches only the filter that declares the same ``agent``/``user``; a private
+    item without identity matches only ``include_private``; any other visibility
+    is visible to a matching filter -- the private rule never fires for them."""
+    private_agent = {"id": 1, "scope": {"visibility": "private", "agent": "coder"}}
+    assert scope_matches(private_agent, {"agent": "coder"}) is True
+    assert scope_matches(private_agent, {"agent": "research"}) is False
+    private_user = {"id": 2, "scope": {"visibility": "private", "user": "javitxy"}}
+    assert scope_matches(private_user, {"user": "javitxy"}) is True
+    assert scope_matches(private_user, {"user": "someone-else"}) is False
+    private_plain = {"id": 3, "scope": {"visibility": "private"}}
+    assert scope_matches(private_plain, {}) is False
+    assert scope_matches(private_plain, {"include_private": True}) is True
+    # A shared item never enters the private rule: an empty filter matches it.
+    shared = {"id": 4, "scope": {"visibility": "shared"}}
+    assert scope_matches(shared, {}) is True
+
+
+def test_since_and_until_boundaries_are_inclusive():
+    """``since``/``until`` are inclusive on ``created_at``: an item created
+    exactly at a bound matches; one second outside does not."""
+    created = 1_800_000_000.0
+    item = {"id": 1, "scope": {"created_at": created}}
+    assert scope_matches(item, {"since": created}) is True
+    assert scope_matches(item, {"until": created}) is True
+    assert scope_matches(item, {"since": created + 1}) is False
+    assert scope_matches(item, {"until": created - 1}) is False
+
+
 # --- availability and last_error -----------------------------------------
 
 
