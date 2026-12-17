@@ -94,6 +94,11 @@ def test_memory_view_export_is_shipped_by_the_package():
     assert "memory_view_export" in _pyproject()["tool"]["setuptools"]["py-modules"]
 
 
+def test_memory_scope_guard_is_shipped_by_the_package():
+    """The T48 pin: the opt-in scope-enforcement guard must be installable."""
+    assert "memory_scope_guard" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
 def test_dependencies_stay_empty():
     """The zero-dependency contract is unchanged."""
     assert _pyproject()["project"]["dependencies"] == []
