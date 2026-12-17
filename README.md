@@ -64,7 +64,7 @@ Deliberate non-goals: no vector database, no ANN index, no daemon, no required d
 
 `tier` is `smart`, `soft`, `weak` or `keyword`. The first three are **relative to the query** — a z-score plus top-1 margin computed over that result set (`src/tiering.py`), not fixed cuts: `smart` means "clear outlier here", not "good in absolute terms", and a two-row result set collapses to `weak`. `keyword` means the fallback ran. Scores are equally local: `hybrid_score` is not comparable across queries, and on the keyword path it is a raw term-match count (0..8), not a similarity.
 
-Everything else is opt-in and selectable (files in [Design](#design), measured effects in [Optional capabilities](#optional-capabilities)): swappable provider (NaN / OpenAI-compatible / keyword), fusion, rerank depth, cache location and candidate source; per-tool loading (`enableSmartSearch` / `enableFindRelated`); the `ContextRetrieval` facade with `JAI_CTX_MODE=read` (default, writes nothing) or `full`; a Pi plugin (with `enabled` and `transport` flags), a plain MCP server, or the library imported directly — zero required dependencies on every route; and `bench/` to measure your own corpus. NaN is the default because its embeddings and rerank are unmetered, but any OpenAI-compatible endpoint works, and either capability can point anywhere.
+Everything else is opt-in and selectable (files in [Design](#design), measured effects in [Optional capabilities](#optional-capabilities)): swappable provider (NaN / OpenAI-compatible / keyword), fusion, rerank depth, cache location and candidate source; per-tool loading (`enableSmartSearch` / `enableFindRelated`); the `ContextRetrieval` facade with `JAI_CTX_MODE=read` (default, writes nothing) or `full`; a Pi plugin (with `enabled` and `transport` flags), a plain MCP server, or the library imported directly — zero required dependencies on every route; and `bench/` to measure your own corpus. The library's code default endpoint is the legacy NaN one because its embeddings and rerank are unmetered, but a fresh plugin install ships the embedding preset pointed at the local omlx server (see [Install](#install)), any OpenAI-compatible endpoint works, and either capability can point anywhere.
 
 ### Repository and naming
 
@@ -83,6 +83,12 @@ pip install -e ".[late-interaction]"   # declares MaxSim; the extra is empty on 
 ```
 
 No mandatory dependencies (`dependencies = []`); the fallback path is pure standard library.
+
+The plugin install (`./install.sh`, or copying `pi/jai-context-retrieval/settings.example.json` to
+`~/.pi/agent/jai-context-retrieval.json`) ships the embedding preset pointed at the local omlx embeddings
+server — `http://127.0.0.1:8082/v1`, model `Qwen3-Embedding-8B-4bit-DWQ` — with rerank left on the shared
+fallback. That preset lives in the settings file, not in the code: with no settings file and no env,
+the code default endpoint is still the legacy one documented in [Settings](#settings).
 
 ## Quick start
 
@@ -119,6 +125,8 @@ candidates = EngramSource().candidates("modelo NaN", top_k=40)   # [] if the DB 
 ## Settings
 
 Provider-neutral names are `JAI_CTX_*`; the legacy `NAN_*` names keep working field by field, and an explicit `JAI_CTX_*` wins. Resolution order is **explicit constructor argument → `JAI_CTX_*` → legacy `NAN_*` → default**; an empty or blank variable means "not set" and falls through. A non-numeric policy value or an unknown provider name raises `ValueError` naming what to fix. `ProviderConfig` masks both credentials in every rendering (`repr`, `str`, `redacted()`), and neither `fingerprint()` nor `rerank_fingerprint()` contains a credential — moving a key never invalidates a cache, moving an endpoint always does. `PROVIDER_REGISTRY` / `register_provider(name, factory)` is where provider names live (`nan`, `keyword`, `openai`).
+
+The `Default` column below is the **code default**, used when nothing is set — the legacy fallback path. A fresh plugin install is not on it for embeddings: the shipped `settings.example.json` preset points embeddings at the local omlx server (`http://127.0.0.1:8082/v1`, `Qwen3-Embedding-8B-4bit-DWQ`), and the plugin converts those settings to the same `NAN_EMBED_*` / `JAI_CTX_EMBED_*` variables the table documents.
 
 | Setting | Generic | Legacy chain | Default |
 |---|---|---|---|
@@ -187,12 +195,12 @@ Tool switches accept `true`/`false`, `1`/`0`, `on`/`off`, `yes`/`no`; any other 
 
 ### Local embeddings, remote rerank
 
-Each capability resolves its own endpoint, credential and model, so embeddings can run on a local OpenAI-compatible server while rerank stays remote — no code change, no default moved:
+Each capability resolves its own endpoint, credential and model, so embeddings can run on a local OpenAI-compatible server while rerank stays remote — no code change, no default moved (the shipped install preset already does this for embeddings):
 
 ```bash
-# Embeddings: the local server (any OpenAI-compatible /v1)
-export NAN_EMBED_BASE_URL="http://localhost:<port>/v1"
-export NAN_EMBED_MODEL="qwen3-embedding"
+# Embeddings: the local omlx server — what settings.example.json ships
+export NAN_EMBED_BASE_URL="http://127.0.0.1:8082/v1"
+export NAN_EMBED_MODEL="Qwen3-Embedding-8B-4bit-DWQ"
 export NAN_EMBED_API_KEY="<whatever key your local server expects>"
 
 # Rerank: stays on NaN

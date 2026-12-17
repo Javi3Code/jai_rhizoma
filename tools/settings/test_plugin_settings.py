@@ -147,6 +147,17 @@ class TestSplitEndpointSettings(unittest.TestCase):
         "rerankModel": "rerank",
     }
 
+    # What settings.example.json ships as the fresh-install embedding preset:
+    # the local omlx embeddings server. Rerank stays on the shared fallback,
+    # so its two keys ship as null.
+    SHIPPED_EMBED_PRESET = {
+        "embedBaseUrl": "http://127.0.0.1:8082/v1",
+        "embedModel": "Qwen3-Embedding-8B-4bit-DWQ",
+        "embedInstruction": (
+            "Given a search query, retrieve relevant passages that answer the query"
+        ),
+    }
+
     def test_each_new_key_converts_to_its_provider_variable(self):
         expected = {
             "embedBaseUrl": "NAN_EMBED_BASE_URL=http://127.0.0.1:8000/v1",
@@ -202,8 +213,10 @@ class TestSplitEndpointSettings(unittest.TestCase):
         )
 
     def test_null_values_emit_nothing(self):
-        # What settings.example.json ships: an untouched install keeps today's
-        # behaviour, because both capabilities fall back to the shared URL.
+        # Explicit nulls emit nothing: a settings file that moves a capability
+        # back to the shared fallback says so with nulls. (The shipped example
+        # now pins the local omlx embedding preset instead -- see
+        # test_shipped_example_settings_validates_and_emits_the_preset.)
         result = run_bridge(json.dumps({key: None for key in self.NEW_KEYS}))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "")
@@ -253,7 +266,10 @@ class TestSplitEndpointSettings(unittest.TestCase):
                 self.assertNotIn("Unknown setting", result.stderr)
                 self.assertEqual(result.stdout, "")
 
-    def test_shipped_example_settings_validates_and_emits_nothing_new(self):
+    def test_shipped_example_settings_validates_and_emits_the_local_omlx_preset(self):
+        # The fresh-install preset points embeddings at the local omlx
+        # embeddings server; rerank keeps the shared fallback (null keys emit
+        # nothing) and no credential can ship in the file.
         example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         result = subprocess.run(
             ['python3', 'tools/settings/settings_bridge.py', example],
@@ -262,11 +278,30 @@ class TestSplitEndpointSettings(unittest.TestCase):
             cwd=REPO_ROOT,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(split_endpoint_lines(result), [])
+        self.assertEqual(
+            sorted(split_endpoint_lines(result)),
+            sorted(
+                [
+                    f"NAN_EMBED_BASE_URL={self.SHIPPED_EMBED_PRESET['embedBaseUrl']}",
+                    f"NAN_EMBED_MODEL={self.SHIPPED_EMBED_PRESET['embedModel']}",
+                    f"NAN_EMBED_INSTRUCTION={self.SHIPPED_EMBED_PRESET['embedInstruction']}",
+                ]
+            ),
+        )
+        # Rerank stays on the shared base URL: no rerank endpoint line, and no
+        # credential line anywhere (keys live in the environment, never here).
+        self.assertEqual(
+            [line for line in split_endpoint_lines(result) if line.startswith("NAN_RERANK_")],
+            [],
+        )
+        self.assertNotIn("API_KEY", result.stdout)
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
-        for key in self.NEW_KEYS:
+        for key, value in self.SHIPPED_EMBED_PRESET.items():
+            self.assertEqual(shipped[key], value)
+        for key in ("rerankBaseUrl", "rerankModel"):
             self.assertIn(key, shipped)
+            self.assertIsNone(shipped[key])
 
 
 class TestRerankCachePathSetting(unittest.TestCase):
@@ -406,12 +441,17 @@ class TestEmbedInstructionSetting(unittest.TestCase):
             settings_bridge.MAPPING["embedInstruction"], "NAN_EMBED_INSTRUCTION"
         )
 
-    def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
+    def test_shipped_example_ships_the_instruction_and_emits_it(self):
+        # The fresh-install embedding preset carries the query-side task
+        # instruction that made the shipped model win the measured comparison.
         example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertIn("embedInstruction", shipped)
-        self.assertIsNone(shipped["embedInstruction"])
+        self.assertEqual(
+            shipped["embedInstruction"],
+            "Given a search query, retrieve relevant passages that answer the query",
+        )
         result = subprocess.run(
             ['python3', 'tools/settings/settings_bridge.py', example],
             capture_output=True,
@@ -419,7 +459,10 @@ class TestEmbedInstructionSetting(unittest.TestCase):
             cwd=REPO_ROOT,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("NAN_EMBED_INSTRUCTION", result.stdout)
+        self.assertIn(
+            f"NAN_EMBED_INSTRUCTION={shipped['embedInstruction']}",
+            result.stdout.split('\n'),
+        )
 
 
 class TestEmbedMaxCharsSetting(unittest.TestCase):

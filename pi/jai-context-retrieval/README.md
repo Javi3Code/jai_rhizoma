@@ -24,9 +24,9 @@ and falls back to the legacy one when the new file is absent.
 | `useEngramCandidates` | `true` | `false` means only caller-supplied candidates are ranked |
 | `timeoutSeconds` | `30` | per-request timeout |
 | `maxRetries` | `2` | bounded retries on 429 / 5xx |
-| `embedBaseUrl` | `null` | embeddings endpoint; `null` falls back to the shared base URL, so both capabilities stay on one server |
-| `embedModel` | `null` | embeddings model id; `null` keeps the module's own default |
-| `embedInstruction` | `null` | query-side task instruction sent with every text embedded as a **query** (and never with a document); `null` or blank leaves it off, which is byte-identical to no instruction at all |
+| `embedBaseUrl` | `"http://127.0.0.1:8082/v1"` | embeddings endpoint; the shipped example points embeddings at the local omlx embeddings server. `null` falls back to the shared base URL, so both capabilities stay on one server |
+| `embedModel` | `"Qwen3-Embedding-8B-4bit-DWQ"` | embeddings model id of the shipped local preset; `null` keeps the module's own default |
+| `embedInstruction` | `"Given a search query, retrieve relevant passages that answer the query"` | query-side task instruction sent with every text embedded as a **query** (and never with a document); `null` or blank leaves it off, which is byte-identical to no instruction at all |
 | `embedMaxChars` | `null` | pre-embedding text cap in **characters**, applied per text — queries included, never the rerank texts; `null` leaves it off, and `0` or a negative value also mean off. It changes what a vector represents and therefore what the embedding cache stores, so it is a measurement knob rather than a default |
 | `rerankBaseUrl` | `null` | rerank endpoint; `null` falls back to the shared base URL |
 | `rerankModel` | `null` | rerank model id; `null` keeps the module's own default |
@@ -48,16 +48,17 @@ variables are the interface the Python module reads.
 
 ```json
 {
-  "embedBaseUrl": "http://127.0.0.1:8000/v1",
-  "embedModel": "qwen3-embedding",
+  "embedBaseUrl": "http://127.0.0.1:8082/v1",
+  "embedModel": "Qwen3-Embedding-8B-4bit-DWQ",
   "rerankBaseUrl": null,
   "rerankModel": null
 }
 ```
 
-`null` emits nothing, so both capabilities fall back to the shared base URL and the module keeps its own
-model defaults: a settings file with these four keys set to `null` behaves exactly like one that omits
-them, which is why an untouched install keeps today's routing.
+That is what the shipped example already holds: a fresh install starts with embeddings on the local omlx
+server and rerank on the shared fallback. `null` emits nothing, so that capability falls back to the shared
+base URL and the module keeps its own model defaults: a settings file with these four keys set to `null`
+behaves exactly like one that omits them.
 
 Three rules the schema enforces, because a mistake here would cost a silent fallback instead of an error:
 
