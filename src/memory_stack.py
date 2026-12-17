@@ -45,6 +45,24 @@ and one stdlib-only adapter per level lives below. They are *not* part of
 unset environment changes nothing. Each adapter takes its clock, path and
 documents by injection, so tests pin time and storage without touching the
 process environment or the filesystem outside the injected path.
+
+Durable handoff (``odd/tasks/memory-os.md`` T47, S3): which adapters persist.
+The episodic adapter (L4) can opt into durability with a ``path`` keyword: its
+append-only episode log loads at init from a versioned JSON document
+(``{"version": 1, "episodes": [...]}``) and persists atomically (temp file
+plus ``os.replace``) after every non-empty write, so a restart on the same
+path sees the identical log. The long-term adapter (L2) has always persisted
+this way at its required path. The working, short-term, knowledge and
+relational adapters stay in-memory by design -- they are hot, volatile or
+derived levels, and only the episodic log feeds consolidation. Without a
+path the episodic adapter is inert: no file is ever created and every
+existing behaviour is byte-identical. The intended host flow is: write
+episodes (``EpisodicMemoryAdapter.write``) -> ``MemoryManager.consolidate``
+(episode sources into the durable target layer, idempotent through its own
+durable ledger) -> optional ``MemoryManager.reflect``. With both layers
+durable, consolidation survives a process restart without re-seeding: the
+reopened adapters and ledger produce the same records, provenance and
+decisions, and re-consolidating the same episodes duplicates nothing.
 """
 
 import json
@@ -645,6 +663,11 @@ class KnowledgeAdapter:
         )
 
 
+# The episodic document version (T47, S3). An unknown version raises loudly
+# at load; never a silent empty start that would lose the episode log.
+EPISODIC_VERSION: int = 1
+
+
 class EpisodicMemoryAdapter:
     """L4 episodic memory: an append-only, timestamped experience log.
 
@@ -653,6 +676,45 @@ class EpisodicMemoryAdapter:
     already carries ``valid_from`` keeps its own stamp. Entries are never
     edited or deleted. Episodes are addressed by the ``source`` of their
     observation, and ``read(key)`` returns that source's episodes newest-first.
+
+    Durable handoff (T47, S3): the optional ``path`` keyword opts into
+    persistence. With a path the whole log lives in a versioned JSON document
+    (``{"version": 1, "episodes": [...]}``, ``EPISODIC_VERSION``) at that
+    path: it loads at init, and every non-empty write persists the complete
+    log atomically (temp file in the same directory plus ``os.replace``),
+    serialized deterministically (sorted keys, stable order, ``ensure_ascii
+    =False``) so two identical runs produce identical bytes. The file is only
+    touched on a non-empty write (create-on-write): constructing on a missing
+    path -- or writing an empty batch -- creates nothing.
+
+    Union/order rule, on load and on write: the document's episode array IS
+    the adapter's entry log, in append order. Loading replaces the in-memory
+    log with exactly the document's episodes, in document order, and the
+    sequence continues after them; new writes append after the loaded
+    episodes and entries are never deleted, reordered or dropped -- the
+    persisted document is always the full log, rewritten in full. Episodes
+    never edited or deleted is the append-only invariant this persistence
+    preserves across restarts.
+
+    A missing file starts an empty adapter that creates the file on its first
+    non-empty write. Everything else that goes wrong is loud, never a silent
+    empty start that would lose episodes, and every message names the file
+    and the reason (all ``ValueError``, the module's adapter convention):
+
+    * unreadable file: ``"episodic memory file <path!r> could not be read: <exc>"``;
+    * corrupt JSON: ``"episodic memory file <path!r> is not valid JSON: <exc>"``;
+    * wrong shape: ``"episodic memory file <path!r> has an unexpected shape:"
+      ...`` (top level must be an object; missing ``'episodes'`` section;
+      ``'episodes'`` must be an array; each episode row is unusable when it
+      cannot build an ``Observation`` under the same validation rules as a
+      live write);
+    * unknown version: ``"episodic memory file <path!r> has unsupported
+      version <version!r>; this build reads version 1"``;
+    * bad path: ``"episodic memory path must be a non-empty string or Path,
+      or None for an in-memory adapter"``.
+
+    Without a path the adapter is exactly the in-memory adapter it was before:
+    no file is ever created.
     """
 
     def __init__(
@@ -660,17 +722,127 @@ class EpisodicMemoryAdapter:
         name: str = "episodic",
         *,
         clock: Optional[Callable[[], float]] = None,
+        path: Optional[Union[str, Path]] = None,
     ) -> None:
         if clock is not None and not callable(clock):
             raise ValueError("episodic memory clock must be a callable")
+        if path is not None and (
+            not isinstance(path, (str, Path)) or not str(path).strip()
+        ):
+            raise ValueError(
+                "episodic memory path must be a non-empty string or Path, "
+                "or None for an in-memory adapter"
+            )
         self._name = name
         self._clock: Callable[[], float] = clock if clock is not None else time.time
+        self._path: Optional[Path] = Path(path) if path is not None else None
         self._entries: List[Tuple[int, Observation]] = []
         self._seq = 0
+        if self._path is not None:
+            self._load()
 
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def path(self) -> Optional[Path]:
+        """The durable path this adapter loads from and writes to, or ``None``."""
+        return self._path
+
+    def _load(self) -> None:
+        """Load the episode log, or start empty when the file is missing.
+
+        A missing file is the create-on-write start: an empty adapter, and no
+        file is touched until the first non-empty write. Everything else that
+        goes wrong is loud -- a corrupt file, an unknown version or a wrong
+        shape raises ``ValueError`` naming the file and the reason, never a
+        silent empty start that would lose the episodes. Loaded rows follow
+        the same validation rules as live writes: ``_row_to_observation`` is
+        the one interpretation of an observation row, and a row it cannot
+        build is a loud shape error, never a silently dropped episode.
+        """
+        path = self._path
+        assert path is not None  # only called when the path is set
+        prefix = f"episodic memory file {str(path)!r}"
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise ValueError(f"{prefix} could not be read: {exc}") from exc
+        except ValueError as exc:
+            raise ValueError(f"{prefix} is not valid JSON: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"{prefix} has an unexpected shape: "
+                f"the top level must be an object, got {type(raw).__name__}"
+            )
+        version = raw.get("version")
+        if version != EPISODIC_VERSION:
+            raise ValueError(
+                f"{prefix} has unsupported version {version!r}; "
+                f"this build reads version {EPISODIC_VERSION}"
+            )
+        if "episodes" not in raw:
+            raise ValueError(
+                f"{prefix} has an unexpected shape: "
+                "missing required section 'episodes'"
+            )
+        episodes_raw = raw["episodes"]
+        if not isinstance(episodes_raw, list):
+            raise ValueError(
+                f"{prefix} has an unexpected shape: section 'episodes' "
+                f"must be an array, got {type(episodes_raw).__name__}"
+            )
+        entries: List[Tuple[int, Observation]] = []
+        for index, row in enumerate(episodes_raw):
+            observation = _row_to_observation(row)
+            if observation is None:
+                raise ValueError(
+                    f"{prefix} has an unexpected shape: "
+                    f"episode {index} is unusable"
+                )
+            entries.append((len(entries) + 1, observation))
+        # The union/order rule: the loaded log IS the document's episode
+        # array, in document order, and the sequence continues after it.
+        self._entries = entries
+        self._seq = len(entries)
+
+    def _persist(self) -> None:
+        """Write the complete log atomically; deterministic and debris-free.
+
+        The whole document (version plus every episode row in append order)
+        is serialized deterministically -- sorted keys, stable order,
+        ``ensure_ascii=False`` -- so two identical runs produce identical
+        bytes, and it lands via a temp file in the same directory plus
+        ``os.replace``: a concurrent reader sees either the previous log or
+        the new one, never a half-written file. A write failure leaves no
+        temp debris and is loud -- a durable log that silently loses a write
+        is exactly the data loss the opt-in path exists to prevent.
+        """
+        path = self._path
+        assert path is not None  # only called when the path is set
+        payload = {
+            "version": EPISODIC_VERSION,
+            "episodes": [
+                _observation_to_row(observation)
+                for _, observation in self._entries
+            ],
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        temp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(temp_path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(temp_path, path)
+        except OSError:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
 
     def read(self, key: str) -> Tuple[Observation, ...]:
         if not isinstance(key, str):
@@ -693,6 +865,8 @@ class EpisodicMemoryAdapter:
             )
             self._seq += 1
             self._entries.append((self._seq, stamped))
+        if batch and self._path is not None:
+            self._persist()
         return len(batch)
 
 
