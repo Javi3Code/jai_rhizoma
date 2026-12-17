@@ -267,8 +267,12 @@ class _JsonFileCache:
 
         Each line was written on its own, so a line a killed process left
         half-written is simply not JSON: it is skipped, and the rest of the file
-        still applies. A journal that cannot be read at all is no journal, which
-        leaves exactly the snapshot -- a cache that is merely colder.
+        still applies. Undecodable bytes are torn the same way: decoded with
+        ``errors="replace"``, the replacement characters make that one line not
+        valid JSON, so it is dropped as a torn line while the rest replays --
+        construction never sees a ``UnicodeDecodeError``. A journal that cannot
+        be read at all is no journal, which leaves exactly the snapshot -- a
+        cache that is merely colder.
 
         A line nobody can apply is still counted, because it is still a line
         compaction has to fold away; otherwise a damaged journal would grow
@@ -278,7 +282,7 @@ class _JsonFileCache:
         if not path:
             return
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
                 lines = f.read().splitlines()
         except OSError:
             return

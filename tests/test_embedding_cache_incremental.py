@@ -337,6 +337,85 @@ def test_truncated_and_unusable_journal_lines_are_skipped(tmp_path, capsys):
     assert capsys.readouterr().out == "", "a damaged journal prints nothing"
 
 
+# --- R6b: undecodable bytes are torn lines, not a broken cache --------------
+
+
+def test_a_journal_with_invalid_utf8_bytes_still_replays_its_valid_lines(tmp_path):
+    """Bad bytes drop only their own line; the rest of the journal replays."""
+    seed = EmbeddingStore(str(tmp_path / "seed.json"))
+    stored = seed.vectors(FakeProvider(), ["alpha", "beta"])
+    records = json.loads(seed.cache_path.read_text(encoding="utf-8"))
+    lines = [
+        json.dumps({"k": key, "v": value}) + "\n" for key, value in records.items()
+    ]
+    torn = b"\x00\xfe\xff half-decoded bytes \x80\x81\n"
+    journal = _cache(tmp_path).with_name(
+        _cache(tmp_path).name + EMBED_CACHE_JOURNAL_SUFFIX
+    )
+    journal.write_bytes(lines[0].encode("utf-8") + torn + lines[1].encode("utf-8"))
+
+    # Construction must not raise: an undecodable journal is a colder cache,
+    # never a failed search.
+    store = EmbeddingStore(str(_cache(tmp_path)), compact_entries=10)
+    assert store.stats()["size"] == 2, "both valid lines replay over the torn one"
+    provider = FakeProvider()
+    assert store.vectors(provider, ["alpha", "beta"]) == stored
+    assert provider.embed_calls == 0
+
+    # A subsequent write still works on the recovered cache: the torn line is
+    # counted, not dropped, and the append lands beside it.
+    gamma = store.vectors(provider, ["gamma"])
+    assert journal.exists()
+    assert journal.read_bytes().count(b"\n") == 4, "torn + two valid lines + gamma"
+    assert store.stats()["size"] == 3
+
+    # Compaction folds the recovered journal away on the next append: the
+    # pinned threshold (three lines) is already outgrown at load.
+    compact = EmbeddingStore(str(_cache(tmp_path)), compact_entries=3)
+    delta = compact.vectors(FakeProvider(), ["delta"])
+    assert not journal.exists(), "compaction empties the recovered journal"
+    folded = json.loads(compact.cache_path.read_text(encoding="utf-8"))
+    assert len(folded) == 4, "the snapshot holds every surviving vector"
+
+    replay = EmbeddingStore(str(_cache(tmp_path)))
+    fresh = FakeProvider()
+    assert replay.vectors(fresh, ["alpha", "beta", "gamma", "delta"]) == (
+        stored + gamma + delta
+    )
+    assert fresh.embed_calls == 0
+
+
+def test_a_snapshot_with_invalid_utf8_bytes_is_an_empty_cache_not_an_error(tmp_path):
+    """An undecodable snapshot is corrupt: empty cache, no raise, no stdout."""
+    cache = _cache(tmp_path)
+    cache.write_bytes(b'\xff\xfe{"fake:v1": [1.0, 2.0]}')
+
+    store = EmbeddingStore(str(cache))
+    assert store.stats() == {"hits": 0, "misses": 0, "size": 0}
+
+    provider = FakeProvider()
+    stored = store.vectors(provider, ["alpha"])
+    assert provider.embed_calls == 1, "the empty cache re-embeds instead of failing"
+    assert store.vectors(provider, ["alpha"]) == stored
+
+
+def test_a_rerank_cache_with_invalid_bytes_starts_empty_and_recovers(tmp_path):
+    """The rerank load path is equally tolerant: corrupt bytes, empty cache."""
+    path = tmp_path / "rerank.json"
+    path.write_bytes(b'\xff\xfe{"version": 2, "entries": {"x": {}}}')
+
+    store = RerankStore(str(path))
+    assert store.stats() == {"hits": 0, "misses": 0, "size": 0}
+
+    provider = FakeRerankProvider()
+    first = store.scores(provider, "how does the cache work", ["a"])
+    assert store.stats()["size"] == 1, "the recovered cache serves and stores"
+    assert store.scores(provider, "how does the cache work", ["a"]) == first
+    assert json.loads(path.read_text(encoding="utf-8"))["version"] == 2, (
+        "the rewrite leaves a valid file behind"
+    )
+
+
 # --- R7: in-memory mode -----------------------------------------------------
 
 
