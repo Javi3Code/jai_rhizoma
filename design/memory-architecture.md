@@ -708,6 +708,13 @@ own-scenario measurement (S18). The task/commit/evidence map is `design/audit-in
   (`src/keyword_index.py`, `6a18247`): opt-in, derived RNA, exact by contract,
   not wired into the default retrieval path. Qdrant-class vector backends stay
   deferred unless a semantic ANN bottleneck is measured (untested, separate clause).
+  The 16 000-doc p95 dense-posting anomaly the first index run recorded
+  (`design/audit-integration.md` §5.10.2, local record §27.4) is **eliminated**
+  by the top-k partial-selection optimization (`5009b81`, local record §28.1):
+  index p95 at 16 000 is now 2.025 ms vs the exhaustive 115.60 ms (speedup
+  57.1x p95). The residual 64 000 p95 is an intermittent GC/allocation pause in
+  the bench process, not algorithmic. The index remains opt-in and not wired
+  into the default retrieval path.
 - **What remains host-owned** (S7 + audit): consolidation/reflection scheduling (explicit callable
   steps only — no daemon), auth identity and transport. The library ships no scheduler, no ACL
   enforcement by default and no network path.
@@ -745,7 +752,7 @@ numbers are **verified** (read/measured in this repository).
 | RNA | activation / priming map | `src/memory_activation.py` (`91404d7`) | spreading activation computed per query over `MemoryGraph` | activation slice (chain + hub) |
 | RNA | metamemory confidence | `src/metamemory.py` (`7daff62`, `13b6146`) | confidence from ranking results | ECE 4/7 (≈0.571) on the calibration slice |
 | RNA | transactive index | `src/memory_transactive.py` (`d881f74`) | read-only who-knows-what index over DNA/scopes | transactive slice |
-| RNA | exact keyword index | `src/keyword_index.py` (`6a18247`) | token→posting inverted index; scores exactly the shipped `keyword_score`; opt-in, no persistence — rebuildable from the corpus | exact top-k equality at 500–64 000 docs; p50 speedup 18.0x → 3.0x (local record §27.4) |
+| RNA | exact keyword index | `src/keyword_index.py` (`6a18247`, top-k optimization `5009b81`) | token→posting inverted index; scores exactly the shipped `keyword_score`; partial-selection top-k search; opt-in, no persistence — rebuildable from the corpus | exact top-k equality at 500–64 000 docs; after the top-k optimization p50 speedup 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000; the 16 000 p95 anomaly eliminated (local record §28.1) |
 | Translation | SmartRetrieval ranking/fusion, gating/tiering | `src/smart_retrieval.py`, `src/fusion.py`, `src/gating.py` | per-query output handed to the caller; never stored | measured ranking evidence (§5.5) |
 | Translation | context builder bundle | `src/context_builder.py` | token-budgeted assembly; not stored | tokens/packing metrics |
 | Translation | scope guard (fidelity mechanism) | `src/memory_scope_guard.py` (`bb7c9b0`) | opt-in deny-unscoped enforcement at the storage boundary | guarded 3/12 vs raw 12/12, denied 9, 0 leaks |
@@ -782,8 +789,11 @@ the product-scale wave's measurement (P3): p95 crosses 200 ms between 16 000 and
 triggered the reopen clause; the exact keyword index (`src/keyword_index.py`)
 shipped as **derived RNA**: opt-in, no persistence, rebuildable from the corpus,
 exact by contract, not wired into the default retrieval path. Qdrant-class vector
-backends stay deferred unless a semantic ANN bottleneck is measured. Open item:
-the 16 000-doc p95 dense-posting anomaly (local record §27.4).
+backends stay deferred unless a semantic ANN bottleneck is measured. The
+16 000-doc p95 dense-posting anomaly that was open at this writing is
+**eliminated** by the top-k partial-selection optimization (`5009b81`, local
+record §28.1); the residual 64 000 p95 is an intermittent GC/allocation pause in
+the bench process, not algorithmic.
 
 **Reopen conditions.** None new beyond the product-scale wave's triggered
 vector-index clause: every layer named above is shipped, measured and bounded by

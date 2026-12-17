@@ -455,6 +455,18 @@ env -u NAN_API_KEY python3 bench/mutation_check.py \
 A mutation score is not a real-fault rate (Just et al., FSE 2014; Papadakis et al., ISSTA 2018 —
 `documented`); the survivor backlog is the recorded improvement input, never noise to hide.
 
+**Harness invariant (fixed in `212dd24`, local record §28.2).** `cmp_flip` /
+`membership_flip` index only flippable ops, and `generate_candidates` skips any
+mutant whose unparse equals the original (defensive invariant) — before the fix,
+no-op candidates (4/22 generated for `context_builder`, 17/88 for
+`candidate_store`) inflated the survivor backlog. Re-measured exact (seed 42,
+max-mutants 12) at HEAD `40bf988`: `context_builder` 12/12 = **1.0** (Wilson95
+[0.7575, 1.0], no survivors); `candidate_store` 11/12 = **0.917** (Wilson95
+[0.6461, 0.9851]), the single survivor `251:41` (cmp_flip, `top_k <= 0` → `<` in
+`_search_list`) a **documented genuine equivalent mutant** — both forms return
+`[]` for 0, negative and `None`. A harness allowlist for known-equivalent
+mutants is an optional future step (not done).
+
 ### Paired statistical comparison
 
 `bench/stats_compare.py` (T26) compares two paired vectors of per-query metric values (same order,
@@ -525,12 +537,20 @@ latency is a machine measurement. Index build time is reported separately
   per-query retrieval (candidate build + ranking, as `scaling_bench.py` does);
   the index arm times `KeywordIndex.search` only — the eliminated candidate
   build is the index's win.
-- Speedup shrinks with corpus size on the synthetic dense vocabulary: p50
-  18.0x at 500 docs → 3.0x at 64 000.
-- **16 000-doc p95 anomaly (open item):** one dense-posting-list query sorts a
-  huge hit set, so the index p95 (142.5 ms) exceeds the exhaustive p95
-  (123.4 ms) at that size (speedup 0.9x p95). Candidate follow-up: avoid the
-  full hit-set sort when top_k is small. Recorded, not hidden.
+- Speedup on the synthetic dense vocabulary, after the top-k partial-selection
+  optimization (`5009b81`, local record §28.1): p50 speedup 60.5x at 500 docs,
+  up to 81.6x at 8 000 and 65.8x at 64 000; the p95 speedup still shrinks at
+  64 000 (5.2x) because of the residual GC pause below.
+- **16 000-doc p95 anomaly — eliminated (`5009b81`, local record §28.1):** the
+  full hit-set sort that produced it is replaced by a top-k partial selection
+  (threshold min-heap + `heapq.nsmallest`, position tie-break reproducing
+  stable-sort order exactly; full-sort path kept for `top_k=None` or
+  `top_k >= len(hits)`). Index p95 at 16 000 is now 2.025 ms vs the exhaustive
+  115.60 ms (speedup 57.1x p95); correctness exact at every size. **Residual,
+  recorded honestly:** the 64 000 p95 (101.860 ms) is an intermittent
+  GC/allocation pause in the long-running bench process, not algorithmic — a
+  3-run reproduction measured one query at 105 ms in one run and all ≤ 7.7 ms
+  in the other two (per-query cost ~6–8 ms, p50 7.0 ms).
 - Tie-break divergence is documented, not a correctness failure: undated ties
   break by stringified id asc in the index (insertion-order independent) vs
   arrival order in the shipped keyword branch.
@@ -567,8 +587,8 @@ latency is a machine measurement. Index build time is reported separately
 - `keyword_index_bench.py`: The exact keyword index bench (P3b) — exhaustive
   scan vs `src/keyword_index.py` per size: p50/p95 both arms, build time,
   speedup, and exact top-k correctness against the exhaustive reference
-  (record: `docs/benchmark.md` §27.4; caveats incl. the 16 000-doc p95
-  anomaly above).
+  (record: `docs/benchmark.md` §27.4, top-k optimization §28.1; caveats incl.
+  the eliminated 16 000-doc p95 anomaly and the 64 000 GC-pause residual above).
 - `corpus.jsonl`: The benchmark corpus.
 - `queries.jsonl`: The benchmark queries with ground truth.
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.

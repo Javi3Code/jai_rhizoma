@@ -368,6 +368,53 @@ documented: undated ties break by stringified id asc in the index vs arrival
 order in the keyword branch. The index is opt-in and not wired into the default
 retrieval path; correctness is exact (`keyword_score` bit-for-bit, pinned by the
 28 tests).
+*(Superseded in part by §5.11: the top-k partial-selection optimization
+(`5009b81`) eliminated the 16 000 p95 anomaly and re-measured all six sizes.
+This section is kept as history; the re-measured record is §28.1 of the local
+`docs/benchmark.md`.)*
+
+### 5.11 Improvement pass: index top-k optimization and mutation harness fix (5009b81, 212dd24, 40bf988)
+
+Two "Mejoremos" units landed after the product-scale wave: `5009b81`
+(perf(keyword_index): partial-selection top-k — a threshold min-heap over
+overlap counts plus `heapq.nsmallest` with a position tie-break reproducing
+stable-sort order exactly — replaces the full hit-set sort in
+`KeywordIndex.search`; full-sort path kept for `top_k=None` or
+`top_k >= len(hits)`; public API/stdlib/opt-in unchanged; 6 new differential
+test cases — 3 test functions, two seed-parameterized; `tests/test_keyword_index.py`
+collects 34, 53 with `tests/test_packaging.py`), `212dd24` (fix(bench): the mutation
+harness indexes only flippable ops — the no-op artifact that inflated the
+survivor backlog, 4/22 and 17/88 generated candidates, is fixed; defensive
+skip of unparse-equal mutants; 6 regression tests) and `40bf988`
+(test(memory): candidate_store coverage for the private visibility rule and the
+inclusive `until` boundary, killing `766:7` and the newly exposed real
+`756:37`).
+
+**Measured evidence** (seed 42; full before/after tables in the local
+`docs/benchmark.md` §28): keyword index re-measured at all six sizes with
+correctness **true** in both arms — the §5.10.2 **16 000 p95 anomaly is
+eliminated** (index p95 2.025 ms vs exhaustive 115.60 ms at 16 000, speedup
+57.1x p95); p50 speedup 60.5x at 500 docs rising to 81.6x at 8 000 and 65.8x at
+64 000. Mutation re-measured exact: `context_builder` **12/12 = 1.0**
+(Wilson95 [0.7575, 1.0], survivors []) and `candidate_store` **11/12 = 0.917**
+(Wilson95 [0.6461, 0.9851]) — the single survivor `251:41` (cmp_flip,
+`top_k <= 0` → `<` in `_search_list`) is a **documented genuine equivalent
+mutant** (both forms return `[]` for 0/negative/None); a harness allowlist for
+known-equivalent mutants remains an optional future step (not done).
+
+**Supersession pointers:** §5.10.2's 16 000 p95 anomaly is resolved (§28.1 of
+the local record); §5.6's T25 mutation scores (0.583/0.333) and the
+intermediate 0.833/0.667 measured after `9ae3256` are history superseded by
+these measurements — both sections are kept, not rewritten.
+
+Honest limits: the residual 64 000 index p95 (101.860 ms, speedup 5.2x) is an
+intermittent GC/allocation pause in the long-running bench process, not
+algorithmic (3-run reproduction: one query 105 ms in one run, all ≤ 7.7 ms in
+the other two; per-query cost ~6–8 ms, p50 7.0 ms); the index remains opt-in and
+**not wired into the default retrieval path**; the two bench arms are not
+symmetric by design; a mutation score is still not a real-fault rate (§5.6's
+caveat stands). Suite state at HEAD `40bf988`: **2486 passed, 186 subtests**,
+zero failures; sync check 6 OK; corpus 79 / baseline 75 unchanged.
 
 ## 6. Honest caveats
 
