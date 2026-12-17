@@ -266,10 +266,31 @@ class TestSplitEndpointSettings(unittest.TestCase):
                 self.assertNotIn("Unknown setting", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    # The complete stdout the shipped example must emit, pinned as an ordered
+    # list: the embedding persistence path (U2) is now explicit in the preset,
+    # so `cachePath` prints its `NAN_CACHE_PATH` line between `NAN_TOP_K` and
+    # `NAN_ENGRAM_DB`, exactly where the bridge's MAPPING puts it. A key added
+    # or removed from the example, or reordered, fails here.
+    SHIPPED_EXAMPLE_STDOUT = [
+        "NAN_PROVIDER=auto",
+        "NAN_FUSION=weighted",
+        "NAN_RERANK_DEPTH=20",
+        "NAN_TOP_K=10",
+        "NAN_CACHE_PATH=~/.engram/smart-retrieval/embeddings.json",
+        "NAN_ENGRAM_DB=~/.engram/engram.db",
+        "NAN_USE_ENGRAM_CANDIDATES=true",
+        "NAN_TIMEOUT=30",
+        "NAN_MAX_RETRIES=2",
+        "NAN_EMBED_BASE_URL=http://127.0.0.1:8082/v1",
+        "NAN_EMBED_MODEL=Qwen3-Embedding-8B-4bit-DWQ",
+        "NAN_EMBED_INSTRUCTION=Given a search query, retrieve relevant passages that answer the query",
+    ]
+
     def test_shipped_example_settings_validates_and_emits_the_local_omlx_preset(self):
         # The fresh-install preset points embeddings at the local omlx
-        # embeddings server; rerank keeps the shared fallback (null keys emit
-        # nothing) and no credential can ship in the file.
+        # embeddings server and persists the embedding cache explicitly; rerank
+        # keeps the shared fallback (null keys emit nothing) and no credential
+        # can ship in the file.
         example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
         result = subprocess.run(
             ['python3', 'tools/settings/settings_bridge.py', example],
@@ -278,6 +299,7 @@ class TestSplitEndpointSettings(unittest.TestCase):
             cwd=REPO_ROOT,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().split('\n'), self.SHIPPED_EXAMPLE_STDOUT)
         self.assertEqual(
             sorted(split_endpoint_lines(result)),
             sorted(
@@ -299,6 +321,12 @@ class TestSplitEndpointSettings(unittest.TestCase):
             shipped = json.load(f)
         for key, value in self.SHIPPED_EMBED_PRESET.items():
             self.assertEqual(shipped[key], value)
+        # The embedding cache path ships explicit: the same default the MCP
+        # resolver uses, so persistence is a visible part of the preset and not
+        # an implicit module default (U2).
+        self.assertEqual(
+            shipped["cachePath"], "~/.engram/smart-retrieval/embeddings.json"
+        )
         for key in ("rerankBaseUrl", "rerankModel"):
             self.assertIn(key, shipped)
             self.assertIsNone(shipped[key])

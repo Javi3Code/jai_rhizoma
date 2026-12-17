@@ -18,7 +18,7 @@ and falls back to the legacy one when the new file is absent.
 | `fusion` | `"weighted"` | `weighted` / `rrf` / `gated` — the three measured in the ablation |
 | `rerankDepth` | `20` | how many first-stage candidates reach the reranker |
 | `topK` | `10` | results returned |
-| `cachePath` | `null` | `null` keeps vectors in memory; a path persists them |
+| `cachePath` | `"~/.engram/smart-retrieval/embeddings.json"` | embedding vector cache. The shipped preset persists vectors at this path explicitly (the same default the MCP/tool path resolves); `null` emits nothing and falls back to that tool-path default, while a bare library import stays in memory unless given a path. A path persists the vectors there |
 | `rerankCachePath` | `null` | rerank score cache: `null` puts it beside the embedding cache (`NAN_RERANK_CACHE_PATH` unset), a path persists the scores there, `-` / `off` keeps them in memory |
 | `engramDb` | `"~/.engram/engram.db"` | read-only candidate source |
 | `useEngramCandidates` | `true` | `false` means only caller-supplied candidates are ranked |
@@ -77,6 +77,15 @@ Three rules the schema enforces, because a mistake here would cost a silent fall
   instead of surfacing later as a malformed retrieval request.
 - **Moving `embedBaseUrl` or `embedModel` starts a fresh set of cached embeddings**, while moving the
   rerank endpoint invalidates nothing, because rerank produces no vectors.
+
+**Cache persistence.** The embedding cache is derived RNA: content-addressed vectors keyed on
+`sha256(embedding fingerprint + text)`, where the fingerprint covers the embed model and endpoint — so
+changing either invalidates the cache automatically, and a lost cache is rebuildable by recompute: it
+costs time, never correctness. The shipped preset persists it explicitly at
+`~/.engram/smart-retrieval/embeddings.json` (the same path the MCP/tool path resolves by default), and
+`rerankCachePath: null` keeps the rerank score cache beside it. Measured locally on the shipped omlx
+preset: the first query persisted 88 entries (+3.42 MB) and a repeat query was served entirely from
+cache — 39.0 s cold → 3.4 s warm.
 
 ## Why `transport` exists
 

@@ -8,7 +8,7 @@
   "fusion": "weighted",
   "rerankDepth": 20,
   "topK": 10,
-  "cachePath": null,
+  "cachePath": "~/.engram/smart-retrieval/embeddings.json",
   "rerankCachePath": null,
   "engramDb": "~/.engram/engram.db",
   "useEngramCandidates": true,
