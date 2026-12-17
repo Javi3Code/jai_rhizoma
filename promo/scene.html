@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1920, height=1080">
+<title>JAI Context Retrieval — promo 30s</title>
+<style>
+  :root{
+    --bg:#070b12; --panel:#0d1420; --panel2:#111a29; --line:#1c2839; --line2:#2a3a52;
+    --ink:#e8eef7; --muted:#8b9bb0; --dim:#7385a0;
+    --teal:#3ee6c4; --blue:#7aa2ff; --amber:#f6b73c; --red:#ff4d6d; --violet:#b48cff;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1920px;height:1080px;overflow:hidden;background:var(--bg);color:var(--ink);
+    font-family:var(--sans);-webkit-font-smoothing:antialiased}
+  #stage{position:relative;width:1920px;height:1080px;overflow:hidden;background:var(--bg)}
+
+  /* ambient light + grid, both inset 24px so the 8px border band stays pure background */
+  #stage::before{content:"";position:absolute;inset:24px;pointer-events:none;
+    background:
+      radial-gradient(1100px 700px at 78% -12%, rgba(62,230,196,.10), transparent 62%),
+      radial-gradient(900px 640px at 8% 108%, rgba(122,162,255,.10), transparent 60%);}
+  #grid{position:absolute;inset:24px;opacity:.55;
+    background-image:linear-gradient(rgba(255,255,255,.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.03) 1px, transparent 1px);
+    background-size:64px 64px;
+    -webkit-mask-image:radial-gradient(circle at 50% 45%, black 28%, transparent 88%);
+    mask-image:radial-gradient(circle at 50% 45%, black 28%, transparent 88%)}
+  #vignette{position:absolute;inset:24px;pointer-events:none;
+    background:radial-gradient(120% 100% at 50% 50%, transparent 58%, rgba(0,0,0,.42) 100%)}
+
+  /* ---------- persistent chrome ---------- */
+  #chromeTop{position:absolute;left:120px;right:120px;top:66px;height:36px;pointer-events:none}
+  #brandBox{display:flex;align-items:center;gap:14px}
+  #brandMark{width:12px;height:12px;border-radius:3px;background:var(--teal)}
+  #brandText{font-family:var(--mono);font-size:29px;letter-spacing:.16em;color:var(--dim);line-height:36px}
+  .chap{position:absolute;right:0;top:0;font-family:var(--mono);font-size:29px;letter-spacing:.14em;
+    color:var(--muted);line-height:36px;opacity:0;white-space:nowrap}
+  #railTrack{position:absolute;left:120px;right:120px;bottom:68px;height:4px;border-radius:2px;
+    background:var(--line);pointer-events:none}
+  #railFill{position:absolute;left:120px;bottom:68px;height:4px;border-radius:2px;
+    background:var(--teal);width:0;pointer-events:none;box-shadow:0 0 18px rgba(62,230,196,.45)}
+
+  /* transition wipe (luminance-wipe): a light band that crosses the frame at each cut */
+  #wipe{position:absolute;left:64px;right:64px;top:0;height:2px;opacity:0;pointer-events:none;will-change:transform,opacity}
+  #wipeLine{height:2px;background:linear-gradient(90deg,transparent,var(--teal) 30%,#d9fff7 50%,var(--teal) 70%,transparent)}
+  #wipeGlow{position:absolute;left:0;right:0;top:-70px;height:140px;
+    background:radial-gradient(60% 100% at 50% 50%, rgba(62,230,196,.16), transparent 72%)}
+
+  .scene{position:absolute;inset:0;opacity:0;visibility:hidden;will-change:opacity,transform}
+
+  /* ---------- A · hook ---------- */
+  #scA{display:flex;flex-direction:column;align-items:center;justify-content:center;
+    padding:120px 140px 130px}
+  #aKicker{font-family:var(--mono);font-size:30px;letter-spacing:.22em;text-transform:uppercase;
+    color:var(--dim);line-height:38px;margin-bottom:24px}
+  #aHero{font-size:112px;line-height:1.04;font-weight:780;letter-spacing:-.025em;white-space:nowrap;
+    display:flex;align-items:baseline}
+  #aHero .w{display:inline-block;white-space:pre}
+  #aHero .em{color:var(--teal)}
+  #aUnderline{height:8px;border-radius:4px;margin-top:8px;
+    background:linear-gradient(90deg, rgba(62,230,196,0), var(--teal) 18%, var(--teal) 82%, rgba(62,230,196,0));
+    width:0;opacity:0}
+  #aQuery{margin-top:54px;font-family:var(--mono);font-size:36px;line-height:44px;color:var(--ink);
+    border:1px solid var(--line);background:rgba(13,20,32,.9);padding:20px 34px;border-radius:16px;
+    white-space:nowrap;box-shadow:0 18px 50px rgba(0,0,0,.35)}
+  #aQueryText{display:inline-block;white-space:pre}
+  #aQueryText .cmd{color:var(--teal)}
+  #aQueryText .str{color:var(--amber)}
+  #aMiss{margin-top:44px;display:flex;flex-direction:column;align-items:center;gap:22px;opacity:0}
+  #zero{font-size:78px;font-weight:800;line-height:1;letter-spacing:-.01em;color:var(--red);
+    border:4px solid var(--red);border-radius:18px;padding:12px 44px;background:rgba(255,77,109,.08)}
+  #zeroNote{font-size:32px;line-height:40px;color:var(--muted)}
+  #zeroNote b{color:var(--ink);font-weight:660}
+  #zeroNote .ar{color:var(--teal);font-family:var(--mono)}
+
+  /* ---------- B · semantic layer ---------- */
+  #scB{padding:118px 120px 128px;display:flex;flex-direction:column;justify-content:center}
+  #bTitle{font-size:88px;line-height:1.05;font-weight:780;letter-spacing:-.02em}
+  #bTitle span{color:var(--teal)}
+  #bSub{margin-top:12px;font-size:34px;line-height:42px;color:var(--muted)}
+  #flow{display:flex;align-items:center;margin-top:40px;height:160px}
+  .node{position:relative;flex:1;height:160px;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;gap:8px;text-align:center;padding:12px 8px;
+    border:1px solid var(--line);border-radius:18px;
+    background:linear-gradient(180deg, rgba(17,26,41,.94), rgba(10,16,26,.94))}
+  .node .lbl{font-size:32px;font-weight:680;line-height:38px}
+  .node .tech{font-family:var(--mono);font-size:29px;line-height:36px;color:var(--dim);white-space:nowrap}
+  .arrow{flex:0 0 60px;display:flex;align-items:center;justify-content:center}
+  .arrow svg{width:60px;height:22px;overflow:visible}
+  .arrow path{stroke:var(--line2);stroke-width:2;fill:none}
+  .arrow polygon{fill:var(--line2)}
+  .arrow .pdot{fill:var(--teal);opacity:0}
+  #bFallback{align-self:center;margin-top:34px;font-family:var(--mono);font-size:30px;line-height:38px;
+    color:var(--muted);border:1px dashed var(--line2);border-radius:999px;padding:11px 28px;
+    background:rgba(13,20,32,.55)}
+  #bFallback .k{color:var(--teal)}
+  #bTail{margin-top:22px;font-size:31px;line-height:40px;color:var(--muted);text-align:center}
+  #bTail b{color:var(--ink);font-weight:640}
+  #bChips{display:flex;flex-wrap:wrap;justify-content:center;gap:12px 16px;width:1360px;
+    margin:34px auto 0}
+  .chip{font-family:var(--mono);font-size:29px;line-height:36px;color:var(--ink);
+    border:1px solid var(--line);border-radius:999px;padding:11px 24px;background:rgba(13,20,32,.8)}
+  .chip::before{content:"▸ ";color:var(--teal)}
+  .chip.hi{border-color:rgba(62,230,196,.35);color:var(--teal)}
+
+  /* ---------- C · terminal ---------- */
+  #scC{display:flex;align-items:center;justify-content:center}
+  #term{width:1560px;height:700px;border:1px solid var(--line);border-radius:20px;
+    background:rgba(9,14,22,.97);overflow:hidden;box-shadow:0 40px 120px rgba(0,0,0,.55);
+    display:flex;flex-direction:column}
+  #termHead{height:66px;display:flex;align-items:center;gap:12px;padding:0 28px;
+    border-bottom:1px solid var(--line);background:rgba(13,20,32,.92)}
+  .dot3{width:14px;height:14px;border-radius:50%}
+  #termTitle{margin-left:14px;font-family:var(--mono);font-size:29px;line-height:36px;color:var(--muted)}
+  #termBody{position:relative;padding:30px 44px;font-family:var(--mono);font-size:29px;line-height:46px;
+    flex:1;display:flex;flex-direction:column;justify-content:center}
+  .tl{display:none;position:relative;height:46px;white-space:pre}
+  .tx{display:inline-block;white-space:pre;will-change:clip-path}
+  .tl .pr{color:var(--teal)}
+  .tl .cm{color:var(--amber)}
+  .tl .st{color:var(--ink)}
+  .tl .sm{color:var(--teal)}
+  .tl .sf{color:var(--blue)}
+  .tl .wk{color:var(--amber)}
+  .tl .kw{color:var(--muted)}
+  .tl .mt{color:var(--dim)}
+  .tl .ok{color:var(--teal)}
+  .tl .sc{color:var(--violet)}
+  #cursor{position:absolute;width:16px;height:32px;background:var(--teal);top:0;left:0;opacity:0}
+
+  /* ---------- D · benchmark ---------- */
+  #scD{padding:112px 120px 116px;display:flex;flex-direction:column;justify-content:center;gap:20px}
+  #dTitle{font-size:60px;line-height:66px;font-weight:780;letter-spacing:-.02em}
+  #dTitle span{color:var(--teal)}
+  #dSub{font-size:31px;line-height:38px;color:var(--muted);margin-top:-8px}
+  #tiles{display:flex;gap:26px;margin-top:12px}
+  .tile{flex:1;min-height:210px;border:1px solid var(--line);border-radius:20px;padding:24px 26px;
+    background:linear-gradient(180deg, rgba(17,26,41,.92), rgba(10,16,26,.92));
+    display:flex;flex-direction:column;justify-content:center}
+  .tile .big{font-family:var(--mono);font-size:76px;font-weight:800;letter-spacing:-.03em;
+    color:var(--teal);line-height:1}
+  .tile .big small{font-size:36px;font-weight:700;letter-spacing:0}
+  .tile .cap{margin-top:12px;font-size:29px;line-height:37px;color:var(--muted)}
+  #insts{display:flex;gap:26px;margin-top:2px}
+  .inst{flex:1;min-height:150px;border:1px solid var(--line);border-left:3px solid var(--teal);
+    border-radius:16px;padding:18px 24px;background:rgba(13,20,32,.72);
+    display:flex;flex-direction:column;justify-content:center;gap:6px}
+  .inst .v{font-family:var(--mono);font-size:52px;font-weight:800;letter-spacing:-.02em;
+    color:var(--ink);line-height:1;white-space:nowrap}
+  .inst .v .u{font-size:31px;font-weight:700;color:var(--teal);letter-spacing:0}
+  .inst .cap{font-size:29px;line-height:36px;color:var(--muted)}
+  #badges{display:flex;gap:16px;flex-wrap:nowrap;margin-top:4px}
+  .badge{font-family:var(--mono);font-size:29px;line-height:36px;color:var(--ink);
+    border:1px solid var(--line);border-radius:999px;padding:11px 24px;background:rgba(13,20,32,.8);white-space:nowrap}
+  .badge::before{content:"▸ ";color:var(--teal)}
+
+  /* ---------- E · close ---------- */
+  #scE{display:flex;flex-direction:column;align-items:center;justify-content:center;
+    padding:120px 120px 130px;gap:28px;text-align:center}
+  #eBrand{font-size:112px;line-height:1.04;font-weight:800;letter-spacing:-.03em}
+  #eBrand span{color:var(--teal)}
+  #ePipe{font-family:var(--mono);font-size:34px;line-height:42px;color:var(--amber);
+    border:1px solid var(--line);border-radius:14px;padding:14px 32px;background:rgba(13,20,32,.88)}
+  #eRule{width:340px;height:2px;background:linear-gradient(90deg,transparent,var(--line2),transparent)}
+  #eTag{font-size:44px;line-height:54px;color:var(--muted)}
+  #eTools{font-family:var(--mono);font-size:29px;line-height:38px;color:var(--dim);letter-spacing:.03em}
+  #eTools b{color:var(--ink);font-weight:600}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="grid"></div>
+  <div id="vignette"></div>
+
+  <!-- persistent chrome -->
+  <header id="chromeTop">
+    <div id="brandBox"><span id="brandMark"></span><span id="brandText">JAI CONTEXT RETRIEVAL</span></div>
+    <span class="chap" data-c="0">A · GANCHO</span>
+    <span class="chap" data-c="1">B · CAPA SEMÁNTICA</span>
+    <span class="chap" data-c="2">C · TERMINAL</span>
+    <span class="chap" data-c="3">D · BENCHMARK</span>
+    <span class="chap" data-c="4">E · CIERRE</span>
+  </header>
+  <div id="railTrack"></div>
+  <div id="railFill"></div>
+
+  <!-- transition wipe -->
+  <div id="wipe"><div id="wipeGlow"></div><div id="wipeLine"></div></div>
+
+  <!-- A · hook -->
+  <section class="scene" id="scA">
+    <div id="aKicker">memoria de agente · búsqueda semántica</div>
+    <h1 id="aHero"><span class="w">Tu</span><span class="w">&nbsp;agente</span><span class="w em">&nbsp;lo</span><span class="w em">&nbsp;recuerda</span><span class="w">.</span></h1>
+    <div id="aUnderline"></div>
+    <div id="aQuery"><span id="aQueryText"><span class="cmd">smart_search</span>(<span class="str">"cómo conectar el servicio semántico"</span>)</span></div>
+    <div id="aMiss">
+      <div id="zero">0 resultados</div>
+      <div id="zeroNote">Sin coincidencia léxica <span class="ar">→</span> <b>respuesta vacía, no ruido</b>.</div>
+    </div>
+  </section>
+
+  <!-- B · semantic layer -->
+  <section class="scene" id="scB">
+    <div id="bTitle">JAI <span>Context Retrieval</span></div>
+    <div id="bSub">embeddings + rerank sobre las listas que ya tienes</div>
+    <div id="flow">
+      <div class="node" data-n="0"><div class="lbl">query</div><div class="tech">consulta</div></div>
+      <div class="arrow" data-a="0"></div>
+      <div class="node" data-n="1"><div class="lbl">embeddings</div><div class="tech">qwen3 · 4096d</div></div>
+      <div class="arrow" data-a="1"></div>
+      <div class="node" data-n="2"><div class="lbl">rerank</div><div class="tech">top-N · 20</div></div>
+      <div class="arrow" data-a="2"></div>
+      <div class="node" data-n="3"><div class="lbl">fusión</div><div class="tech">weighted · rrf</div></div>
+      <div class="arrow" data-a="3"></div>
+      <div class="node" data-n="4"><div class="lbl">tiers</div><div class="tech">z-score · margen</div></div>
+    </div>
+    <div id="bFallback"><span class="k">fallback</span> KeywordProvider (stdlib) · 0.1 ms · sin red · 0 dependencias</div>
+    <div id="bTail"><b>smart_search</b> reordena · <b>find_related</b> descubre · <b>build_context</b> empaqueta</div>
+    <div id="bChips">
+      <div class="chip hi">L0–L5 · MemoryManager</div>
+      <div class="chip">dreaming pass</div>
+      <div class="chip">build_context(max_tokens)</div>
+      <div class="chip">scope filters</div>
+      <div class="chip">local-only guard</div>
+    </div>
+  </section>
+
+  <!-- C · terminal -->
+  <section class="scene" id="scC">
+    <div id="term">
+      <div id="termHead">
+        <span class="dot3" style="background:#ff5f57"></span>
+        <span class="dot3" style="background:#febc2e"></span>
+        <span class="dot3" style="background:#28c840"></span>
+        <span id="termTitle">smart_search — jai-context-retrieval</span>
+      </div>
+      <div id="termBody"></div>
+    </div>
+  </section>
+
+  <!-- D · benchmark -->
+  <section class="scene" id="scD">
+    <div id="dTitle">Medido, no <span>prometido</span>.</div>
+    <div id="dSub">instrumentos offline · 1.628 tests · e2e 13/13</div>
+    <div id="tiles">
+      <div class="tile" data-t="0"><div class="big" data-count="75">0</div><div class="cap">queries en el benchmark, sin regresión léxica</div></div>
+      <div class="tile" data-t="1"><div class="big" data-count="0">0</div><div class="cap">dependencias requeridas — fallback puro stdlib</div></div>
+      <div class="tile" data-t="2"><div class="big">0.1<small> ms</small></div><div class="cap">fallback keyword, sin red, nunca falla</div></div>
+      <div class="tile" data-t="3"><div class="big">3<small> tiers</small></div><div class="cap">smart · soft · weak + keyword</div></div>
+    </div>
+    <div id="insts">
+      <div class="inst" data-i="0"><div class="v">6/6</div><div class="cap">metamórficas · invariantes de rank</div></div>
+      <div class="inst" data-i="1"><div class="v">10/10</div><div class="cap">defectos sembrados detectados</div></div>
+      <div class="inst" data-i="2"><div class="v">0.583 <span class="u">/ 0.333</span></div><div class="cap">mutation score + survivor backlog</div></div>
+      <div class="inst" data-i="3"><div class="v">+0.240</div><div class="cap">bootstrap pareado recall@1 · CI 95% ±0.097</div></div>
+    </div>
+    <div id="badges">
+      <div class="badge">MCP server</div>
+      <div class="badge">Plugin Pi</div>
+      <div class="badge">Caché por hash</div>
+      <div class="badge">Telemetría opcional</div>
+      <div class="badge">NaN sin costo</div>
+    </div>
+  </section>
+
+  <!-- E · close -->
+  <section class="scene" id="scE">
+    <div id="eBrand">JAI <span>Context Retrieval</span></div>
+    <div id="ePipe">pip install -e .</div>
+    <div id="eRule"></div>
+    <div id="eTag">Recupera lo que quieres decir, no solo lo que escribes.</div>
+    <div id="eTools"><b>smart_search</b> · <b>find_related</b> · <b>build_context</b> · MCP · Pi · stdlib fallback</div>
+  </section>
+</div>
+
+<script>
+/* ---------- deterministic timeline: every visual is a pure function of t ---------- */
+const DUR = 30.0;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const lerp = (a, b, p) => a + (b - a) * p;
+const easeOut = p => 1 - Math.pow(1 - p, 3);
+const easeInOut = p => p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+const easeOutBack = (p, s = 1.7) => 1 + (s + 1) * Math.pow(p - 1, 3) + s * Math.pow(p - 1, 2);
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+
+/* ---------- B flow arrows + flowing particles ---------- */
+const arrowSVG = '<svg viewBox="0 0 60 22"><path d="M0 11 H44"/><polygon points="44,4 56,11 44,18"/>' +
+  '<circle class="pdot" r="4.5"/><circle class="pdot" r="4.5"/></svg>';
+$$('.arrow').forEach(a => { a.innerHTML = arrowSVG; });
+const nodes = $$('.node');
+const arrows = $$('.arrow');
+const pdots = arrows.map(a => Array.from(a.querySelectorAll('.pdot')));
+
+/* ---------- C terminal lines: [startSec, durSec, html] ---------- */
+const TERM_LINES = [
+  [14.40, 0.80, '<span class="pr">&gt;&gt;&gt;</span> <span class="sm">smart_search</span>(<span class="st">"cómo conectar el servicio semántico"</span>)'],
+  [15.30, 0.50, '<span class="ok">tier: smart</span> <span class="mt">·</span> <span class="kw">hybrid 0.87</span>  <span class="mt">|</span> <span class="st">NAN_API_KEY — configurar credencial</span>'],
+  [15.95, 0.50, '<span class="sf">tier: soft </span> <span class="mt">·</span> <span class="kw">hybrid 0.52</span>  <span class="mt">|</span> <span class="st">proveedor NaN — modelo por defecto</span>'],
+  [16.60, 0.50, '<span class="wk">tier: weak </span> <span class="mt">·</span> <span class="kw">hybrid 0.31</span>  <span class="mt">|</span> <span class="st">providers registry — registro</span>'],
+  [17.30, 0.70, '<span class="pr">&gt;&gt;&gt;</span> <span class="sm">build_context</span>(<span class="st">"errores de deploy"</span>, <span class="cm">max_tokens=2000</span>)'],
+  [18.20, 0.45, '<span class="sc">scope:</span> <span class="st">{"project": "ai_suite"}</span> <span class="mt">·</span> <span class="ok">local-only → solo loopback</span>'],
+  [18.85, 0.45, '<span class="mt">text · items · dropped · tokens_used — presupuesto estricto</span>'],
+  [19.50, 0.45, '<span class="mt">provider: nan · cache: content-hash · degrada y lo dice</span>'],
+  [20.10, 0.65, '<span class="ok">fallback: KeywordProvider (stdlib) · 0.1 ms · sin red, nunca falla</span>'],
+];
+const termBody = $('#termBody');
+const lineEls = TERM_LINES.map(([s, d, html]) => {
+  const el = document.createElement('span');
+  el.className = 'tl';
+  const tx = document.createElement('span');
+  tx.className = 'tx';
+  tx.innerHTML = html;
+  el.appendChild(tx);
+  termBody.appendChild(el);
+  return { el, tx, s, d };
+});
+const cur = document.createElement('span');
+cur.id = 'cursor';
+termBody.appendChild(cur);
+
+/* ---------- scene fades / transitions ---------- */
+function sceneFade(el, t, tin, tout, inDur = 0.5, outDur = 0.42) {
+  const pin = easeOut(seg(t, tin, tin + inDur));
+  const pout = easeInOut(seg(t, tout - outDur, tout));
+  const o = pin * (1 - pout);
+  el.style.opacity = o.toFixed(4);
+  el.style.transform = `translateY(${((1 - pin) * 24 - pout * 18).toFixed(2)}px) scale(${(0.994 + 0.006 * pin - 0.003 * pout).toFixed(4)})`;
+  el.style.visibility = o <= 0.001 ? 'hidden' : 'visible';
+}
+
+const CHAP_STARTS = [-10, 6.5, 14.0, 22.0, 27.5];
+const CHAP_ENDS = [6.5, 14.0, 22.0, 27.5, 99];
+const chapEls = $$('.chap');
+
+function updateChrome(t) {
+  chapEls.forEach((el, i) => {
+    /* sequential, never overlapping: outgoing clears before the incoming label arrives */
+    const a = i === 0 ? 1 : easeOut(seg(t, CHAP_STARTS[i], CHAP_STARTS[i] + 0.16));
+    const b = i === chapEls.length - 1 ? 1 : 1 - easeOut(seg(t, CHAP_ENDS[i] - 0.16, CHAP_ENDS[i]));
+    el.style.opacity = (a * b).toFixed(3);
+  });
+  $('#railFill').style.width = (clamp(t / DUR) * 1680).toFixed(1) + 'px';
+}
+
+function updateWipe(t) {
+  const cuts = [6.5, 14.0, 22.0, 27.5];
+  let best = 0, y = 0;
+  for (const b of cuts) {
+    const p = (t - (b - 0.42)) / 0.84;
+    if (p > 0 && p < 1) {
+      const o = Math.pow(Math.sin(Math.PI * p), 1.2) * 0.9;
+      if (o > best) { best = o; y = lerp(300, 780, easeInOut(p)); }
+    }
+  }
+  const w = $('#wipe');
+  w.style.opacity = best.toFixed(3);
+  w.style.transform = `translateY(${y.toFixed(1)}px)`;
+}
+
+/* ---------- A ---------- */
+const heroWords = $$('#aHero .w');
+const aQueryText = $('#aQueryText');
+
+function renderA(t) {
+  const k = easeOut(seg(t, -0.55, 0.1));
+  const kicker = $('#aKicker');
+  kicker.style.opacity = k.toFixed(3);
+  kicker.style.transform = `translateY(${((1 - k) * 14).toFixed(2)}px)`;
+
+  heroWords.forEach((w, i) => {
+    const p = easeOut(seg(t, -0.5 + i * 0.05, -0.05 + i * 0.05));
+    w.style.opacity = clamp(p).toFixed(3);
+    w.style.transform = `translateY(${((1 - p) * 44).toFixed(2)}px)`;
+  });
+
+  const ul = easeOut(seg(t, 0.35, 1.05));
+  const underline = $('#aUnderline');
+  underline.style.width = (560 * ul).toFixed(1) + 'px';
+  underline.style.opacity = (ul * 0.95).toFixed(3);
+
+  const q = easeOut(seg(t, 1.15, 1.65));
+  const fadeDim = lerp(1, 0.55, seg(t, 3.9, 4.4));
+  const query = $('#aQuery');
+  query.style.opacity = (q * fadeDim).toFixed(3);
+  query.style.transform = `translateY(${((1 - q) * 24).toFixed(2)}px)`;
+  const tp = seg(t, 1.55, 3.05);
+  aQueryText.style.clipPath = `inset(0 ${((1 - tp) * 100).toFixed(2)}% 0 0)`;
+
+  const miss = seg(t, 3.35, 3.6);
+  const sealP = clamp((t - 3.35) / 0.5);
+  const back = easeOutBack(sealP);
+  const missWrap = $('#aMiss');
+  missWrap.style.opacity = miss.toFixed(3);
+  const shakeT = seg(t, 3.82, 4.2);
+  const sh = (t > 3.82 && t < 4.2) ? Math.sin((t - 3.82) * Math.PI * 2 * 5) * (1 - shakeT) * 7 : 0;
+  const zero = $('#zero');
+  zero.style.transform = `translateX(${sh.toFixed(2)}px) scale(${(0.72 + 0.28 * back).toFixed(4)})`;
+  zero.style.opacity = clamp(sealP * 3).toFixed(3);
+
+  const note = easeOut(seg(t, 4.35, 4.95));
+  const zeroNote = $('#zeroNote');
+  zeroNote.style.opacity = note.toFixed(3);
+  zeroNote.style.transform = `translateY(${((1 - note) * 18).toFixed(2)}px)`;
+}
+
+/* ---------- B ---------- */
+const chips = $$('.chip');
+function renderB(t) {
+  const title = $('#bTitle');
+  const pT = easeOut(seg(t, 6.7, 7.25));
+  title.style.opacity = pT.toFixed(3);
+  title.style.transform = `translateY(${((1 - pT) * 26).toFixed(2)}px)`;
+  const pS = easeOut(seg(t, 7.05, 7.6));
+  const sub = $('#bSub');
+  sub.style.opacity = pS.toFixed(3);
+  sub.style.transform = `translateY(${((1 - pS) * 20).toFixed(2)}px)`;
+
+  /* node wave pulse travelling along the chain */
+  const waveActive = seg(t, 8.9, 9.3);
+  const wpos = t >= 8.9 ? ((t - 8.9) * 1.15) % 5.6 : -10;
+  nodes.forEach((n, i) => {
+    const p = easeOut(seg(t, 7.55 + i * 0.14, 8.05 + i * 0.14));
+    const near = (t >= 8.9 && wpos <= 4.6) ? Math.max(0, 1 - Math.abs(i - wpos)) : 0;
+    n.style.opacity = p.toFixed(3);
+    n.style.transform = `translateY(${((1 - p) * 30).toFixed(2)}px)`;
+    n.style.borderColor = near > 0.02
+      ? `rgba(62,230,196,${(0.16 + 0.55 * near).toFixed(3)})`
+      : (p > 0.5 ? 'rgba(28,40,57,1)' : 'rgba(28,40,57,1)');
+    n.style.boxShadow = near > 0.02
+      ? `0 0 0 1px rgba(62,230,196,${(0.22 * near).toFixed(3)}), 0 0 ${(32 * near).toFixed(1)}px rgba(62,230,196,${(0.13 * near).toFixed(3)})`
+      : 'none';
+  });
+
+  arrows.forEach((a, i) => {
+    const p = easeOut(seg(t, 7.78 + i * 0.14, 8.18 + i * 0.14));
+    a.style.opacity = p.toFixed(3);
+    const dots = pdots[i];
+    dots.forEach((dot, j) => {
+      if (t < 8.9) { dot.setAttribute('opacity', '0'); return; }
+      const u = ((t - 8.9) * 0.85 + i * 0.17 + j * 0.5) % 1;
+      const env = Math.sin(Math.PI * u);
+      dot.setAttribute('cx', (2 + u * 42).toFixed(1));
+      dot.setAttribute('cy', '11');
+      dot.setAttribute('opacity', (env * waveActive * p).toFixed(3));
+    });
+  });
+
+  const f = easeOut(seg(t, 9.9, 10.5));
+  const fb = $('#bFallback');
+  fb.style.opacity = f.toFixed(3);
+  fb.style.transform = `translateY(${((1 - f) * 20).toFixed(2)}px)`;
+
+  const tl = easeOut(seg(t, 10.5, 11.1));
+  const tail = $('#bTail');
+  tail.style.opacity = tl.toFixed(3);
+  tail.style.transform = `translateY(${((1 - tl) * 18).toFixed(2)}px)`;
+
+  chips.forEach((c, i) => {
+    const p = easeOut(seg(t, 11.25 + i * 0.13, 11.75 + i * 0.13));
+    c.style.opacity = p.toFixed(3);
+    c.style.transform = `translateY(${((1 - p) * 20).toFixed(2)}px)`;
+  });
+}
+
+/* ---------- C ---------- */
+function renderC(t) {
+  const pW = easeOut(seg(t, 14.05, 14.55));
+  const term = $('#term');
+  term.style.opacity = pW.toFixed(3);
+  term.style.transform = `translateY(${((1 - pW) * 26).toFixed(2)}px) scale(${(0.99 + 0.01 * pW).toFixed(4)})`;
+
+  let lastVisible = -1;
+  let activeIdx = -1;
+  lineEls.forEach((line, i) => {
+    const p = seg(t, line.s, line.s + line.d);
+    if (p > 0) {
+      line.el.style.display = 'block';
+      if (line.fullW === undefined) {
+        line.fullW = line.tx.getBoundingClientRect().width;
+      }
+      line.tx.style.clipPath = `inset(0 ${((1 - p) * 100).toFixed(2)}% 0 0)`;
+      lastVisible = i;
+      if (p < 1) activeIdx = i;
+    } else {
+      line.el.style.display = 'none';
+    }
+  });
+
+  /* cursor sits at the typed edge of the active line; blinks when idle */
+  const curLine = activeIdx >= 0 ? activeIdx : lastVisible;
+  if (curLine >= 0) {
+    const line = lineEls[curLine];
+    const p = curLine === activeIdx ? seg(t, line.s, line.s + line.d) : 1;
+    const pFull = line.fullW === undefined ? 1 : line.fullW;
+    cur.style.opacity = activeIdx >= 0 ? '1' : (Math.floor(t * 2) % 2 === 0 ? '1' : '0');
+    cur.style.left = (line.el.offsetLeft + pFull * p + 4).toFixed(1) + 'px';
+    cur.style.top = (line.el.offsetTop + 7).toFixed(1) + 'px';
+  } else {
+    cur.style.opacity = '0';
+  }
+}
+
+/* ---------- D ---------- */
+const tiles = $$('.tile');
+const insts = $$('.inst');
+const badges = $$('.badge');
+function renderD(t) {
+  const pT = easeOut(seg(t, 22.15, 22.7));
+  const title = $('#dTitle');
+  title.style.opacity = pT.toFixed(3);
+  title.style.transform = `translateY(${((1 - pT) * 24).toFixed(2)}px)`;
+  const pS = easeOut(seg(t, 22.35, 22.9));
+  const sub = $('#dSub');
+  sub.style.opacity = pS.toFixed(3);
+  sub.style.transform = `translateY(${((1 - pS) * 16).toFixed(2)}px)`;
+
+  tiles.forEach((tile, i) => {
+    const p = easeOut(seg(t, 22.55 + i * 0.13, 23.1 + i * 0.13));
+    tile.style.opacity = p.toFixed(3);
+    tile.style.transform = `translateY(${((1 - p) * 34).toFixed(2)}px)`;
+    const counter = tile.querySelector('[data-count]');
+    if (counter) {
+      const target = parseInt(counter.dataset.count, 10);
+      const cp = easeOut(seg(t, 22.8 + i * 0.13, 24.0 + i * 0.13));
+      counter.textContent = String(Math.round(target * cp));
+    }
+  });
+
+  insts.forEach((el, i) => {
+    const p = easeOut(seg(t, 24.15 + i * 0.14, 24.7 + i * 0.14));
+    el.style.opacity = p.toFixed(3);
+    el.style.transform = `translateY(${((1 - p) * 26).toFixed(2)}px)`;
+  });
+
+  badges.forEach((b, i) => {
+    const p = easeOut(seg(t, 25.55 + i * 0.09, 26.0 + i * 0.09));
+    b.style.opacity = p.toFixed(3);
+    b.style.transform = `translateY(${((1 - p) * 18).toFixed(2)}px)`;
+  });
+}
+
+/* ---------- E ---------- */
+function renderE(t) {
+  const pB = easeOut(seg(t, 27.75, 28.35));
+  const brand = $('#eBrand');
+  brand.style.opacity = pB.toFixed(3);
+  brand.style.transform = `scale(${(0.96 + 0.04 * pB).toFixed(4)})`;
+
+  const pP = easeOut(seg(t, 28.15, 28.75));
+  const pipe = $('#ePipe');
+  pipe.style.opacity = pP.toFixed(3);
+  pipe.style.transform = `translateY(${((1 - pP) * 18).toFixed(2)}px)`;
+
+  const pR = easeOut(seg(t, 28.45, 29.0));
+  $('#eRule').style.width = (340 * pR).toFixed(1) + 'px';
+  $('#eRule').style.opacity = pR.toFixed(3);
+
+  const pT = easeOut(seg(t, 28.6, 29.15));
+  const tag = $('#eTag');
+  tag.style.opacity = pT.toFixed(3);
+  tag.style.transform = `translateY(${((1 - pT) * 16).toFixed(2)}px)`;
+
+  const pTool = easeOut(seg(t, 28.95, 29.45));
+  const tools = $('#eTools');
+  tools.style.opacity = pTool.toFixed(3);
+  tools.style.transform = `translateY(${((1 - pTool) * 14).toFixed(2)}px)`;
+}
+
+/* ---------- master render ---------- */
+function renderAt(t) {
+  t = clamp(t, 0, DUR);
+  updateChrome(t);
+  updateWipe(t);
+  sceneFade($('#scA'), t, -0.6, 6.72);
+  sceneFade($('#scB'), t, 6.30, 14.20);
+  sceneFade($('#scC'), t, 13.80, 22.20);
+  sceneFade($('#scD'), t, 21.80, 27.80);
+  sceneFade($('#scE'), t, 27.38, 99, 0.55, 0.42);
+  renderA(t);
+  renderB(t);
+  renderC(t);
+  renderD(t);
+  renderE(t);
+}
+
+window.__renderAt = renderAt;
+window.__DUR = DUR;
+
+/* ---------- preview playback ---------- */
+const params = new URLSearchParams(location.search);
+if (params.has('t')) {
+  renderAt(parseFloat(params.get('t') || '0'));
+} else if (params.has('capture')) {
+  renderAt(parseFloat(params.get('capture') || '0'));
+} else {
+  let t0 = null;
+  function loop(ts) {
+    if (t0 === null) t0 = ts;
+    const t = ((ts - t0) / 1000) % DUR;
+    renderAt(t);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
