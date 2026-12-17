@@ -2,9 +2,10 @@
 Tests for the token-budgeted, priority-ordered context builder (T3 / S6).
 
 Covers: strict budget boundary, priority ordering (score, trust, recency,
-input-index tie-break), dedup by id and by normalized content, skipped-larger
-fits, zero/negative budget, empty input, injectable token counter, title/id
-rendering, and input immutability.
+input-index tie-break), boolean signals are not numeric, dedup by id and by
+normalized content, skipped-larger fits, zero/negative budget, empty input,
+injectable token counter, title/id rendering, public ``ContextBundle``
+defaults, and input immutability.
 """
 
 import copy
@@ -130,6 +131,31 @@ def test_missing_optional_fields_do_not_crash_and_sort_last():
     b = build_context(results, max_tokens=10_000)
     assert [r.get("id") for r in b.items] == ["full", None]
     assert len(b.items) == 2
+
+
+def test_boolean_values_are_not_numeric_signals():
+    """``_as_float`` rejects bools: ``score=True`` is not a score of 1.0.
+
+    A boolean score falls through to the next score key instead, and a
+    boolean trust scores 0.0 -- exactly like a missing field does.
+    """
+    results = [
+        {"id": "bool", "content": "b", "score": True},
+        {"id": "num", "content": "n", "score": 0.9},
+        {"id": "fallback", "content": "f", "score": True, "hybrid_score": 0.8},
+        {"id": "hybrid", "content": "h", "hybrid_score": 0.85},
+    ]
+    b = build_context(results, max_tokens=10_000)
+    # num 0.9, then hybrid 0.85, then fallback via its hybrid key (0.8, not
+    # 1.0 from the bool score), then bool at 0.0.
+    assert [r["id"] for r in b.items] == ["num", "hybrid", "fallback", "bool"]
+
+    trust_results = [
+        {"id": "bool_trust", "content": "b", "score": 0.5, "trust": True},
+        {"id": "num_trust", "content": "n", "score": 0.5, "trust": 0.9},
+    ]
+    b_trust = build_context(trust_results, max_tokens=10_000)
+    assert [r["id"] for r in b_trust.items] == ["num_trust", "bool_trust"]
 
 
 # --- strict budget ----------------------------------------------------------
@@ -265,3 +291,13 @@ def test_bundle_fields_types():
     assert isinstance(b.dropped, list)
     assert isinstance(b.tokens_used, int)
     assert b.max_tokens == 50
+
+
+def test_context_bundle_defaults_are_zero_and_empty():
+    """``ContextBundle`` is public: constructing it directly yields the
+    documented defaults -- zero tokens, empty lists."""
+    b = ContextBundle(text="t")
+    assert b.items == []
+    assert b.dropped == []
+    assert b.tokens_used == 0
+    assert b.max_tokens == 0

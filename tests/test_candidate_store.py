@@ -19,6 +19,9 @@ default. Rules pinned here, and nothing else:
   terms, ``top_k <= 0``, an unreadable store;
 * ordering is deterministic, and a tie keeps the store's own order: insertion
   order for ``memory``, the SQL's ``created_at`` tie-break for ``engram``;
+* the scope contract this module also owns: ``normalize_scope`` identities
+  (stripped; empty or blank becomes ``None``), ``scope_matches`` exact fields
+  with wildcards, and inclusive expiry;
 * importing the module loads no optional vector dependency, no adapter is
   imported at module load, and ``dependencies`` stays empty.
 
@@ -53,8 +56,10 @@ from candidate_store import (  # noqa: E402
     EngramCandidateStore,
     InMemoryCandidateStore,
     ReadOnlyCandidateStoreError,
+    normalize_scope,
     register_candidate_source,
     resolve_candidate_source,
+    scope_matches,
 )
 from providers import Provider  # noqa: E402
 from sources import EngramSource, TEMPORAL_METADATA_PREFIX  # noqa: E402
@@ -307,6 +312,51 @@ def test_memory_is_always_available_and_never_reports_an_error():
     assert store.last_error is None
 
 
+# --- the scope contract: identities, exact fields and expiry --------------
+
+SCOPE_KEYS = {
+    "kind",
+    "project",
+    "user",
+    "agent",
+    "visibility",
+    "trust",
+    "created_at",
+    "expires_at",
+}
+
+
+def test_normalize_scope_strips_identities_and_blank_becomes_none():
+    """An identity is a stripped string; empty or blank becomes ``None`` --
+    never the empty string and never a made-up identity."""
+    scope = normalize_scope(
+        {"kind": "project", "project": "  ai_suite  ", "user": "   "}
+    )
+    assert set(scope) == SCOPE_KEYS
+    assert scope["kind"] == "project"
+    assert scope["project"] == "ai_suite"
+    assert scope["user"] is None
+
+
+def test_scope_exact_fields_match_and_absent_fields_are_wildcards():
+    item = {"id": 1, "scope": {"kind": "project", "project": "ai_suite"}}
+    assert scope_matches(item, {"kind": "project"}) is True
+    # Wildcard: an absent filter field matches any item value.
+    assert scope_matches(item, {}) is True
+    assert scope_matches(item, {"kind": "personal"}) is False
+
+
+def test_expired_items_are_excluded_unless_include_expired():
+    now = 1_800_000_000.0
+    expired = {"id": 1, "scope": {"expires_at": now - 1}}
+    boundary = {"id": 2, "scope": {"expires_at": now}}  # expires_at <= now: expired
+    future = {"id": 3, "scope": {"expires_at": now + 1}}
+    assert scope_matches(expired, {}, now=now) is False
+    assert scope_matches(boundary, {}, now=now) is False
+    assert scope_matches(future, {}, now=now) is True
+    assert scope_matches(expired, {"include_expired": True}, now=now) is True
+
+
 # --- availability and last_error -----------------------------------------
 
 
@@ -344,6 +394,14 @@ def test_engram_last_error_survives_a_failed_read_and_clears_on_success(engram_d
     healthy = EngramCandidateStore(db_path=engram_db)
     assert healthy.search("worktree isolation")
     assert healthy.last_error is None
+
+
+def test_non_positive_top_k_requests_no_read_and_records_no_error(tmp_path):
+    """``top_k=0`` asks for nothing: the source is never read, so an
+    unreadable store stays silent -- a refused read is not a failed read."""
+    store = EngramCandidateStore(db_path=str(tmp_path / "absent.db"))
+    assert store.search("worktree isolation", top_k=0) == []
+    assert store.last_error is None
 
 
 def test_engram_adapter_does_not_write_to_the_database(engram_db):
