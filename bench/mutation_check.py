@@ -145,9 +145,11 @@ class _OperatorTransformer(ast.NodeTransformer):
 
     ``only_index`` selects which mutation opportunity to apply (``None`` =
     apply all, used for the discovery pass that records sites). Opportunities
-    are counted in visit order, so a single-site pass reproduces exactly the
-    site recorded at that index in the discovery pass -- even when two nodes
-    share a line/col (e.g. nested ``a + b - c``).
+    are counted in visit order, and only a node the operator would actually
+    change consumes an index -- so a single-site pass reproduces exactly the
+    site recorded at that index in the discovery pass, even when two nodes
+    share a line/col (e.g. nested ``a + b - c``) or when a visit encounters
+    nodes the operator cannot flip (e.g. ``is``/``in`` for ``cmp_flip``).
     """
 
     operator: str = ""
@@ -195,12 +197,15 @@ class _CmpFlip(_OperatorTransformer):
         self.generic_visit(node)
         new_ops: List[ast.cmpop] = []
         for op in node.ops:
-            index = self._next_index()
-            if type(op) in self.flips and self._selected(index):
-                new_ops.append(self.flips[type(op)]())
-                self._record(node)
-            else:
-                new_ops.append(op)
+            if type(op) in self.flips:
+                # Only flippable ops consume an index: counting every op would
+                # desynchronize the apply pass from the discovery list.
+                index = self._next_index()
+                if self._selected(index):
+                    new_ops.append(self.flips[type(op)]())
+                    self._record(node)
+                    continue
+            new_ops.append(op)
         node.ops = new_ops
         return node
 
@@ -266,12 +271,15 @@ class _MembershipFlip(_OperatorTransformer):
         self.generic_visit(node)
         new_ops: List[ast.cmpop] = []
         for op in node.ops:
-            index = self._next_index()
-            if type(op) in self.flips and self._selected(index):
-                new_ops.append(self.flips[type(op)]())
-                self._record(node)
-            else:
-                new_ops.append(op)
+            if type(op) in self.flips:
+                # Only flippable ops consume an index: counting every op would
+                # desynchronize the apply pass from the discovery list.
+                index = self._next_index()
+                if self._selected(index):
+                    new_ops.append(self.flips[type(op)]())
+                    self._record(node)
+                    continue
+            new_ops.append(op)
         node.ops = new_ops
         return node
 
@@ -303,17 +311,24 @@ def generate_candidates(source: str, module_rel: str) -> List[Candidate]:
     with exactly that one site changed.
     """
     candidates: List[Candidate] = []
+    original = ast.unparse(ast.parse(source))
     for operator in OPERATORS:
         discovery = _TRANSFORMERS[operator]()
         discovery.visit(ast.parse(source))
         for index, (line, col) in enumerate(discovery.sites):
             mutated = _apply_operator(source, operator, only_index=index)
+            mutated_source = ast.unparse(mutated)
+            if mutated_source == original:
+                # Defensive invariant: every operator changes its site, so an
+                # identical "mutant" is a no-op and must never be emitted (a
+                # site-indexing regression guard, pinned by the bench tests).
+                continue
             candidates.append(
                 Candidate(
                     operator=operator,
                     line=line,
                     col=col,
-                    source=ast.unparse(mutated),
+                    source=mutated_source,
                 )
             )
     return candidates

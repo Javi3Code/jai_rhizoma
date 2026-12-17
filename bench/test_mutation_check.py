@@ -125,6 +125,182 @@ def test_every_generated_mutant_compiles():
             ast.parse(m.source)
 
 
+# --- site-indexing regression: the flippable-only counter ---------------------
+
+# ``is`` and ``in`` are comparison ops that cmp_flip cannot flip and
+# membership_flip cannot flip. A counter that counts *every* comparison op
+# desynchronizes the single-site apply pass from the discovery list and emits
+# mutants byte-identical to the original (or mutates the wrong site).
+CMP_MIXED_SRC = '''\
+def f(a, b, c):
+    if a is b:
+        return a < c
+    return c in b
+'''
+
+CHAINED_CMP_SRC = '''\
+def g(a, b, c):
+    return a < b <= c
+'''
+
+CMP_FLIP_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
+MEMBERSHIP_FLIP_OPS = (ast.In, ast.NotIn)
+_REAL_MODULES = ("src/context_builder.py", "src/candidate_store.py")
+
+
+def _nodes_at(tree, line, col, kind):
+    return [n for n in ast.walk(tree)
+            if isinstance(n, kind) and n.lineno == line and n.col_offset == col]
+
+
+def _flipped_op_pair(original_op, mutant_op):
+    """True when ``mutant_op`` is exactly the swap/flip of ``original_op``."""
+    flips = {
+        ast.Lt: ast.LtE, ast.LtE: ast.Lt,
+        ast.Gt: ast.GtE, ast.GtE: ast.Gt,
+        ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
+        ast.In: ast.NotIn, ast.NotIn: ast.In,
+        ast.Add: ast.Sub, ast.Sub: ast.Add,
+        ast.And: ast.Or, ast.Or: ast.And,
+    }
+    return flips.get(type(original_op)) is type(mutant_op)
+
+
+def test_cmp_flip_counts_only_flippable_ops():
+    candidates = [c for c in mc.generate_candidates(CMP_MIXED_SRC, "src/mixed.py")
+                  if c.operator == "cmp_flip"]
+    # Only ``a < c`` is a cmp_flip site; ``is`` and ``in`` are not.
+    assert len(candidates) == 1
+    original = ast.unparse(ast.parse(CMP_MIXED_SRC))
+    assert candidates[0].source != original  # never a no-op mutant
+    assert "a <= c" in candidates[0].source
+    assert "a is b" in candidates[0].source
+    assert "c in b" in candidates[0].source
+
+
+def test_membership_flip_counts_only_flippable_ops():
+    candidates = [c for c in mc.generate_candidates(CMP_MIXED_SRC, "src/mixed.py")
+                  if c.operator == "membership_flip"]
+    # Only ``c in b`` is a membership_flip site; ``is`` and ``<`` are not.
+    assert len(candidates) == 1
+    original = ast.unparse(ast.parse(CMP_MIXED_SRC))
+    assert candidates[0].source != original
+    assert "c not in b" in candidates[0].source
+    assert "a < c" in candidates[0].source
+    assert "a is b" in candidates[0].source
+
+
+def test_chained_compare_flips_each_op_at_its_own_index():
+    """Preservation: two flippable ops on one Compare node stay two sites,
+    each flipping exactly one op (the discovery list records the node twice)."""
+    candidates = [c for c in mc.generate_candidates(CHAINED_CMP_SRC, "src/chained.py")
+                  if c.operator == "cmp_flip"]
+    assert len(candidates) == 2
+    original = ast.unparse(ast.parse(CHAINED_CMP_SRC))
+    sources = {c.source for c in candidates}
+    assert len(sources) == 2
+    assert original not in sources
+    assert any("a <= b <= c" in s for s in sources)
+    assert any("a < b < c" in s for s in sources)
+
+
+def test_no_generated_mutant_is_identical_to_the_original():
+    """The identity invariant over the *full* candidate set: every emitted
+    candidate actually changes the module. A byte-identical "mutant" is a
+    no-op that would inflate the survivor count."""
+    for rel in _REAL_MODULES:
+        source = (REPO_ROOT / rel).read_text()
+        original = ast.unparse(ast.parse(source))
+        for candidate in mc.generate_candidates(source, rel):
+            mutated = ast.unparse(ast.parse(candidate.source))
+            assert mutated != original, (
+                rel, candidate.operator, candidate.line, candidate.col
+            )
+
+
+def test_mutant_ids_are_unique_and_stable():
+    for rel in _REAL_MODULES:
+        source = (REPO_ROOT / rel).read_text()
+        a = mc.generate_mutants(source, rel, seed=42, max_mutants=50)
+        b = mc.generate_mutants(source, rel, seed=42, max_mutants=50)
+        assert [m.id for m in a] == [m.id for m in b]
+        ids = [m.id for m in a]
+        assert len(ids) == len(set(ids))
+
+
+def _own_sig(node):
+    """Signature of a node's own fields, excluding AST children.
+
+    Two structurally identical trees differ at exactly one node when a
+    single-site mutant is applied, and that node is the one whose own
+    fields changed (the flipped cmpop/binop/boolop, the tweaked constant).
+    """
+    parts = []
+    for field, value in ast.iter_fields(node):
+        if isinstance(value, ast.AST):
+            continue
+        if isinstance(value, list) and any(isinstance(v, ast.AST) for v in value):
+            continue
+        parts.append((field, repr(value)))
+    return (type(node).__name__, tuple(parts))
+
+
+def test_reported_location_points_at_the_mutated_node():
+    """The reported line/col must be the node the mutant source actually
+    changed -- not a neighbouring node reached through a desynchronized
+    index. For every shape-preserving operator the mutant tree differs from
+    the original in exactly one node's own fields, and the reported node is
+    that node (a constant) or its direct parent carrying the changed child
+    (a compare/binop/boolop); for unary_negate the USub count drops by one
+    and the reported node is the dropped UnaryOp."""
+    for rel in _REAL_MODULES:
+        source = (REPO_ROOT / rel).read_text()
+        original_tree = ast.parse(source)
+        for candidate in mc.generate_candidates(source, rel):
+            mutant_tree = ast.parse(candidate.source)
+            op = candidate.operator
+            where = (rel, candidate.operator, candidate.line, candidate.col)
+            if op == "unary_negate":
+                def usub_count(tree):
+                    return sum(
+                        1 for n in ast.walk(tree)
+                        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub)
+                    )
+                assert usub_count(mutant_tree) == usub_count(original_tree) - 1, where
+                reported = _nodes_at(original_tree, candidate.line, candidate.col, ast.UnaryOp)
+                assert reported and isinstance(reported[0].op, ast.USub), where
+                continue
+            o_nodes = list(ast.walk(original_tree))
+            m_nodes = list(ast.walk(mutant_tree))
+            assert len(o_nodes) == len(m_nodes), where
+            diffs = [(o, m) for o, m in zip(o_nodes, m_nodes)
+                     if _own_sig(o) != _own_sig(m)]
+            assert len(diffs) == 1, (where, len(diffs))
+            o, m = diffs[0]
+            if op in ("cmp_flip", "membership_flip"):
+                expected = CMP_FLIP_OPS if op == "cmp_flip" else MEMBERSHIP_FLIP_OPS
+                # The changed node is the cmpop itself; the reported node is
+                # the Compare that carries it.
+                assert type(o) in expected and _flipped_op_pair(o, m), where
+                reported = _nodes_at(original_tree, candidate.line, candidate.col, ast.Compare)
+                assert reported, where
+                assert any(type(x) is type(o) for x in reported[0].ops), where
+            elif op == "arith_swap":
+                assert type(o) in (ast.Add, ast.Sub) and _flipped_op_pair(o, m), where
+                reported = _nodes_at(original_tree, candidate.line, candidate.col, ast.BinOp)
+                assert reported and type(reported[0].op) is type(o), where
+            elif op == "bool_swap":
+                assert type(o) in (ast.And, ast.Or) and _flipped_op_pair(o, m), where
+                reported = _nodes_at(original_tree, candidate.line, candidate.col, ast.BoolOp)
+                assert reported and type(reported[0].op) is type(o), where
+            elif op == "const_int_tweak":
+                assert isinstance(o, ast.Constant) and m.value == o.value + 1, where
+                assert (o.lineno, o.col_offset) == (candidate.line, candidate.col), where
+            elif op == "const_bool_flip":
+                assert isinstance(o, ast.Constant) and m.value is (not o.value), where
+                assert (o.lineno, o.col_offset) == (candidate.line, candidate.col), where
+
+
 # --- arithmetic ---------------------------------------------------------------
 
 def test_wilson_interval_arithmetic():
