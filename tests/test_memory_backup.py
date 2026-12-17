@@ -919,10 +919,16 @@ def test_memory_backup_is_stdlib_only():
 
 
 def test_no_other_src_module_imports_memory_backup():
-    """The module is never default-wired: nothing in src/ imports it."""
+    """The module is never default-wired: nothing on the retrieval path imports it.
+
+    jai_cli.py is exempt: it is the explicit product CLI wrapper
+    (odd/tasks/product-scale.md P1), not the retrieval path -- it imports this
+    module only when an operator runs `jai-ctx backup/restore`, so the default
+    wiring stays inert.
+    """
     offenders = []
     for name in sorted(os.listdir(SRC)):
-        if not name.endswith(".py") or name == "memory_backup.py":
+        if not name.endswith(".py") or name in ("memory_backup.py", "jai_cli.py"):
             continue
         text = Path(SRC, name).read_text(encoding="utf-8")
         if "memory_backup" in text:

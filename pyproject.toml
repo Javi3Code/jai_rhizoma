@@ -19,6 +19,9 @@ classifiers = [
 ]
 dependencies = []
 
+[project.scripts]
+jai-ctx = "jai_cli:main"
+
 [project.optional-dependencies]
 nan = ["openai>=1.0"]
 dev = ["pytest>=8.0"]
@@ -67,6 +70,7 @@ py-modules = [
   "graph_ports",
   "neo4j_port",
   "context_builder",
+  "jai_cli",
 ]
 
 [tool.pytest.ini_options]

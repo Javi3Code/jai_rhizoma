@@ -114,6 +114,17 @@ def test_cache_maintenance_is_shipped_by_the_package():
     assert "cache_maintenance" in _pyproject()["tool"]["setuptools"]["py-modules"]
 
 
+def test_jai_cli_is_shipped_by_the_package():
+    """The P1 pin: the unified product CLI must be installable with the wheel."""
+    assert "jai_cli" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
+def test_jai_ctx_console_script_is_declared():
+    """The P1 pin: ``jai-ctx`` must be a declared console script over ``jai_cli:main``."""
+    scripts = _pyproject()["project"].get("scripts", {})
+    assert scripts.get("jai-ctx") == "jai_cli:main"
+
+
 def test_dependencies_stay_empty():
     """The zero-dependency contract is unchanged."""
     assert _pyproject()["project"]["dependencies"] == []
