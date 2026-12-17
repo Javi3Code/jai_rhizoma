@@ -291,6 +291,21 @@ criterion is a measured trigger, never a preference.
 Suite state with the wave: **2351 passed, 186 subtests**, zero failures at HEAD `8d2c86c`;
 installed-extension sync 6 OK; corpus 79 queries / published baseline 75 unchanged.
 
+### 5.9 The DNA/RNA model (pointer)
+
+The DNA/RNA layered memory model — DNA = durable source-of-truth records (manager
+ledger, episodic log, sidecars, graph, envelope, backups, retention, schema,
+salience/valence), RNA = content-addressed regenerable expression (embedding/rerank
+caches, working/short-term, activation, metamemory confidence, transactive index),
+translation = per-query output never persisted as truth (ranking/fusion, context
+builder, scope guard) — is documented with a per-module map, measured evidence and
+the common-sense invariants in `design/memory-architecture.md` (*DNA/RNA layered
+memory model (source of truth vs derived expression)*). The recorded consequence:
+embeddings are RNA — persistence is for speed, not truth; the plan is consistent
+cache persistence across presets/transports plus opt-in pruning of stale
+fingerprints, while the vector index stays deferred under the measured reopen
+condition (p95 54.1 ms at 8 000 docs, §5.8).
+
 ## 6. Honest caveats
 
 - **The `obsolete_recovered` limitation of §5.3 was real and is now repaired on the keyword path.**

@@ -708,6 +708,75 @@ own-scenario measurement (S18). The task/commit/evidence map is `design/audit-in
 
 Suite state at the wave's HEAD `8d2c86c`: 2351 passed, 186 subtests, zero failures.
 
+## DNA/RNA layered memory model (source of truth vs derived expression)
+
+The model names the division of labour the shipped storage/memory modules already
+obey, and makes the backup and invalidation rules explicit. **DNA (source of
+truth)**: durable, versioned/append-only records that can be audited and backed
+up; losing derived data never loses DNA. **RNA (derived expression)**:
+content-addressed, regenerable data computed from DNA plus a fingerprint
+(model/endpoint/params); rebuildable on miss, invalidated by key change, never
+authoritative. **Translation (protein)**: the per-query output (ranking, fusion,
+context builder bundle) handed to the LLM; never persisted as truth. The
+division is `[inferred]` metaphor for orientation; module facts and measured
+numbers are **verified** (read/measured in this repository).
+
+| Role | Module | Path (commit) | Mechanism | Measured evidence |
+| --- | --- | --- | --- | --- |
+| DNA | MemoryManager durable ledger | `src/memory_manager.py` (`76e3a9d`) | opt-in `path=`, versioned deterministic JSON, atomic replace after every mutation | restart fidelity 34/34 exact values |
+| DNA | episodic log | `src/memory_stack.py` (`60f1764`) | versioned JSON append-only log, atomic, loud | 2/2 episodes exact, provenance 2/2, 0 duplicates across restart |
+| DNA | long-term adapter JSON; facade wiki/provenance/links/invalidations sidecars | `src/memory_stack.py`, `src/jai_context_retrieval.py` | durable records and append-only sidecars | checksum-exact across backup restore (4/4, `8d2c86c`) |
+| DNA | MemoryGraph sqlite sidecar | `src/memory_graph.py` | bitemporal relations with validity windows; no delete/invalidate verb | read-only, one-hop budget (storage audit, §5.8) |
+| DNA | retention archival | `src/memory_retention.py` (`89dafe7`) | append-only `archived_at` stamp; nothing deleted or edited | `no_item_deleted` true (retention slice) |
+| DNA | A2A envelope | `src/memory_envelope.py` (`2c33f6f`) | portable DNA transcript, `envelope_version` 1, append-only merge | merge conflict-preserving: added 2 / already_present 1 / conflicting 1 |
+| DNA | backup bundles | `src/memory_backup.py` (`8d2c86c`) | deterministic zip, per-file sha256, kind registry, two-phase restore | 4/4 checksum-exact, byte-identical zip |
+| DNA | prospective / procedural records | `src/memory_prospective.py` (`ee0c5ae`), `src/memory_procedural.py` (`eb31465`) | durable when the host persists them | deterministic scenario metrics |
+| DNA | schema records | `src/memory_schema.py` (`5ef4484`) | DNA-derived gists, traceable via `source_ids` | coverage 0.889 (16/18), compression 0.333 |
+| DNA | salience/valence metadata | `Observation` fields through the lifecycle (T31 `dfb597d`) | recorded affective signals, aggregated max/mean | aggregation accuracy under seeded metadata |
+| RNA | embedding cache | `src/stores.py` `EmbeddingStore` | key sha256(fingerprint + prepared text); snapshot + JSONL journal + compaction | restart hits proven; endpoint/model change → miss; corrupt → empty + recompute |
+| RNA | rerank cache | `src/stores.py` `RerankStore` | versioned envelope, version 2 | version mismatch reads as empty |
+| RNA | working memory L0 + short-term adapter | `src/memory_stack.py` | in-memory by design (bounded LRU) | capacity/LRU metrics (executive slice, T39) |
+| RNA | activation / priming map | `src/memory_activation.py` (`91404d7`) | spreading activation computed per query over `MemoryGraph` | activation slice (chain + hub) |
+| RNA | metamemory confidence | `src/metamemory.py` (`7daff62`, `13b6146`) | confidence from ranking results | ECE 4/7 (≈0.571) on the calibration slice |
+| RNA | transactive index | `src/memory_transactive.py` (`d881f74`) | read-only who-knows-what index over DNA/scopes | transactive slice |
+| Translation | SmartRetrieval ranking/fusion, gating/tiering | `src/smart_retrieval.py`, `src/fusion.py`, `src/gating.py` | per-query output handed to the caller; never stored | measured ranking evidence (§5.5) |
+| Translation | context builder bundle | `src/context_builder.py` | token-budgeted assembly; not stored | tokens/packing metrics |
+| Translation | scope guard (fidelity mechanism) | `src/memory_scope_guard.py` (`bb7c9b0`) | opt-in deny-unscoped enforcement at the storage boundary | guarded 3/12 vs raw 12/12, denied 9, 0 leaks |
+
+Common-sense invariants:
+
+1. DNA is the only source of truth: a corrupt RNA disappears and recomputes
+   (the cache corrupt→empty path, `src/stores.py`); a DNA record is never lost.
+2. Backup prioritisation: DNA must be backed up — the `src/memory_backup.py`
+   kind registry covers every durable sidecar; RNA is optional and
+   reconstructible, so losing a cache costs latency, never truth.
+3. Every RNA artifact carries the DNA/model fingerprint that produced it: the
+   cache key includes the provider fingerprint (`src/stores.py:199,479`), so an
+   endpoint/model change invalidates rather than mislabels.
+4. The past is never edited: supersession/archival close validity windows and
+   append history (`contradiction`, `memory_retention`, reflection supersede);
+   nothing is physically deleted.
+5. Traceability ADN→ARN→respuesta (DNA→RNA→answer) runs through provenance
+   (`MemoryManager.sources_for`/`origin_chain`), schema `source_ids` and the
+   wiki provenance sidecar; conflicts are reported, never averaged
+   (`MergeReport`, `contradiction.decide`).
+6. Every layer claim carries a measured number; S18 respected — own
+   deterministic scenarios labelled, no cross-benchmark percentage comparisons.
+7. Bounded the same way as the rest of the library: stdlib-only, inert unless
+   opted in, result contract frozen.
+
+**Embedding persistence consequence.** Embeddings are RNA: persistence is for
+speed, not truth. The best plan is consistent persistence of the cache across
+presets/transports (snapshot + JSONL journal + compaction, already shipped) plus
+safe opt-in pruning of stale fingerprints; the vector index stays deferred until
+the measured reopen condition (≳50,000 docs, or p95 > 200–500 ms, or a semantic
+ANN bottleneck — `bench/scaling_bench.py` measured p95 54.1 ms at 8 000 docs,
+linear, §5.8).
+
+**Reopen conditions.** None new: every layer named above is shipped, measured
+and bounded by invariant 7; the out-of-scope boundaries and their reopen
+conditions stay in *Out-of-scope boundaries and reopen conditions* above.
+
 ## Open questions
 
 1. Who schedules `digest`? The design keeps it a manual/explicit curation step
