@@ -245,6 +245,156 @@ def test_invalid_top_k_is_loud(bad):
     )
 
 
+# --- partial-selection equivalence: the optimization's exactness contract ------
+
+
+def _reference_search(index: KeywordIndex, query: str, top_k):
+    """Full-sort reference: the pre-optimization search algorithm, verbatim.
+
+    Counts the query tokens' postings, sorts the entire hit set by
+    ``ranking_key`` and slices to ``top_k`` -- the algorithm the optimized
+    search replaced. The differential tests below pin the optimized path
+    against it, so any divergence in counting, ranking, tie-break or slicing
+    fails here. It reads the index's own postings and instants on purpose:
+    the reference must reproduce the pre-optimization hit-set order exactly,
+    including the tie order for stringified-id collisions.
+    """
+    query_tokens = list(dict.fromkeys(tokenize(query)))
+    if not query_tokens:
+        return []
+    hits: dict = {}
+    for token in query_tokens:
+        for doc_id in index._postings.get(token, ()):
+            hits[doc_id] = hits.get(doc_id, 0) + 1
+    if not hits:
+        return []
+    denominator = len(query_tokens)
+    ranked = sorted(
+        (
+            (ranking_key(doc_id, count / denominator, index._instants.get(doc_id)),
+             doc_id, count / denominator)
+            for doc_id, count in hits.items()
+        ),
+        key=lambda item: item[0],
+    )
+    results = [SearchHit(doc_id, score) for _, doc_id, score in ranked]
+    return results[:top_k] if top_k is not None else results
+
+
+def _exhaustive_top_k(query: str, docs: list[dict], top_k):
+    """Independent reference: keyword_score over the whole corpus, then slice.
+
+    Shares no code with the index: it re-scores every document with the shipped
+    ``keyword_score`` and ranks with the index's documented tie-break, dropping
+    zero-score rows (the index abstains on them) before slicing to ``top_k``.
+    """
+    scored = []
+    for doc in docs:
+        score = keyword_score(query, doc)
+        scored.append(
+            (ranking_key(doc["id"], score, doc_instant(doc)), doc["id"], score)
+        )
+    scored.sort(key=lambda item: item[0])
+    rows = [(doc_id, score) for _, doc_id, score in scored if score > 0.0]
+    return rows[:top_k] if top_k is not None else rows
+
+
+def _mixed_id_corpus(seed: int, size: int) -> list[dict]:
+    """Seeded corpus mixing int and str ids, recency, and duplicate tokens."""
+    rng = random.Random(seed)
+    docs = []
+    for i in range(1, size + 1):
+        words = [rng.choice(VOCAB) for _ in range(rng.randint(1, 15))]
+        doc = {"id": i, "title": f"note {i}", "content": " ".join(words)}
+        if i % 4 == 0:
+            doc["updated_at"] = "2020-01-01T00:00:00"
+        if i % 5 == 0:
+            doc["updated_at"] = "2024-06-01T12:00:00"
+        docs.append(doc)
+    # A stringified-id collision pair: int 900 and str "900" share every
+    # ranking_key component, so the tie-break below the score is the only thing
+    # separating them -- the exact case the partial path must not reorder.
+    docs.append({"id": 900, "title": "collide", "content": "token bucket rate"})
+    docs.append({"id": "900", "title": "collide", "content": "token bucket rate"})
+    return docs
+
+
+@pytest.mark.parametrize("seed", [42, 7, 1234])
+def test_partial_selection_is_byte_identical_to_the_full_sort(seed):
+    """Every top_k value: the optimized search equals the full-sort reference.
+
+    Covers the edges the optimization touches -- top_k None, 1, small, the hit
+    set size, above it, and far above -- plus duplicate query tokens,
+    abstention queries and stringified-id collisions, on seeded random corpora.
+    """
+    docs = _mixed_id_corpus(seed, 60)
+    index = KeywordIndex(docs)
+    rng = random.Random(seed + 1)
+    queries = [
+        " ".join(rng.choice(VOCAB) for _ in range(rng.randint(1, 4)))
+        for _ in range(10)
+    ]
+    queries += [
+        "token token token", "TOKEN bucket", "", "the and of",
+        "!!! ???", "zzzznomatchqqqq",
+    ]
+    n = len(docs)
+    for query in queries:
+        for top_k in (None, 1, 2, 3, 5, n, n + 10, 1000):
+            expected = _reference_search(index, query, top_k)
+            assert index.search(query, top_k=top_k) == expected, (query, top_k)
+
+
+@pytest.mark.parametrize("seed", [42, 7])
+def test_partial_selection_matches_the_exhaustive_scorer(seed):
+    """Independent check: index top_k == keyword_score top_k, every edge.
+
+    The reference re-scores the whole corpus with the shipped scorer, so a
+    counting, ranking or slicing divergence in the index fails here too --
+    with no shared code between the two arms.
+    """
+    docs = _seeded_corpus(40, seed)
+    index = KeywordIndex(docs)
+    rng = random.Random(seed + 2)
+    queries = [
+        " ".join(rng.choice(VOCAB) for _ in range(rng.randint(1, 4)))
+        for _ in range(8)
+    ]
+    queries += _edge_queries()
+    n = len(docs)
+    for query in queries:
+        for top_k in (None, 1, 2, 5, n, n + 10):
+            assert index.search(query, top_k=top_k) == _exhaustive_top_k(
+                query, docs, top_k
+            ), (query, top_k)
+
+
+def test_tie_order_under_stringified_id_collisions_is_preserved():
+    """The one ranking_key tie: equal stringified ids keep the hit-set order.
+
+    int 1 and str "1" produce identical ranking keys, so the tie-break below
+    the score is the hit set's own order -- the stable full sort's order. The
+    partial path must not reorder them (a heap selection without a position
+    tie-break would). The dated pair leads; within each pair the order is the
+    hit set's, asserted as sets because set-iteration order is not part of the
+    documented contract.
+    """
+    docs = [
+        {"id": 1, "title": "a", "content": "token"},
+        {"id": "1", "title": "a", "content": "token"},
+        {"id": 2, "title": "a", "content": "token", "updated_at": "2024-01-01T00:00:00"},
+        {"id": "2", "title": "a", "content": "token", "updated_at": "2024-01-01T00:00:00"},
+    ]
+    index = KeywordIndex(docs)
+    for top_k in (None, 1, 2, 3, 4, 10):
+        assert index.search("token", top_k=top_k) == _reference_search(
+            index, "token", top_k
+        )
+    hits = index.search("token")
+    assert {hit.id for hit in hits[:2]} == {2, "2"}  # dated pair leads
+    assert {hit.id for hit in hits[2:]} == {1, "1"}  # undated pair follows
+
+
 # --- add / replace / remove ---------------------------------------------------
 
 

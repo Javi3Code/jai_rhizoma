@@ -73,6 +73,7 @@ Opt-in
 
 from __future__ import annotations
 
+import heapq
 import re
 from collections.abc import Mapping
 from datetime import datetime
@@ -324,6 +325,45 @@ class KeywordIndex:
         full corpus -- and each hit's score is ``hits / distinct_query_tokens``,
         the same rational number ``keyword_score`` divides, so the float is
         bit-identical. ``top_k`` must be ``None`` or a positive integer.
+
+        Algorithm and complexity (measured on the dense synthetic corpus of
+        ``bench/scaling_bench.py``, where one query token can name thousands of
+        documents and the hit set dwarfs ``top_k``):
+
+        1. Tokenize and de-duplicate the query -- O(|q|).
+        2. Count the overlap per candidate: walk every query token's posting set
+           once and increment that document's count -- O(sum of the query
+           tokens' posting sizes). Documents with zero overlap never enter the
+           count, so the work is proportional to the hit set, not the corpus.
+        3. Rank, and only rank what can matter:
+
+           * ``top_k`` is ``None`` or ``>= len(hits)``: sort the whole hit set by
+             ``ranking_key`` -- O(h log h), the pre-optimization path, kept for
+             the "return everything" case where a partial selection has nothing
+             to save.
+           * ``top_k`` is a positive integer smaller than the hit set: a
+             size-``top_k`` min-heap over the overlap counts finds the
+             ``top_k``-th largest count -- the score threshold a document must
+             reach to hold a top slot (O(h log top_k), integer comparisons
+             only, no ranking key built). Every document below the threshold is
+             provably outside the result, so on a dense posting list the ranking
+             keys are built only for the candidates that reach it. Then
+             ``heapq.nsmallest`` picks the best ``top_k`` among those candidates
+             by ``ranking_key`` -- O(c log top_k), c <= h.
+
+        Exactness of the partial path (why the differential tests exist): the
+        threshold filter removes only documents that cannot outrank the
+        ``top_k``-th best -- at least ``top_k`` documents reach the threshold,
+        and a lower count means a strictly lower score -- so the result is
+        byte-identical to the full sort for every input: same ids, same scores,
+        same order, every ``top_k`` value including ``None``. ``ranking_key`` is
+        a total order whenever stringified ids are unique; when two distinct ids
+        stringify equal (the one documented caveat), the heap key carries the
+        candidate's position in the hit set, reproducing the stable sort's
+        tie-break exactly.
+
+        Complexity: counting O(sum |postings|); ranking O(h log h) on the full
+        path, O(h log top_k + c log top_k) on the partial path with c <= h.
         """
         if not isinstance(query, str):
             raise TypeError(
@@ -348,6 +388,43 @@ class KeywordIndex:
             # Zero overlap with every indexed document: abstain.
             return []
         denominator = len(query_tokens)
+        if top_k is not None and top_k < len(hits):
+            # Partial selection: never sort the whole hit set when top_k is small.
+            # 1) threshold = the top_k-th largest overlap count, via a min-heap
+            #    of size top_k (integer comparisons only, no ranking key yet).
+            count_heap: list[int] = []
+            for count in hits.values():
+                if len(count_heap) < top_k:
+                    heapq.heappush(count_heap, count)
+                elif count > count_heap[0]:
+                    heapq.heapreplace(count_heap, count)
+            threshold = count_heap[0]
+            # 2) only candidates reaching the threshold can hold a top slot.
+            candidates = [
+                (doc_id, count)
+                for doc_id, count in hits.items()
+                if count >= threshold
+            ]
+            # 3) the best top_k among the candidates. The candidate's position
+            #    rides along in the heap key so ranking_key ties (stringified-id
+            #    collisions) keep the hit set's own order, exactly like the
+            #    stable full sort below.
+            selected = heapq.nsmallest(
+                top_k,
+                (
+                    (
+                        ranking_key(
+                            doc_id, count / denominator, self._instants.get(doc_id)
+                        ),
+                        position,
+                        doc_id,
+                        count / denominator,
+                    )
+                    for position, (doc_id, count) in enumerate(candidates)
+                ),
+                key=lambda item: (item[0], item[1]),
+            )
+            return [SearchHit(doc_id, score) for _, _, doc_id, score in selected]
         ranked = sorted(
             (
                 (ranking_key(doc_id, count / denominator, self._instants.get(doc_id)),
