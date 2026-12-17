@@ -57,6 +57,7 @@ py-modules = [
   "memory_activation",
   "memory_schema",
   "memory_transactive",
+  "memory_view_export",
   "metamemory",
   "wiki_form",
   "graph_ports",

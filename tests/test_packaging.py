@@ -89,6 +89,11 @@ def test_memory_transactive_is_shipped_by_the_package():
     assert "memory_transactive" in _pyproject()["tool"]["setuptools"]["py-modules"]
 
 
+def test_memory_view_export_is_shipped_by_the_package():
+    """The T44 pin: the memory-view exporter module must be installable."""
+    assert "memory_view_export" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
 def test_dependencies_stay_empty():
     """The zero-dependency contract is unchanged."""
     assert _pyproject()["project"]["dependencies"] == []
