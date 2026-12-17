@@ -120,7 +120,18 @@ def test_the_published_descriptors_carry_those_constants():
     assert mcp.TOOLS["smart_search"]["description"] == mcp.SMART_SEARCH_DESCRIPTION
     assert mcp.TOOLS["find_related"]["description"] == mcp.FIND_RELATED_DESCRIPTION
     assert mcp.TOOLS["build_context"]["description"] == mcp.BUILD_CONTEXT_DESCRIPTION
-    assert list(mcp.TOOLS) == ["smart_search", "find_related", "build_context"]
+    # The memory-OS curation tools (P2) publish their own description constants.
+    assert mcp.TOOLS["prospective_due"]["description"] == mcp.PROSPECTIVE_DUE_DESCRIPTION
+    assert mcp.TOOLS["transactive_who_knows"]["description"] == mcp.TRANSACTIVE_WHO_KNOWS_DESCRIPTION
+    assert mcp.TOOLS["schema_derive"]["description"] == mcp.SCHEMA_DERIVE_DESCRIPTION
+    assert list(mcp.TOOLS) == [
+        "smart_search",
+        "find_related",
+        "build_context",
+        "prospective_due",
+        "transactive_who_knows",
+        "schema_derive",
+    ]
 
 
 if __name__ == "__main__":

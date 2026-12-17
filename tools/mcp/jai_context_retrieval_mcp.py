@@ -44,6 +44,9 @@ def resolve_cache_path(env_value: Optional[str]) -> Optional[str]:
 SMART_SEARCH_DESCRIPTION = "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings."
 FIND_RELATED_DESCRIPTION = "Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists."
 BUILD_CONTEXT_DESCRIPTION = "Assemble the definitive token-budgeted context for one prompt from ranked memories. It runs the same retrieval as smart_search — embeddings, rerank, calibrated fusion, optional scope filter — and packs the results into a strict max_tokens budget, ordered by relevance, trust and recency, deduplicated by id and content. It returns the bundle text, the included items, the dropped ones and the token counts. Use it when a prompt needs one packed context instead of a ranked list."
+PROSPECTIVE_DUE_DESCRIPTION = "Read-only query over prospective intentions, the memory-OS time and event surfaces. Pass intentions as JSON objects in the shipped Intention shape (id, content, trigger_kind 'at' or 'event', due_at for 'at' triggers, event for 'event' triggers, optional status, scope, created_at, completed_at) and now as a timezone-aware ISO-8601 instant: the clock is injected, never read from the system. It returns the ids due at now (inclusive boundary), the ids triggered by event when one is given, and the pending and upcoming sets, in the module's documented total order. Pure and deterministic: no writes, no network, no environment; a validation problem comes back as an error field, never a crash."
+TRANSACTIVE_WHO_KNOWS_DESCRIPTION = "Read-only who-knows-what query over memory records the caller already curated. Pass records in the shipped KnowsRecord shape (id, owner, scope_kind 'agent', 'project' or 'user', topics, tags, title, content, optional salience) and a query; it builds the transactive index and ranks owners by the documented evidence — topic exact match, tag exact match, overlapping keyword tokens — with an optional scope_kind narrow and limit. The index is a function of the data, never of the insertion order: pure, deterministic, stdlib-only. It never authorises anything across scopes — authorisation stays the caller's own scope filter."
+SCHEMA_DERIVE_DESCRIPTION = "Deterministic episode-to-schema gist extraction from the memory-OS schema surface. Pass episodes as JSON objects with id, title, content and optional tags; episodes are grouped by tag slug, groups below min_support (default 2) are skipped, and each surviving group yields one gist record (id, topic, gist, source_ids, tags, token_count, gist_coverage). Pure curation over explicit structured fields — no model, no network, no writes — and the result order is a documented total order, so two runs cannot disagree."
 
 # ---------------------------------------------------------------------------
 # Loadable tools (T2, S1/S2/S5).
@@ -65,7 +68,19 @@ BUILD_CONTEXT_DESCRIPTION = "Assemble the definitive token-budgeted context for 
 # ``build_context`` (T15 / S6) ships without a switch: it is always loaded,
 # like the server itself. The two retrieval tools above keep their switches,
 # and disabling one of them cannot hide ``build_context``.
-TOOL_ORDER: Tuple[str, ...] = ("smart_search", "find_related", "build_context")
+#
+# The three memory-OS curation tools (P2) ship without a switch too: they are
+# pure, read-only and deterministic — no retriever, no store, no environment —
+# so there is nothing a switch could protect, and like ``build_context`` they
+# are always published next to the retrieval tools.
+TOOL_ORDER: Tuple[str, ...] = (
+    "smart_search",
+    "find_related",
+    "build_context",
+    "prospective_due",
+    "transactive_who_knows",
+    "schema_derive",
+)
 
 TOOL_SWITCHES: Dict[str, str] = {
     "smart_search": "JAI_CTX_ENABLE_SMART_SEARCH",
@@ -179,6 +194,46 @@ TOOLS: Dict[str, Dict[str, Any]] = {
                 "scope": {"type": "object"},
             },
             "required": ["query", "max_tokens"],
+        },
+    },
+    "prospective_due": {
+        "name": "prospective_due",
+        "description": PROSPECTIVE_DUE_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "intentions": {"type": "array", "items": {"type": "object"}},
+                "now": {"type": "string"},
+                "event": {"type": "string"},
+            },
+            "required": ["intentions", "now"],
+        },
+    },
+    "transactive_who_knows": {
+        "name": "transactive_who_knows",
+        "description": TRANSACTIVE_WHO_KNOWS_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "records": {"type": "array", "items": {"type": "object"}},
+                "query": {"type": "string"},
+                "scope_kind": {"type": "string", "enum": ["agent", "project", "user"]},
+                "limit": {"type": "integer"},
+            },
+            "required": ["records", "query"],
+        },
+    },
+    "schema_derive": {
+        "name": "schema_derive",
+        "description": SCHEMA_DERIVE_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "episodes": {"type": "array", "items": {"type": "object"}},
+                "min_support": {"type": "integer"},
+                "max_gist_tokens": {"type": "integer"},
+            },
+            "required": ["episodes"],
         },
     },
 }
@@ -896,6 +951,269 @@ def run_build_context(
     }, None
 
 
+# ---------------------------------------------------------------------------
+# Memory-OS curation tools (P2): prospective_due, transactive_who_knows and
+# schema_derive. Three pure, read-only tools over the shipped memory-OS
+# modules. They share one contract: JSON in, JSON out, deterministic, stdlib
+# only, no writes, no network, no environment reads, and a validation problem
+# is a structured {"error": ...} result -- the same shape the Engram
+# degradation path already uses -- never a traceback on the protocol. The
+# shipped modules do the validating; these paths only translate the JSON input
+# into their record shapes and hand back their documented results.
+# ---------------------------------------------------------------------------
+
+# The fields a JSON intention may carry, exactly the Intention shape.
+_INTENTION_FIELDS = (
+    "id",
+    "content",
+    "trigger_kind",
+    "due_at",
+    "event",
+    "status",
+    "scope",
+    "created_at",
+    "completed_at",
+)
+
+# The fields a JSON knows-record may carry, exactly the KnowsRecord shape.
+# topics/tags arrive as JSON arrays and are converted to the tuples the
+# record demands; anything else reaches the constructor, which refuses it.
+_KNOWS_RECORD_FIELDS = (
+    "id",
+    "owner",
+    "scope_kind",
+    "topics",
+    "tags",
+    "title",
+    "content",
+    "salience",
+)
+_KNOWS_RECORD_TUPLE_FIELDS = ("topics", "tags")
+
+
+def _intention_from_mapping(item: Any, position: int):
+    """One JSON intention as a validated ``memory_prospective.Intention``.
+
+    A foreign element and an unknown field are both refused loudly with the
+    position, so a caller can never smuggle a shape the shipped record does not
+    carry; the module's own validation messages travel with the position.
+    """
+    import memory_prospective
+
+    if not isinstance(item, Mapping):
+        raise ValueError(
+            f"prospective_due: intention at position {position} must be an "
+            f"object, got {type(item).__name__}"
+        )
+    unknown = sorted(set(item) - set(_INTENTION_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"prospective_due: intention at position {position} has unknown "
+            f"field(s): {', '.join(unknown)}"
+        )
+    try:
+        return memory_prospective.Intention(
+            **{key: item[key] for key in _INTENTION_FIELDS if key in item}
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"prospective_due: intention at position {position}: {exc}"
+        ) from None
+
+
+def _knows_record_from_mapping(item: Any, position: int):
+    """One JSON record as a validated ``memory_transactive.KnowsRecord``.
+
+    Same refusal rule as the intention: a foreign element and an unknown field
+    are refused with the position, and topics/tags arrays are converted to the
+    tuples the record demands before the constructor validates them.
+    """
+    import memory_transactive
+
+    if not isinstance(item, Mapping):
+        raise ValueError(
+            f"transactive_who_knows: record at position {position} must be an "
+            f"object, got {type(item).__name__}"
+        )
+    unknown = sorted(set(item) - set(_KNOWS_RECORD_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"transactive_who_knows: record at position {position} has "
+            f"unknown field(s): {', '.join(unknown)}"
+        )
+    kwargs: Dict[str, Any] = {}
+    for key in _KNOWS_RECORD_FIELDS:
+        if key not in item:
+            continue
+        value = item[key]
+        if key in _KNOWS_RECORD_TUPLE_FIELDS:
+            if value is None:
+                value = ()
+            elif isinstance(value, (list, tuple)):
+                value = tuple(value)
+            # Anything else (a string included) reaches the constructor, which
+            # refuses it with the record's own message.
+        kwargs[key] = value
+    try:
+        return memory_transactive.KnowsRecord(**kwargs)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"transactive_who_knows: record at position {position}: {exc}"
+        ) from None
+
+
+def run_prospective_due(
+    arguments: Mapping[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The pure execution path for prospective_due. Returns (payload, error).
+
+    The injected clock is the caller's ``now`` -- validated by the shipped
+    module -- and the result is the documented total order of the module's own
+    query functions: due ids (inclusive boundary), triggered ids when an event
+    is given, every pending id, upcoming ids.
+    """
+    intentions = arguments.get("intentions")
+    now = arguments.get("now")
+    event = arguments.get("event")
+    if intentions is None:
+        return None, "Missing required parameter: intentions"
+    if now is None:
+        return None, "Missing required parameter: now"
+    if not isinstance(intentions, list):
+        return None, (
+            f"prospective_due: intentions must be an array, "
+            f"got {type(intentions).__name__}"
+        )
+    if event is not None and not isinstance(event, str):
+        return None, (
+            f"prospective_due: event must be a string, got {type(event).__name__}"
+        )
+    try:
+        import memory_prospective
+
+        items = tuple(
+            _intention_from_mapping(item, position)
+            for position, item in enumerate(intentions)
+        )
+        due = memory_prospective.due_intentions(items, now=now)
+        payload: Dict[str, Any] = {"due": [item.id for item in due]}
+        if event is not None:
+            triggered = memory_prospective.trigger_event(items, event, now=now)
+            payload["triggered"] = [item.id for item in triggered]
+        pending = memory_prospective.pending_intentions(items)
+        payload["pending"] = [item.id for item in pending]
+        upcoming = memory_prospective.upcoming_intentions(items, now=now)
+        payload["upcoming"] = [item.id for item in upcoming]
+    except (TypeError, ValueError) as exc:
+        return None, str(exc)
+    return payload, None
+
+
+def run_transactive_who_knows(
+    arguments: Mapping[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The pure execution path for transactive_who_knows. Returns (payload, error).
+
+    Builds the read-only index from the caller's records and answers the ranked
+    question the shipped module pins; scope_kind and limit travel through to it
+    unchanged, so its validation is the validation.
+    """
+    records = arguments.get("records")
+    query = arguments.get("query")
+    scope_kind = arguments.get("scope_kind")
+    limit = arguments.get("limit")
+    if records is None:
+        return None, "Missing required parameter: records"
+    if query is None:
+        return None, "Missing required parameter: query"
+    if not isinstance(records, list):
+        return None, (
+            f"transactive_who_knows: records must be an array, "
+            f"got {type(records).__name__}"
+        )
+    if not isinstance(query, str):
+        return None, (
+            f"transactive_who_knows: query must be a string, "
+            f"got {type(query).__name__}"
+        )
+    if scope_kind is not None and not isinstance(scope_kind, str):
+        return None, (
+            f"transactive_who_knows: scope_kind must be a string, "
+            f"got {type(scope_kind).__name__}"
+        )
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int)):
+        return None, (
+            f"transactive_who_knows: limit must be a positive integer, "
+            f"got {limit!r}"
+        )
+    try:
+        import memory_transactive
+
+        items = tuple(
+            _knows_record_from_mapping(item, position)
+            for position, item in enumerate(records)
+        )
+        index = memory_transactive.build_index(items)
+        matches = memory_transactive.who_knows(
+            index, query, scope_kind=scope_kind, limit=limit
+        )
+    except (TypeError, ValueError) as exc:
+        return None, str(exc)
+    return {
+        "matches": [{"owner": owner, "score": score} for owner, score in matches],
+        "count": len(matches),
+    }, None
+
+
+def run_schema_derive(
+    arguments: Mapping[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The pure execution path for schema_derive. Returns (payload, error).
+
+    Episodes travel as the mappings the shipped module already accepts; the
+    optional knobs are passed through only when present, so the module's own
+    documented priors (min_support 2, max_gist_tokens 6) stay the defaults.
+    Each derived record also carries its gist_coverage, measured over its own
+    sources -- cheap, deterministic, and the measurement S10 exists for.
+    """
+    episodes = arguments.get("episodes")
+    min_support = arguments.get("min_support")
+    max_gist_tokens = arguments.get("max_gist_tokens")
+    if episodes is None:
+        return None, "Missing required parameter: episodes"
+    if not isinstance(episodes, list):
+        return None, (
+            f"schema_derive: episodes must be an array, got {type(episodes).__name__}"
+        )
+    for name, value in (("min_support", min_support), ("max_gist_tokens", max_gist_tokens)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            return None, f"schema_derive: {name} must be an integer, got {value!r}"
+    try:
+        import memory_schema
+
+        kwargs: Dict[str, Any] = {}
+        if min_support is not None:
+            kwargs["min_support"] = min_support
+        if max_gist_tokens is not None:
+            kwargs["max_gist_tokens"] = max_gist_tokens
+        schemas = memory_schema.derive_schemas(episodes, **kwargs)
+        records = [
+            {
+                "id": schema.id,
+                "topic": schema.topic,
+                "gist": schema.gist,
+                "source_ids": list(schema.source_ids),
+                "tags": list(schema.tags),
+                "token_count": schema.token_count,
+                "gist_coverage": memory_schema.gist_coverage(episodes, schema),
+            }
+            for schema in schemas
+        ]
+    except (TypeError, ValueError) as exc:
+        return None, str(exc)
+    return {"schemas": records, "count": len(records)}, None
+
+
 def handle_call(
     name: str,
     arguments: Dict[str, Any],
@@ -955,6 +1273,24 @@ def handle_call(
         if error is not None:
             return {"error": error}
         return {"content": [{"type": "text", "text": json.dumps(bundle)}]}
+
+    elif name == "prospective_due":
+        payload, error = run_prospective_due(arguments)
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+    elif name == "transactive_who_knows":
+        payload, error = run_transactive_who_knows(arguments)
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+    elif name == "schema_derive":
+        payload, error = run_schema_derive(arguments)
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
 
     else:
         raise ValueError(f"Tool '{name}' not found")

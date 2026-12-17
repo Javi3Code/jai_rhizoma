@@ -3,13 +3,20 @@
 
 Spec: odd/tasks/jai-context-retrieval.md, task T2 (S1, S2, S5).
 
-Three tools ship here — ``smart_search``, ``find_related`` and ``build_context``
-(T15 / audit S6) — and the first two can be switched off without touching the
-other, the server or the routing. ``build_context`` ships **without a switch**:
-it is always loaded, like the server itself. Both switched tools are **enabled
-by default**, so an install that never mentions a switch publishes exactly the
-tools it published before plus ``build_context``: same names, same descriptions,
-same server prefix and same result envelope.
+Three retrieval tools ship here — ``smart_search``, ``find_related`` and
+``build_context`` (T15 / audit S6) — and the first two can be switched off
+without touching the other, the server or the routing. ``build_context`` ships
+**without a switch**: it is always loaded, like the server itself. Both
+switched tools are **enabled by default**, so an install that never mentions a
+switch publishes exactly the tools it published before plus ``build_context``:
+same names, same descriptions, same server prefix and same result envelope.
+
+Three further tools — ``prospective_due``, ``transactive_who_knows`` and
+``schema_derive`` (P2, the memory-OS curation surface) — ship on the MCP server
+**without a switch** either: they are pure, read-only and deterministic, so
+the server publishes them alongside the retrieval tools. The Pi extension
+keeps registering its own three tool definitions; the curation tools live on
+the MCP server surface only.
 
 One variable per switchable tool, named after it:
 
@@ -45,9 +52,21 @@ MCP_SERVER = os.path.join(REPO_ROOT, "tools", "mcp", "jai_context_retrieval_mcp.
 BRIDGE = os.path.join(REPO_ROOT, "tools", "settings", "settings_bridge.py")
 EXTENSION = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "index.ts")
 
-# The tools, in the order the server publishes them. ``build_context`` (T15)
-# has no switch, so it is always published.
-TOOL_NAMES = ["smart_search", "find_related", "build_context"]
+# The tools the MCP server publishes, in declaration order. ``build_context``
+# (T15) and the three memory-OS curation tools (P2) have no switch, so they are
+# always published.
+MCP_TOOL_NAMES = [
+    "smart_search",
+    "find_related",
+    "build_context",
+    "prospective_due",
+    "transactive_who_knows",
+    "schema_derive",
+]
+
+# The tools the Pi extension registers itself (``index.ts`` carries its own
+# tool definitions; the curation tools live on the MCP server surface only).
+EXTENSION_TOOL_NAMES = ["smart_search", "find_related", "build_context"]
 
 # Everything that could let the developer's own shell change what these tests
 # observe: a credential, an endpoint, a cache path, or a switch left exported.
@@ -175,7 +194,7 @@ def related_arguments():
 
 def test_default_env_lists_both_tools_in_declaration_order():
     with Server() as server:
-        assert server.tool_names() == TOOL_NAMES
+        assert server.tool_names() == MCP_TOOL_NAMES
 
 
 def test_the_enabled_tools_keep_their_names_descriptions_and_schemas():
@@ -186,7 +205,7 @@ def test_the_enabled_tools_keep_their_names_descriptions_and_schemas():
     assert by_name["smart_search"]["description"] == mcp.SMART_SEARCH_DESCRIPTION
     assert by_name["find_related"]["description"] == mcp.FIND_RELATED_DESCRIPTION
     assert by_name["build_context"]["description"] == mcp.BUILD_CONTEXT_DESCRIPTION
-    for name in TOOL_NAMES:
+    for name in MCP_TOOL_NAMES:
         assert by_name[name]["inputSchema"]["type"] == "object"
     assert by_name["smart_search"]["inputSchema"]["required"] == ["query"]
     assert by_name["find_related"]["inputSchema"]["required"] == ["obs_id"]
@@ -225,7 +244,7 @@ def test_the_result_envelope_is_unchanged_for_an_enabled_tool():
 
 def test_an_explicit_true_loads_the_tool():
     with Server({"JAI_CTX_ENABLE_SMART_SEARCH": "true"}) as server:
-        assert server.tool_names() == TOOL_NAMES
+        assert server.tool_names() == MCP_TOOL_NAMES
 
 
 # --------------------------------------------------------------------------
@@ -236,8 +255,10 @@ def test_an_explicit_true_loads_the_tool():
 @pytest.mark.parametrize(
     "variable, disabled, remaining",
     [
-        ("JAI_CTX_ENABLE_SMART_SEARCH", "smart_search", ["find_related", "build_context"]),
-        ("JAI_CTX_ENABLE_FIND_RELATED", "find_related", ["smart_search", "build_context"]),
+        ("JAI_CTX_ENABLE_SMART_SEARCH", "smart_search",
+         ["find_related", "build_context", "prospective_due", "transactive_who_knows", "schema_derive"]),
+        ("JAI_CTX_ENABLE_FIND_RELATED", "find_related",
+         ["smart_search", "build_context", "prospective_due", "transactive_who_knows", "schema_derive"]),
     ],
 )
 def test_each_switch_disables_only_its_own_tool(variable, disabled, remaining):
@@ -256,19 +277,30 @@ def test_both_switches_off_still_publishes_build_context():
             "JAI_CTX_ENABLE_FIND_RELATED": "false",
         }
     ) as server:
-        assert server.tool_names() == ["build_context"]
+        assert server.tool_names() == [
+            "build_context",
+            "prospective_due",
+            "transactive_who_knows",
+            "schema_derive",
+        ]
 
 
 @pytest.mark.parametrize("value", ["false", "FALSE", " false ", "0", "off", "no"])
 def test_every_off_spelling_disables_the_tool(value):
     with Server({"JAI_CTX_ENABLE_SMART_SEARCH": value}) as server:
-        assert server.tool_names() == ["find_related", "build_context"]
+        assert server.tool_names() == [
+            "find_related",
+            "build_context",
+            "prospective_due",
+            "transactive_who_knows",
+            "schema_derive",
+        ]
 
 
 @pytest.mark.parametrize("value", ["true", "TRUE", "1", "on", "yes"])
 def test_every_on_spelling_keeps_the_tool(value):
     with Server({"JAI_CTX_ENABLE_SMART_SEARCH": value}) as server:
-        assert server.tool_names() == TOOL_NAMES
+        assert server.tool_names() == MCP_TOOL_NAMES
 
 
 def test_calling_a_disabled_tool_is_refused_with_a_clear_error():
@@ -302,7 +334,7 @@ def test_a_disabled_tool_is_refused_by_handle_call_directly():
 def test_an_unrecognised_value_keeps_the_tool_and_says_so():
     """A typo must never look like a deliberate off: the tool stays and stderr says why."""
     with Server({"JAI_CTX_ENABLE_SMART_SEARCH": "flase"}) as server:
-        assert server.tool_names() == TOOL_NAMES
+        assert server.tool_names() == MCP_TOOL_NAMES
 
     # Read after the process is gone: the warning is written when the list is
     # built, not at exit.
@@ -329,11 +361,11 @@ def test_the_switches_are_one_variable_per_tool():
         "find_related": "enableFindRelated",
     }
     # The published order is the declaration order, so a client sees a stable list.
-    assert mcp.enabled_tool_names() == TOOL_NAMES
+    assert mcp.enabled_tool_names() == MCP_TOOL_NAMES
 
 
 def test_only_a_disabled_switch_removes_a_tool():
-    assert mcp.enabled_tool_names(env={}) == TOOL_NAMES
+    assert mcp.enabled_tool_names(env={}) == MCP_TOOL_NAMES
     assert "smart_search" not in mcp.enabled_tool_names(
         env={"JAI_CTX_ENABLE_SMART_SEARCH": "false"}
     )
@@ -470,7 +502,7 @@ def base_settings(**overrides):
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")
 def test_extension_registers_all_three_tools_by_default(tmp_path):
     observed = run_extension(str(tmp_path), base_settings())
-    assert [tool["name"] for tool in observed["tools"]] == TOOL_NAMES
+    assert [tool["name"] for tool in observed["tools"]] == EXTENSION_TOOL_NAMES
     assert observed["servers"] == []
     descriptions = {tool["name"]: tool["description"] for tool in observed["tools"]}
     assert descriptions["smart_search"] == mcp.SMART_SEARCH_DESCRIPTION
@@ -484,7 +516,7 @@ def test_extension_registers_all_three_tools_by_default(tmp_path):
     [
         ({"enableSmartSearch": False}, ["find_related", "build_context"]),
         ({"enableFindRelated": False}, ["smart_search", "build_context"]),
-        ({"enableSmartSearch": None, "enableFindRelated": None}, TOOL_NAMES),
+        ({"enableSmartSearch": None, "enableFindRelated": None}, EXTENSION_TOOL_NAMES),
     ],
 )
 def test_extension_registers_only_the_enabled_tools(tmp_path, overrides, expected):

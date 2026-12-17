@@ -131,7 +131,16 @@ def run_suite(env=None):
             list_req = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
             list_resp = send_request(list_req)
             assert list_resp["id"] == 2
-            assert len(list_resp["result"]["tools"]) == 3
+            # The three retrieval tools plus the three pure read-only memory-OS
+            # curation tools (P2), in declaration order.
+            assert [t["name"] for t in list_resp["result"]["tools"]] == [
+                "smart_search",
+                "find_related",
+                "build_context",
+                "prospective_due",
+                "transactive_who_knows",
+                "schema_derive",
+            ]
             print("PASSED: tools/list")
 
             # 3. Call smart_search (with keyword_results to avoid Engram dependencies in test)
@@ -235,8 +244,15 @@ def test_a_disabled_tool_is_neither_listed_nor_callable():
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
         )
         # ``build_context`` (T15) has no switch, so disabling smart_search leaves
-        # find_related and build_context published.
-        assert [tool["name"] for tool in listing["result"]["tools"]] == ["find_related", "build_context"]
+        # find_related, build_context and the three switch-free memory-OS
+        # curation tools published.
+        assert [tool["name"] for tool in listing["result"]["tools"]] == [
+            "find_related",
+            "build_context",
+            "prospective_due",
+            "transactive_who_knows",
+            "schema_derive",
+        ]
         refusal = server.send(
             {
                 "jsonrpc": "2.0",
@@ -475,6 +491,524 @@ def test_build_context_rejects_invalid_inputs_through_the_error_path():
     assert scope_resp["error"]["code"] == -32603
     assert "unknown scope kind" in scope_resp["error"]["message"]
     assert "banana" in scope_resp["error"]["message"]
+
+
+# ---------------------------------------------------------------------------
+# Memory-OS curation tools (P2): prospective_due, transactive_who_knows and
+# schema_derive. Pure, read-only, deterministic, stdlib-only: no switch (like
+# build_context they are always published), no writes, no network, no reads of
+# the caller's environment. A validation problem comes back as a structured
+# {"error": ...} result inside the call -- never a crash, never a traceback on
+# the protocol.
+# ---------------------------------------------------------------------------
+
+PROSPECTIVE_NOW = "2026-01-15T12:00:00+00:00"
+
+
+def _prospective_seed():
+    """A mix of every prospective surface: due, edge, upcoming, terminal, event."""
+    return [
+        {"id": "i-past", "content": "call mom", "trigger_kind": "at",
+         "due_at": "2026-01-15T10:00:00+00:00"},
+        {"id": "i-edge", "content": "edge case", "trigger_kind": "at",
+         "due_at": PROSPECTIVE_NOW},
+        {"id": "i-future", "content": "later", "trigger_kind": "at",
+         "due_at": "2026-01-16T00:00:00+00:00"},
+        {"id": "i-done", "content": "finished", "trigger_kind": "at",
+         "due_at": "2026-01-14T00:00:00+00:00", "status": "done",
+         "completed_at": "2026-01-14T01:00:00+00:00"},
+        {"id": "i-cancelled", "content": "retired", "trigger_kind": "at",
+         "due_at": "2026-01-14T00:00:00+00:00", "status": "cancelled"},
+        {"id": "i-evt-match", "content": "on start", "trigger_kind": "event",
+         "event": "session_start"},
+        {"id": "i-evt-other", "content": "on end", "trigger_kind": "event",
+         "event": "session_end"},
+        {"id": "i-evt-done", "content": "finished event", "trigger_kind": "event",
+         "event": "session_start", "status": "done",
+         "completed_at": "2026-01-14T02:00:00+00:00"},
+    ]
+
+
+def _transactive_seed():
+    """One record per evidence kind: topic, tag, keyword overlap, no evidence."""
+    return [
+        {"id": "r1", "owner": "alice", "scope_kind": "agent",
+         "topics": ["Deploy Ops"]},
+        {"id": "r2", "owner": "bob", "scope_kind": "project",
+         "tags": ["deploy-ops"]},
+        {"id": "r3", "owner": "carol", "scope_kind": "user",
+         "title": "Deploy Ops guide", "content": "deploy ops pipeline"},
+        {"id": "r4", "owner": "dave", "scope_kind": "agent",
+         "content": "unrelated kitchen notes"},
+    ]
+
+
+def _schema_seed():
+    """Two episodes sharing a tag group plus two singleton groups."""
+    return [
+        {"id": "e1", "title": "Deploy log", "tags": ["Deploy Ops"],
+         "content": "deploy ops pipeline deploy"},
+        {"id": "e2", "title": "Ops log", "tags": ["deploy-ops"],
+         "content": "ops pipeline runs deploy ops"},
+        {"id": "e3", "title": "Kitchen", "tags": ["kitchen"],
+         "content": "unrelated"},
+        {"id": "e4", "title": "Solo", "tags": ["lonely"],
+         "content": "lonely item"},
+    ]
+
+
+def _structured_error(resp):
+    """The structured error message a validation failure carries in its result.
+
+    The contract the existing tools keep: a failed call is still a successful
+    JSON-RPC result whose text is a JSON object carrying exactly ``error``.
+    """
+    assert "result" in resp, resp
+    assert "error" not in resp, resp
+    payload = json.loads(resp["result"]["content"][0]["text"])
+    assert set(payload) == {"error"}, payload
+    assert isinstance(payload["error"], str) and payload["error"]
+    return payload["error"]
+
+
+def test_prospective_due_returns_the_exact_shape_from_seeded_intentions():
+    """The time and event surfaces over a mixed seed, in the module's documented
+    total order: due ids (inclusive boundary), triggered ids, every pending id,
+    upcoming ids. Terminal intentions (done, cancelled) never appear.
+    """
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        resp = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "prospective_due",
+                    "arguments": {
+                        "intentions": _prospective_seed(),
+                        "now": PROSPECTIVE_NOW,
+                        "event": "session_start",
+                    },
+                },
+            }
+        )
+    assert resp["id"] == 2
+    payload = json.loads(resp["result"]["content"][0]["text"])
+    assert payload == {
+        "due": ["i-past", "i-edge"],
+        "triggered": ["i-evt-match"],
+        "pending": ["i-past", "i-edge", "i-future", "i-evt-match", "i-evt-other"],
+        "upcoming": ["i-future"],
+    }
+
+
+def test_prospective_due_omits_triggered_without_an_event_and_is_deterministic():
+    """No event, no ``triggered`` key -- and the answer is a function of the data:
+    a reversed insertion order yields byte-identical JSON.
+    """
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        first = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "prospective_due",
+                    "arguments": {
+                        "intentions": _prospective_seed(),
+                        "now": PROSPECTIVE_NOW,
+                    },
+                },
+            }
+        )
+        second = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "prospective_due",
+                    "arguments": {
+                        "intentions": list(reversed(_prospective_seed())),
+                        "now": PROSPECTIVE_NOW,
+                    },
+                },
+            }
+        )
+    text_first = first["result"]["content"][0]["text"]
+    text_second = second["result"]["content"][0]["text"]
+    assert text_first == text_second
+    payload = json.loads(text_first)
+    assert set(payload) == {"due", "pending", "upcoming"}
+    assert payload["due"] == ["i-past", "i-edge"]
+
+
+def test_prospective_due_validation_errors_come_back_as_structured_results():
+    """Every malformed input is a structured error result, and the server stays
+    healthy: a valid call still works after all of them.
+    """
+    cases = [
+        ({"now": PROSPECTIVE_NOW}, "intentions"),
+        ({"intentions": []}, "now"),
+        ({"intentions": _prospective_seed(), "now": "2026-01-15T12:00:00"}, "now"),
+        ({"intentions": "nope", "now": PROSPECTIVE_NOW}, "array"),
+        ({"intentions": [5], "now": PROSPECTIVE_NOW}, "position 0"),
+        (
+            {"intentions": [{"id": "x", "content": "c", "trigger_kind": "banana"}],
+             "now": PROSPECTIVE_NOW},
+            "trigger_kind",
+        ),
+        (
+            {"intentions": [{"id": "x", "content": "c", "trigger_kind": "at",
+                             "due_at": "2026-01-15T10:00:00+00:00", "bogus": 1}],
+             "now": PROSPECTIVE_NOW},
+            "bogus",
+        ),
+    ]
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        for next_id, (arguments, needle) in enumerate(cases, start=2):
+            resp = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": next_id,
+                    "method": "tools/call",
+                    "params": {"name": "prospective_due", "arguments": arguments},
+                }
+            )
+            assert resp["id"] == next_id
+            assert needle in _structured_error(resp), (needle, arguments)
+        healthy = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": len(cases) + 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "prospective_due",
+                    "arguments": {
+                        "intentions": _prospective_seed(),
+                        "now": PROSPECTIVE_NOW,
+                    },
+                },
+            }
+        )
+    assert healthy["result"]["content"][0]["text"]
+
+
+def test_transactive_who_knows_ranks_owners_by_the_documented_evidence():
+    """Topic exact match (2 pts), tag exact match (1 pt) and keyword overlap
+    (1 pt per token), capped at 1.0, max aggregation per owner, score desc then
+    owner asc; the no-evidence owner is absent and ``count`` matches.
+    """
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        resp = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "transactive_who_knows",
+                    "arguments": {
+                        "records": _transactive_seed(),
+                        "query": "deploy ops",
+                    },
+                },
+            }
+        )
+    assert resp["id"] == 2
+    payload = json.loads(resp["result"]["content"][0]["text"])
+    assert payload == {
+        "matches": [
+            {"owner": "alice", "score": 0.5},
+            {"owner": "carol", "score": 0.5},
+            {"owner": "bob", "score": 0.25},
+        ],
+        "count": 3,
+    }
+
+
+def test_transactive_who_knows_honours_scope_kind_limit_and_empty_query():
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        scoped = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "transactive_who_knows",
+                    "arguments": {
+                        "records": _transactive_seed(),
+                        "query": "deploy ops",
+                        "scope_kind": "agent",
+                    },
+                },
+            }
+        )
+        limited = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "transactive_who_knows",
+                    "arguments": {
+                        "records": list(reversed(_transactive_seed())),
+                        "query": "deploy ops",
+                        "limit": 2,
+                    },
+                },
+            }
+        )
+        empty = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "transactive_who_knows",
+                    "arguments": {
+                        "records": _transactive_seed(),
+                        "query": "   ",
+                    },
+                },
+            }
+        )
+    scoped_payload = json.loads(scoped["result"]["content"][0]["text"])
+    assert scoped_payload == {"matches": [{"owner": "alice", "score": 0.5}], "count": 1}
+    limited_payload = json.loads(limited["result"]["content"][0]["text"])
+    # Reversed insertion order, same ranked answer: the index is a function of
+    # the data, never of the insertion order.
+    assert limited_payload == {
+        "matches": [
+            {"owner": "alice", "score": 0.5},
+            {"owner": "carol", "score": 0.5},
+        ],
+        "count": 2,
+    }
+    empty_payload = json.loads(empty["result"]["content"][0]["text"])
+    assert empty_payload == {"matches": [], "count": 0}
+
+
+def test_transactive_who_knows_validation_errors_come_back_as_structured_results():
+    cases = [
+        ({"records": _transactive_seed()}, "query"),
+        ({"query": "deploy ops"}, "records"),
+        ({"records": _transactive_seed(), "query": 5}, "string"),
+        ({"records": _transactive_seed(), "query": "deploy ops", "scope_kind": "banana"}, "scope_kind"),
+        ({"records": _transactive_seed(), "query": "deploy ops", "limit": 0}, "limit"),
+        (
+            {"records": _transactive_seed() + [{"id": "r1", "owner": "erin", "scope_kind": "user"}],
+             "query": "deploy ops"},
+            "duplicate",
+        ),
+        (
+            {"records": [{"id": "r9", "owner": "zed", "scope_kind": "user", "topics": [5]}],
+             "query": "x"},
+            "topics",
+        ),
+    ]
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        for next_id, (arguments, needle) in enumerate(cases, start=2):
+            resp = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": next_id,
+                    "method": "tools/call",
+                    "params": {"name": "transactive_who_knows", "arguments": arguments},
+                }
+            )
+            assert resp["id"] == next_id
+            assert needle in _structured_error(resp), (needle, arguments)
+
+
+def test_schema_derive_returns_the_exact_shape_from_seeded_episodes():
+    """One group survives (min_support 2): the gist is frequency desc then
+    first-seen over the id-ordered members, the topic the smallest raw tag, the
+    ids sorted, and the coverage measured over the sources.
+    """
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        resp = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "schema_derive",
+                    "arguments": {"episodes": _schema_seed()},
+                },
+            }
+        )
+    assert resp["id"] == 2
+    payload = json.loads(resp["result"]["content"][0]["text"])
+    assert payload["count"] == 1
+    assert payload["schemas"] == [
+        {
+            "id": "schema:deploy-ops",
+            "topic": "Deploy Ops",
+            "gist": "deploy ops pipeline runs",
+            "source_ids": ["e1", "e2"],
+            "tags": ["Deploy Ops", "deploy-ops"],
+            "token_count": 4,
+            "gist_coverage": 1.0,
+        }
+    ]
+
+
+def test_schema_derive_honours_min_support_max_gist_tokens_and_is_deterministic():
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        cut = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "schema_derive",
+                    "arguments": {
+                        "episodes": _schema_seed(),
+                        "max_gist_tokens": 2,
+                    },
+                },
+            }
+        )
+        starved = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "schema_derive",
+                    "arguments": {
+                        "episodes": _schema_seed(),
+                        "min_support": 3,
+                    },
+                },
+            }
+        )
+        reversed_order = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "schema_derive",
+                    "arguments": {"episodes": list(reversed(_schema_seed()))},
+                },
+            }
+        )
+        default_again = server.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "schema_derive",
+                    "arguments": {"episodes": _schema_seed()},
+                },
+            }
+        )
+    cut_payload = json.loads(cut["result"]["content"][0]["text"])
+    assert cut_payload["count"] == 1
+    schema = cut_payload["schemas"][0]
+    assert schema["gist"] == "deploy ops"
+    assert schema["token_count"] == 2
+    # Coverage of the cut gist: deploy and ops cover 6 of the 9 source token
+    # occurrences (e1: deploy x2, ops, pipeline; e2: ops x2, pipeline, runs, deploy).
+    assert abs(schema["gist_coverage"] - 6 / 9) < 1e-9
+    assert json.loads(starved["result"]["content"][0]["text"]) == {
+        "schemas": [],
+        "count": 0,
+    }
+    # Reversed insertion order, byte-identical answer: one documented total order.
+    assert reversed_order["result"]["content"][0]["text"] == \
+        default_again["result"]["content"][0]["text"]
+
+
+def test_schema_derive_validation_errors_come_back_as_structured_results():
+    cases = [
+        ({}, "episodes"),
+        ({"episodes": "abc"}, "array"),
+        ({"episodes": [{"id": "e1", "content": "x", "tags": []}]}, "title"),
+        ({"episodes": _schema_seed(), "min_support": -1}, "min_support"),
+        ({"episodes": _schema_seed(), "max_gist_tokens": 0}, "max_gist_tokens"),
+        ({"episodes": _schema_seed() + [{"id": "e1", "title": "dup", "content": "y"}]},
+         "duplicate"),
+    ]
+    with StdioServer() as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        for next_id, (arguments, needle) in enumerate(cases, start=2):
+            resp = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": next_id,
+                    "method": "tools/call",
+                    "params": {"name": "schema_derive", "arguments": arguments},
+                }
+            )
+            assert resp["id"] == next_id
+            assert needle in _structured_error(resp), (needle, arguments)
+
+
+def test_the_curation_tools_are_published_and_write_nothing():
+    """The three new tools are in the deterministic listing, and a full call of
+    each leaves no file behind -- under a temporary HOME, so a leak would be
+    visible here instead of landing in the developer's real state directory.
+    """
+    with tempfile.TemporaryDirectory() as home:
+        env = harness_env(extra={"HOME": home})
+        with StdioServer(env) as server:
+            server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            listing = server.send(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+            assert [tool["name"] for tool in listing["result"]["tools"]] == [
+                "smart_search",
+                "find_related",
+                "build_context",
+                "prospective_due",
+                "transactive_who_knows",
+                "schema_derive",
+            ]
+            schemas = {tool["name"]: tool for tool in listing["result"]["tools"]}
+            assert schemas["prospective_due"]["inputSchema"]["required"] == [
+                "intentions",
+                "now",
+            ]
+            assert schemas["transactive_who_knows"]["inputSchema"]["required"] == [
+                "records",
+                "query",
+            ]
+            assert schemas["schema_derive"]["inputSchema"]["required"] == ["episodes"]
+            for next_id, (name, arguments) in enumerate(
+                [
+                    (
+                        "prospective_due",
+                        {"intentions": _prospective_seed(), "now": PROSPECTIVE_NOW},
+                    ),
+                    (
+                        "transactive_who_knows",
+                        {"records": _transactive_seed(), "query": "deploy ops"},
+                    ),
+                    ("schema_derive", {"episodes": _schema_seed()}),
+                ],
+                start=3,
+            ):
+                resp = server.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": next_id,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    }
+                )
+                assert "result" in resp and "error" not in resp.get("result", {}), resp
+        assert files_under(home) == [], f"a curation tool wrote into {home}"
 
 
 if __name__ == "__main__":
