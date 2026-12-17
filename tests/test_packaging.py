@@ -109,6 +109,11 @@ def test_memory_backup_is_shipped_by_the_package():
     assert "memory_backup" in _pyproject()["tool"]["setuptools"]["py-modules"]
 
 
+def test_cache_maintenance_is_shipped_by_the_package():
+    """The U3 pin: the opt-in cache maintenance module must be installable."""
+    assert "cache_maintenance" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
 def test_dependencies_stay_empty():
     """The zero-dependency contract is unchanged."""
     assert _pyproject()["project"]["dependencies"] == []
