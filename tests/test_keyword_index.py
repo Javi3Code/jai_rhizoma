@@ -11,6 +11,11 @@ The contract this suite pins, in one sentence per group:
 * ``add`` is idempotent per id (re-adding replaces the entry and its postings),
   ``remove`` drops an id, malformed documents fail loudly with exact messages
   and leave the index unchanged;
+* the index stays opt-in: the default retrieval path never imports it, and the
+  only ``src/`` modules that may reference it are its sanctioned host,
+  ``smart_retrieval.py`` (behind the ``keyword_index`` constructor flag and a
+  lazy import inside the keyword branch), and the forwarding facade,
+  ``jai_context_retrieval.py`` (constructor flag only, no import);
 * nothing in the default retrieval path imports the index, and it ships in the
   wheel like every other ``src/`` module.
 """
@@ -534,16 +539,28 @@ def test_default_retrieval_path_does_not_import_the_index():
     assert result.returncode == 0, result.stderr.decode()
 
 
-def test_no_src_module_imports_keyword_index():
+def test_keyword_index_is_referenced_only_by_its_opt_in_host():
+    """The opt-in contract: the index is referenced only by the retrieval core
+    (``smart_retrieval.py``, the sanctioned host that imports it lazily behind
+    the ``keyword_index`` flag -- the runtime test above pins that importing
+    the retrieval path never loads the index unless the flag routes a search
+    through it) and the facade (``jai_context_retrieval.py``, which only
+    forwards the constructor flag and imports nothing). No other module may
+    touch it, so the index stays a construct-the-index tool everywhere else."""
     src_dir = os.path.join(REPO, "src")
+    sanctioned = {"smart_retrieval.py", "jai_context_retrieval.py"}
+    referencing = []
     for name in sorted(os.listdir(src_dir)):
         if not name.endswith(".py") or name == "keyword_index.py":
             continue
         with open(os.path.join(src_dir, name), encoding="utf-8") as fh:
             source = fh.read()
-        assert "keyword_index" not in source, (
-            f"{name} references keyword_index; the index must stay opt-in"
-        )
+        if "keyword_index" in source:
+            referencing.append(name)
+    assert set(referencing) <= sanctioned, (
+        "only the sanctioned opt-in host and the forwarding facade may "
+        f"reference the index, got: {referencing}"
+    )
 
 
 # --- the bench's built-in correctness check ------------------------------------

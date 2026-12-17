@@ -189,7 +189,8 @@ class SmartRetrieval:
         explain: Optional[bool] = None,
         smart_threshold: float = 0.6,
         soft_threshold: float = 0.3,
-        strict: Optional[bool] = None
+        strict: Optional[bool] = None,
+        keyword_index: bool = False
     ):
         """
         Args:
@@ -311,6 +312,32 @@ class SmartRetrieval:
                 non-ranking arm as a result. ``find_related`` keeps its own
                 contract either way: it returns ``[]`` with a recorded reason,
                 which is an answer, not a ranking.
+            keyword_index: Whether the keyword branch may rank through the
+                exact inverted index (``keyword_index.py``, P3b) instead of the
+                exhaustive per-row loop. ``False`` (the default) is the shipped
+                path, byte for byte: nothing imports the index unless this is
+                on and the keyword branch runs. On, the branch builds (or
+                reuses a content-keyed cache of) a ``KeywordIndex`` over the
+                eligible candidate rows and takes the ``k_top``-th best overlap
+                score from it as the selection boundary -- every output value
+                and ordering key still comes from the rows themselves, so the
+                output is byte-identical to the default path (same ids, order,
+                scores, contract keys, abstention, scope filtering,
+                invalidation stage and recency tie-break) for every input.
+                The indexed path **declines to ``None``** -- and the untouched
+                default loop runs -- for any input the boundary cannot cover:
+                a non-numeric score, a row the index refuses, an invalidation
+                factor outside ``{0.0, 1.0}``, or fewer hits or selected
+                candidates than ``top_k`` slots (the tail fill then needs the
+                whole pool ordered, which is the default path's exact job). The
+                index is cached on the retriever keyed by the pool's posting
+                content (``id``/``title``/``content`` per row -- the only
+                fields the postings depend on; recency fields stay out of the
+                key because the branch reads instants from the rows itself), so
+                repeated searches over one pool build it once. A new pool
+                replaces the cache entry. The index is derived data: it is never
+                persisted, and a stale entry is impossible because the key is
+                recomputed from the current pool on every search.
         """
         # Whether a lost semantic provider is an error (T1). Resolved before the
         # provider so auto-selection can honour it.
@@ -385,6 +412,17 @@ class SmartRetrieval:
         self.explain = resolve_explain(explicit=explain)
         self.smart_threshold = smart_threshold
         self.soft_threshold = soft_threshold
+        # The opt-in exact-index ranking of the keyword branch (P3b). Off by
+        # default: the shipped exhaustive loop is then exactly what it was.
+        # On, the branch ranks through ``keyword_index.KeywordIndex`` whenever
+        # the pool verifies as exact-index-shaped, and declines to the default
+        # loop otherwise (see ``_indexed_keyword_selection``).
+        self.keyword_index = bool(keyword_index)
+        # Single-slot cache of the pool index: ``(content_key, KeywordIndex)``.
+        # The key is recomputed from the current pool every search, so an entry
+        # can only ever match a pool whose postings are identical -- there is no
+        # invalidation path, because nothing about the index outlives its key.
+        self._keyword_index_cache: Optional[Tuple[Any, Any]] = None
         
         # Stats for degradation tracking
         self._degraded_count = 0
@@ -494,6 +532,176 @@ class SmartRetrieval:
         
         return new_r
 
+    def _keyword_result_row(
+        self, r: Dict[str, Any], factor: float
+    ) -> Dict[str, Any]:
+        """One keyword-branch result row: contract keys, provider, tier, ordering key.
+
+        The single construction both the exhaustive loop and the indexed fast
+        path run over their rows, so the two paths cannot drift on any key.
+
+        The ordering key is the keyword score scaled by the opt-in invalidation
+        factor. With the stage off the factor is ``1.0`` and the multiplication
+        is exact, so this is byte-identical to the bare keyword score;
+        ``keyword_score`` itself never moves. No semantic, fusion or boost stage
+        runs on this path, so the explanation says exactly that: one signal,
+        the invalidation multiplier the stage produced (``1.0`` when it is off),
+        and a fused score equal to the pre-multiplier keyword score.
+        """
+        new_r = self._apply_contract_keys(r)
+        new_r["provider"] = self.provider.name()
+        new_r["tier"] = "keyword"
+        new_r["hybrid_score"] = new_r["keyword_score"] * factor
+        new_r["fusion_score"] = new_r["hybrid_score"]
+        if self._auto_fallback_reason:
+            new_r["degraded_reason"] = self._auto_fallback_reason
+        return self._explained(new_r, {
+            "keyword": new_r["keyword_score"],
+            "semantic": 0.0,
+            "rerank": 0.0,
+            "fusion": new_r["keyword_score"],
+            "memory_boost": 1.0,
+            "invalidation": factor,
+            "hybrid": new_r["hybrid_score"],
+        })
+
+    @staticmethod
+    def _keyword_order_key(pair: Tuple[Dict[str, Any], Optional[float]]) -> Tuple[float, float]:
+        """The keyword branch's ordering key: score, then recency.
+
+        The primary sort key is the ordering score (the keyword score itself
+        while the invalidation stage is off, which is the default); on ties the
+        more recent record leads, read from the row's own temporal view. Rows
+        without a usable instant sort as ``-inf``: among themselves they keep
+        the previous arrival order (the sort is stable), and a dated row
+        outranks an undated one on a tie. One key function for the exhaustive
+        sort and the indexed selection sort, so neither path can drift.
+        """
+        return (
+            pair[0]["hybrid_score"],
+            pair[1] if pair[1] is not None else float("-inf"),
+        )
+
+    def _indexed_keyword_selection(
+        self,
+        query: str,
+        keyword_results: List[Dict[str, Any]],
+        instants: List[Optional[float]],
+        factors: List[float],
+        k_top: int,
+    ) -> Optional[List[Tuple[Dict[str, Any], Optional[float], float]]]:
+        """The opt-in indexed ranking of the keyword branch, or ``None``.
+
+        ``None`` means *decline*: the caller runs the untouched default loop,
+        so every decline below is an exactness guarantee, not a failure path.
+        The fast path engages only for pools it can verify as exact-index-
+        shaped, and then returns ``(row, instant, factor)`` triples for the
+        ``k_top`` rows the default path would return, in the default path's
+        order.
+
+        Exactness argument. The index supplies one number the default path can
+        be proven against without: ``threshold``, the ``k_top``-th best overlap
+        score of the pool (``index.search(query, top_k=k_top)`` ranks by score
+        first, so its last hit carries exactly that score whatever the tie
+        order). Every output value and ordering key still comes from the rows
+        themselves -- ``keyword_score``, the row's own instant, the invalidation
+        factor -- exactly as the default path reads them, so the indexed path
+        cannot move a score. What the threshold does is delimit the selection:
+        with ``k_top > 0``, a threshold above zero and at least ``k_top`` rows
+        at ``keyword_score >= threshold`` with a non-zero factor (the guard
+        below), the rows of the default top ``k_top`` all sit at or above the
+        threshold -- the ``k_top``-th best hybrid score is at least the
+        threshold, and a factor-``0.0`` row's hybrid is ``0.0``, below it -- so
+        the default top ``k_top`` is a subset of the selected rows, and the
+        stable selection sort under the branch's own key (ordering score, then
+        recency with undated rows as ``-inf``, arrival order on equal keys)
+        reproduces the default sort's order over that subset. No property of
+        how the rows were scored is assumed: a pool of foreign scores simply
+        selects through the same threshold, and any pool that cannot clear the
+        guard declines.
+
+        Decline rules, each mapping to a case the selection cannot cover:
+        ``k_top <= 0`` (the default path's slice semantics stay its own); an
+        invalidation factor outside ``{0.0, 1.0}`` (the ordering key would
+        differ from the raw score the threshold delimits by); the index module
+        being unimportable; a row the index refuses (non-string title/content,
+        unhashable id); a non-numeric score (the default path raises in the
+        contract funnel, and declining keeps the same error); fewer hits than
+        ``k_top`` or fewer selected candidates than ``k_top`` (the tail fill
+        then needs the whole pool ordered, which is the default path's exact
+        job).
+
+        Lifecycle. The index is built from the eligible rows and cached on the
+        retriever under a key of ``(id, title, content)`` per row -- the only
+        fields the postings depend on. The cache is a single slot replaced
+        whenever the pool content changes; because the key is recomputed from
+        the current pool on every search, no entry can outlive its pool, and
+        no explicit invalidation exists or is needed. The index is derived
+        data and is never persisted.
+        """
+        if k_top <= 0:
+            return None
+        for factor in factors:
+            if factor != 0.0 and factor != 1.0:
+                return None
+        try:
+            from keyword_index import KeywordIndex
+        except ImportError:
+            return None
+        # The pool identity: the posting fields only. Recency fields stay out
+        # of the key -- the branch reads instants from the rows itself, and the
+        # index never supplies them to this path.
+        key = tuple(
+            (r.get("id"), r.get("title", ""), r.get("content", ""))
+            for r in keyword_results
+        )
+        cache = self._keyword_index_cache
+        if cache is not None and cache[0] == key:
+            index = cache[1]
+        else:
+            try:
+                index = KeywordIndex(keyword_results)
+            except (TypeError, ValueError):
+                return None
+            self._keyword_index_cache = (key, index)
+        # The k_top best hits carry the threshold as their last score: the
+        # partial-selection search is O(hits log k_top), never a full sort.
+        top_hits = index.search(query, top_k=k_top)
+        if len(top_hits) < k_top:
+            return None
+        threshold = top_hits[k_top - 1].score
+        effs: List[float] = []
+        for r in keyword_results:
+            raw = r.get("keyword_score")
+            try:
+                eff = 0.0 if raw is None else float(raw)
+            except (TypeError, ValueError):
+                # The default path raises here (the contract funnel floats
+                # every score); declining keeps the same error.
+                return None
+            effs.append(eff)
+        selected = [
+            i
+            for i in range(len(keyword_results))
+            if effs[i] >= threshold and factors[i] != 0.0
+        ]
+        if len(selected) < k_top:
+            return None
+        # Stable selection sort in pool order under the branch's own key: equal
+        # keys keep arrival order, dated ties order by recency, exactly as the
+        # exhaustive sort restricted to these rows would.
+        selected.sort(
+            key=lambda i: (
+                effs[i],
+                instants[i] if instants[i] is not None else float("-inf"),
+            ),
+            reverse=True,
+        )
+        return [
+            (keyword_results[i], instants[i], factors[i])
+            for i in selected[:k_top]
+        ]
+
     def _explained(self, result: Dict[str, Any], parts: Dict[str, Any]) -> Dict[str, Any]:
         """Attach the explanation to *result*, or return it untouched.
 
@@ -591,33 +799,30 @@ class SmartRetrieval:
             # funnel strips the temporal view: ``None`` when the row carries no
             # usable instant, which keeps the previous arrival order.
             instants = [_row_instant(r) for r in keyword_results]
+
+            # The opt-in indexed fast path (P3b integration). It engages only
+            # for pools it can verify as exact-index-shaped and returns the
+            # rows the default path would return, in the default path's order;
+            # on any decline it returns ``None`` and the loop below runs
+            # untouched, which is the shipped path byte for byte.
+            if self.keyword_index:
+                selected = self._indexed_keyword_selection(
+                    query, keyword_results, instants, invalidation_factors, k_top
+                )
+                if selected is not None:
+                    ranked = [
+                        (self._keyword_result_row(r, factor), instant)
+                        for r, instant, factor in selected
+                    ]
+                    # The same stable sort the exhaustive path runs -- over the
+                    # selected rows it is order-preserving, so the output is the
+                    # default path's output, keys included.
+                    ranked.sort(key=self._keyword_order_key, reverse=True)
+                    return [new_r for new_r, _ in ranked[:k_top]]
+
             ranked = []
             for r, instant, factor in zip(keyword_results, instants, invalidation_factors):
-                new_r = self._apply_contract_keys(r)
-                new_r["provider"] = self.provider.name()
-                new_r["tier"] = "keyword"
-                # The ordering key: the keyword score scaled by the opt-in
-                # invalidation factor. With the stage off the factor is 1.0 and
-                # the multiplication is exact, so this is byte-identical to the
-                # bare keyword score; ``keyword_score`` itself never moves.
-                new_r["hybrid_score"] = new_r["keyword_score"] * factor
-                new_r["fusion_score"] = new_r["hybrid_score"]
-                if self._auto_fallback_reason:
-                    new_r["degraded_reason"] = self._auto_fallback_reason
-                # No semantic, fusion or boost stage runs on this path, so the
-                # explanation says exactly that: one signal, the invalidation
-                # multiplier the stage produced (1.0 when it is off), and a
-                # fused score equal to the pre-multiplier keyword score.
-                new_r = self._explained(new_r, {
-                    "keyword": new_r["keyword_score"],
-                    "semantic": 0.0,
-                    "rerank": 0.0,
-                    "fusion": new_r["keyword_score"],
-                    "memory_boost": 1.0,
-                    "invalidation": factor,
-                    "hybrid": new_r["hybrid_score"],
-                })
-                ranked.append((new_r, instant))
+                ranked.append((self._keyword_result_row(r, factor), instant))
 
             # Primary sort by the ordering key -- the keyword score itself while
             # the invalidation stage is off, which is the default -- and on ties
@@ -627,13 +832,7 @@ class SmartRetrieval:
             # ``-inf``: among themselves they keep the previous arrival order
             # (the sort is stable), and a dated row outranks an undated one on a
             # tie.
-            ranked.sort(
-                key=lambda pair: (
-                    pair[0]["hybrid_score"],
-                    pair[1] if pair[1] is not None else float("-inf"),
-                ),
-                reverse=True,
-            )
+            ranked.sort(key=self._keyword_order_key, reverse=True)
             return [new_r for new_r, _ in ranked[:k_top]]
 
         # Attempt semantic enhancement

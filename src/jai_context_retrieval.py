@@ -638,6 +638,13 @@ class ContextRetrieval:
             the provenance ledger — the same rule
             ``contradiction.resolve_invalidations_path`` follows with the cache,
             so the reader and this writer cannot land in two different files.
+        keyword_index: Whether the ``SmartRetrieval`` this facade constructs
+            when no retriever is passed opts into the exact inverted index for
+            the keyword branch (P3b). ``False`` (the default) is inert: the
+            retriever is exactly what it was. Like every other option here it
+            reaches only the default-constructed retriever -- a caller that
+            passes its own ``retrieval`` keeps full control and the facade adds
+            nothing between the caller and it.
 
     The facade is a seam, not a second retriever: it holds no cache, no corpus
     and no state of its own beyond the sidecars full mode owns.
@@ -652,6 +659,7 @@ class ContextRetrieval:
         sidecar_path: Optional[Any] = None,
         links_path: Optional[Any] = None,
         invalidation_path: Optional[Any] = None,
+        keyword_index: bool = False,
     ):
         self.env: Mapping[str, str] = (
             os.environ if env is None else env
@@ -713,6 +721,7 @@ class ContextRetrieval:
                 relationships=(
                     MemoryGraph(graph_path, read_only=True) if graph_path else None
                 ),
+                keyword_index=keyword_index,
             )
 
     # -- the two tools, delegated verbatim --------------------------------
