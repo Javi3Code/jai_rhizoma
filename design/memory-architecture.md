@@ -698,10 +698,16 @@ own-scenario measurement (S18). The task/commit/evidence map is `design/audit-in
   atomic with no debris; `migrate_sidecar` refuses unknown sidecar versions loudly
   (`UnsupportedSidecarVersionError`; no legacy migrations exist). Measured: 4/4 sidecars
   checksum-exact, repeat restore refused, overwrite 4/4 byte-equal (47 tests).
-- **Vector backend deferred** (S8): the measured reopen condition is ≳50,000 docs **or** p95 >
-  200–500 ms **or** a semantic ANN bottleneck; re-run `bench/scaling_bench.py --sizes
-  …,32000,64000`; the seam is `register_candidate_source`. The audit's own scan measured p50
-  3.1 / 12.4 / 50.3 ms and p95 3.3 / 13.7 / 54.1 ms at 500 / 2 000 / 8 000 docs — linear.
+- **Vector backend deferred** (S8): the reopen condition is measured, never a preference.
+  The original wording (≳50,000 docs **or** p95 > 200–500 ms **or** a semantic ANN
+  bottleneck) is superseded by the product-scale wave's measurement (P3,
+  `design/audit-integration.md` §5.10.1): p95 crosses 200 ms between 16 000 and
+  32 000 docs and 500 ms between 32 000 and 64 000 (64 000 measured p95 636.46 ms,
+  `bench/scaling_bench.py` seed 42) — the clause is **triggered**, so a specialized
+  index is justified. The first answer is the stdlib exact keyword index
+  (`src/keyword_index.py`, `6a18247`): opt-in, derived RNA, exact by contract,
+  not wired into the default retrieval path. Qdrant-class vector backends stay
+  deferred unless a semantic ANN bottleneck is measured (untested, separate clause).
 - **What remains host-owned** (S7 + audit): consolidation/reflection scheduling (explicit callable
   steps only — no daemon), auth identity and transport. The library ships no scheduler, no ACL
   enforcement by default and no network path.
@@ -739,6 +745,7 @@ numbers are **verified** (read/measured in this repository).
 | RNA | activation / priming map | `src/memory_activation.py` (`91404d7`) | spreading activation computed per query over `MemoryGraph` | activation slice (chain + hub) |
 | RNA | metamemory confidence | `src/metamemory.py` (`7daff62`, `13b6146`) | confidence from ranking results | ECE 4/7 (≈0.571) on the calibration slice |
 | RNA | transactive index | `src/memory_transactive.py` (`d881f74`) | read-only who-knows-what index over DNA/scopes | transactive slice |
+| RNA | exact keyword index | `src/keyword_index.py` (`6a18247`) | token→posting inverted index; scores exactly the shipped `keyword_score`; opt-in, no persistence — rebuildable from the corpus | exact top-k equality at 500–64 000 docs; p50 speedup 18.0x → 3.0x (local record §27.4) |
 | Translation | SmartRetrieval ranking/fusion, gating/tiering | `src/smart_retrieval.py`, `src/fusion.py`, `src/gating.py` | per-query output handed to the caller; never stored | measured ranking evidence (§5.5) |
 | Translation | context builder bundle | `src/context_builder.py` | token-budgeted assembly; not stored | tokens/packing metrics |
 | Translation | scope guard (fidelity mechanism) | `src/memory_scope_guard.py` (`bb7c9b0`) | opt-in deny-unscoped enforcement at the storage boundary | guarded 3/12 vs raw 12/12, denied 9, 0 leaks |
@@ -768,14 +775,23 @@ Common-sense invariants:
 **Embedding persistence consequence.** Embeddings are RNA: persistence is for
 speed, not truth. The best plan is consistent persistence of the cache across
 presets/transports (snapshot + JSONL journal + compaction, already shipped) plus
-safe opt-in pruning of stale fingerprints; the vector index stays deferred until
-the measured reopen condition (≳50,000 docs, or p95 > 200–500 ms, or a semantic
-ANN bottleneck — `bench/scaling_bench.py` measured p95 54.1 ms at 8 000 docs,
-linear, §5.8).
+safe opt-in pruning of stale fingerprints. The scale verdict was then updated by
+the product-scale wave's measurement (P3): p95 crosses 200 ms between 16 000 and
+32 000 docs and 500 ms between 32 000 and 64 000 (64 000 measured 636.46 ms,
+`bench/scaling_bench.py` seed 42 — `design/audit-integration.md` §5.10.1), which
+triggered the reopen clause; the exact keyword index (`src/keyword_index.py`)
+shipped as **derived RNA**: opt-in, no persistence, rebuildable from the corpus,
+exact by contract, not wired into the default retrieval path. Qdrant-class vector
+backends stay deferred unless a semantic ANN bottleneck is measured. Open item:
+the 16 000-doc p95 dense-posting anomaly (local record §27.4).
 
-**Reopen conditions.** None new: every layer named above is shipped, measured
-and bounded by invariant 7; the out-of-scope boundaries and their reopen
-conditions stay in *Out-of-scope boundaries and reopen conditions* above.
+**Reopen conditions.** None new beyond the product-scale wave's triggered
+vector-index clause: every layer named above is shipped, measured and bounded by
+invariant 7; the P3 measurement triggered the reopen clause and it is resolved by
+the opt-in exact keyword index (derived RNA above), with Qdrant-class backends
+staying gated on a measured semantic ANN bottleneck (`design/audit-integration.md`
+§5.10.1); the out-of-scope boundaries and their reopen conditions stay in
+*Out-of-scope boundaries and reopen conditions* above.
 
 ## Open questions
 

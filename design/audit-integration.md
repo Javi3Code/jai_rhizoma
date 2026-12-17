@@ -81,7 +81,7 @@ Reopen conditions (each needs a measured trigger, not a preference):
 
 | Feature | Reopens when |
 | --- | --- |
-| Vector index | `bench/scaling_bench.py` re-run at larger corpus sizes shows the linear scan becoming a measured bottleneck, against pre-registered thresholds (S4: measure first, never preventively) |
+| Vector index | `bench/scaling_bench.py` re-run at larger corpus sizes shows the linear scan becoming a measured bottleneck, against pre-registered thresholds (S4: measure first, never preventively) — **triggered** by the 2026-12-17 P3 run (§5.10.1); resolved by the opt-in exact keyword index, Qdrant-class backends stay gated on a measured semantic ANN bottleneck |
 | Background observer / scheduler | the host needs asynchronous consolidation; the library keeps `reflect()` explicit and injectable so the host can schedule it without a library change |
 | Graph database (Neo4j) | the three-part gate recorded in `design/memory-architecture.md` (measured advantage, human waiver of the zero-dependency gate, license review) |
 
@@ -283,10 +283,14 @@ read-as-empty (partially addressed by T50's loud registry errors).
 S7 (scheduler handoff) ships as documentation, not code: consolidation and reflection stay explicit
 callable steps and scheduling remains a host decision — no daemon in the library.
 
-**Deferral verdict (S8).** The vector backend (Qdrant etc.) stays **deferred** with the measured
-reopen condition: ≳50,000 docs **or** p95 > 200–500 ms **or** a semantic ANN bottleneck; re-run
-`bench/scaling_bench.py --sizes …,32000,64000`; the seam is `register_candidate_source`. The
-criterion is a measured trigger, never a preference.
+**Deferral verdict (S8).** The vector backend (Qdrant etc.) stays **deferred** with a measured
+reopen condition; the seam is `register_candidate_source`. The criterion is a measured trigger,
+never a preference. **Updated by §5.10.1 (P3, 2026-12-17):** the original wording (≳50,000 docs
+**or** p95 > 200–500 ms **or** a semantic ANN bottleneck) is superseded by the measured bracket —
+p95 crosses 200 ms between 16 000 and 32 000 docs and 500 ms between 32 000 and 64 000 (64 000
+measured p95 636.46 ms) — which **triggered** the reopen clause: the stdlib exact keyword index
+(`src/keyword_index.py`, §5.10.2) shipped opt-in as the first answer; Qdrant-class vector backends
+stay deferred unless a semantic ANN bottleneck is measured.
 
 Suite state with the wave: **2351 passed, 186 subtests**, zero failures at HEAD `8d2c86c`;
 installed-extension sync 6 OK; corpus 79 queries / published baseline 75 unchanged.
@@ -303,8 +307,67 @@ the common-sense invariants in `design/memory-architecture.md` (*DNA/RNA layered
 memory model (source of truth vs derived expression)*). The recorded consequence:
 embeddings are RNA — persistence is for speed, not truth; the plan is consistent
 cache persistence across presets/transports plus opt-in pruning of stale
-fingerprints, while the vector index stays deferred under the measured reopen
-condition (p95 54.1 ms at 8 000 docs, §5.8).
+fingerprints, while the vector index was deferred under the measured reopen
+condition (p95 54.1 ms at 8 000 docs, §5.8) — superseded by §5.10.1: the exact
+keyword index is now shipped opt-in as derived RNA; Qdrant-class backends stay
+deferred.
+
+### 5.10 Product-scale wave (P1–P5, `odd/tasks/product-scale.md`, specs S1–S6)
+
+The product-scale wave (2026-12-17, branch plan from `main` @ `e519033`) grows
+the product from its shipped capabilities (S1): unified CLI, integration tools,
+measured scale evidence and an adoption guide — every surface stdlib-only, inert
+by default, `dependencies = []`, frozen result contract untouched (S6). The
+measured record is the local-only `docs/benchmark.md` §27.
+
+Earlier wave-window commits: `a8b5e98` (DNA/RNA model docs), `44cf56e`
+(explicit `cachePath` preset), `01ab847` (opt-in `cache_maintenance`),
+`e519033` (stores torn-line decode fix).
+
+| Task | Commit | Spec | Module / surface | Evidence (verified) |
+| --- | --- | --- | --- | --- |
+| P1 | `20e2e99` | S2, S6 | `src/jai_cli.py` — unified product CLI `jai-ctx` (console script `jai_cli:main`, `python -m jai_cli`): `search`, `context`, `export-view`, `backup`, `restore`, `cache stats\|verify\|compact\|reset`, `envelope merge`; stable JSON stdout, exit codes 0/1/2, never prints credentials | 26 tests + 2 packaging pins (`py-modules`, console script); inertness pins exempt `jai_cli` as the explicit wrapper |
+| P2 | `b50c68f` | S3, S6 | MCP server surface 3 → 6 tools: adds pure read-only `prospective_due`, `transactive_who_knows`, `schema_derive` (always published); the Pi extension keeps its three native registrations | 10 new test functions in `tools/mcp/test_jai_context_retrieval_mcp.py`; e2e oracle local-only (`tools/e2e` git-ignored) |
+| P3 | measured | S4, S6 | `bench/scaling_bench.py` to 16k/32k/64k — the scale curve and the ANN reopen decision with real numbers | §5.10.1 below; verdict update in §27.3 of the local record |
+| P3b | `6a18247` | S4, S6 | `src/keyword_index.py` — exact inverted index over the keyword scoring path + `bench/keyword_index_bench.py`; derived RNA, no persistence, opt-in, not wired into the default retrieval path | exact `keyword_score` equality at all six sizes; 28 tests; numbers §5.10.2 |
+| P4 | `57a72f1` | S5, S6 | `design/integration-guide.md` — adoption/extension guide (surfaces, recipes, extension points, guarantees) | 153 lines; refreshed by P5 for six tools + measured verdict |
+| P5 | this refresh | S1, S6 | docs/README/skill/scorecard refresh + full suite | 2466 passed / 186 subtests; sync 6 OK; corpus 79 / baseline 75 |
+
+#### 5.10.1 Scale envelope and verdict update (P3, S4)
+
+`bench/scaling_bench.py`, seed 42, 20 queries, top_k 10, 21.0 s wall: p50/p95 ms
+at 500 docs 3.62/4.32; 2 000 14.05/16.28; 8 000 59.72/94.75; 16 000
+126.80/182.42; 32 000 261.54/370.79; 64 000 507.55/636.46 — linear (128× corpus
+→ 140× p50, 147× p95). p95 crosses 200 ms between 16 000 and 32 000 (bracket
+measured; ≈17 500 interpolated, inferred) and 500 ms between 32 000 and 64 000
+(≈47 600, inferred); the ≳50 000 clause is met at 64 000.
+
+**Verdict update:** the documented p95/corpus reopen clauses (§5.8's deferral
+condition) are now **triggered** — a specialized index is justified rather than
+deferred. Qdrant is still not required: the stdlib exact keyword index is the
+first answer; the semantic ANN bottleneck clause remains untested and separate.
+The reopen wording is revised from “≳50,000 docs OR p95 > 200–500 ms” to the
+measured brackets everywhere it appears as a live criterion (§4's table stays
+the generic re-run rule; §5.8 carries the superseded wording as history).
+
+#### 5.10.2 Keyword index numbers (P3b)
+
+`bench/keyword_index_bench.py`, seed 42, 20 queries, top_k 10, correctness true
+at all six sizes, 31.4 s wall — exhaustive p50/p95 vs index p50/p95 (build ms,
+speedup p50/p95): 500 2.95/3.33 vs 0.164/0.246 (3.8; 18.0x/13.5x); 2 000
+12.51/14.85 vs 0.752/3.046 (14.9; 16.6x/4.9x); 8 000 50.56/54.41 vs
+4.487/22.676 (68.7; 11.3x/2.4x); 16 000 105.12/123.40 vs 11.148/142.532
+(135.0; 9.4x/**0.9x**); 32 000 206.92/427.76 vs 58.461/60.693 (288.2;
+3.5x/7.0x); 64 000 421.47/459.31 vs 138.302/223.705 (649.8; 3.0x/2.1x).
+
+Honest limits: speedup shrinks with size on the synthetic dense vocabulary; the
+**16 000 p95 anomaly** is real — one dense-posting-list query sorts a huge hit
+set, so index p95 exceeds exhaustive p95 at that size (open item; candidate
+follow-up: avoid the full hit-set sort for small top_k). Tie-break divergence
+documented: undated ties break by stringified id asc in the index vs arrival
+order in the keyword branch. The index is opt-in and not wired into the default
+retrieval path; correctness is exact (`keyword_score` bit-for-bit, pinned by the
+28 tests).
 
 ## 6. Honest caveats
 

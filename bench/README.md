@@ -485,6 +485,59 @@ env -u NAN_API_KEY python3 bench/defect_bank.py            # JSON on stdout; det
 The detection rate is over self-seeded faults: it proves the checks fire on THESE faults, not fault
 space coverage — the mutation instrument above is the complementary measure.
 
+## Product-scale scale benches: the scaling curve and the exact keyword index (P3/P3b)
+
+Two offline, seeded instruments back the product-scale wave's scale verdict
+(`docs/benchmark.md` §27, `design/audit-integration.md` §5.10):
+
+- `bench/scaling_bench.py` measures the shipped exhaustive keyword scan
+  (full-corpus candidate build + ranking, exactly as the harness scores it).
+  The recorded P3 envelope (seed 42, 20 queries, top_k 10): p50/p95 ms at
+  500 docs 3.62/4.32; 2 000 14.05/16.28; 8 000 59.72/94.75; 16 000
+  126.80/182.42; 32 000 261.54/370.79; 64 000 507.55/636.46 — linear
+  (128× corpus → 140× p50, 147× p95). p95 crosses 200 ms between 16 000 and
+  32 000 and 500 ms between 32 000 and 64 000; the ≳50 000 clause is met at
+  64 000. That triggered the index reopen clause: a specialized index is
+  justified, not deferred.
+
+- `bench/keyword_index_bench.py` measures `src/keyword_index.py` — the exact
+  inverted index over the keyword scoring path — against the exhaustive scan,
+  per corpus size:
+
+```bash
+env -u NAN_API_KEY .venv/bin/python bench/keyword_index_bench.py \
+    --sizes 500,2000,8000,16000,32000,64000          # the recorded run (seed 42)
+env -u NAN_API_KEY .venv/bin/python bench/keyword_index_bench.py --sizes 500,2000,8000 --queries 10
+env -u NAN_API_KEY .venv/bin/python bench/keyword_index_bench.py --seed 7 --top-k 10 --out /tmp/ki.json
+```
+
+**Guarantees.** The index's scores are exactly the shipped `keyword_score`
+(bench tokenizer and stopwords reproduced verbatim and pinned equal), so
+correctness is an exact top-k id equality against the exhaustive reference —
+measured **true at all six sizes** in the recorded run. Deterministic per
+`--seed` (default 42): the seed makes the inputs repeatable, not the clock;
+latency is a machine measurement. Index build time is reported separately
+(`build_ms`) and never mixed into per-query latency.
+
+**Caveats — read before quoting a speedup.**
+
+- The two arms are not symmetric by design: the exhaustive arm times the whole
+  per-query retrieval (candidate build + ranking, as `scaling_bench.py` does);
+  the index arm times `KeywordIndex.search` only — the eliminated candidate
+  build is the index's win.
+- Speedup shrinks with corpus size on the synthetic dense vocabulary: p50
+  18.0x at 500 docs → 3.0x at 64 000.
+- **16 000-doc p95 anomaly (open item):** one dense-posting-list query sorts a
+  huge hit set, so the index p95 (142.5 ms) exceeds the exhaustive p95
+  (123.4 ms) at that size (speedup 0.9x p95). Candidate follow-up: avoid the
+  full hit-set sort when top_k is small. Recorded, not hidden.
+- Tie-break divergence is documented, not a correctness failure: undated ties
+  break by stringified id asc in the index (insertion-order independent) vs
+  arrival order in the shipped keyword branch.
+- The index is **opt-in** (`src/keyword_index.py`): not wired into the default
+  retrieval path; no persistence — it is derived RNA, rebuildable from the
+  corpus.
+
 ## Structure
 
 - `run_benchmark.py`: The main benchmark runner.
@@ -508,6 +561,14 @@ space coverage — the mutation instrument above is the complementary measure.
 - `paired_eval.py`: The offline paired evaluator — replays recorded rankings through a named fusion and
   reports paired bootstrap deltas. No provider, no network, no new candidate.
 - `engram_engine.py`: A standalone SQLite FTS5 replica of Engram's engine.
+- `scaling_bench.py`: The linear-scan scaling measurement — exhaustive keyword
+  scan p50/p95 per corpus size; the reopen-condition evidence for the vector
+  index seam (P3 record: `docs/benchmark.md` §27.3).
+- `keyword_index_bench.py`: The exact keyword index bench (P3b) — exhaustive
+  scan vs `src/keyword_index.py` per size: p50/p95 both arms, build time,
+  speedup, and exact top-k correctness against the exhaustive reference
+  (record: `docs/benchmark.md` §27.4; caveats incl. the 16 000-doc p95
+  anomaly above).
 - `corpus.jsonl`: The benchmark corpus.
 - `queries.jsonl`: The benchmark queries with ground truth.
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.
