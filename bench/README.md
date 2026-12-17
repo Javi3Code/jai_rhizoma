@@ -374,6 +374,16 @@ when no candidate shares a query token with the question (scored-candidates-only
 unchanged), so `strict_empty_ranking_rate` went 0.0 → 1.0 over 6 abstention queries while the
 pinned metrics stayed put. Measured numbers live in §18 of the local record.
 
+**Brain-memory wave slices (T31–T39).** The JSON also carries top-level slice keys —
+`calibration`, `prospective`, `procedural`, `retention`, `activation`, `schema`, `transactive`
+and `executive` — each an own-deterministic-scenario metric of the shipped brain-memory module
+(`src/metamemory.py`, `src/memory_prospective.py`, `src/memory_procedural.py`,
+`src/memory_retention.py`, `src/memory_activation.py`, `src/memory_schema.py`,
+`src/memory_transactive.py`, and the executive working-memory ops + source-monitoring
+provenance query), never a quality claim and never a cross-benchmark comparison (S18); the
+pinned `metrics` keys and values are unchanged. The affective salience/valence slice (T31)
+lives in `bench/reflection_eval.py`. Measured numbers live in §20–§21 of the local record.
+
 ## Dreaming/reflection pass evaluation
 
 `bench/reflection_eval.py` is the measured evidence for the observational reflection/dreaming pass
@@ -403,7 +413,10 @@ promotions/merges/supersessions; already-recorded episodes are skipped as `alrea
 (`--seed`, default 42): the same seed rebuilds the same episodes and expected outcomes — the
 lexical patterns the contradiction rules read are name-independent, so a seed changes names and
 values, never verdicts; only the latency is a machine measurement. The measured numbers of the
-2026-12-16 run live in §13 of the local (untracked) `docs/benchmark.md`.
+2026-12-16 run live in §13 of the local (untracked) `docs/benchmark.md`. The 2026-12-17 wave added
+an affective slice (T31): seeded nonzero salience/valence metadata carried through the lifecycle,
+13/13 checks, accuracy 1.0, with the prior reflection metrics identical
+(§20 of the local record).
 
 ## Self-improvement instruments
 
@@ -478,11 +491,12 @@ space coverage — the mutation instrument above is the complementary measure.
 - `memory_eval.py`: The own LongMemEval-inspired long-horizon conversational memory evaluation —
   deterministic, offline, stdlib only; no external dataset, no dependency, no comparative
   percentage claims (S17/S18); carries the `ability_slices` view and the abstention metrics
-  (T27/T30).
+  (T27/T30), plus the brain-memory wave slice keys — `calibration`, `prospective`, `procedural`,
+  `retention`, `activation`, `schema`, `transactive`, `executive` (T31–T39).
 - `reflection_eval.py`: The measured evidence for the observational reflection/dreaming pass —
   deterministic, offline, stdlib only; resolution families driven through `memory_reflection.reflect`,
   persistence/idempotency through `MemoryManager`; no external dataset, no dependency, no comparative
-  percentage claims (S13/S17/S18).
+  percentage claims (S13/S17/S18); carries the affective salience/valence slice (T31).
 - `metamorphic_eval.py`: The offline metamorphic relation suite (T24) — MR-1..MR-6 over retrieval,
   budget, scope and supersession; pass/fail on the healthy path, no provider, no network.
 - `mutation_check.py`: The seeded stdlib AST mutation check (T25) — mutation score with Wilson 95%

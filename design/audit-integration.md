@@ -203,7 +203,7 @@ concept map and the out-of-scope boundaries with their reopen conditions live in
 wave module is stdlib-only, inert by default and listed in `py-modules` (S2); the frozen result
 contract is untouched (S3); every number is an own-deterministic-scenario metric — never a quality
 claim, never a cross-benchmark comparison (S18). The wave's full measured record lands in the
-local-only `docs/benchmark.md` §20+ (T41). Module facts are **verified** (read in this
+local-only `docs/benchmark.md` §20–§26 (recorded by T51). Module facts are **verified** (read in this
 repository); the mapping of biological vocabulary onto shipped modules is **inferred** — a
 metaphor, never a biological claim.
 
@@ -222,13 +222,74 @@ values are unchanged): `calibration` (T32), `prospective` (T33), `procedural` (T
 | T37 | `5ef4484` | `src/memory_schema.py` — deterministic episode→schema gist extraction | `schema` slice: compression vs coverage | deterministic extraction only; no model inside the library (S10) |
 | T38 | `d881f74` | `src/memory_transactive.py` — who-knows-what index over existing scopes | `transactive` slice: multi-agent scenario metrics | read-only queries; scopes respected (S11) |
 | T39 | `5c8c4c2` | L0 `WorkingMemoryAdapter` executive ops (`update`/`inhibit`/`release`/`active_ids`, capacity) + `MemoryManager.sources_for`/`origin_chain` | `executive` slice: seeded sequence — capacity overflow, LRU refresh, overflow eviction, in-place update, refusal on an evicted id; source-monitoring query over a manager lifecycle | suppression is reversible, never deletion; provenance queries are read-only (S12) |
-| T40 | pending | this record + the `design/memory-architecture.md` concept map and boundaries | — (docs-only task) | the concept map is `inferred` mapping; biological references stay metaphor |
+| T40 | `83ff587` | this record + the `design/memory-architecture.md` concept map and boundaries | — (docs-only task) | the concept map is `inferred` mapping; biological references stay metaphor |
 
-T41 (pending) records the §20+ measured results and refreshes README/bench README/scorecard. The
-embeddable GPUI memory-view crate `gpui-memory-view/` (`6e38da4`; design docs in
-`design/memory-view/`) is the wave's visualization surface: read-only, native canvas painting, no
-webview; its data contract consumes the shipped record fields (salience, valence, confidence,
-validity windows, `contradiction.decide` verdicts).
+The §20–§26 measured record and the README / bench README / scorecard refresh land via T51 of
+`odd/tasks/memory-os.md`; the brain-memory feature document's T41 and the GPUI feature document's
+T45 docs tasks remain pending task IDs in those documents — T45's rendered-pixel verification stays
+blocked by the macOS Screen Recording permission (§5.7's closing paragraph below). The
+embeddable GPUI memory-view crate `gpui-memory-view/` is the wave's visualization surface:
+read-only, native canvas painting, no webview; its data contract consumes the shipped record fields
+(salience, valence, confidence, validity windows, `contradiction.decide` verdicts). Shipped: T42
+scaffold `6e38da4` (model validation, `LayerColumns` + `RadialRings` layouts, observatory
+light/dark tokens, native canvas entity, demo binary, seeded fixture 16 nodes / 15 edges;
+`cargo test --offline` 26 passed, `cargo build --offline` 0 warnings) and T43 full interactions
+`400194c` (pure `ViewSession` state, `SwimlaneTime` layout, graphite palette, filter rail /
+search / inspector / timeline / switchers / overlays, canvas text, arrow-key selection;
+`cargo test --offline` 40 passed — 39 pure without the `ui` feature, 0 warnings), with the design
+artboards `cc844ea` (`design/memory-view/`: 3 artboards + `design.json` + `GPUI-NOTES.md`) and the
+stdlib Python exporter T44 `091422c` (`src/memory_view_export.py` + CLI `python -m memory_view_export`,
+`jai-memory-view/1` JSON, canonical ordering, atomic write, loud validation mirrored from `model.rs`;
+42 exporter tests). Visual verification limit, recorded honestly: the demo binary launches OK
+(window 1164×783, pid observed, quit clean) but screenshots of the rendered view are blocked by the
+macOS Screen Recording permission — rendered pixels are unverified. The install preset `25e70e0`
+ships the local omlx embeddings preset in `settings.example.json` (`http://127.0.0.1:8082/v1`,
+`Qwen3-Embedding-8B-4bit-DWQ`, query instruction; rerank keys stay null), documented truthfully in
+both READMEs with the code defaults and the legacy `NAN_*` chain unchanged (§23 of the local record).
+
+### 5.8 Memory-OS wave and storage audit (T46–T51, `odd/tasks/memory-os.md`, specs S1–S8)
+
+The memory-OS wave (2026-12-17) grows durable memory from the storage/memory audit evidence, not
+opinion (S1): no duplicate storage stack without a measured need, zero dependencies and no network
+preserved throughout (S8), and every number an own-scenario measurement (S18). The audit itself is
+a read-only verification pass (`gentle-ai-verify`) at `091422c`; its findings and the wave units
+that close them are **verified** (measured/read in this repository).
+
+**Storage-audit findings.** The `EmbeddingStore`/`RerankStore` caches persist across restarts
+(JSON snapshot + JSONL journal + compaction; rerank versioned v2); the cache key carries
+fingerprint + text and **no scope**, and a verified probe found no cross-scope leak (vectors are
+scope-invariant; the scope filter runs before ranking); endpoint/model change invalidates, corrupt
+reads as empty, and the library default stays in-memory. There is **no ANN/vector index**: the
+exhaustive keyword scan (`OPTIONAL_VECTOR_MODULES` never imported) measured p50 3.1 / 12.4 /
+50.3 ms and p95 3.3 / 13.7 / 54.1 ms at 500 / 2 000 / 8 000 docs — linear (16× corpus → 16.4×
+p50; §24 of the local record). `EngramSource` reads sqlite read-only (`mode=ro`); the
+MemoryGraph sqlite sidecar is read-only in the facade with a one-hop budget and no delete/invalidate
+verb; the MemoryManager ledger and the episodic adapter were in-memory (fixed by T46/T47 below);
+working / short-term / relational / knowledge stay in-memory by design. Gaps recorded: no ACL
+enforcement, no A2A envelope, no backup/migration, scheduler host-owned, sidecar version mismatch
+read-as-empty (partially addressed by T50's loud registry errors).
+
+**Task-to-commit map:**
+
+| Task | Commit | Spec | Module / surface | Evidence (verified) |
+| --- | --- | --- | --- | --- |
+| T46 | `76e3a9d` | S2 | durable `MemoryManager` ledger — opt-in `path=`, versioned deterministic JSON, atomic replace after every mutation, create-on-write, loud on corrupt / unknown-version / wrong-shape; inert when no path is given | restart fidelity 34/34 exact values; consolidation idempotent across restart; 38 new tests |
+| T47 | `60f1764` | S3 | `EpisodicMemoryAdapter(path=...)` — versioned JSON append-only log, atomic, loud errors | consolidation across restart without re-seed: 2/2 episodes, 1/1 consolidated record exact, provenance 2/2, duplicates 0; 27 tests |
+| T48 | `bb7c9b0` | S4 | `src/memory_scope_guard.py` — `enforce_scope`, `GuardedCandidateSource`, `GuardStats`, `ScopeViolationError`; deny-unscoped default; opt-in enforcement with documented limits, never a silent leak | seeded scenario: raw 12/12 vs guarded 3/12, denied 9, 0 leaks; 20 tests |
+| T49 | `2c33f6f` | S5 | `src/memory_envelope.py` — A2A portable envelope, `envelope_version` 1, `agent` + `created_at` required, scope travels, closed vocabularies, atomic write, append-only merge with `MergeReport`; transport ≠ auth documented, no network / signing / encryption | scenario: added 2 / already_present 1 / conflicting 1 records, relations 1/1/1, self-merge adds 0; 76 tests |
+| T50 | `8d2c86c` | S6 | `src/memory_backup.py` — deterministic byte-identical zip bundles (`manifest.json`, `bundle_version` 1, per-file sha256/kind/recorded version), inspect, two-phase restore (validate-then-write), overwrite refusal naming the file, atomic no debris; kind registry from code (rerank 2, ledger 1, episodic 1, invalidations 1, wiki/provenance/links 1, envelope 1, sqlite graph 1 byte-verbatim; embedding/long_term/journal unversioned, documented); `migrate_sidecar` refuses unknown versions loudly (`UnsupportedSidecarVersionError`; no legacy migrations exist) | 4/4 sidecars checksum-exact across restore; repeat restore refused; overwrite 4/4 byte-equal; 47 tests |
+| T51 | pending | S1, S7, S8 | docs/scorecard/§20+ records + full suite (this record and the local `docs/benchmark.md` §20–§26) | full suite 2351 passed / 186 subtests; sync 6 OK; corpus 79 / baseline 75 unchanged |
+
+S7 (scheduler handoff) ships as documentation, not code: consolidation and reflection stay explicit
+callable steps and scheduling remains a host decision — no daemon in the library.
+
+**Deferral verdict (S8).** The vector backend (Qdrant etc.) stays **deferred** with the measured
+reopen condition: ≳50,000 docs **or** p95 > 200–500 ms **or** a semantic ANN bottleneck; re-run
+`bench/scaling_bench.py --sizes …,32000,64000`; the seam is `register_candidate_source`. The
+criterion is a measured trigger, never a preference.
+
+Suite state with the wave: **2351 passed, 186 subtests**, zero failures at HEAD `8d2c86c`;
+installed-extension sync 6 OK; corpus 79 queries / published baseline 75 unchanged.
 
 ## 6. Honest caveats
 

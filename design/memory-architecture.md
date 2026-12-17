@@ -648,9 +648,11 @@ default and listed in `pyproject.toml` `py-modules` (S2); the frozen result cont
 Commits owned by the wave: T31 `dfb597d` (salience/valence), T32 `7daff62`+`13b6146`
 (metamemory confidence), T33 `ee0c5ae` (prospective), T34 `eb31465` (procedural), T35 `89dafe7`
 (retention), T36 `91404d7` (activation), T37 `5ef4484` (schema), T38 `d881f74` (transactive),
-T39 `5c8c4c2` (executive ops + source monitoring), T40 (this record), plus the GPUI memory-view
-crate `gpui-memory-view/` (`6e38da4`; design docs in `design/memory-view/`) and the Python
-exporter (T44) when it exists — not shipped yet.
+T39 `5c8c4c2` (executive ops + source monitoring), T40 `83ff587` (this record), plus the GPUI
+memory-view crate `gpui-memory-view/` (T42 `6e38da4` scaffold + T43 `400194c` interactions;
+design docs `cc844ea` in `design/memory-view/`) and the Python exporter (T44 `091422c`,
+`src/memory_view_export.py`). The measured record lands in the local-only `docs/benchmark.md`
+§20–§26 and the task/commit map in `design/audit-integration.md` §5.7–§5.8.
 
 ### Out-of-scope boundaries and reopen conditions
 
@@ -666,6 +668,45 @@ references stay metaphor, never claims:
 | Collective / cultural memory | the wiki is an external interchange substrate; scopes isolate per agent/project/user | a measured need for cross-scope cultural aggregation with its own visibility/privacy model |
 | Constructive memory / confabulation | retrieval extracts, never fabricates; reflection is deterministic and injectable | none planned — a generative surface would belong to the host, not this library |
 | Sensory buffer (`l1`) | documentation-only metaphor; no runtime adapter | a caller asks for a runtime `l1` adapter (Open question 2) |
+
+## Memory-OS wave
+
+The memory-OS wave (`odd/tasks/memory-os.md`, T46–T51, 2026-12-17, specs S1–S8) grows durable
+memory from the storage/memory audit evidence, not opinion (S1): stdlib-only, opt-in/inert by
+default, loud on bad input, zero dependencies and no network preserved (S8), every number an
+own-scenario measurement (S18). The task/commit/evidence map is `design/audit-integration.md`
+§5.8; the measured record is the local-only `docs/benchmark.md` §24–§26.
+
+- **Durable manager ledger** (T46 `76e3a9d`, S2): `MemoryManager` takes an explicit opt-in `path=`
+  — versioned deterministic JSON, atomic replace after every mutation, create-on-write, loud on
+  corrupt / unknown-version / wrong-shape files, inert when no path is given. Restart fidelity
+  34/34 exact values; consolidation idempotent across restart (38 tests).
+- **Episodic persistence/handoff** (T47 `60f1764`, S3): `EpisodicMemoryAdapter(path=...)` writes a
+  versioned JSON append-only log, atomic and loud; consolidation survives restarts without re-seed
+  (2/2 episodes, 1/1 consolidated record exact, provenance 2/2, duplicates 0; 27 tests).
+- **Opt-in scope guard** (T48 `bb7c9b0`, S4): `src/memory_scope_guard.py` — `enforce_scope`,
+  `GuardedCandidateSource`, `GuardStats`, `ScopeViolationError`; deny-unscoped default. Seeded
+  scenario: raw 12/12 candidates vs guarded 3/12, denied 9, 0 leaks (20 tests). ACL enforcement is
+  opt-in with documented limits — never a silent leak.
+- **A2A portable envelope** (T49 `2c33f6f`, S5): `src/memory_envelope.py` — `envelope_version` 1,
+  `agent` + `created_at` required, scope travels, closed vocabularies, atomic write, append-only
+  merge with `MergeReport` (scenario: added 2 / already_present 1 / conflicting 1, relations 1/1/1,
+  self-merge adds 0; 76 tests). Transport is not auth: no network, no signing, no encryption.
+- **Backup/restore + sidecar migration** (T50 `8d2c86c`, S6): `src/memory_backup.py` — deterministic
+  byte-identical zip bundles (`manifest.json`, `bundle_version` 1, per-file sha256/kind/recorded
+  version), inspect, two-phase restore (validate-then-write), overwrite refusal naming the file,
+  atomic with no debris; `migrate_sidecar` refuses unknown sidecar versions loudly
+  (`UnsupportedSidecarVersionError`; no legacy migrations exist). Measured: 4/4 sidecars
+  checksum-exact, repeat restore refused, overwrite 4/4 byte-equal (47 tests).
+- **Vector backend deferred** (S8): the measured reopen condition is ≳50,000 docs **or** p95 >
+  200–500 ms **or** a semantic ANN bottleneck; re-run `bench/scaling_bench.py --sizes
+  …,32000,64000`; the seam is `register_candidate_source`. The audit's own scan measured p50
+  3.1 / 12.4 / 50.3 ms and p95 3.3 / 13.7 / 54.1 ms at 500 / 2 000 / 8 000 docs — linear.
+- **What remains host-owned** (S7 + audit): consolidation/reflection scheduling (explicit callable
+  steps only — no daemon), auth identity and transport. The library ships no scheduler, no ACL
+  enforcement by default and no network path.
+
+Suite state at the wave's HEAD `8d2c86c`: 2351 passed, 186 subtests, zero failures.
 
 ## Open questions
 
