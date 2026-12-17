@@ -554,9 +554,35 @@ latency is a machine measurement. Index build time is reported separately
 - Tie-break divergence is documented, not a correctness failure: undated ties
   break by stringified id asc in the index (insertion-order independent) vs
   arrival order in the shipped keyword branch.
-- The index is **opt-in** (`src/keyword_index.py`): not wired into the default
-  retrieval path; no persistence — it is derived RNA, rebuildable from the
-  corpus.
+- The index is **opt-in** (`src/keyword_index.py`): no persistence — it is
+  derived RNA, rebuildable from the corpus. It is now **wired behind the
+  explicit opt-in flag** (`de8b26a`): `SmartRetrieval(keyword_index=True)` /
+  `ContextRetrieval(keyword_index=True)`; default off leaves the shipped path
+  byte-for-byte unchanged (local record §29).
+
+**Retrieval-level arm (P7 integration, `de8b26a`).** With the flag wired, the
+bench also measures the retrieval itself — the index flag off vs on through the
+real retriever (`retrieval_level` in the report; `--sizes 2000,8000,16000`,
+seed 42, 20 queries, top_k 10):
+
+- Two timing views per arm: **ranking only** (the stage the index replaces) and
+  **retrieval** (the whole per-query keyword retrieval — shared full-corpus
+  candidate build + ranking, exactly as `scaling_bench.py` does).
+- **Equality check:** the on/off arms must produce identical results —
+  correctness/equality measured **true over all 20 queries at every size**.
+- The one-time pool index build is reported as **`warmup_ms`** (27.2 / 102.5 /
+  224.1 ms at 2 000 / 8 000 / 16 000) and never mixed into per-query latency.
+- The timed loop **disables cyclic GC** (`gc.disable()` around the measurement,
+  re-enabled in `finally`) — documented, consistent with the §28.1 GC-pause
+  caveat.
+- Recorded figures: ranking speedup 2.20x/1.97x, 2.36x/2.10x, 2.29x/2.58x
+  (p50/p95) at 2 000 / 8 000 / 16 000 docs; retrieval arm 13.95/16.45 →
+  12.74/16.08, 55.05/60.15 → 47.76/51.74, 115.61/133.03 → 100.29/147.44 ms
+  p50/p95.
+- **Limits:** the end-to-end speedup is diluted (~1.1x) by the shared candidate
+  build the index does not replace inside `smart_search`; the 16 000 retrieval
+  p95 (0.90x) is run-to-run noise on the shared-build arm; ranking p95 is
+  consistently 2.1–2.6x (local record §29).
 
 ## Structure
 
@@ -587,8 +613,9 @@ latency is a machine measurement. Index build time is reported separately
 - `keyword_index_bench.py`: The exact keyword index bench (P3b) — exhaustive
   scan vs `src/keyword_index.py` per size: p50/p95 both arms, build time,
   speedup, and exact top-k correctness against the exhaustive reference
-  (record: `docs/benchmark.md` §27.4, top-k optimization §28.1; caveats incl.
-  the eliminated 16 000-doc p95 anomaly and the 64 000 GC-pause residual above).
+  (record: `docs/benchmark.md` §27.4, top-k optimization §28.1, opt-in
+  integration §29; caveats incl. the eliminated 16 000-doc p95 anomaly, the
+  64 000 GC-pause residual and the retrieval-level arm above).
 - `corpus.jsonl`: The benchmark corpus.
 - `queries.jsonl`: The benchmark queries with ground truth.
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.

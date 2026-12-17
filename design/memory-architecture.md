@@ -705,16 +705,23 @@ own-scenario measurement (S18). The task/commit/evidence map is `design/audit-in
   32 000 docs and 500 ms between 32 000 and 64 000 (64 000 measured p95 636.46 ms,
   `bench/scaling_bench.py` seed 42) — the clause is **triggered**, so a specialized
   index is justified. The first answer is the stdlib exact keyword index
-  (`src/keyword_index.py`, `6a18247`): opt-in, derived RNA, exact by contract,
-  not wired into the default retrieval path. Qdrant-class vector backends stay
+  (`src/keyword_index.py`, `6a18247`): opt-in, derived RNA, exact by contract.
+  Qdrant-class vector backends stay
   deferred unless a semantic ANN bottleneck is measured (untested, separate clause).
   The 16 000-doc p95 dense-posting anomaly the first index run recorded
   (`design/audit-integration.md` §5.10.2, local record §27.4) is **eliminated**
   by the top-k partial-selection optimization (`5009b81`, local record §28.1):
   index p95 at 16 000 is now 2.025 ms vs the exhaustive 115.60 ms (speedup
   57.1x p95). The residual 64 000 p95 is an intermittent GC/allocation pause in
-  the bench process, not algorithmic. The index remains opt-in and not wired
-  into the default retrieval path.
+  the bench process, not algorithmic. The index is now **opt-in wired** (`de8b26a`,
+  local record §29): `SmartRetrieval(keyword_index=True)` / the
+  `ContextRetrieval` facade forward the flag to the default-constructed
+  retriever; default off leaves the shipped path byte-for-byte unchanged, with
+  byte-identical parity proven by 15 differential tests and a measured ranking
+  speedup of 2.0–2.6x (p50/p95 across 2 000–16 000 docs). Limits: the
+  end-to-end speedup (~1.1x) is diluted by the shared full-corpus candidate
+  build the index does not replace; the per-search pool index build is 27–224 ms
+  (reported as `warmup_ms`); no persistence.
 - **What remains host-owned** (S7 + audit): consolidation/reflection scheduling (explicit callable
   steps only — no daemon), auth identity and transport. The library ships no scheduler, no ACL
   enforcement by default and no network path.
@@ -752,7 +759,7 @@ numbers are **verified** (read/measured in this repository).
 | RNA | activation / priming map | `src/memory_activation.py` (`91404d7`) | spreading activation computed per query over `MemoryGraph` | activation slice (chain + hub) |
 | RNA | metamemory confidence | `src/metamemory.py` (`7daff62`, `13b6146`) | confidence from ranking results | ECE 4/7 (≈0.571) on the calibration slice |
 | RNA | transactive index | `src/memory_transactive.py` (`d881f74`) | read-only who-knows-what index over DNA/scopes | transactive slice |
-| RNA | exact keyword index | `src/keyword_index.py` (`6a18247`, top-k optimization `5009b81`) | token→posting inverted index; scores exactly the shipped `keyword_score`; partial-selection top-k search; opt-in, no persistence — rebuildable from the corpus | exact top-k equality at 500–64 000 docs; after the top-k optimization p50 speedup 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000; the 16 000 p95 anomaly eliminated (local record §28.1) |
+| RNA | exact keyword index | `src/keyword_index.py` (`6a18247`, top-k optimization `5009b81`, opt-in wiring `de8b26a`) | token→posting inverted index; scores exactly the shipped `keyword_score`; partial-selection top-k search; opt-in, no persistence — rebuildable from the corpus; wired into the keyword branch behind `keyword_index=True` (`SmartRetrieval` / facade), default off, recomputed per search (no stale cache) | exact top-k equality at 500–64 000 docs; after the top-k optimization p50 speedup 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000; the 16 000 p95 anomaly eliminated (local record §28.1); opt-in integration (local record §29): byte-identical parity proven by 15 differential tests, ranking speedup 2.0–2.6x (p50/p95, 2 000–16 000 docs), end-to-end ~1.1x diluted by the shared candidate build, per-search index build 27–224 ms (`warmup_ms`) |
 | Translation | SmartRetrieval ranking/fusion, gating/tiering | `src/smart_retrieval.py`, `src/fusion.py`, `src/gating.py` | per-query output handed to the caller; never stored | measured ranking evidence (§5.5) |
 | Translation | context builder bundle | `src/context_builder.py` | token-budgeted assembly; not stored | tokens/packing metrics |
 | Translation | scope guard (fidelity mechanism) | `src/memory_scope_guard.py` (`bb7c9b0`) | opt-in deny-unscoped enforcement at the storage boundary | guarded 3/12 vs raw 12/12, denied 9, 0 leaks |
@@ -788,7 +795,12 @@ the product-scale wave's measurement (P3): p95 crosses 200 ms between 16 000 and
 `bench/scaling_bench.py` seed 42 — `design/audit-integration.md` §5.10.1), which
 triggered the reopen clause; the exact keyword index (`src/keyword_index.py`)
 shipped as **derived RNA**: opt-in, no persistence, rebuildable from the corpus,
-exact by contract, not wired into the default retrieval path. Qdrant-class vector
+exact by contract. It is now **opt-in wired** (`de8b26a`, local record §29):
+`SmartRetrieval(keyword_index=True)` / the `ContextRetrieval` facade, default
+off with byte-identical parity proven (15 differential tests); the end-to-end
+speedup (~1.1x) is diluted by the shared full-corpus candidate build the index
+does not replace, and the per-search pool index build is 27–224 ms (reported as
+`warmup_ms`). Qdrant-class vector
 backends stay deferred unless a semantic ANN bottleneck is measured. The
 16 000-doc p95 dense-posting anomaly that was open at this writing is
 **eliminated** by the top-k partial-selection optimization (`5009b81`, local

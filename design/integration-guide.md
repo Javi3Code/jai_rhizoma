@@ -59,6 +59,29 @@ episodic = EpisodicMemoryAdapter(path="~/memory/episodes.json")  # append-only v
 
 Loud on corrupt / unknown-version / wrong-shape files; never a silent empty start.
 
+**Exact keyword index ranking (opt-in; `de8b26a`)** — the keyword branch can rank
+through `src/keyword_index.py` instead of the shipped default loop:
+
+```python
+retriever = SmartRetrieval(keyword_index=True)     # or ContextRetrieval(keyword_index=True)
+```
+
+The flag forwards only to the default-constructed retriever; **default off
+leaves the shipped path byte-for-byte unchanged** — no settings-bridge keys, no
+env vars, no persistence. When on, the branch builds/reuses a single-slot index
+over the eligible (post-scope) rows, recomputed each search (no stale cache);
+the index supplies the k_top-th overlap threshold via partial selection, while
+every output value still comes from the rows themselves. It declines to the
+untouched default loop for `k_top <= 0`, invalidation factor outside
+`{0.0, 1.0}`, unimportable module, refused rows, non-numeric score (same error)
+and fewer hits than `k_top`. Parity: byte-identical output proven by 15
+differential tests (`tests/test_keyword_index_integration.py`). Measured
+(`bench/keyword_index_bench.py --sizes 2000,8000,16000`, seed 42): ranking
+speedup 2.0–2.6x (p50/p95); end-to-end ~1.1x, diluted by the shared
+full-corpus candidate build the index does not replace; one-time pool index
+build 27–224 ms reported as `warmup_ms`; the bench loop disables cyclic GC
+(documented). Local record §29.
+
 **Backup / restore and cache maintenance** (`src/memory_backup.py`, `src/cache_maintenance.py`):
 
 ```bash
@@ -108,7 +131,7 @@ let view = cx.new(|cx| MemoryView::new(model, cx)
 
 **Graph port** — `src/graph_ports.py`. `register_graph_adapter(name, adapter)` / `resolve_graph_adapter` / `configured_graph_adapter` (`JAI_CTX_GRAPH_ADAPTER`; blank/`off`/`-` → `None`, unknown raises). Shipped adapters: `InMemoryGraphAdapter` and `SqliteCTEAdapter` (stdlib recursive CTE, cycle-safe, budgeted; read-only never creates or writes); `adapt_relations` bridges a `MemoryGraph`. `ExpandPortAdapter(port, depth=1)` is the opt-in bridge to `SmartRetrieval(relationships=...)`, never wired by default. Local Neo4j: `src/neo4j_port.py`, registered explicitly with `register_neo4j_adapter()`, driver imported lazily ([design/neo4j-local-support.md](neo4j-local-support.md)).
 
-**Vector index seam** — the seam is `register_candidate_source`, and the lazy-import rule is testable: `OPTIONAL_VECTOR_MODULES` (`faiss`, `faiss_cpu`, `hnswlib`, `pgvector`, `psycopg`, `psycopg2`, `qdrant_client`, `chromadb`) is never imported at load — an adapter for one is a factory registered at runtime, and its import lives there (`tests/test_candidate_store.py` pins both). Qdrant-class vector backends stay **deferred** — they are not required and must not be added on preference. The measured reopen condition (`design/audit-integration.md` §5.10.1, `design/memory-architecture.md`): the p95/corpus clauses are **triggered** — `bench/scaling_bench.py` (seed 42, 20 queries, top_k 10) measured p95 crossing 200 ms between 16 000 and 32 000 docs (p50/p95 126.80/182.42 → 261.54/370.79 ms) and 500 ms between 32 000 and 64 000 (261.54/370.79 → 507.55/636.46 ms); the ≳50 000 clause is met at 64 000 (p95 636.46 ms) — linear (128× corpus → 140× p50, 147× p95). The first answer shipped: the stdlib **exact keyword index** (`src/keyword_index.py`, opt-in) — scores exactly the shipped `keyword_score`, no persistence (derived RNA), **not wired into the default retrieval path** yet; measured exact at 500–64 000 docs; after the top-k partial-selection optimization (`5009b81`) the p50 speedup is 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000, and the recorded 16 000-doc p95 dense-posting anomaly is **eliminated** (index p95 2.025 ms vs exhaustive 115.60 ms at 16 000; the residual 64 000 p95 is an intermittent GC/allocation pause in the bench process, not algorithmic; `bench/keyword_index_bench.py`; local record §27.4 and §28.1). A semantic ANN bottleneck remains a separate, untested clause. The criterion is a measured trigger, never a preference.
+**Vector index seam** — the seam is `register_candidate_source`, and the lazy-import rule is testable: `OPTIONAL_VECTOR_MODULES` (`faiss`, `faiss_cpu`, `hnswlib`, `pgvector`, `psycopg`, `psycopg2`, `qdrant_client`, `chromadb`) is never imported at load — an adapter for one is a factory registered at runtime, and its import lives there (`tests/test_candidate_store.py` pins both). Qdrant-class vector backends stay **deferred** — they are not required and must not be added on preference. The measured reopen condition (`design/audit-integration.md` §5.10.1, `design/memory-architecture.md`): the p95/corpus clauses are **triggered** — `bench/scaling_bench.py` (seed 42, 20 queries, top_k 10) measured p95 crossing 200 ms between 16 000 and 32 000 docs (p50/p95 126.80/182.42 → 261.54/370.79 ms) and 500 ms between 32 000 and 64 000 (261.54/370.79 → 507.55/636.46 ms); the ≳50 000 clause is met at 64 000 (p95 636.46 ms) — linear (128× corpus → 140× p50, 147× p95). The first answer shipped: the stdlib **exact keyword index** (`src/keyword_index.py`, opt-in) — scores exactly the shipped `keyword_score`, no persistence (derived RNA); measured exact at 500–64 000 docs; after the top-k partial-selection optimization (`5009b81`) the p50 speedup is 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000, and the recorded 16 000-doc p95 dense-posting anomaly is **eliminated** (index p95 2.025 ms vs exhaustive 115.60 ms at 16 000; the residual 64 000 p95 is an intermittent GC/allocation pause in the bench process, not algorithmic; `bench/keyword_index_bench.py`; local record §27.4 and §28.1). It is now **wired behind the explicit opt-in flag** (`de8b26a`, local record §29): `SmartRetrieval(keyword_index=True)` / `ContextRetrieval(keyword_index=True)`, default off with byte-identical parity proven (15 differential tests); ranking speedup 2.0–2.6x, end-to-end ~1.1x diluted by the shared candidate build. A semantic ANN bottleneck remains a separate, untested clause. The criterion is a measured trigger, never a preference.
 
 **New MCP tool** — add the descriptor to the `TOOLS` dict in `tools/mcp/jai_context_retrieval_mcp.py` (name, description, `inputSchema`), a `run_*` handler on the shared execution path, and a structured error for the disabled case naming the switch; `tools/list` and `handle_call` pick it up through `enabled_tool_names()`. Test it in `tools/mcp/test_mcp.py`, which sets `NAN_TELEMETRY_MODE=test` itself so harness calls never pollute the real log.
 
@@ -136,7 +159,7 @@ Before shipping a change to any surface above:
 3. **RED-first contract tests**: behavior changes land test-first (RED observed failure → GREEN); the result contract and CLI exit codes are asserted through the public interface, never internal storage.
 4. **Bench slice** when behavior changes measurably: add/extend a `bench/` instrument, record figures, keep S18.
 5. **Sync check**: `python3 tools/settings/sync_installed_extension.py --check` (expect 6 OK; `tests/test_installed_extension_sync.py` pins the contract) after any extension-source change.
-6. **Full suite**: `.venv/bin/python -m pytest` — current record **2486 passed, 186 subtests**, zero failures; offline integration `python3 tools/e2e/e2e_agentic.py --offline` → PASS (13/13).
+6. **Full suite**: `.venv/bin/python -m pytest` — current record **2501 passed, 186 subtests**, zero failures; offline integration `python3 tools/e2e/e2e_agentic.py --offline` → PASS (13/13).
 
 ## Appendix — verification commands
 

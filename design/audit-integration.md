@@ -371,7 +371,9 @@ retrieval path; correctness is exact (`keyword_score` bit-for-bit, pinned by the
 *(Superseded in part by §5.11: the top-k partial-selection optimization
 (`5009b81`) eliminated the 16 000 p95 anomaly and re-measured all six sizes.
 This section is kept as history; the re-measured record is §28.1 of the local
-`docs/benchmark.md`.)*
+`docs/benchmark.md`. The "not wired into the default retrieval path" statement
+is further superseded by §5.12: wired behind the explicit opt-in flag,
+default off, parity proven.)*
 
 ### 5.11 Improvement pass: index top-k optimization and mutation harness fix (5009b81, 212dd24, 40bf988)
 
@@ -411,10 +413,65 @@ Honest limits: the residual 64 000 index p95 (101.860 ms, speedup 5.2x) is an
 intermittent GC/allocation pause in the long-running bench process, not
 algorithmic (3-run reproduction: one query 105 ms in one run, all ≤ 7.7 ms in
 the other two; per-query cost ~6–8 ms, p50 7.0 ms); the index remains opt-in and
-**not wired into the default retrieval path**; the two bench arms are not
-symmetric by design; a mutation score is still not a real-fault rate (§5.6's
-caveat stands). Suite state at HEAD `40bf988`: **2486 passed, 186 subtests**,
-zero failures; sync check 6 OK; corpus 79 / baseline 75 unchanged.
+**not wired into the default retrieval path** *(superseded in part by §5.12:
+still true by default — off — but now wired behind the explicit `keyword_index=True`
+opt-in flag)*; the two bench arms are not symmetric by design; a mutation score
+is still not a real-fault rate (§5.6's caveat stands). Suite state at HEAD
+`40bf988`: **2486 passed, 186 subtests**, zero failures; sync check 6 OK;
+corpus 79 / baseline 75 unchanged.
+
+### 5.12 Keyword index opt-in integration (P7, `de8b26a`)
+
+Commit `de8b26a` (`feat(retrieval): opt-in KeywordIndex ranking for the keyword
+branch with byte-identical parity`) wires the exact keyword index into the
+retrieval path **behind an explicit opt-in flag**:
+`SmartRetrieval(keyword_index: bool = False)` and
+`ContextRetrieval(keyword_index: bool = False)` (the facade forwards the flag
+only to the `SmartRetrieval` it default-constructs). Default off = the shipped
+path byte-for-byte unchanged; no settings-bridge keys, no env variables, no
+persistence.
+
+**Design contract.** When enabled, the keyword branch builds/reuses a
+single-slot `KeywordIndex` over the eligible (post-scope) rows, keyed by pool
+posting content and recomputed each search — a stale cache is not possible by
+construction. The index supplies the `k_top`-th best overlap threshold via
+partial selection (never a full sort); every output value and ordering key still
+comes from the rows themselves (`keyword_score`, recency instant, invalidation
+factor). The index declines to the untouched default loop for `k_top <= 0`,
+invalidation factor outside `{0.0, 1.0}`, unimportable module, refused rows,
+non-numeric score (same error), and fewer hits/selected candidates than `k_top`
+(tail fill needs the whole pool).
+
+**Measured evidence** (local record §29):
+
+- Parity: new `tests/test_keyword_index_integration.py`, **15 differential
+tests** — parity across `top_k`, scopes, invalidation, ties, dedup, abstention,
+  explain, foreign scores, malformed rows, cache lifecycle, facade forwarding,
+  and default-off PRESERVE; the `tests/test_keyword_index.py` hygiene pin
+  rewritten to a sanctioned-reference set (`smart_retrieval.py` + facade) while
+  the runtime default-path import check stays.
+- Retrieval-level bench (`bench/keyword_index_bench.py --sizes 2000,8000,16000`,
+  seed 42, 20 queries, top_k 10, correctness/equality true over all 20 queries
+  at every size): ranking-only arm 2.20x/1.97x, 2.36x/2.10x, 2.29x/2.58x
+  (p50/p95) at 2 000/8 000/16 000 docs; retrieval arm (includes the shared
+candidate build + ranking) 13.95/16.45 → 12.74/16.08, 55.05/60.15 →
+  47.76/51.74, 115.61/133.03 → 100.29/147.44 ms p50/p95; one-time pool index
+  build 27.2/102.5/224.1 ms reported as `warmup_ms`.
+- Suite state at HEAD `de8b26a`: **2501 passed, 186 subtests**, zero failures;
+  sync check 6 OK; corpus 79 / baseline 75 unchanged.
+
+**Supersession pointers:** §5.10.2's and §5.11's "not wired into the default
+retrieval path" statements remain true for the default (off by default, shipped
+path unchanged) but are superseded here — the index is now wired behind the
+explicit opt-in flag with parity proven. Both sections are kept, not rewritten.
+
+**Honest limits:** the end-to-end speedup is diluted (~1.1x) by the shared
+full-corpus candidate build the index does not replace inside `smart_search`;
+the 16 000 retrieval p95 (0.90x) is run-to-run noise on the shared-build arm;
+ranking p95 is consistently 2.1–2.6x; the bench loop disables cyclic GC during
+the timed region (documented). No published figure moves and no recall claim is
+made — this is a performance integration with byte-identical output, not a
+quality change.
 
 ## 6. Honest caveats
 
