@@ -73,13 +73,39 @@ injectable (any zero-argument callable returning POSIX seconds) and stamps a
 consolidated record when episodes carry no timestamp. No network, no
 scheduler, no external dependency: consolidation is an explicit curated step
 the caller invokes, and ``dependencies = []`` stays.
+
+Durable ledger (``odd/tasks/memory-os.md`` T46, S2): the manager can opt into
+persistence with a ``path`` keyword. The whole ledger state -- the record
+ownership per layer, the retained reflection history, the consolidation
+provenance and the decision log -- loads at init from a versioned JSON
+document (``{"version": 1, "records": ..., "history": ..., "provenance": ...,
+"decisions": ...}``) and persists atomically (temp file plus ``os.replace``)
+after every mutating operation, so a restart on the same path sees identical
+``read``/``history``/``provenance``/``sources_for``/``origin_chain``/``decisions``
+and consolidation and reflection stay idempotent because the recorded
+provenance survives. The document is serialized deterministically (sorted
+keys, stable order) and timestamps travel exactly as they were recorded --
+no new clock is invented. Without a path the manager is inert: no file is
+ever created and every existing behaviour is byte-identical. A missing file
+starts an empty manager and the file appears on the first write
+(create-on-write), so a read-only manager writes nothing; a corrupt file, an
+unknown version or a wrong shape raises a loud ``MemoryManagerError`` naming
+the file and the reason -- never a silent empty start that would lose data.
+The ledger holds state only for composed layers: opening a document that
+holds a layer this manager does not compose raises loudly instead of
+dropping the data. Stdlib only; ``memory_reflection`` stays lazy (a ledger
+with retained history imports it at load time, nothing else pulls it in).
 """
 
+import json
+import math
+import os
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Tuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import memory_stack
 from memory_stack import (
@@ -87,6 +113,9 @@ from memory_stack import (
     Observation,
     _normalize_name,
     _validate_adapter,
+    _validate_affective,
+    _observation_to_row,
+    _row_to_observation,
     resolve_adapter,
 )
 
@@ -101,12 +130,26 @@ if TYPE_CHECKING:  # pragma: no cover - typing only; the runtime import is lazy
 # The tag every consolidated record carries, alongside its episode ids.
 CONSOLIDATED_TAG: str = "consolidated"
 
+# The ledger document version. An unknown version raises loudly at load;
+# never a silent empty start (S6 owns the forward migration path).
+LEDGER_VERSION: int = 1
+
+# The four state sections of the ledger document, in wire order.
+LEDGER_SECTIONS: Tuple[str, ...] = (
+    "records",
+    "history",
+    "provenance",
+    "decisions",
+)
+
 __all__ = [
     "ApplyReport",
     "CONSOLIDATED_TAG",
     "ConsolidationReport",
     "DEFAULT_SOURCE_LAYER",
     "DEFAULT_TARGET_LAYER",
+    "LEDGER_SECTIONS",
+    "LEDGER_VERSION",
     "MemoryManager",
     "MemoryManagerError",
     "SkippedEntry",
@@ -205,6 +248,12 @@ class MemoryManager:
     the whole registry when no mapping is given. Layer names are normalized
     (stripped and lowercased) exactly as ``memory_stack`` normalizes them, and
     a layer may be given only once.
+
+    The optional ``path`` keyword opts into the durable ledger (T46, S2): the
+    manager's ownership ledger, retained history, consolidation provenance
+    and decision log survive restarts through the versioned JSON document at
+    that path. Without it the manager is exactly the in-memory manager it was
+    before: no file is ever created.
     """
 
     def __init__(
@@ -213,13 +262,22 @@ class MemoryManager:
         *,
         clock: Optional[Callable[[], float]] = None,
         log: Optional[Callable[[str], None]] = None,
+        path: Optional[Union[str, Path]] = None,
     ) -> None:
         if clock is not None and not callable(clock):
             raise ValueError("memory manager clock must be a callable")
         if log is not None and not callable(log):
             raise ValueError("memory manager log must be a callable")
+        if path is not None and (
+            not isinstance(path, (str, Path)) or not str(path).strip()
+        ):
+            raise ValueError(
+                "memory manager ledger path must be a non-empty string or "
+                "Path, or None for an in-memory manager"
+            )
         self._clock: Callable[[], float] = clock if clock is not None else time.time
         self._log = log
+        self._path: Optional[Path] = Path(path) if path is not None else None
         self._adapters: Dict[str, MemoryPort] = {}
         self._records: Dict[str, Dict[str, Observation]] = {}
         self._history: Dict[str, Dict[str, List["memory_reflection.Record"]]] = {}
@@ -231,6 +289,8 @@ class MemoryManager:
             self._adapters[name] = adapter
             self._records[name] = {}
             self._history[name] = {}
+        if self._path is not None:
+            self._load_ledger()
 
     # --- composition -------------------------------------------------------
 
@@ -276,6 +336,286 @@ class MemoryManager:
         self._decisions.append(line)
         if self._log is not None:
             self._log(line)
+        # Every mutating operation ends here, with the full post-state, so a
+        # durable manager persists exactly once per decision -- and an
+        # in-memory manager (no path) writes nothing at all.
+        self._persist()
+
+    # --- durable ledger (T46, S2) -------------------------------------------
+
+    def _load_ledger(self) -> None:
+        """Load the ledger document, or start empty when the file is missing.
+
+        A missing file is the create-on-write start: an empty manager, and no
+        file is touched until the first mutating operation. Everything else
+        that goes wrong is loud -- a corrupt file, an unknown version or a
+        wrong shape raises ``MemoryManagerError`` naming the file and the
+        reason, never a silent empty start that would lose the data.
+        """
+        path = self._path
+        assert path is not None  # only called when the path is set
+        prefix = f"memory ledger file {str(path)!r}"
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise MemoryManagerError(f"{prefix} could not be read: {exc}") from exc
+        except ValueError as exc:
+            raise MemoryManagerError(f"{prefix} is not valid JSON: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise MemoryManagerError(
+                f"{prefix} has an unexpected shape: "
+                f"the top level must be an object, got {type(raw).__name__}"
+            )
+        version = raw.get("version")
+        if version != LEDGER_VERSION:
+            raise MemoryManagerError(
+                f"{prefix} has unsupported version {version!r}; "
+                f"this build reads version {LEDGER_VERSION}"
+            )
+        for section in LEDGER_SECTIONS:
+            if section not in raw:
+                raise MemoryManagerError(
+                    f"{prefix} has an unexpected shape: "
+                    f"missing required section {section!r}"
+                )
+        records_raw = raw["records"]
+        history_raw = raw["history"]
+        provenance_raw = raw["provenance"]
+        decisions_raw = raw["decisions"]
+        if not isinstance(records_raw, dict):
+            raise MemoryManagerError(
+                f"{prefix} has an unexpected shape: section 'records' "
+                f"must be an object, got {type(records_raw).__name__}"
+            )
+        if not isinstance(history_raw, dict):
+            raise MemoryManagerError(
+                f"{prefix} has an unexpected shape: section 'history' "
+                f"must be an object, got {type(history_raw).__name__}"
+            )
+        if not isinstance(provenance_raw, list):
+            raise MemoryManagerError(
+                f"{prefix} has an unexpected shape: section 'provenance' "
+                f"must be an array, got {type(provenance_raw).__name__}"
+            )
+        if not isinstance(decisions_raw, list) or not all(
+            isinstance(line, str) for line in decisions_raw
+        ):
+            raise MemoryManagerError(
+                f"{prefix} has an unexpected shape: section 'decisions' "
+                "must be an array of strings"
+            )
+        # The ledger may hold state only for layers this manager composes:
+        # opening it under a manager that does not compose a held layer is a
+        # loud refusal, never a silent drop of the data.
+        held_layers = set(records_raw) | set(history_raw)
+        for entry in provenance_raw:
+            if not isinstance(entry, list) or len(entry) != 3 or not isinstance(
+                entry[0], str
+            ):
+                raise MemoryManagerError(
+                    f"{prefix} has an unexpected shape: provenance entries "
+                    "must be [layer, key, pairs] arrays"
+                )
+            held_layers.add(entry[0])
+        for layer in sorted(held_layers):
+            if layer not in self._adapters:
+                known = ", ".join(self._adapters) or "(none)"
+                raise MemoryManagerError(
+                    f"{prefix} holds state for layer {layer!r}, which this "
+                    f"manager does not compose; composed layers: {known}"
+                )
+        for layer, layer_records in records_raw.items():
+            if not isinstance(layer_records, dict):
+                raise MemoryManagerError(
+                    f"{prefix} has an unexpected shape: records for "
+                    f"layer {layer!r} must be an object"
+                )
+            for key, row in layer_records.items():
+                if not isinstance(row, Mapping):
+                    raise MemoryManagerError(
+                        f"{prefix} has an unexpected shape: record "
+                        f"{layer!r}/{key!r} is unusable"
+                    )
+                observation = _row_to_observation(row)
+                if observation is None:
+                    raise MemoryManagerError(
+                        f"{prefix} has an unexpected shape: record "
+                        f"{layer!r}/{key!r} is unusable"
+                    )
+                if observation.id != key:
+                    raise MemoryManagerError(
+                        f"{prefix} has an unexpected shape: record "
+                        f"{layer!r}/{key!r} carries id {observation.id!r}"
+                    )
+                self._records[layer][key] = observation
+        for layer, layer_history in history_raw.items():
+            if not isinstance(layer_history, dict):
+                raise MemoryManagerError(
+                    f"{prefix} has an unexpected shape: history for "
+                    f"layer {layer!r} must be an object"
+                )
+            for key, rows in layer_history.items():
+                if not isinstance(rows, list):
+                    raise MemoryManagerError(
+                        f"{prefix} has an unexpected shape: history for "
+                        f"{layer!r}/{key!r} must be an array"
+                    )
+                retained = [
+                    self._history_record_from_mapping(
+                        row, prefix=prefix, context=f"history {layer!r}/{key!r}"
+                    )
+                    for row in rows
+                ]
+                if retained:
+                    self._history[layer][key] = retained
+        for entry in provenance_raw:
+            layer, key, pairs = entry
+            if not isinstance(key, str) or not isinstance(pairs, list):
+                raise MemoryManagerError(
+                    f"{prefix} has an unexpected shape: provenance entry "
+                    "for layer must carry a key and an array of pairs"
+                )
+            for pair in pairs:
+                if (
+                    not isinstance(pair, list)
+                    or len(pair) != 2
+                    or not isinstance(pair[0], str)
+                    or not isinstance(pair[1], str)
+                ):
+                    raise MemoryManagerError(
+                        f"{prefix} has an unexpected shape: provenance "
+                        f"pairs must be [episode id, timestamp] arrays"
+                    )
+            self._provenance[(layer, key)] = tuple(tuple(pair) for pair in pairs)
+        self._decisions.extend(decisions_raw)
+
+    def _history_record_from_mapping(
+        self, row: Mapping, *, prefix: str, context: str
+    ) -> "memory_reflection.Record":
+        """One retained history row as a ``memory_reflection.Record``.
+
+        Strict on purpose: a damaged history row is a loud shape error, never
+        a silently dropped superseded record -- the retained history is the
+        evidence that nothing was physically deleted.
+        """
+        import memory_reflection
+
+        def fail(detail: str) -> "MemoryManagerError":
+            return MemoryManagerError(
+                f"{prefix} has an unexpected shape: {context} is unusable: {detail}"
+            )
+
+        if not isinstance(row, Mapping):
+            raise fail("entry must be an object")
+        key = row.get("key")
+        value = row.get("value")
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise fail("key and value must be strings")
+        content = row.get("content")
+        if content is not None and not isinstance(content, str):
+            raise fail("content must be a string or null")
+        subject = row.get("subject")
+        if subject is not None and not isinstance(subject, str):
+            raise fail("subject must be a string or null")
+        timestamps: Dict[str, object] = {}
+        for field in ("timestamp", "invalid_at"):
+            stamp = row.get(field)
+            if stamp is not None and (
+                isinstance(stamp, bool)
+                or not isinstance(stamp, (int, float))
+                or not math.isfinite(stamp)
+            ):
+                raise fail(f"{field} must be a finite number or null")
+            timestamps[field] = stamp
+        episode_ids = row.get("episode_ids")
+        if not isinstance(episode_ids, list) or not all(
+            isinstance(item, str) for item in episode_ids
+        ):
+            raise fail("episode_ids must be an array of strings")
+        record_id = row.get("id")
+        if record_id is not None and not isinstance(record_id, str):
+            raise fail("id must be a string or null")
+        deprecated = row.get("deprecated", False)
+        if not isinstance(deprecated, bool):
+            raise fail("deprecated must be a boolean")
+        superseded_by = row.get("superseded_by")
+        if superseded_by is not None and not isinstance(superseded_by, str):
+            raise fail("superseded_by must be a string or null")
+        try:
+            salience = _validate_affective(
+                row.get("salience", 0.0), "salience", low=0.0, high=1.0
+            )
+            valence = _validate_affective(
+                row.get("valence", 0.0), "valence", low=-1.0, high=1.0
+            )
+        except ValueError as exc:
+            raise fail(str(exc)) from exc
+        return memory_reflection.Record(
+            key=key,
+            value=value,
+            content=content,
+            subject=subject,
+            timestamp=timestamps["timestamp"],
+            episode_ids=tuple(episode_ids),
+            record_id=record_id,
+            deprecated=deprecated,
+            superseded_by=superseded_by,
+            invalid_at=timestamps["invalid_at"],
+            salience=salience,
+            valence=valence,
+        )
+
+    def _persist(self) -> None:
+        """Write the whole ledger atomically; a no-op for an in-memory manager.
+
+        The document is serialized deterministically (sorted keys, stable
+        order, ``ensure_ascii=False``) so two identical runs produce identical
+        bytes, and it lands via a temp file in the same directory plus
+        ``os.replace``: a concurrent reader sees either the previous ledger
+        or the new one, never a half-written file. A write failure is loud --
+        a durable ledger that silently loses a write is exactly the data loss
+        the opt-in path exists to prevent -- and leaves no temp debris.
+        """
+        if self._path is None:
+            return
+        payload = {
+            "version": LEDGER_VERSION,
+            "records": {
+                layer: {
+                    key: _observation_to_row(record)
+                    for key, record in layer_records.items()
+                }
+                for layer, layer_records in self._records.items()
+            },
+            "history": {
+                layer: {
+                    key: [record.to_mapping() for record in records]
+                    for key, records in layer_history.items()
+                }
+                for layer, layer_history in self._history.items()
+            },
+            "provenance": [
+                [layer, key, [[episode_id, stamp] for episode_id, stamp in pairs]]
+                for (layer, key), pairs in self._provenance.items()
+            ],
+            "decisions": list(self._decisions),
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        prefix = f"memory ledger file {str(self._path)!r}"
+        temp_path = self._path.with_name(f".{self._path.name}.{os.getpid()}.tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with open(temp_path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(temp_path, self._path)
+        except OSError as exc:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise MemoryManagerError(f"{prefix} could not be written: {exc}") from exc
 
     def _require_layer(self, layer: object) -> str:
         try:
