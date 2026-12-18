@@ -4,7 +4,8 @@ Detailed design for a layered, pluggable memory stack with a Karpathy × Obsidia
 wiki form, digest/capture consolidation, and research cards as first-class
 memory records. Audience: the implementation writers of `odd/tasks/graph-mem-wiki-layers.md`
 (T4–T6) and future adapters. Every name below is either verified in source
-(`path:line`) or explicitly marked **new** (to be implemented).
+(`path:line`) or was **new** in this design; the three modules it introduces all
+shipped (see *Shipped since this design*).
 
 **Rhizoma rebrand note:** the product was renamed from JAI Context Retrieval after this design was
 written; module paths below are the current ones (`src/rhizoma_core.py`, `src/rhizoma.py`,
@@ -27,11 +28,11 @@ Build the named ideas behind pluggable ports instead:
 
 | Idea | Source of the idea | Where it lands |
 | --- | --- | --- |
-| Layered memory (L1/L2/RAM/GPU/disk) | hardware cache hierarchy; brain symbolism | `src/memory_stack.py` (new) |
-| Wiki form (raw / wiki / schema, `ingest`/`query`/`lint`, `index.md`, `log.md`) | Karpathy `llm-wiki` gist × Obsidian links/backlinks | `src/wiki_form.py` (new) |
-| Digest / capture (sleep-like consolidation, append-only deltas) | Letta sleeptime, MemGPT paging, LCM, ACE grow-and-refine | `src/wiki_form.py` (`capture`/`digest`) (new) |
-| Graph traversal port | `src/memory_graph.py` parity; SQLite recursive CTEs | `src/graph_ports.py` (new) |
-| Research cards in memory | this workspace's evidence rule | `src/wiki_form.py` record schema (new) |
+| Layered memory (L1/L2/RAM/GPU/disk) | hardware cache hierarchy; brain symbolism | `src/memory_stack.py` |
+| Wiki form (raw / wiki / schema, `ingest`/`query`/`lint`, `index.md`, `log.md`) | Karpathy `llm-wiki` gist × Obsidian links/backlinks | `src/wiki_form.py` |
+| Digest / capture (sleep-like consolidation, append-only deltas) | Letta sleeptime, MemGPT paging, LCM, ACE grow-and-refine | `src/wiki_form.py` (`capture`/`digest`) |
+| Graph traversal port | `src/memory_graph.py` parity; SQLite recursive CTEs | `src/graph_ports.py` |
+| Research cards in memory | this workspace's evidence rule | `src/wiki_form.py` record schema |
 
 Composition over inheritance, zero coupling, pluggable: ports are
 `typing.Protocol`s, adapters are plain objects registered by name via
@@ -86,12 +87,12 @@ Non-goals:
 
 ## Ports and adapters
 
-All three modules are **new** (`src/memory_stack.py`, `src/wiki_form.py`,
-`src/graph_ports.py`); they are added to `pyproject.toml` `py-modules` by a
-later writer. The Protocol style is the shipped one: `@runtime_checkable`,
-structural, data members checked per instance (`src/candidate_store.py:134`).
+All three modules (`src/memory_stack.py`, `src/wiki_form.py`,
+`src/graph_ports.py`) ship and are listed in `pyproject.toml` `py-modules`. The
+Protocol style is the shipped one: `@runtime_checkable`, structural, data
+members checked per instance (`src/candidate_store.py:134`).
 
-### `src/memory_stack.py` (new)
+### `src/memory_stack.py`
 
 ```python
 @dataclass(frozen=True)
@@ -146,7 +147,7 @@ name raises loudly (a typo must not look like a working configuration), and
 is a comma-separated list of adapter names; unset or blank yields an empty
 tuple — the stack is inert.
 
-### `src/wiki_form.py` (new)
+### `src/wiki_form.py`
 
 ```python
 @dataclass(frozen=True)
@@ -186,7 +187,7 @@ def log_md(entries: Iterable[str]) -> str: ...
 `derive_links` (`src/rhizoma.py:500`); it does not re-derive them
 differently.
 
-### `src/graph_ports.py` (new)
+### `src/graph_ports.py`
 
 ```python
 @runtime_checkable
@@ -455,7 +456,7 @@ Existing knobs (verified, unchanged):
 | `RHIZOMA_WIKI_PATH` / `RHIZOMA_SIDECAR_PATH` | `src/rhizoma.py:143-144` | `~/.engram/smart-retrieval/jai-context/` |
 | `NAN_INVALIDATIONS_PATH` | `src/contradiction.py:143` | beside provenance ledger |
 
-New knobs (all **new**, all env-only; the first two are inert when unset):
+New knobs (shipped, all env-only; the first two are inert when unset):
 
 | Env | Module | Values | Default |
 | --- | --- | --- | --- |
@@ -534,7 +535,7 @@ Rollout follows the ODD tasks (`odd/tasks/graph-mem-wiki-layers.md`):
 1. T4 — `src/memory_stack.py` + tests (ports, registry, layer stack).
 2. T5 — `src/wiki_form.py` + tests (digest/capture, wiki form, lint).
 3. T6 — `src/graph_ports.py` + tests (graph port, CTE adapter, registry).
-4. `py-modules` addition in `pyproject.toml` by a later writer.
+4. `py-modules` registration in `pyproject.toml` (shipped with the modules).
 
 Each step lands with its tests; each is inert without its env key.
 
@@ -651,14 +652,10 @@ default and listed in `pyproject.toml` `py-modules` (S2); the frozen result cont
 | Consciousness / qualia / agency | out-of-scope | permanent for this library: no consciousness; valence is only a recorded signal |
 | Development / degeneration | n/a | records version through validity windows; there is no lifespan-stage concept |
 
-Commits owned by the wave: T31 `dfb597d` (salience/valence), T32 `7daff62`+`13b6146`
-(metamemory confidence), T33 `ee0c5ae` (prospective), T34 `eb31465` (procedural), T35 `89dafe7`
-(retention), T36 `91404d7` (activation), T37 `5ef4484` (schema), T38 `d881f74` (transactive),
-T39 `5c8c4c2` (executive ops + source monitoring), T40 `83ff587` (this record), plus the GPUI
-memory-view crate `gpui-memory-view/` (T42 `6e38da4` scaffold + T43 `400194c` interactions;
-design docs `cc844ea` in `design/memory-view/`) and the Python exporter (T44 `091422c`,
-`src/memory_view_export.py`). The measured record lands in the local-only `docs/benchmark.md`
-§20–§26 and the task/commit map in `design/audit-integration.md` §5.7–§5.8.
+Commits owned by the wave: T40 `83ff587` (this record), plus the GPUI memory-view crate
+`gpui-memory-view/` (T42 `6e38da4` scaffold + T43 `400194c` interactions; design docs `cc844ea` in
+`design/memory-view/`) and the Python exporter (T44 `091422c`, `src/memory_view_export.py`); the
+per-concept commits are in the table above.
 
 ### Out-of-scope boundaries and reopen conditions
 
@@ -711,23 +708,16 @@ own-scenario measurement (S18). The task/commit/evidence map is `design/audit-in
   32 000 docs and 500 ms between 32 000 and 64 000 (64 000 measured p95 636.46 ms,
   `bench/scaling_bench.py` seed 42) — the clause is **triggered**, so a specialized
   index is justified. The first answer is the stdlib exact keyword index
-  (`src/keyword_index.py`, `6a18247`): opt-in, derived RNA, exact by contract.
-  Qdrant-class vector backends stay
+  (`src/keyword_index.py`, `6a18247`): opt-in, derived RNA, exact by contract,
+  wired behind the explicit opt-in flag (`de8b26a`, local record §29) — its
+  measured figures live in the DNA/RNA map below. Qdrant-class vector backends stay
   deferred unless a semantic ANN bottleneck is measured (untested, separate clause).
   The 16 000-doc p95 dense-posting anomaly the first index run recorded
   (`design/audit-integration.md` §5.10.2, local record §27.4) is **eliminated**
   by the top-k partial-selection optimization (`5009b81`, local record §28.1):
   index p95 at 16 000 is now 2.025 ms vs the exhaustive 115.60 ms (speedup
   57.1x p95). The residual 64 000 p95 is an intermittent GC/allocation pause in
-  the bench process, not algorithmic. The index is now **opt-in wired** (`de8b26a`,
-  local record §29): `SmartRetrieval(keyword_index=True)` / the
-  `ContextRetrieval` facade forward the flag to the default-constructed
-  retriever; default off leaves the shipped path byte-for-byte unchanged, with
-  byte-identical parity proven by 15 differential tests and a measured ranking
-  speedup of 2.0–2.6x (p50/p95 across 2 000–16 000 docs). Limits: the
-  end-to-end speedup (~1.1x) is diluted by the shared full-corpus candidate
-  build the index does not replace; the per-search pool index build is 27–224 ms
-  (reported as `warmup_ms`); no persistence.
+  the bench process, not algorithmic.
 - **What remains host-owned** (S7 + audit): consolidation/reflection scheduling (explicit callable
   steps only — no daemon), auth identity and transport. The library ships no scheduler, no ACL
   enforcement by default and no network path.
@@ -796,30 +786,18 @@ Common-sense invariants:
 speed, not truth. The best plan is consistent persistence of the cache across
 presets/transports (snapshot + JSONL journal + compaction, already shipped) plus
 safe opt-in pruning of stale fingerprints. The scale verdict was then updated by
-the product-scale wave's measurement (P3): p95 crosses 200 ms between 16 000 and
-32 000 docs and 500 ms between 32 000 and 64 000 (64 000 measured 636.46 ms,
-`bench/scaling_bench.py` seed 42 — `design/audit-integration.md` §5.10.1), which
-triggered the reopen clause; the exact keyword index (`src/keyword_index.py`)
-shipped as **derived RNA**: opt-in, no persistence, rebuildable from the corpus,
-exact by contract. It is now **opt-in wired** (`de8b26a`, local record §29):
-`SmartRetrieval(keyword_index=True)` / the `ContextRetrieval` facade, default
-off with byte-identical parity proven (15 differential tests); the end-to-end
-speedup (~1.1x) is diluted by the shared full-corpus candidate build the index
-does not replace, and the per-search pool index build is 27–224 ms (reported as
-`warmup_ms`). Qdrant-class vector
-backends stay deferred unless a semantic ANN bottleneck is measured. The
-16 000-doc p95 dense-posting anomaly that was open at this writing is
-**eliminated** by the top-k partial-selection optimization (`5009b81`, local
-record §28.1); the residual 64 000 p95 is an intermittent GC/allocation pause in
-the bench process, not algorithmic.
+the product-scale wave's measurement (P3, `design/audit-integration.md` §5.10.1):
+the reopen clause is triggered, and the exact keyword index
+(`src/keyword_index.py`) shipped as **derived RNA** — opt-in, no persistence,
+rebuildable from the corpus, exact by contract, wired behind the explicit opt-in
+flag (`de8b26a`, local record §29). Qdrant-class vector backends stay deferred
+unless a semantic ANN bottleneck is measured.
 
-**Reopen conditions.** None new beyond the product-scale wave's triggered
-vector-index clause: every layer named above is shipped, measured and bounded by
-invariant 7; the P3 measurement triggered the reopen clause and it is resolved by
-the opt-in exact keyword index (derived RNA above), with Qdrant-class backends
-staying gated on a measured semantic ANN bottleneck (`design/audit-integration.md`
-§5.10.1); the out-of-scope boundaries and their reopen conditions stay in
-*Out-of-scope boundaries and reopen conditions* above.
+**Reopen conditions.** None new beyond the triggered vector-index clause
+(`design/audit-integration.md` §5.10.1), resolved by the opt-in exact keyword
+index (derived RNA above), with Qdrant-class backends gated on a measured
+semantic ANN bottleneck; the out-of-scope boundaries and their reopen conditions
+stay in *Out-of-scope boundaries and reopen conditions* above.
 
 ## Open questions
 

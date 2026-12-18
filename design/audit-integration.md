@@ -233,7 +233,7 @@ values are unchanged): `calibration` (T32), `prospective` (T33), `procedural` (T
 The §20–§26 measured record and the README / bench README / scorecard refresh land via T51 of
 `odd/tasks/memory-os.md`; the brain-memory feature document's T41 and the GPUI feature document's
 T45 docs tasks remain pending task IDs in those documents — T45's rendered-pixel verification stays
-blocked by the macOS Screen Recording permission (§5.7's closing paragraph below). The
+blocked by the macOS Screen Recording permission (see the visual verification limit below). The
 embeddable GPUI memory-view crate `gpui-memory-view/` is the wave's visualization surface:
 read-only, native canvas painting, no webview; its data contract consumes the shipped record fields
 (salience, valence, confidence, validity windows, `contradiction.decide` verdicts). Shipped: T42
@@ -454,7 +454,7 @@ non-numeric score (same error), and fewer hits/selected candidates than `k_top`
 tests** — parity across `top_k`, scopes, invalidation, ties, dedup, abstention,
   explain, foreign scores, malformed rows, cache lifecycle, facade forwarding,
   and default-off PRESERVE; the `tests/test_keyword_index.py` hygiene pin
-  rewritten to a sanctioned-reference set (`smart_retrieval.py` + facade — since
+  rewritten to a sanctioned-reference set (the module and facade —
   `rhizoma_core.py` + facade after the Rhizoma rebrand) while
   the runtime default-path import check stays.
 - Retrieval-level bench (`bench/keyword_index_bench.py --sizes 2000,8000,16000`,
@@ -504,8 +504,7 @@ quality change.
   degrades to the keyword pool with `_auto_fallback_reason="local_only_rejected"` under a
   violating local-only configuration — explicit construction still raises the named error, strict
   mode still raises, and the MCP openai probe answers `False` offline (a URL classification, never
-  a network probe). Its tests pass in the suite; the tasks table row still shows no commit, so the
-  parent should record `b162b83` against T16.
+  a network probe). Its tests pass in the suite.
 - **Follow-up units after T7 (committed):** T17 measured reflection evidence
   (`bench/reflection_eval.py`, `cd2a13e`, §5.4 above); T18 the offline e2e integration scenario
   (`tools/e2e/e2e_agentic.py --offline` → PASS 13/13 checks, workspace-local; the harness is

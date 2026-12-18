@@ -46,7 +46,7 @@ flowchart LR
     KW --> OUT
 ```
 
-Deliberate non-goals: no vector database, no ANN index, no daemon, no required dependency. At tens of thousands of memories a linear cosine scan is exact and fast enough, and infrastructure would trade the 0.1 ms fallback for a service to operate. It does not replace Engram either — Engram keeps the memories, this only reorders the candidates it is given.
+Deliberate non-goals: no vector database, no ANN index, no daemon, no required dependency. At tens of thousands of memories a linear cosine scan is exact and fast enough, and infrastructure would trade the 0.1 ms fallback for a service to operate.
 
 ## Features
 
@@ -62,8 +62,8 @@ Deliberate non-goals: no vector database, no ANN index, no daemon, no required d
 **When to use:**
 
 - `smart_search`: use *after* `mem_search` on a broad or ambiguous topic, or when `mem_search` returned too many plausible hits. For the first stage, pass **3-8 distinctive terms** (not a sentence).
-- `find_related`: with a semantic provider, give it an `obs_id` and it resolves the observation and its candidate pool from Engram itself — useful exactly when you do *not* have candidates in hand. Pass `content` or `corpus` to supply your own instead; fetching then covers only what is missing. An empty result means no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — it is not proof that nothing related exists.
-- `build_context`: when a prompt needs one packed context instead of a ranked list. It runs the same retrieval as `smart_search` and packs the results into a strict `max_tokens` budget (`src/context_builder.py`, stdlib token heuristic by default, injectable counter); it is read-only in both context modes and always loaded — the two tool switches cannot hide it.
+- `find_related`: with a semantic provider, give it an `obs_id` and it resolves the observation and its candidate pool from Engram itself — useful exactly when you do *not* have candidates in hand. Pass `content` or `corpus` to supply your own instead; fetching then covers only what is missing.
+- `build_context`: when a prompt needs one packed context instead of a ranked list (`src/context_builder.py`, stdlib token heuristic by default, injectable counter); it is read-only in both context modes and always loaded — the two tool switches cannot hide it.
 - `prospective_due`: when an agent needs to know which intentions are due now, or which event intentions a trigger matches. The clock is injected (`now`, a timezone-aware ISO-8601 instant), never read from the system, so the answer is deterministic and replayable.
 - `transactive_who_knows`: when an agent needs "who knows about X" over records it already curated. A read-only question over the existing scopes; it never authorises across scope boundaries — authorisation stays the caller's own scope filter.
 - `schema_derive`: when a group of tagged episodes should collapse into one citable gist, with coverage and compression measurable. Deterministic curation over explicit structured fields — no model, no network, no writes.
@@ -122,7 +122,7 @@ related = retriever.find_related(42, content=obs["content"], corpus=my_corpus, t
 
 These are library calls: they rank what you hand them and fetch nothing themselves — the Engram reads happen on the tool path (`run_smart_search` / `run_find_related`), which resolves what the caller leaves out. `smart_search` reorders candidates: pass them from `mem_search`, or omit `keyword_results` — it then reads Engram's candidate pool read-only, unless that is disabled in settings. `find_related` is the reverse: with only an `obs_id` it resolves the observation and builds its pool from Engram itself, while explicit `content` or `corpus` are used as-is and only what is missing is fetched.
 
-At call time nothing raises. `find_related` degrades to `[]` on a failed Engram read or provider call (logged, marked degraded in telemetry). `smart_search` reacts by failure: an unavailable store returns an error string; a failed read returns `[]` with the event marked degraded; a provider failure returns keyword-ordered rows plus `degraded_reason` — the full result contract still holds. Configuration errors fail fast on purpose (`NAN_STRATEGY=bogus`, or the older `NAN_FUSION=bogus`, raises `ValueError`). An empty `find_related` result is not proof that nothing related exists.
+At call time nothing raises: the per-situation outcomes are the table in [Graceful degradation](#graceful-degradation). Configuration errors fail fast on purpose (`NAN_STRATEGY=bogus`, or the older `NAN_FUSION=bogus`, raises `ValueError`).
 
 To skip Engram plumbing entirely, `EngramSource` reads `~/.engram/engram.db` read-only:
 
@@ -384,10 +384,9 @@ Each is off by default or library-only, adds no dependency, and leaves the ten-k
 - **Exact keyword index (opt-in)** — `src/keyword_index.py`: a token→posting inverted index whose scores are exactly the shipped `keyword_score` (bit-for-bit, pinned by the keyword-index tests — 34 collected, 53 with the packaging pins), ordered by score, recency then id; search selects top-k partially (threshold min-heap + `heapq.nsmallest`, `5009b81`) instead of sorting the full hit set; derived RNA — no persistence, rebuildable from the corpus. **Wired into the keyword branch behind the explicit opt-in flag** (`de8b26a`): `SmartRetrieval(keyword_index=True)` / `ContextRetrieval(keyword_index=True)`, default off leaving the shipped path byte-for-byte unchanged, byte-identical parity proven by 15 differential tests. Measured (`bench/keyword_index_bench.py`, seed 42): exact top-k equality at all six sizes 500–64 000; after the top-k optimization the p50 speedup is 60.5x at 500 docs, up to 81.6x at 8 000 and 65.8x at 64 000, and the previously recorded 16 000-doc p95 anomaly is eliminated (index p95 2.0 ms vs exhaustive 115.6 ms at 16 000); at the retrieval level the ranking arm speeds up 2.0–2.6x while the end-to-end gain (~1.1x) is diluted by the shared full-corpus candidate build the index does not replace; the residual 64 000 p95 is an intermittent GC/allocation pause in the bench process, not algorithmic. Qdrant-class vector backends stay deferred unless a semantic ANN bottleneck is measured (`docs/benchmark.md` §27–§29).
 
 The fresh-install embedding preset (local omlx) is a settings-file artifact, not a capability
-above: `pi/rhizoma/settings.example.json` points embeddings at
-`http://127.0.0.1:8082/v1` (`Qwen3-Embedding-8B-4bit-DWQ`, with the query instruction) and leaves
-rerank on the shared fallback — the code default endpoint and the legacy `NAN_*` chain are
-unchanged (see [Install](#install) and [Settings](#settings)).
+above: `pi/rhizoma/settings.example.json` (local endpoint, model and query instruction),
+described in [Install](#install) and [Settings](#settings) — the code default endpoint and the
+legacy `NAN_*` chain are unchanged.
 
 ## Design
 
