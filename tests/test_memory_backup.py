@@ -64,7 +64,7 @@ from memory_backup import (  # noqa: E402
 # --- owning-module imports used to seed real sidecar files ------------------
 
 from contradiction import load_invalidations, save_invalidations  # noqa: E402
-from jai_context_retrieval import (  # noqa: E402
+from rhizoma import (  # noqa: E402
     load_links,
     load_provenance,
     load_wiki,
@@ -921,14 +921,14 @@ def test_memory_backup_is_stdlib_only():
 def test_no_other_src_module_imports_memory_backup():
     """The module is never default-wired: nothing on the retrieval path imports it.
 
-    jai_cli.py is exempt: it is the explicit product CLI wrapper
-    (odd/tasks/product-scale.md P1), not the retrieval path -- it imports this
-    module only when an operator runs `jai-ctx backup/restore`, so the default
+    rhizoma_cli.py is exempt: it is the explicit product CLI wrapper
+    (odd/tasks/rhizoma-rebrand.md T1), not the retrieval path -- it imports this
+    module only when an operator runs `rhiz backup/restore`, so the default
     wiring stays inert.
     """
     offenders = []
     for name in sorted(os.listdir(SRC)):
-        if not name.endswith(".py") or name in ("memory_backup.py", "jai_cli.py"):
+        if not name.endswith(".py") or name in ("memory_backup.py", "rhizoma_cli.py"):
             continue
         text = Path(SRC, name).read_text(encoding="utf-8")
         if "memory_backup" in text:

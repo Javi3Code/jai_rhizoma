@@ -294,7 +294,7 @@ def test_abstention_slice_measures_the_shipped_keyword_path_honestly():
     """
     from memory_eval import build_scenario, evaluate_abstention
     from providers import KeywordProvider
-    from smart_retrieval import SmartRetrieval
+    from rhizoma_core import SmartRetrieval
 
     scenario = build_scenario(42)
     retriever = SmartRetrieval(provider=KeywordProvider(), strict=False)
@@ -656,7 +656,7 @@ def test_keyword_retrieval_prefers_the_current_fact_over_the_obsolete_one():
         evaluate_retrieval,
     )
     from providers import KeywordProvider
-    from smart_retrieval import SmartRetrieval
+    from rhizoma_core import SmartRetrieval
 
     scenario = build_scenario(42)
     retriever = SmartRetrieval(provider=KeywordProvider(), strict=False)

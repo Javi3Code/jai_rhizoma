@@ -26,7 +26,7 @@ The contract this suite pins, one line per group:
 No existing test was changed to make this suite pass; the only edits outside
 this file are the two opt-in hygiene pins in ``tests/test_keyword_index.py``,
 which the feature itself retires (the index is now referenced by its sanctioned
-host, ``smart_retrieval.py``, lazily). Nothing here reads ``~/.engram`` and no
+host, ``rhizoma_core.py``, lazily). Nothing here reads ``~/.engram`` and no
 test touches the network.
 """
 
@@ -41,10 +41,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "src"))
 sys.path.insert(0, os.path.join(REPO, "bench"))
 
-from jai_context_retrieval import ContextRetrieval  # noqa: E402
+from rhizoma import ContextRetrieval  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
 from run_benchmark import build_candidates  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from sources import TEMPORAL_METADATA_PREFIX, TemporalFields  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 
@@ -494,6 +494,8 @@ def test_facade_forwards_keyword_index_to_the_retriever_it_constructs(
         "NAN_RERANK_BASE_URL", "NAN_RERANK_API_KEY", "JAI_CTX_EMBED_API_KEY",
         "NAN_INVALIDATIONS_PATH", "NAN_MEMORY_GRAPH_PATH", "JAI_CTX_MODE",
         "JAI_CTX_WIKI_PATH", "JAI_CTX_SIDECAR_PATH", "JAI_CTX_STRICT", "NAN_STRICT",
+        "RHIZOMA_PROVIDER", "RHIZOMA_MODE", "RHIZOMA_WIKI_PATH",
+        "RHIZOMA_SIDECAR_PATH", "RHIZOMA_STRICT",
     ):
         monkeypatch.delenv(name, raising=False)
     env = {

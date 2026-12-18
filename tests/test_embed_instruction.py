@@ -47,7 +47,7 @@ from providers import (  # noqa: E402
     NaNProvider,
     Provider,
 )
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 
 NAN_VARS = (

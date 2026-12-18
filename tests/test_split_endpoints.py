@@ -33,7 +33,7 @@ sys.path.insert(
 )
 
 from providers import KeywordProvider, NaNProvider  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 
 NAN_VARS = (

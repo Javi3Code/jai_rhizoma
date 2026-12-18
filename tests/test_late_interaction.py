@@ -449,7 +449,7 @@ def test_the_keyword_provider_default_rerank_is_untouched():
 # ``token_vectors``, degrading loudly and explicitly when it does not.
 # ---------------------------------------------------------------------------
 
-import smart_retrieval  # noqa: E402
+import rhizoma_core  # noqa: E402
 from stores import EmbeddingStore, RerankStore  # noqa: E402
 
 QUERY_TEXT = "topic a and topic b"
@@ -520,7 +520,7 @@ def _retriever(provider, reranker=None, rerank_store=None):
     }
     if reranker is not None:
         kwargs["reranker"] = reranker
-    return smart_retrieval.SmartRetrieval(**kwargs)
+    return rhizoma_core.SmartRetrieval(**kwargs)
 
 
 def _scores_by_content(results):

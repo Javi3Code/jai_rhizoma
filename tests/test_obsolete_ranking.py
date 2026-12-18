@@ -30,9 +30,9 @@ sys.path.append(os.path.abspath("src"))
 import pytest  # noqa: E402
 
 from contradiction import InvalidationStage, save_invalidations  # noqa: E402
-from jai_context_retrieval import ContextRetrieval  # noqa: E402
+from rhizoma import ContextRetrieval  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from sources import TEMPORAL_METADATA_PREFIX, TemporalFields  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 

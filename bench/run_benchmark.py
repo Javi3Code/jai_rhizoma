@@ -63,7 +63,7 @@ RESULTS_DIR = BENCH_DIR / "results"
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from providers import KeywordProvider, NaNProvider
-from smart_retrieval import SmartRetrieval
+from rhizoma_core import SmartRetrieval
 from fusion import RRFFusion, WeightedFusion, KeywordOnlyFusion, GatedFusion
 from engram_engine import EngramEngine
 from rate_limit import (
@@ -1468,7 +1468,7 @@ def main() -> int:
 
     try:
         from providers import KeywordProvider, NaNProvider
-        from smart_retrieval import SmartRetrieval
+        from rhizoma_core import SmartRetrieval
     except ImportError as exc:  # pragma: no cover - env guard
         print(f"error: cannot import the module under test from {REPO_ROOT/'src'}: {exc}")
         print("hint: pip install -e .   (or run from the repository root)")

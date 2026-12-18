@@ -31,8 +31,8 @@ for _path in (
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import jai_context_retrieval_mcp as mcp  # noqa: E402
-from jai_context_retrieval import (  # noqa: E402
+import rhizoma_mcp as mcp  # noqa: E402
+from rhizoma import (  # noqa: E402
     ContextRetrieval,
     MODE_ENV,
     MODE_READ,

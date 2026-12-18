@@ -1,4 +1,4 @@
-"""The unified product CLI ``jai-ctx``: every shipped surface behind one entry.
+"""The unified product CLI ``rhiz``: every shipped surface behind one entry.
 
 Spec: ``odd/tasks/product-scale.md`` P1 (S1, S2, S6). The CLI is a thin,
 stdlib-only wrapper over the shipped modules -- the ``ContextRetrieval``
@@ -18,7 +18,7 @@ modules' (each module keeps its own suite):
 * the CLI never prints a credential, not even one the environment carries.
 
 Every test runs through ``main(argv)`` except the transport pins, which run
-``python -m jai_cli`` as a subprocess. No test touches ``~/.engram``: every
+``python -m rhizoma_cli`` as a subprocess. No test touches ``~/.engram``: every
 path is a ``tmp_path``, the graph sidecar is switched off, and no key is set
 unless the test names it.
 """
@@ -37,9 +37,9 @@ SRC = REPO / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import jai_cli  # noqa: E402
+import rhizoma_cli  # noqa: E402
 
-from jai_context_retrieval import content_hash, save_wiki  # noqa: E402
+from rhizoma import content_hash, save_wiki  # noqa: E402
 from memory_envelope import export_envelope  # noqa: E402
 from memory_view_export import SCHEMA_ID, export_graph  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
@@ -58,6 +58,8 @@ CLEAN_ENV_KEYS = (
     "NAN_PROVIDER", "JAI_CTX_PROVIDER", "JAI_CTX_MODE", "JAI_CTX_LOCAL_ONLY",
     "JAI_CTX_STRICT", "NAN_STRICT", "NAN_MEMORY_GRAPH_PATH",
     "JAI_CTX_WIKI_PATH", "JAI_CTX_SIDECAR_PATH", "NAN_INVALIDATIONS_PATH",
+    "RHIZOMA_PROVIDER", "RHIZOMA_MODE", "RHIZOMA_LOCAL_ONLY",
+    "RHIZOMA_STRICT", "RHIZOMA_WIKI_PATH", "RHIZOMA_SIDECAR_PATH",
     "JAI_CTX_EMBEDDING_CACHE_PATH", "NAN_EMBEDDING_CACHE_PATH",
 )
 
@@ -119,7 +121,7 @@ def _run(argv, env=None):
 
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = jai_cli.main(list(argv))
+        code = rhizoma_cli.main(list(argv))
     return code, out.getvalue(), err.getvalue()
 
 
@@ -182,7 +184,7 @@ def test_search_scope_must_be_json_object(isolated_env):
     code, out, err = _run(["search", "--query", "deployment", "--scope", "not-json"])
     assert code == 1
     assert out == ""
-    assert "jai-ctx" in err
+    assert "rhiz" in err
 
 
 def test_context_offline_bundle(isolated_env):
@@ -297,7 +299,7 @@ def test_export_view_missing_file_leaves_no_output(isolated_env, tmp_path):
     )
     assert code == 1
     assert out == ""
-    assert "jai-ctx" in err
+    assert "rhiz" in err
     assert not target.exists()
 
 
@@ -529,7 +531,7 @@ def test_envelope_merge_bad_json_is_a_loud_error(isolated_env, tmp_path):
     code, out, err = _run(["envelope", "merge", str(good), str(bad)])
     assert code == 1
     assert out == ""
-    assert "jai-ctx" in err
+    assert "rhiz" in err
 
 
 # --- the credential rule --------------------------------------------------------
@@ -550,7 +552,7 @@ def test_search_never_prints_a_credential(isolated_env, monkeypatch):
         assert word not in lowered
 
 
-# --- the transport: python -m jai_cli --------------------------------------------
+# --- the transport: python -m rhizoma_cli --------------------------------------------
 
 
 def _subprocess_env():
@@ -562,7 +564,7 @@ def _subprocess_env():
 
 def test_module_transport_help(isolated_env):
     proc = subprocess.run(
-        [sys.executable, "-m", "jai_cli", "--help"],
+        [sys.executable, "-m", "rhizoma_cli", "--help"],
         capture_output=True, text=True, env=_subprocess_env(), cwd=str(REPO),
     )
     assert proc.returncode == 0
@@ -574,7 +576,7 @@ def test_module_transport_search_offline(isolated_env):
     env["JAI_CTX_WIKI_PATH"] = str(isolated_env / "wiki.json")
     env["JAI_CTX_SIDECAR_PATH"] = str(isolated_env / "provenance.json")
     proc = subprocess.run(
-        [sys.executable, "-m", "jai_cli", "search", "--query", "deployment"],
+        [sys.executable, "-m", "rhizoma_cli", "search", "--query", "deployment"],
         capture_output=True, text=True, env=env, cwd=str(REPO),
     )
     assert proc.returncode == 0

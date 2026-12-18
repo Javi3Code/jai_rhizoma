@@ -91,7 +91,7 @@ from scaling_bench import (  # noqa: E402
     build_scaling_queries,
     build_synthetic_corpus,
 )
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 
 # The sizes the shipped fallback was measured at (scaling_bench baseline): the
 # index has to hold semantics across the same curve, not just at one point.

@@ -220,7 +220,7 @@ from metamemory import (  # noqa: E402
 )
 from providers import KeywordProvider  # noqa: E402
 from run_benchmark import estimate_tokens, keyword_score, tokenize  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from sources import TEMPORAL_METADATA_PREFIX, TemporalFields  # noqa: E402
 
 DEFAULT_SEED = 42

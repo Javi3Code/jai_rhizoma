@@ -16,7 +16,7 @@ sys.path.insert(
     os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"),
 )
 
-import smart_retrieval as sr  # noqa: E402
+import rhizoma_core as sr  # noqa: E402
 
 CANDIDATES = [{"id": 1, "keyword_score": 3.0, "content": "worktree cleanup notes"}]
 

@@ -41,7 +41,7 @@ for _path in (os.path.join(REPO, "src"), os.path.join(REPO, "tools", "mcp")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import jai_context_retrieval_mcp as mcp
+import rhizoma_mcp as mcp
 from fusion import (
     DEFAULT_W_KEYWORD,
     DEFAULT_W_RERANK,
@@ -49,11 +49,11 @@ from fusion import (
 )
 from memory import MemoryFactors
 from providers import KeywordProvider, Provider
-import smart_retrieval
-from smart_retrieval import SmartRetrieval
+import rhizoma_core
+from rhizoma_core import SmartRetrieval
 from stores import EmbeddingStore, RerankStore
 
-# The closed result contract (_apply_contract_keys, src/smart_retrieval.py). Ten
+# The closed result contract (_apply_contract_keys, src/rhizoma_core.py). Ten
 # keys, and the whole point of the flag is that this set does not grow.
 CONTRACT_KEYS = {
     "id",
@@ -223,7 +223,7 @@ def test_any_other_value_keeps_the_contract_closed(value, clean_env, monkeypatch
     results = _run(monkeypatch, retriever, _candidates())
 
     assert retriever.explain is False
-    assert smart_retrieval.resolve_explain({"NAN_EXPLAIN": value}) is False
+    assert rhizoma_core.resolve_explain({"NAN_EXPLAIN": value}) is False
     for result in results:
         assert set(result) == CONTRACT_KEYS
 
@@ -243,10 +243,10 @@ def test_a_caller_cannot_inject_score_parts_past_the_default(clean_env, monkeypa
 
 def test_the_flag_is_only_enabled_by_the_literal_one(clean_env, monkeypatch):
     monkeypatch.setenv("NAN_EXPLAIN", "1")
-    assert smart_retrieval.resolve_explain() is True
+    assert rhizoma_core.resolve_explain() is True
     # A value typed with surrounding whitespace still says one thing.
-    assert smart_retrieval.resolve_explain({"NAN_EXPLAIN": " 1 "}) is True
-    assert smart_retrieval.resolve_explain({}) is False
+    assert rhizoma_core.resolve_explain({"NAN_EXPLAIN": " 1 "}) is True
+    assert rhizoma_core.resolve_explain({}) is False
 
 
 def test_an_explicit_argument_wins_over_the_environment(clean_env, monkeypatch):

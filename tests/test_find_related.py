@@ -21,7 +21,7 @@ sys.path.append(os.path.join(REPO, "src"))
 sys.path.append(os.path.join(REPO, "tools", "mcp"))
 
 from providers import KeywordProvider, Provider
-from smart_retrieval import SmartRetrieval
+from rhizoma_core import SmartRetrieval
 from sources import EngramSource
 
 
@@ -81,7 +81,7 @@ def mcp_with_semantic(monkeypatch, engram_db, tmp_path):
     """tool module with a fake semantic provider and the tmp Engram DB."""
     monkeypatch.setenv("NAN_ENGRAM_DB", str(engram_db))
     monkeypatch.setenv("NAN_TELEMETRY_PATH", str(tmp_path / "events.jsonl"))
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     retriever = SmartRetrieval(provider=FakeSemanticProvider())
     monkeypatch.setattr(mcp, "get_smart_retrieval", lambda: retriever)
     return mcp, retriever
@@ -147,7 +147,7 @@ def test_keyword_provider_returns_empty(engram_db, monkeypatch, tmp_path):
     monkeypatch.setenv("NAN_ENGRAM_DB", str(engram_db))
     monkeypatch.setenv("NAN_TELEMETRY_PATH", str(tmp_path / "events.jsonl"))
     monkeypatch.setenv("NAN_PROVIDER", "keyword")
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     results, error = mcp.run_find_related(obs_id=1)
     assert error is None
     assert results == []
@@ -267,7 +267,7 @@ def test_keyword_provider_never_touches_engram(engram_db, monkeypatch, tmp_path)
     monkeypatch.setenv("NAN_ENGRAM_DB", str(engram_db))
     monkeypatch.setenv("NAN_TELEMETRY_PATH", str(tmp_path / "events.jsonl"))
     monkeypatch.setenv("NAN_PROVIDER", "keyword")
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     def no_read(*a, **kw):
         raise AssertionError("a keyword provider must not trigger any Engram read")
@@ -319,7 +319,7 @@ def test_keyword_provider_explicit_args_stay_quiet(no_deleted_at_db, monkeypatch
     monkeypatch.setenv("NAN_ENGRAM_DB", str(no_deleted_at_db))
     monkeypatch.setenv("NAN_TELEMETRY_PATH", str(tmp_path / "events.jsonl"))
     monkeypatch.setenv("NAN_PROVIDER", "keyword")
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     def no_read(*a, **kw):
         raise AssertionError("a keyword provider must not trigger any Engram read")
@@ -361,7 +361,7 @@ def test_last_error_is_cleared_at_the_start_of_each_read(engram_db, tmp_path):
 def test_heuristic_legitimate_empties_stay_quiet(mcp_with_semantic, capsys, tmp_path):
     """The rankable-empty detector must hold its fire on empty results no
     healthy semantic pipeline could have avoided producing."""
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     mcp, _ = mcp_with_semantic
 
     # (a) unknown id, no explicit inputs: nothing was resolved to rank.
@@ -578,7 +578,7 @@ def test_sql_failure_inside_get_is_diagnosable(
     no_deleted_at_db, monkeypatch, capsys, tmp_path
 ):
     """Schema drift surfacing in get() must be logged and marked degraded."""
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     _diagnosable_schema_failure(monkeypatch, mcp, capsys, tmp_path, no_deleted_at_db)
 
 
@@ -604,7 +604,7 @@ def test_sql_failure_inside_candidates_is_diagnosable(
     no_created_at_db, monkeypatch, capsys, tmp_path
 ):
     """Schema drift surfacing in the pool read must be logged and marked degraded."""
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     _diagnosable_schema_failure(monkeypatch, mcp, capsys, tmp_path, no_created_at_db)
 
 

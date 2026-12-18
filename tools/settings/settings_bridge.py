@@ -43,44 +43,46 @@ MAPPING = {
     # settings file that only sets legacy keys emits exactly the lines it emitted
     # before, in the same order, and each generic key is silent when absent or
     # null. When a file sets both spellings both lines are printed, and the
-    # generic one wins -- `src/provider_config.py` resolves `JAI_CTX_*` first.
-    "jaiProvider": "JAI_CTX_PROVIDER",
-    "jaiEmbedBaseUrl": "JAI_CTX_EMBED_BASE_URL",
-    "jaiEmbedModel": "JAI_CTX_EMBED_MODEL",
-    "jaiRerankBaseUrl": "JAI_CTX_RERANK_BASE_URL",
-    "jaiRerankModel": "JAI_CTX_RERANK_MODEL",
-    "jaiTimeoutSeconds": "JAI_CTX_TIMEOUT",
-    "jaiMaxRetries": "JAI_CTX_MAX_RETRIES",
+    # generic one wins -- `src/provider_config.py` resolves `RHIZOMA_*` first
+    # (the Rhizoma rebrand, T1; `JAI_CTX_*` keeps resolving through the legacy
+    # fallback, S4).
+    "jaiProvider": "RHIZOMA_PROVIDER",
+    "jaiEmbedBaseUrl": "RHIZOMA_EMBED_BASE_URL",
+    "jaiEmbedModel": "RHIZOMA_EMBED_MODEL",
+    "jaiRerankBaseUrl": "RHIZOMA_RERANK_BASE_URL",
+    "jaiRerankModel": "RHIZOMA_RERANK_MODEL",
+    "jaiTimeoutSeconds": "RHIZOMA_TIMEOUT",
+    "jaiMaxRetries": "RHIZOMA_MAX_RETRIES",
     # Whole seconds, like `timeoutSeconds`: the environment accepts a fraction,
     # the settings surface asks for a number a human can verify at a glance.
-    "jaiMaxRetryWaitSeconds": "JAI_CTX_MAX_RETRY_WAIT",
-    "jaiStrict": "JAI_CTX_STRICT",
+    "jaiMaxRetryWaitSeconds": "RHIZOMA_MAX_RETRY_WAIT",
+    "jaiStrict": "RHIZOMA_STRICT",
     # The local-only guard (S9, T6). It sits with `jaiStrict` because both are
     # boolean guards over one capability family, and it is inserted here rather
     # than appended at the end so every position-pinned line order test keeps
     # passing: the bridge prints one line per key a settings file actually
     # sets, so a key no file mentions moves no existing line wherever it sits.
-    "localOnly": "JAI_CTX_LOCAL_ONLY",
+    "localOnly": "RHIZOMA_LOCAL_ONLY",
     # Per-tool switches (T2): one variable per tool, named after it, appended last
     # for the same reason as the generic family -- a settings file that never
     # mentions them keeps emitting exactly the lines it emitted before.
-    "enableSmartSearch": "JAI_CTX_ENABLE_SMART_SEARCH",
-    "enableFindRelated": "JAI_CTX_ENABLE_FIND_RELATED",
+    "enableSmartSearch": "RHIZOMA_ENABLE_SMART_SEARCH",
+    "enableFindRelated": "RHIZOMA_ENABLE_FIND_RELATED",
     # The retrieval mode (T3, jai-context-retrieval): `read` keeps the module a
     # read-only helper alongside gentle Engram, `full` lets it own its sidecars.
     # Appended last for the same reason as the two families above: a settings
     # file that never mentions it keeps emitting exactly the lines it emitted
     # before, and `null` (what the shipped example holds) emits nothing, so the
     # untouched install stays in the shipped `read` mode.
-    "jaiContextMode": "JAI_CTX_MODE",
+    "jaiContextMode": "RHIZOMA_MODE",
     # The two files full mode owns (T4). T3 shipped these two names as
     # environment-only, so a settings-file user could switch the module to `full`
     # and could not move the write; these keys close that. Appended last for the
     # same reason as the three families above -- a settings file that never
     # mentions them keeps emitting exactly the lines it emitted before, and
     # `null` (what the shipped example holds) emits nothing.
-    "jaiWikiPath": "JAI_CTX_WIKI_PATH",
-    "jaiSidecarPath": "JAI_CTX_SIDECAR_PATH",
+    "jaiWikiPath": "RHIZOMA_WIKI_PATH",
+    "jaiSidecarPath": "RHIZOMA_SIDECAR_PATH",
 }
 
 # Schema for validation
@@ -144,11 +146,11 @@ SCHEMA = {
     # Per-tool switches (T2). `null` and absent both mean "load it": the shipped
     # behaviour is both tools registered, so an untouched settings file emits no
     # line and the tool list cannot shrink by accident. `false` is the only value
-    # that removes a tool (`tools/mcp/jai_context_retrieval_mcp.py`, `tool_enabled`).
+    # that removes a tool (`tools/mcp/rhizoma_mcp.py`, `tool_enabled`).
     "enableSmartSearch": {"type": "boolean", "nullable": True},
     "enableFindRelated": {"type": "boolean", "nullable": True},
     # The retrieval mode (T3). Two names and no third: an unknown value makes
-    # `src/jai_context_retrieval.resolve_mode` raise, so the settings file must
+    # `src/rhizoma.resolve_mode` raise, so the settings file must
     # refuse it at load time instead of handing the module a value it would
     # crash on. `null` emits nothing and resolves to `read`, today's behaviour.
     "jaiContextMode": {
@@ -347,7 +349,7 @@ def env_value(key: str, value: Any) -> str:
     """The exact text a setting becomes in the environment.
 
     A boolean is `true`/`false`, the spelling every existing switch already
-    prints, with one documented exception: ``JAI_CTX_STRICT`` is read as the
+    prints, with one documented exception: ``RHIZOMA_STRICT`` is read as the
     literal ``1`` (``provider_config.resolve_strict_mode``), so printing `true`
     would be a silent no-op -- a switch that looks set and does nothing. One
     function so the print path and `_apply_env` cannot disagree.
@@ -375,7 +377,7 @@ def _call(settings: dict, tool: str, args_json: str) -> int:
     _apply_env(settings)
     # The MCP server lives in the sibling mcp/ context directory.
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'mcp'))
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     args = json.loads(args_json) if args_json else {}
     if tool == "smart_search":

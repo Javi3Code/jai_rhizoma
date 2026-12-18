@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "jai-context-retrieval"
+name = "rhizoma"
 version = "0.1.0"
-description = "JAI Context Retrieval: provider-agnostic context retrieval for memories and wikis — embeddings + rerank over any candidate list, with a stdlib fallback."
+description = "Rhizoma: the root network that remembers — provider-agnostic context retrieval for memories and wikis — embeddings + rerank over any candidate list, with a stdlib fallback."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -20,7 +20,10 @@ classifiers = [
 dependencies = []
 
 [project.scripts]
-jai-ctx = "jai_cli:main"
+rhiz = "rhizoma_cli:main"
+# Legacy alias: an install that already knows ``jai-ctx`` keeps its muscle
+# memory; both scripts point at the same renamed CLI module (S4).
+jai-ctx = "rhizoma_cli:main"
 
 [project.optional-dependencies]
 nan = ["openai>=1.0"]
@@ -33,7 +36,12 @@ late-interaction = []
 [tool.setuptools]
 package-dir = { "" = "src" }
 py-modules = [
+  "rhizoma_core",
+  "rhizoma",
+  "rhizoma_cli",
   "smart_retrieval",
+  "jai_context_retrieval",
+  "jai_cli",
   "providers",
   "stores",
   "fusion",

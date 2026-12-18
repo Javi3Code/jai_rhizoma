@@ -28,17 +28,17 @@ for _path in (os.path.join(REPO, "src"), os.path.join(REPO, "tools", "mcp")):
         sys.path.insert(0, _path)
 
 import gating
-import jai_context_retrieval_mcp as mcp
+import rhizoma_mcp as mcp
 from fusion import KeywordOnlyFusion, RRFFusion, WeightedFusion
 from providers import KeywordProvider
-from smart_retrieval import SmartRetrieval
+from rhizoma_core import SmartRetrieval
 from stores import EmbeddingStore, RerankStore
 
 # The strategy names the environment accepts (the three already measured plus
 # the keyword-only path the plan can decide on).
 EXPECTED_STRATEGIES = ("weighted", "rrf", "gated", "keyword")
 
-# The closed result contract (_apply_contract_keys, src/smart_retrieval.py).
+# The closed result contract (_apply_contract_keys, src/rhizoma_core.py).
 CONTRACT_KEYS = {
     "id",
     "title",

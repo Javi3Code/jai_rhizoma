@@ -60,11 +60,13 @@ from graph_ports import (
 __all__ = [
     "DEFAULT_NEO4J_URI",
     "NEO4J_URI_ENV",
+    "NEO4J_URI_LEGACY_ENV",
     "Neo4jGraphAdapter",
     "register_neo4j_adapter",
 ]
 
-NEO4J_URI_ENV = "JAI_CTX_NEO4J_URI"
+NEO4J_URI_ENV = "RHIZOMA_NEO4J_URI"
+NEO4J_URI_LEGACY_ENV = "JAI_CTX_NEO4J_URI"
 DEFAULT_NEO4J_URI = "bolt://127.0.0.1:7687"
 
 _INSTALL_HINT = "pip install 'neo4j>=5,<6'"
@@ -106,7 +108,8 @@ class Neo4jGraphAdapter:
     """A local Neo4j server behind the ``GraphPort`` boundary.
 
     Args:
-        uri: Bolt URI. ``None`` reads ``JAI_CTX_NEO4J_URI``, falling back to
+        uri: Bolt URI. ``None`` reads ``RHIZOMA_NEO4J_URI``, then the legacy
+            ``JAI_CTX_NEO4J_URI``, falling back to
             ``bolt://127.0.0.1:7687``.
         auth: Driver auth tuple, supplied by the caller. Never read from a
             file, never printed, never stored.
@@ -125,7 +128,12 @@ class Neo4jGraphAdapter:
         database: Optional[str] = None,
         driver: Optional[Any] = None,
     ) -> None:
-        self.uri = uri or os.environ.get(NEO4J_URI_ENV) or DEFAULT_NEO4J_URI
+        self.uri = (
+            uri
+            or os.environ.get(NEO4J_URI_ENV)
+            or os.environ.get(NEO4J_URI_LEGACY_ENV)
+            or DEFAULT_NEO4J_URI
+        )
         self.auth = auth
         self.database = database
         self._injected_driver = driver

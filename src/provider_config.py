@@ -6,17 +6,18 @@ be served by any OpenAI-compatible endpoint: a local server, a metered cluster,
 a hosted API. The model ids are whatever the endpoint was configured with --
 nothing in this module knows which models exist.
 
-The names are ``JAI_CTX_*``. The legacy ``NAN_*`` names stay honoured, field by
-field, because an install that already works must keep resolving byte-identically
-after the rename (S5 outranks everything else in this task). The chain, first
-match wins:
+The names are ``RHIZOMA_*``, the head of the chain since the Rhizoma rebrand
+(T1). The generic ``JAI_CTX_*`` names and the legacy ``NAN_*`` names stay
+honoured, field by field, because an install that already works must keep
+resolving byte-identically after the rename (S4 outranks everything else in
+this task). The chain, first match wins:
 
-    explicit constructor argument  >  ``JAI_CTX_*``  >  legacy ``NAN_*``  >  default
+    explicit constructor argument  >  ``RHIZOMA_*``  >  ``JAI_CTX_*``  >  legacy ``NAN_*``  >  default
 
 Every default below reproduces the value the modules carried before this file
 existed, so an empty environment resolves to the shipped configuration.
 
-One explicit guard rides on top of the resolution: ``JAI_CTX_LOCAL_ONLY``
+One explicit guard rides on top of the resolution: ``RHIZOMA_LOCAL_ONLY``
 (local-only mode, S9) makes ``resolve_provider_config`` refuse any configured
 embed/rerank endpoint that is not loopback, and any capability that carries a
 credential on the unconfigured remote default, so queries and documents cannot
@@ -33,7 +34,7 @@ Two rules this file exists to keep in one place:
   no fingerprint includes one, because a cache file or a log line outlives the
   process that wrote it;
 * a blank variable is "not set", never "set to nothing". A value typed at a
-  prompt as ``JAI_CTX_TIMEOUT=`` must fall through to the next link of the chain
+  prompt as ``RHIZOMA_TIMEOUT=`` must fall through to the next link of the chain
   instead of sending an empty endpoint or an unparsable number.
 
 Stdlib only, and no import of ``providers``: that module imports this one.
@@ -64,50 +65,74 @@ MASKED_VALUE = "***"
 SHARED_API_KEY_FIELD = "api_key"
 
 # One chain per setting, most specific first. Order is the contract: a deployment
-# that names ``JAI_CTX_EMBED_MODEL`` must not be overridden by a stale
-# ``NAN_EMBED_MODEL`` left in the same environment, and a capability-specific
-# variable always beats the shared one.
+# that names ``RHIZOMA_EMBED_MODEL`` must not be overridden by a stale
+# ``JAI_CTX_EMBED_MODEL`` or ``NAN_EMBED_MODEL`` left in the same environment,
+# and a capability-specific variable always beats the shared one.
 EMBED_BASE_URL_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_EMBED_BASE_URL",
     "JAI_CTX_EMBED_BASE_URL",
     "NAN_EMBED_BASE_URL",
     "NAN_BASE_URL",
 )
 EMBED_API_KEY_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_EMBED_API_KEY",
     "JAI_CTX_EMBED_API_KEY",
     "NAN_EMBED_API_KEY",
     "NAN_API_KEY",
 )
 EMBED_MODEL_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_EMBED_MODEL",
     "JAI_CTX_EMBED_MODEL",
     "NAN_EMBED_MODEL",
 )
 RERANK_BASE_URL_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_RERANK_BASE_URL",
     "JAI_CTX_RERANK_BASE_URL",
     "NAN_RERANK_BASE_URL",
     "NAN_BASE_URL",
 )
 RERANK_API_KEY_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_RERANK_API_KEY",
     "JAI_CTX_RERANK_API_KEY",
     "NAN_RERANK_API_KEY",
     "NAN_API_KEY",
 )
 RERANK_MODEL_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_RERANK_MODEL",
     "JAI_CTX_RERANK_MODEL",
     "NAN_RERANK_MODEL",
 )
-TIMEOUT_CHAIN: Tuple[str, ...] = ("JAI_CTX_TIMEOUT", "NAN_TIMEOUT")
-MAX_RETRIES_CHAIN: Tuple[str, ...] = ("JAI_CTX_MAX_RETRIES", "NAN_MAX_RETRIES")
+TIMEOUT_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_TIMEOUT",
+    "JAI_CTX_TIMEOUT",
+    "NAN_TIMEOUT",
+)
+MAX_RETRIES_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_MAX_RETRIES",
+    "JAI_CTX_MAX_RETRIES",
+    "NAN_MAX_RETRIES",
+)
 MAX_RETRY_WAIT_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_MAX_RETRY_WAIT",
     "JAI_CTX_MAX_RETRY_WAIT",
     "NAN_MAX_RETRY_WAIT",
 )
-PROVIDER_CHAIN: Tuple[str, ...] = ("JAI_CTX_PROVIDER", "NAN_PROVIDER")
-STRICT_CHAIN: Tuple[str, ...] = ("JAI_CTX_STRICT", "NAN_STRICT")
+PROVIDER_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_PROVIDER",
+    "JAI_CTX_PROVIDER",
+    "NAN_PROVIDER",
+)
+STRICT_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_STRICT",
+    "JAI_CTX_STRICT",
+    "NAN_STRICT",
+)
 
-# The local-only guard (S9): one variable, no legacy spelling -- it is a new
-# setting, so there is nothing to keep byte-identical with a rename.
-LOCAL_ONLY_ENV = "JAI_CTX_LOCAL_ONLY"
-LOCAL_ONLY_CHAIN: Tuple[str, ...] = (LOCAL_ONLY_ENV,)
+# The local-only guard (S9): the Rhizoma head with the legacy ``JAI_CTX_*``
+# spelling as the fallback -- it is not a new setting, so an existing install
+# keeps its guard through the rename (S4).
+LOCAL_ONLY_ENV = "RHIZOMA_LOCAL_ONLY"
+LOCAL_ONLY_CHAIN: Tuple[str, ...] = (LOCAL_ONLY_ENV, "JAI_CTX_LOCAL_ONLY")
 
 # The spellings that turn the guard on. Anything else -- unset, blank, ``0``,
 # ``false``, a typo -- is off without raising, the same asymmetry strict mode
@@ -380,7 +405,8 @@ def known_provider_names() -> Tuple[str, ...]:
 
 
 def resolve_provider_name(environ: Optional[Mapping[str, str]] = None) -> str:
-    """Which provider to build: ``JAI_CTX_PROVIDER``, ``NAN_PROVIDER``, ``auto``.
+    """Which provider to build: ``RHIZOMA_PROVIDER``, ``JAI_CTX_PROVIDER``,
+    ``NAN_PROVIDER``, ``auto``.
 
     An unknown name raises instead of falling back to ``auto``: a typo that
     silently chooses a different provider makes the setting a lie and the run
@@ -404,7 +430,8 @@ def resolve_strict_mode(environ: Optional[Mapping[str, str]] = None) -> bool:
     other value -- unset, blank, ``0``, ``true``, a typo -- is off without
     raising. The asymmetry is deliberate: this guard exists for measurement runs,
     and the interactive path it must never break is the one a mistyped variable
-    would break. ``JAI_CTX_STRICT`` wins over ``NAN_STRICT``.
+    would break. ``RHIZOMA_STRICT`` wins over ``JAI_CTX_STRICT``, which wins over
+    ``NAN_STRICT``.
     """
     source = _source(environ)
     return (_first_set(source, STRICT_CHAIN) or "").strip() == "1"
@@ -431,7 +458,8 @@ def is_local_endpoint(url: str) -> bool:
 
 
 def resolve_local_only(environ: Optional[Mapping[str, str]] = None) -> bool:
-    """Whether local-only mode is on: ``JAI_CTX_LOCAL_ONLY``, truthy or not.
+    """Whether local-only mode is on: ``RHIZOMA_LOCAL_ONLY`` (or the legacy
+    ``JAI_CTX_LOCAL_ONLY``), truthy or not.
 
     ``1``, ``true``, ``yes`` and ``on`` turn it on, in any case and with
     surrounding whitespace ignored; every other value is off without raising.
@@ -582,5 +610,5 @@ def missing_semantic_provider_message(environ: Optional[Mapping[str, str]] = Non
         f"no semantic provider available: set {named} so embeddings can rank. "
         "Without a credential the retriever would return the keyword-ordered pool "
         "instead of a ranking, which is why strict mode refuses to continue "
-        "(JAI_CTX_STRICT=1, legacy NAN_STRICT=1)."
+        "(RHIZOMA_STRICT=1, legacy JAI_CTX_STRICT=1 / NAN_STRICT=1)."
     )

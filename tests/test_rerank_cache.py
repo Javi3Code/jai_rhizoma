@@ -23,7 +23,7 @@ import pytest
 sys.path.append(os.path.abspath("src"))
 
 from providers import NaNProvider
-from smart_retrieval import SmartRetrieval
+from rhizoma_core import SmartRetrieval
 from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
 
 SECRET = "sk-rerank-secret-must-never-be-written"

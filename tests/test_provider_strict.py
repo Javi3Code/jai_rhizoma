@@ -30,11 +30,17 @@ for _path in (os.path.join(REPO_ROOT, "src"), os.path.join(REPO_ROOT, "tools", "
 
 import provider_config  # noqa: E402
 import providers  # noqa: E402
-import smart_retrieval as sr  # noqa: E402
-import jai_context_retrieval_mcp as mcp  # noqa: E402
+import rhizoma_core as sr  # noqa: E402
+import rhizoma_mcp as mcp  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 
 STRICT_VARS = (
+    "RHIZOMA_STRICT",
+    "RHIZOMA_PROVIDER",
+    "RHIZOMA_EMBED_API_KEY",
+    "RHIZOMA_EMBED_BASE_URL",
+    "RHIZOMA_RERANK_API_KEY",
+    "RHIZOMA_RERANK_BASE_URL",
     "JAI_CTX_STRICT",
     "NAN_STRICT",
     "JAI_CTX_PROVIDER",
@@ -103,6 +109,25 @@ def test_the_generic_key_replaces_the_legacy_one(clean_strict_env):
         )
         is False
     ), "the generic key must win over the legacy one, including when it says off"
+
+
+def test_the_rhizoma_key_is_the_head_and_the_generic_one_still_works(
+    clean_strict_env,
+):
+    """``RHIZOMA_STRICT`` wins over ``JAI_CTX_STRICT`` (T1, S1); the legacy
+    ``JAI_CTX_STRICT`` keeps working when the new head is absent (S4)."""
+    assert (
+        provider_config.resolve_strict_mode(
+            {"RHIZOMA_STRICT": "1", "JAI_CTX_STRICT": "0", "NAN_STRICT": "0"}
+        )
+        is True
+    ), "the Rhizoma key must win over the generic and legacy ones"
+    assert (
+        provider_config.resolve_strict_mode(
+            {"JAI_CTX_STRICT": "1", "NAN_STRICT": "0"}
+        )
+        is True
+    ), "the legacy generic key keeps working when the new head is absent"
 
 
 def test_an_explicit_argument_wins_over_the_environment(clean_strict_env):

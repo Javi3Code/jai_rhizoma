@@ -9,7 +9,7 @@ import sys
 # Add src to sys.path so we can import modules directly
 sys.path.append(os.path.abspath("src"))
 
-from smart_retrieval import SmartRetrieval, NaNProvider, KeywordProvider, OpenAIProvider, Provider
+from rhizoma_core import SmartRetrieval, NaNProvider, KeywordProvider, OpenAIProvider, Provider
 from providers import Provider as ProviderBase
 from fusion import RRFFusion, WeightedFusion
 from stores import EmbeddingStore
@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 
 def test_import_path():
     """Test that the single-import path works as requested."""
-    from smart_retrieval import SmartRetrieval, NaNProvider, KeywordProvider, OpenAIProvider, Provider
+    from rhizoma_core import SmartRetrieval, NaNProvider, KeywordProvider, OpenAIProvider, Provider
     assert SmartRetrieval is SmartRetrieval
     assert NaNProvider is NaNProvider
     assert KeywordProvider is KeywordProvider

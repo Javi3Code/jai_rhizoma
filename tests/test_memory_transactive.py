@@ -636,7 +636,7 @@ def test_the_module_is_not_imported_by_the_default_retrieval_path():
     """Inert by default (S2): importing the retrieval path pulls nothing in."""
     probe = (
         "import sys; sys.path.insert(0, %r); "
-        "import smart_retrieval; "
+        "import rhizoma_core; "
         "assert 'memory_transactive' not in sys.modules, "
         "'transactive leaked into the default path'"
     ) % SRC

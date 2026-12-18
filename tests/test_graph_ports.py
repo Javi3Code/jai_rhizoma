@@ -53,6 +53,7 @@ from graph_ports import (  # noqa: E402
     DEFAULT_WEIGHT,
     GRAPH_ADAPTERS,
     GRAPH_ADAPTER_ENV,
+    GRAPH_ADAPTER_LEGACY_ENV,
     RELATION_KINDS,
     GraphEdge,
     GraphPort,
@@ -141,7 +142,7 @@ def test_relation_vocabulary_is_closed_and_the_port_has_the_pinned_shape():
     assert isinstance(RELATION_KINDS, tuple), "the vocabulary must be immutable"
     assert DEFAULT_WEIGHT == 0.5
     assert DEFAULT_MIN_WEIGHT == 0.5
-    assert GRAPH_ADAPTER_ENV == "JAI_CTX_GRAPH_ADAPTER"
+    assert GRAPH_ADAPTER_ENV == "RHIZOMA_GRAPH_ADAPTER"
 
     for attr in ("name", "neighbours", "traverse"):
         assert hasattr(GraphPort, attr), f"GraphPort must declare {attr}"
@@ -483,6 +484,20 @@ def test_configured_graph_adapter_resolves_injectable_env():
         assert configured_graph_adapter() is None
     finally:
         monkeypatch.undo()
+
+
+def test_rhizoma_graph_adapter_is_the_head_and_the_legacy_name_still_works():
+    """``RHIZOMA_GRAPH_ADAPTER`` wins over ``JAI_CTX_GRAPH_ADAPTER`` (T1, S1),
+    and the legacy name keeps resolving when the new head is absent (S4)."""
+    memory = resolve_graph_adapter("memory")
+    assert (
+        configured_graph_adapter(
+            {GRAPH_ADAPTER_ENV: "memory", GRAPH_ADAPTER_LEGACY_ENV: "sqlite"}
+        )
+        is memory
+    ), "the Rhizoma head must win over the legacy variable"
+    assert configured_graph_adapter({GRAPH_ADAPTER_LEGACY_ENV: "memory"}) is memory
+    assert GRAPH_ADAPTER_LEGACY_ENV == "JAI_CTX_GRAPH_ADAPTER"
 
 
 # ---------------------------------------------------------------------------
@@ -843,7 +858,7 @@ def _port_chain(*triples):
 def _slot_consumer(relationships, facts, pool_ids):
     """Mirrors exactly what ``SmartRetrieval`` reads from the slot.
 
-    ``src/smart_retrieval.py:772-810`` calls ``relationships.expand(facts)`` and
+    ``src/rhizoma_core.py:772-810`` calls ``relationships.expand(facts)`` and
     then reads only ``.added`` (each entry's ``dst_id``) and ``.candidates``
     through ``len``; ``.facts`` is the other field of the expansion twin. No
     other attribute is touched, so this fake pins the structural contract.

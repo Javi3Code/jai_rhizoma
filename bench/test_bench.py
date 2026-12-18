@@ -39,6 +39,18 @@ _ENDPOINT_ENV_VARS = (
     # The generic family the provider resolves first: a leftover JAI_CTX_EMBED_API_KEY
     # or JAI_CTX_STRICT in the caller's shell would silently decide what these tests
     # build, and one of them asserts the bench never exports the strict flag.
+    # The Rhizoma family heads that chain (T1), so it is scrubbed too.
+    "RHIZOMA_PROVIDER",
+    "RHIZOMA_STRICT",
+    "RHIZOMA_EMBED_BASE_URL",
+    "RHIZOMA_EMBED_API_KEY",
+    "RHIZOMA_EMBED_MODEL",
+    "RHIZOMA_RERANK_BASE_URL",
+    "RHIZOMA_RERANK_API_KEY",
+    "RHIZOMA_RERANK_MODEL",
+    "RHIZOMA_TIMEOUT",
+    "RHIZOMA_MAX_RETRIES",
+    "RHIZOMA_MAX_RETRY_WAIT",
     "JAI_CTX_PROVIDER",
     "JAI_CTX_STRICT",
     "JAI_CTX_EMBED_BASE_URL",
@@ -1760,7 +1772,7 @@ def _degraded_retriever():
     """A semantic retriever whose provider fails: it returns the keyword pool."""
 
     from providers import NaNProvider
-    from smart_retrieval import SmartRetrieval
+    from rhizoma_core import SmartRetrieval
     from stores import EmbeddingStore
 
     provider = NaNProvider(api_key="sk-test-not-used")

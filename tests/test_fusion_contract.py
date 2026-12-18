@@ -16,7 +16,7 @@ import sys
 sys.path.append(os.path.abspath("src"))
 
 import fusion
-import smart_retrieval
+import rhizoma_core
 
 
 # The weights the card (IMPROVEMENT_PROPOSALS.md, P0-3) fixes for this change.
@@ -29,7 +29,7 @@ CURRENT_COMPARISON = ("0.600", "0.787", "0.860", "0.473", "0.647", "0.887")
 
 
 def _init_docstring() -> str:
-    return smart_retrieval.SmartRetrieval.__init__.__doc__ or ""
+    return rhizoma_core.SmartRetrieval.__init__.__doc__ or ""
 
 
 def test_default_weight_constants_exist_and_sum_to_one():
@@ -245,7 +245,7 @@ def test_new_fusions_default_to_the_weight_constants():
 
 
 def test_default_fusion_stays_the_raw_weighted_one():
-    retriever = smart_retrieval.SmartRetrieval()
+    retriever = rhizoma_core.SmartRetrieval()
     assert type(retriever.fusion) is fusion.WeightedFusion
     assert retriever.fusion.name() == fusion.WeightedFusion().name()
 

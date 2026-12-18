@@ -46,6 +46,7 @@ if str(REPO / "src") not in sys.path:
 
 import wiki_form  # noqa: E402
 from wiki_form import (  # noqa: E402
+    WIKI_DIR_LEGACY_ENV,
     ContextDelta,
     Digest,
     LintReport,
@@ -393,6 +394,18 @@ class TestPathsAndFilesystem:
         assert resolve_wiki_dir({}) == Path.home() / ".jai-context" / "wiki"
         assert resolve_wiki_dir({"JAI_CTX_WIKI_DIR": "   "}) == Path.home() / ".jai-context" / "wiki"
         assert resolve_wiki_dir({"JAI_CTX_WIKI_DIR": "~/w"} ) == Path.home() / "w"
+
+    def test_rhizoma_wiki_dir_is_the_head_and_the_legacy_name_still_works(self):
+        """``RHIZOMA_WIKI_DIR`` wins over ``JAI_CTX_WIKI_DIR`` (T1, S1); the
+        legacy name keeps resolving when the new head is absent (S4)."""
+        assert (
+            resolve_wiki_dir(
+                {"RHIZOMA_WIKI_DIR": "/rhizoma-wiki", "JAI_CTX_WIKI_DIR": "/legacy-wiki"}
+            )
+            == Path("/rhizoma-wiki")
+        )
+        assert resolve_wiki_dir({"JAI_CTX_WIKI_DIR": "/legacy-wiki"}) == Path("/legacy-wiki")
+        assert WIKI_DIR_LEGACY_ENV == "JAI_CTX_WIKI_DIR"
 
     def test_read_only_calls_leave_filesystem_unchanged(self, tmp_path, monkeypatch):
         wiki_dir = tmp_path / "wiki"

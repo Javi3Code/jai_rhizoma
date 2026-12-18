@@ -49,7 +49,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from providers import KeywordProvider  # noqa: E402
 from run_benchmark import build_candidates  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 
 # A fixed vocabulary so the synthetic corpora are built from known words and
 # the seeded queries can actually match them: a scaling measurement with no

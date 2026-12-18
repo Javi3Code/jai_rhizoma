@@ -15,7 +15,8 @@ What the layers are: a cache-like hierarchy of hot and cold places, named by
 METAPHOR and never a biological claim: it says which familiar role a layer plays
 so the names are readable, nothing more.
 
-Configuration is inert by default. ``JAI_CTX_MEMORY_LAYERS`` is a
+Configuration is inert by default. ``RHIZOMA_MEMORY_LAYERS`` (legacy
+``JAI_CTX_MEMORY_LAYERS``) is a
 comma-separated list of layer names; blank, ``off``, ``-`` and whitespace mean
 "no layers", and then ``stack_from_env`` returns an empty stack without
 resolving or touching any adapter. Parsing is deterministic: names are
@@ -89,7 +90,10 @@ from typing import (
 
 # The knob this module reads. It is always passed as a mapping by a caller;
 # when the argument is omitted the process environment is the fallback.
-MEMORY_LAYERS_ENV: str = "JAI_CTX_MEMORY_LAYERS"
+# ``RHIZOMA_MEMORY_LAYERS`` is the head of the chain, with the legacy
+# ``JAI_CTX_MEMORY_LAYERS`` as the second link (T1, S4).
+MEMORY_LAYERS_ENV: str = "RHIZOMA_MEMORY_LAYERS"
+MEMORY_LAYERS_LEGACY_ENV: str = "JAI_CTX_MEMORY_LAYERS"
 
 
 @dataclass(frozen=True)
@@ -987,7 +991,8 @@ def resolve_adapter(name: str) -> MemoryPort:
 
 
 def configured_adapters(env: Optional[Mapping[str, str]] = None) -> Tuple[str, ...]:
-    """The layer names configured in ``JAI_CTX_MEMORY_LAYERS``, in order.
+    """The layer names configured in ``RHIZOMA_MEMORY_LAYERS``, then the legacy
+    ``JAI_CTX_MEMORY_LAYERS``, in order.
 
     Blank, ``off``, ``-`` and whitespace-only values mean no layers. Otherwise
     the value is split on commas, each token is stripped and lowercased, empty
@@ -997,6 +1002,10 @@ def configured_adapters(env: Optional[Mapping[str, str]] = None) -> Tuple[str, .
     """
     source: Mapping[str, str] = os.environ if env is None else env
     raw = source.get(MEMORY_LAYERS_ENV)
+    if raw is None or not str(raw).strip():
+        # Blank or absent at the head falls through to the legacy spelling
+        # (S4); an explicit ``off``/``-`` at the head is an answer, not a gap.
+        raw = source.get(MEMORY_LAYERS_LEGACY_ENV)
     if raw is None:
         return ()
     text = str(raw).strip().lower()
@@ -1155,7 +1164,8 @@ class MemoryStack:
 def stack_from_env(
     env: Optional[Mapping[str, str]] = None,
 ) -> MemoryStack:
-    """Build a ``MemoryStack`` from ``JAI_CTX_MEMORY_LAYERS`` and the registry.
+    """Build a ``MemoryStack`` from ``RHIZOMA_MEMORY_LAYERS`` (legacy
+    ``JAI_CTX_MEMORY_LAYERS``) and the registry.
 
     With no configured layers this returns an empty stack and resolves no
     adapter at all. A configured layer with no registered adapter raises

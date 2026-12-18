@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # and it *wins* over the legacy `NAN_*` value pinned below, so leaving it in the
 # child environment would let `JAI_CTX_PROVIDER=nan` plus a real embed key turn
 # this hermetic suite into a live one.
-SCRUBBED_PREFIXES = ("NAN_", "JAI_CTX_", "OPENAI_")
+SCRUBBED_PREFIXES = ("NAN_", "JAI_CTX_", "RHIZOMA_", "OPENAI_")
 
 
 def harness_env(extra=None):
@@ -73,7 +73,7 @@ class StdioServer:
 
     def __init__(self, env=None):
         current_dir = os.path.dirname(os.path.abspath(__file__))
-        server_script = os.path.join(current_dir, "jai_context_retrieval_mcp.py")
+        server_script = os.path.join(current_dir, "rhizoma_mcp.py")
         env = harness_env() if env is None else env
         env["NAN_TELEMETRY_MODE"] = "test"
         self.process = subprocess.Popen(
@@ -263,8 +263,39 @@ def test_a_disabled_tool_is_neither_listed_nor_callable():
         )
     assert "result" not in refusal
     assert refusal["error"]["code"] == -32603
-    assert "JAI_CTX_ENABLE_SMART_SEARCH" in refusal["error"]["message"]
+    assert "RHIZOMA_ENABLE_SMART_SEARCH" in refusal["error"]["message"]
     assert "disabled" in refusal["error"]["message"]
+
+
+def test_the_rhizoma_switch_is_the_head_and_the_legacy_one_still_works():
+    """``RHIZOMA_ENABLE_SMART_SEARCH`` wins over ``JAI_CTX_ENABLE_SMART_SEARCH``
+    (T1, S1), and the legacy variable still removes the tool on its own (S4)."""
+    env = harness_env(
+        extra={
+            "RHIZOMA_ENABLE_SMART_SEARCH": "false",
+            "JAI_CTX_ENABLE_SMART_SEARCH": "true",
+        }
+    )
+    with StdioServer(env) as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        listing = server.send(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+        )
+    names = [tool["name"] for tool in listing["result"]["tools"]]
+    assert "smart_search" not in names, (
+        "the Rhizoma head must win over the legacy variable"
+    )
+
+    legacy = harness_env(extra={"JAI_CTX_ENABLE_FIND_RELATED": "false"})
+    with StdioServer(legacy) as server:
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        listing = server.send(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+        )
+    names = [tool["name"] for tool in listing["result"]["tools"]]
+    assert "find_related" not in names, (
+        "the legacy variable keeps working when the new head is absent"
+    )
 
 
 class _RecordingEndpoint:

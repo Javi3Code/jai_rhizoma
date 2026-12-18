@@ -48,10 +48,10 @@ if os.path.join(REPO, "src") not in sys.path:
 
 import contradiction  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from stores import EmbeddingStore, RerankStore  # noqa: E402
 
-# The closed result contract (_apply_contract_keys, src/smart_retrieval.py). The
+# The closed result contract (_apply_contract_keys, src/rhizoma_core.py). The
 # invalidation stage must not add a key to it.
 CONTRACT_KEYS = {
     "id",

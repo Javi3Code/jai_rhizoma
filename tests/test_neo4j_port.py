@@ -54,6 +54,7 @@ from graph_ports import (  # noqa: E402
 from neo4j_port import (  # noqa: E402
     DEFAULT_NEO4J_URI,
     NEO4J_URI_ENV,
+    NEO4J_URI_LEGACY_ENV,
     Neo4jGraphAdapter,
     register_neo4j_adapter,
 )
@@ -134,6 +135,18 @@ def test_default_name_and_uri_resolution(monkeypatch):
     assert Neo4jGraphAdapter().uri == "bolt://local-host:7687"
     # An explicit uri always wins over the environment.
     assert Neo4jGraphAdapter("bolt://other:7687").uri == "bolt://other:7687"
+
+
+def test_rhizoma_uri_is_the_head_and_the_legacy_variable_still_works(monkeypatch):
+    """``RHIZOMA_NEO4J_URI`` wins over ``JAI_CTX_NEO4J_URI`` (T1, S1); the
+    legacy variable keeps resolving when the new head is absent (S4)."""
+    monkeypatch.setenv(NEO4J_URI_ENV, "bolt://rhizoma:7687")
+    monkeypatch.setenv(NEO4J_URI_LEGACY_ENV, "bolt://legacy:7687")
+    assert Neo4jGraphAdapter().uri == "bolt://rhizoma:7687"
+
+    monkeypatch.delenv(NEO4J_URI_ENV)
+    assert Neo4jGraphAdapter().uri == "bolt://legacy:7687"
+    assert NEO4J_URI_LEGACY_ENV == "JAI_CTX_NEO4J_URI"
 
 
 def test_registration_is_lazy_and_resolves_from_env(registry_snapshot):

@@ -56,7 +56,7 @@ from memory_graph import (  # noqa: E402
     select_expansion,
 )
 from providers import KeywordProvider, Provider  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from stores import EmbeddingStore, RerankStore  # noqa: E402
 
 # ``find_related``'s own result contract: four keys, and the expansion hop is not

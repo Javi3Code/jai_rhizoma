@@ -27,7 +27,7 @@ sys.path.append(os.path.abspath("src"))
 
 from memory import MemoryFactors  # noqa: E402
 from providers import KeywordProvider, Provider  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from sources import TEMPORAL_METADATA_PREFIX, EngramSource, TemporalFields  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 

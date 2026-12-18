@@ -8,7 +8,7 @@ Shell runs today resolves byte-identically through the new layer.
 
 The resolution contract is one chain per field, first match wins:
 
-    explicit constructor argument  >  ``JAI_CTX_*``  >  legacy ``NAN_*``  >  default
+    explicit constructor argument  >  ``RHIZOMA_*``  >  ``JAI_CTX_*``  >  legacy ``NAN_*``  >  default
 
 The legacy half is not a compatibility shim to be removed later: it is what
 keeps an existing install's environment working after the rename, and these
@@ -31,7 +31,7 @@ for _path in (REPO_ROOT / "src", REPO_ROOT / "tools" / "mcp"):
 
 import provider_config  # noqa: E402
 import providers  # noqa: E402
-import smart_retrieval as sr  # noqa: E402
+import rhizoma_core as sr  # noqa: E402
 import telemetry  # noqa: E402
 
 SETTINGS_DIR = REPO_ROOT / "tools" / "settings"
@@ -41,6 +41,17 @@ SETTINGS_BRIDGE = SETTINGS_DIR / "settings_bridge.py"
 # what these tests resolve, and a stale value in a developer's shell would
 # otherwise hide a broken chain.
 PROVIDER_VARS = (
+    "RHIZOMA_PROVIDER",
+    "RHIZOMA_STRICT",
+    "RHIZOMA_EMBED_BASE_URL",
+    "RHIZOMA_EMBED_API_KEY",
+    "RHIZOMA_EMBED_MODEL",
+    "RHIZOMA_RERANK_BASE_URL",
+    "RHIZOMA_RERANK_API_KEY",
+    "RHIZOMA_RERANK_MODEL",
+    "RHIZOMA_TIMEOUT",
+    "RHIZOMA_MAX_RETRIES",
+    "RHIZOMA_MAX_RETRY_WAIT",
     "JAI_CTX_PROVIDER",
     "JAI_CTX_STRICT",
     "JAI_CTX_EMBED_BASE_URL",
@@ -153,6 +164,46 @@ def test_generic_keys_override_legacy(clean_provider_env):
     assert config.rerank_api_key == "sk-generic-rerank"
     assert config.rerank_model == "any-rerank-model"
     assert (config.timeout, config.max_retries, config.max_retry_wait) == (9, 4, 0.5)
+
+
+def test_rhizoma_keys_win_over_generic_and_legacy(clean_provider_env):
+    """``RHIZOMA_*`` is the head of the chain, field by field (T1, S1).
+
+    With all three families present the Rhizoma value resolves; with only the
+    generic family present the generic one still does (the next test), so the
+    new head adds a link and breaks no existing install.
+    """
+    clean_provider_env.setenv("NAN_BASE_URL", "http://127.0.0.1:1/v1")
+    clean_provider_env.setenv("NAN_API_KEY", "sk-legacy")
+    clean_provider_env.setenv("JAI_CTX_EMBED_BASE_URL", "https://generic.example/v1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-generic")
+    clean_provider_env.setenv("JAI_CTX_TIMEOUT", "9")
+
+    clean_provider_env.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8000/v1")
+    clean_provider_env.setenv("RHIZOMA_EMBED_API_KEY", "sk-rhizoma-embed")
+    clean_provider_env.setenv("RHIZOMA_TIMEOUT", "7")
+
+    config = provider_config.resolve_provider_config()
+
+    assert config.embed_base_url == "http://127.0.0.1:8000/v1"
+    assert config.embed_api_key == "sk-rhizoma-embed"
+    assert config.timeout == 7.0
+
+
+def test_jai_ctx_family_still_wins_over_legacy_when_rhizoma_is_absent(
+    clean_provider_env,
+):
+    """S4: an existing ``JAI_CTX_*`` install keeps resolving unchanged when no
+    ``RHIZOMA_*`` variable is set."""
+    clean_provider_env.setenv("NAN_EMBED_BASE_URL", "http://127.0.0.1:1/v1")
+    clean_provider_env.setenv("NAN_API_KEY", "sk-legacy")
+    clean_provider_env.setenv("JAI_CTX_EMBED_BASE_URL", "https://generic.example/v1")
+    clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-generic")
+
+    config = provider_config.resolve_provider_config()
+
+    assert config.embed_base_url == "https://generic.example/v1"
+    assert config.embed_api_key == "sk-generic"
 
 
 def test_rerank_falls_back_to_the_shared_legacy_url_not_the_generic_one(
@@ -521,7 +572,7 @@ def test_a_generic_credential_alone_is_enough_to_select_the_provider(
 
 def test_the_provider_probe_is_derived_from_the_resolved_config(clean_provider_env):
     """Detection cannot drift from selection: both read one resolution."""
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     assert mcp.semantic_provider_available() is False
 
@@ -539,7 +590,7 @@ def test_the_provider_probe_sees_the_generic_endpoint_without_a_legacy_key(
     clean_provider_env,
 ):
     """The probe's answer is the config's answer, whatever named the key."""
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     env = {
         "JAI_CTX_EMBED_BASE_URL": "https://embed.example/v1",
@@ -608,8 +659,8 @@ def test_the_generic_settings_keys_are_appended_and_silent_when_absent():
     import settings_bridge
 
     mapping = settings_bridge.MAPPING
-    generic_keys = [key for key, env in mapping.items() if env.startswith("JAI_CTX_")]
-    assert generic_keys, "no JAI_CTX_* key was added to the mapping"
+    generic_keys = [key for key, env in mapping.items() if env.startswith("RHIZOMA_")]
+    assert generic_keys, "no RHIZOMA_* key was added to the mapping"
     # Appended, not interleaved: every existing line keeps its position.
     assert list(mapping)[-len(generic_keys) :] == generic_keys
 
@@ -630,15 +681,15 @@ def test_every_generic_key_names_the_environment_variable_it_sets():
     import settings_bridge
 
     expected = {
-        "jaiProvider": "JAI_CTX_PROVIDER",
-        "jaiEmbedBaseUrl": "JAI_CTX_EMBED_BASE_URL",
-        "jaiEmbedModel": "JAI_CTX_EMBED_MODEL",
-        "jaiRerankBaseUrl": "JAI_CTX_RERANK_BASE_URL",
-        "jaiRerankModel": "JAI_CTX_RERANK_MODEL",
-        "jaiTimeoutSeconds": "JAI_CTX_TIMEOUT",
-        "jaiMaxRetries": "JAI_CTX_MAX_RETRIES",
-        "jaiMaxRetryWaitSeconds": "JAI_CTX_MAX_RETRY_WAIT",
-        "jaiStrict": "JAI_CTX_STRICT",
+        "jaiProvider": "RHIZOMA_PROVIDER",
+        "jaiEmbedBaseUrl": "RHIZOMA_EMBED_BASE_URL",
+        "jaiEmbedModel": "RHIZOMA_EMBED_MODEL",
+        "jaiRerankBaseUrl": "RHIZOMA_RERANK_BASE_URL",
+        "jaiRerankModel": "RHIZOMA_RERANK_MODEL",
+        "jaiTimeoutSeconds": "RHIZOMA_TIMEOUT",
+        "jaiMaxRetries": "RHIZOMA_MAX_RETRIES",
+        "jaiMaxRetryWaitSeconds": "RHIZOMA_MAX_RETRY_WAIT",
+        "jaiStrict": "RHIZOMA_STRICT",
     }
     assert {key: settings_bridge.MAPPING[key] for key in expected} == expected
     for key in expected:
@@ -650,10 +701,10 @@ def test_the_strict_switch_reaches_the_environment_as_the_one_literal_it_honours
     result = run_bridge({"jaiStrict": True})
 
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "JAI_CTX_STRICT=1\n", (
+    assert result.stdout == "RHIZOMA_STRICT=1\n", (
         "the resolver reads only the literal 1; a boolean spelling would be a "
         "silent no-op"
     )
 
     off = run_bridge({"jaiStrict": False})
-    assert off.stdout == "JAI_CTX_STRICT=0\n", "an explicit off must stay explicable"
+    assert off.stdout == "RHIZOMA_STRICT=0\n", "an explicit off must stay explicable"

@@ -78,7 +78,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 import candidate_store  # noqa: E402
 import context_builder  # noqa: E402
 import memory_reflection  # noqa: E402
-import smart_retrieval  # noqa: E402
+import rhizoma_core  # noqa: E402
 from memory_manager import MemoryManager  # noqa: E402
 from memory_stack import (  # noqa: E402
     EpisodicMemoryAdapter,
@@ -86,7 +86,7 @@ from memory_stack import (  # noqa: E402
     WorkingMemoryAdapter,
 )
 from providers import KeywordProvider  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from sources import TEMPORAL_METADATA_PREFIX, TemporalFields  # noqa: E402
 
 # The pinned instant every temporal check reads: "now" is a fact of the
@@ -167,9 +167,9 @@ def _check_recency_tiebreak(inject_fault: bool) -> None:
     row's recency instant. The fault disables that read entirely: every row
     sorts as undated and arrival order decides again.
     """
-    original = smart_retrieval._row_instant
+    original = rhizoma_core._row_instant
     if inject_fault:
-        smart_retrieval._row_instant = lambda item: None  # fault: recency never read
+        rhizoma_core._row_instant = lambda item: None  # fault: recency never read
     try:
         retriever = SmartRetrieval(provider=KeywordProvider(), strict=False)
         ranked = retriever.smart_search(
@@ -177,7 +177,7 @@ def _check_recency_tiebreak(inject_fault: bool) -> None:
         )
         assert ranked[0]["id"] == 2, "the current fact must lead the tied obsolete one"
     finally:
-        smart_retrieval._row_instant = original
+        rhizoma_core._row_instant = original
 
 
 # --- fault 2: the scope filter ignored, leaking another project ----------------------
@@ -198,10 +198,10 @@ def _scope_pool() -> List[Dict[str, Any]]:
 def _check_scope_filter(inject_fault: bool) -> None:
     """A project scope keeps only that project: another project's rows must
     never reach the ranking, on any branch."""
-    original = smart_retrieval.scope_matches
+    original = rhizoma_core.scope_matches
     if inject_fault:
         # fault: the scope matcher always passes -- every row leaks
-        smart_retrieval.scope_matches = lambda item, scope_filter=None, **kw: True
+        rhizoma_core.scope_matches = lambda item, scope_filter=None, **kw: True
     try:
         retriever = SmartRetrieval(provider=KeywordProvider(), strict=False)
         ranked = retriever.smart_search(
@@ -213,7 +213,7 @@ def _check_scope_filter(inject_fault: bool) -> None:
         returned = {row["id"] for row in ranked}
         assert returned == {1, 2}, f"only atlas rows may be returned; got {sorted(returned)}"
     finally:
-        smart_retrieval.scope_matches = original
+        rhizoma_core.scope_matches = original
 
 
 # --- fault 3: the private visibility rule passes -------------------------------------
@@ -519,13 +519,13 @@ def _check_supersession_retention(inject_fault: bool) -> None:
 DEFECT_BANK: Tuple[DefectEntry, ...] = (
     DefectEntry(
         name="stale-fact-wins-tied-keyword-score",
-        fault="the keyword tie-break recency read is disabled (smart_retrieval._row_instant -> None)",
+        fault="the keyword tie-break recency read is disabled (rhizoma_core._row_instant -> None)",
         invariant="on tied keyword scores the current fact leads the obsolete one",
         check=_check_recency_tiebreak,
     ),
     DefectEntry(
         name="scope-filter-leaks-other-project",
-        fault="the scope matcher always passes (smart_retrieval.scope_matches -> True)",
+        fault="the scope matcher always passes (rhizoma_core.scope_matches -> True)",
         invariant="a project scope returns only that project's rows",
         check=_check_scope_filter,
     ),

@@ -42,6 +42,7 @@ from memory_stack import (  # noqa: E402
     LAYER_ORDER,
     LAYERS,
     MEMORY_LAYERS_ENV,
+    MEMORY_LAYERS_LEGACY_ENV,
     LayerSpec,
     LongTermMemoryAdapter,
     MemoryPort,
@@ -289,7 +290,7 @@ def test_configured_adapters_rejects_unknown_names_and_touches_no_adapter():
     register_adapter("l1", spy)
     before = spy.calls()
     for raw in ("l1,bogus", "l6", "l1,off", "l1,l2,neo"):
-        with pytest.raises(ValueError, match=r"JAI_CTX_MEMORY_LAYERS"):
+        with pytest.raises(ValueError, match=r"RHIZOMA_MEMORY_LAYERS"):
             configured_adapters({MEMORY_LAYERS_ENV: raw})
     assert resolve_adapter("l1") is spy
     assert spy.calls() == before
@@ -300,7 +301,28 @@ def test_configured_adapters_rejects_unknown_names_and_touches_no_adapter():
 def test_configured_adapters_uses_the_injected_mapping_only():
     env = RecordingMapping({MEMORY_LAYERS_ENV: "l1,ram"})
     assert configured_adapters(env) == ("l1", "ram")
+    # A value at the head answers the read: the legacy link is only consulted
+    # when the Rhizoma variable is absent or blank (T1, S4).
     assert env.keys_requested == [MEMORY_LAYERS_ENV]
+
+
+def test_configured_adapters_falls_through_to_the_legacy_link_when_blank():
+    env = RecordingMapping({MEMORY_LAYERS_ENV: "   "})
+    assert configured_adapters(env) == ()
+    assert env.keys_requested == [MEMORY_LAYERS_ENV, MEMORY_LAYERS_LEGACY_ENV]
+
+
+def test_rhizoma_memory_layers_is_the_head_and_the_legacy_name_still_works():
+    """``RHIZOMA_MEMORY_LAYERS`` wins over ``JAI_CTX_MEMORY_LAYERS`` (T1, S1);
+    the legacy name keeps resolving when the new head is absent (S4)."""
+    assert (
+        configured_adapters(
+            {MEMORY_LAYERS_ENV: "l1", MEMORY_LAYERS_LEGACY_ENV: "ram"}
+        )
+        == ("l1",)
+    ), "the Rhizoma head must win over the legacy variable"
+    assert configured_adapters({MEMORY_LAYERS_LEGACY_ENV: "ram"}) == ("ram",)
+    assert MEMORY_LAYERS_LEGACY_ENV == "JAI_CTX_MEMORY_LAYERS"
 
 
 def test_configured_adapters_handles_a_none_value_and_ignores_other_keys():
@@ -509,7 +531,7 @@ FORBIDDEN_ROOTS = frozenset(
         "anthropic",
         "providers",
         "sources",
-        "smart_retrieval",
+        "rhizoma_core",
         "candidate_store",
         "memory_graph",
     }

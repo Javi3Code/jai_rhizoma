@@ -67,7 +67,8 @@ Rules, stated so they are not mistaken for behaviour:
   chronological and append-only): ``- <at> -- <text>`` when ``at`` is present,
   else ``- <text>``. An entry is a string or a mapping with required non-blank
   ``text`` and optional ``at``; newlines inside either are rejected.
-* **Paths and writes.** ``JAI_CTX_WIKI_DIR`` is read only by
+* **Paths and writes.** ``RHIZOMA_WIKI_DIR`` (legacy ``JAI_CTX_WIKI_DIR``) is
+  read only by
   ``resolve_wiki_dir(env)``, which takes an injectable ``env`` mapping (the
   process environment only when ``env is None``) and never creates the
   directory; unset or blank falls back to ``~/.jai-context/wiki``. Write helpers
@@ -118,9 +119,11 @@ __all__ = [
     "write_index",
 ]
 
-# ``JAI_CTX_WIKI_DIR`` names the wiki directory, and only ``resolve_wiki_dir``
-# reads it; write helpers always require an explicit path.
-WIKI_DIR_ENV = "JAI_CTX_WIKI_DIR"
+# ``RHIZOMA_WIKI_DIR`` names the wiki directory, with the legacy
+# ``JAI_CTX_WIKI_DIR`` as the second link of the chain (T1, S4), and only
+# ``resolve_wiki_dir`` reads it; write helpers always require an explicit path.
+WIKI_DIR_ENV = "RHIZOMA_WIKI_DIR"
+WIKI_DIR_LEGACY_ENV = "JAI_CTX_WIKI_DIR"
 DEFAULT_WIKI_DIR = "~/.jai-context/wiki"
 INDEX_FILENAME = "index.md"
 LOG_FILENAME = "log.md"
@@ -505,7 +508,8 @@ def log_md(entries: Iterable[Any] = ()) -> str:
 
 
 def resolve_wiki_dir(env: Optional[Mapping[str, str]] = None) -> Path:
-    """The wiki directory from ``JAI_CTX_WIKI_DIR``, else the default.
+    """The wiki directory from ``RHIZOMA_WIKI_DIR``, then the legacy
+    ``JAI_CTX_WIKI_DIR``, else the default.
 
     Reads the injectable *env* mapping (the process environment only when
     ``env is None``), expands ``~`` and never creates the directory. Unset or
@@ -514,6 +518,9 @@ def resolve_wiki_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     source = os.environ if env is None else env
     raw = source.get(WIKI_DIR_ENV)
     value = "" if raw is None else str(raw).strip()
+    if not value:
+        raw = source.get(WIKI_DIR_LEGACY_ENV)
+        value = "" if raw is None else str(raw).strip()
     if not value:
         value = DEFAULT_WIKI_DIR
     return Path(os.path.expanduser(value))

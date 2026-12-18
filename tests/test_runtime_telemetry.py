@@ -31,7 +31,7 @@ def _events(log):
 
 
 def test_run_smart_search_logs_event(env):
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     results, error = mcp.run_smart_search(
         "hello world",
         keyword_results=[{"id": 1, "content": "hello", "keyword_score": 0.5}],
@@ -54,7 +54,7 @@ def test_run_smart_search_logs_event(env):
 
 
 def test_run_smart_search_no_candidates_still_logged(env):
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     results, error = mcp.run_smart_search("anything", keyword_results=[], top_k=5)
     assert error is None
     assert results == []
@@ -65,7 +65,7 @@ def test_run_smart_search_no_candidates_still_logged(env):
 
 
 def test_run_find_related_logs_event(env):
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     results, error = mcp.run_find_related(
         obs_id=1,
         content=None,  # keyword provider returns [] — must still log
@@ -86,7 +86,7 @@ def test_no_telemetry_path_means_no_log(tmp_path, monkeypatch):
     monkeypatch.delenv("NAN_TELEMETRY_PATH", raising=False)
     monkeypatch.setenv("NAN_USE_ENGRAM_CANDIDATES", "false")
     import importlib
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
     importlib.reload(mcp)
     results, error = mcp.run_smart_search(
         "q", keyword_results=[{"id": 1, "content": "c", "keyword_score": 1.0}]

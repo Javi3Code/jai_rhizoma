@@ -882,14 +882,14 @@ def test_module_imports_only_stdlib_and_reads_no_env():
 def test_no_src_module_imports_the_envelope():
     """Inert by default: nothing on the retrieval path pulls this in.
 
-    jai_cli.py is exempt: it is the explicit product CLI wrapper
-    (odd/tasks/product-scale.md P1), not the retrieval path -- it imports this
-    module only when an operator runs `jai-ctx envelope`, so the default wiring
+    rhizoma_cli.py is exempt: it is the explicit product CLI wrapper
+    (odd/tasks/rhizoma-rebrand.md T1), not the retrieval path -- it imports this
+    module only when an operator runs `rhiz envelope`, so the default wiring
     stays inert.
     """
     src_dir = REPO / "src"
     for path in sorted(src_dir.glob("*.py")):
-        if path.stem in ("memory_envelope", "jai_cli"):
+        if path.stem in ("memory_envelope", "rhizoma_cli"):
             continue
         assert "memory_envelope" not in path.read_text(encoding="utf-8"), path
 

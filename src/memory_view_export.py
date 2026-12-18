@@ -5,7 +5,8 @@ stays untouched", S7 "the Python exporter ships its own tests"). The document
 this module produces is exactly what the Rust crate ``gpui-memory-view``
 parses and validates (``gpui-memory-view/src/model.rs``, seeded by
 ``gpui-memory-view/fixtures/sample-graph.json``); the schema id is
-``jai-memory-view/1``.
+``rhizoma-view/1`` since the Rhizoma rebrand (T1), with the Rust crate
+accepting the legacy ``jai-memory-view/1`` on read (T4).
 
 Contract, in one paragraph: ``export_graph(nodes, relations=(), *, now=None)``
 maps shipped memory records (``memory_stack.Observation``-like objects or
@@ -102,7 +103,9 @@ __all__ = [
 ]
 
 # The crate's schema id and closed vocabularies (model.rs, in design order).
-SCHEMA_ID = "jai-memory-view/1"
+# The Rhizoma rebrand (T1) stamps ``rhizoma-view/1``; the Rust crate accepts
+# the legacy ``jai-memory-view/1`` on read (T4's surface).
+SCHEMA_ID = "rhizoma-view/1"
 KINDS = ("semantic", "episodic", "procedural", "relational")
 LAYERS = ("L0", "L1", "L2", "L3", "L4", "L5")
 STATES = ("current", "superseded", "flagged")
@@ -419,7 +422,7 @@ def export_graph(
     *,
     now: Optional[Any] = None,
 ) -> dict:
-    """Map memory records and relations into the ``jai-memory-view/1`` document.
+    """Map memory records and relations into the ``rhizoma-view/1`` document.
 
     Validated, deterministically ordered, read-only: the inputs are never
     mutated and nothing is dropped or invented. Raises ``ValueError`` with the
@@ -521,7 +524,7 @@ def write_graph(
 def main(argv: Optional[list] = None) -> int:
     """``python -m memory_view_export INPUT.json OUTPUT.json``.
 
-    Reads a ``jai-memory-view`` document (extra top-level keys such as
+    Reads a ``rhizoma-view`` document (extra top-level keys such as
     ``schema`` are ignored), re-exports it through the same validation, and
     writes the stable pretty JSON. Exit codes: 0 success, 1 invalid input or
     document, 2 usage.

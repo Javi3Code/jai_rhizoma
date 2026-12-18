@@ -28,13 +28,13 @@ for _path in (os.path.join(REPO, "src"), os.path.join(REPO, "tools", "mcp")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import jai_context_retrieval_mcp as mcp
+import rhizoma_mcp as mcp
 from fusion import WeightedFusion
 from providers import KeywordProvider
-from smart_retrieval import SmartRetrieval
+from rhizoma_core import SmartRetrieval
 from stores import EmbeddingStore, RerankStore
 
-# The closed result contract (_apply_contract_keys, src/smart_retrieval.py).
+# The closed result contract (_apply_contract_keys, src/rhizoma_core.py).
 CONTRACT_KEYS = {
     "id",
     "title",
@@ -81,7 +81,7 @@ class _RecordingRetriever:
     """Retriever stand-in: records what the transport propagated.
 
     It returns *every* candidate it was given, which is exactly what the real
-    pipeline does on its degraded path (src/smart_retrieval.py, the exception
+    pipeline does on its degraded path (src/rhizoma_core.py, the exception
     fallback). The transport must not let that reach the caller unbounded.
     """
 

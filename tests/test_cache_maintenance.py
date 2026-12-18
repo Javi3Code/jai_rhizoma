@@ -657,13 +657,13 @@ def test_the_module_is_stdlib_only_plus_its_one_repo_peer():
 def test_no_retrieval_module_imports_cache_maintenance():
     src_dir = os.path.join(REPO, "src")
     for name in sorted(os.listdir(src_dir)):
-        # jai_cli.py is exempt: it is the explicit product CLI wrapper
-        # (odd/tasks/product-scale.md P1), not the retrieval path -- it
-        # imports this module only when an operator runs `jai-ctx cache ...`,
+        # rhizoma_cli.py is exempt: it is the explicit product CLI wrapper
+        # (odd/tasks/rhizoma-rebrand.md T1), not the retrieval path -- it
+        # imports this module only when an operator runs `rhiz cache ...`,
         # and the fresh-interpreter check below still proves the retrieval
         # path itself never pulls it in.
         if not name.endswith(".py") or name in (
-            "cache_maintenance.py", "__init__.py", "jai_cli.py"
+            "cache_maintenance.py", "__init__.py", "rhizoma_cli.py"
         ):
             continue
         with open(os.path.join(src_dir, name), encoding="utf-8") as fh:

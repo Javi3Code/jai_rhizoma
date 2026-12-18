@@ -13,9 +13,9 @@ The contract this suite pins, in one sentence per group:
   and leave the index unchanged;
 * the index stays opt-in: the default retrieval path never imports it, and the
   only ``src/`` modules that may reference it are its sanctioned host,
-  ``smart_retrieval.py`` (behind the ``keyword_index`` constructor flag and a
+  ``rhizoma_core.py`` (behind the ``keyword_index`` constructor flag and a
   lazy import inside the keyword branch), and the forwarding facade,
-  ``jai_context_retrieval.py`` (constructor flag only, no import);
+  ``rhizoma.py`` (constructor flag only, no import);
 * nothing in the default retrieval path imports the index, and it ships in the
   wheel like every other ``src/`` module.
 """
@@ -531,7 +531,7 @@ def test_repeated_searches_are_identical():
 def test_default_retrieval_path_does_not_import_the_index():
     code = (
         "import sys; "
-        "import smart_retrieval, providers, stores, fusion, tiering, gating; "
+        "import rhizoma_core, providers, stores, fusion, tiering, gating; "
         "sys.exit(1 if 'keyword_index' in sys.modules else 0)"
     )
     env = dict(os.environ, PYTHONPATH=os.path.join(REPO, "src"))
@@ -541,14 +541,14 @@ def test_default_retrieval_path_does_not_import_the_index():
 
 def test_keyword_index_is_referenced_only_by_its_opt_in_host():
     """The opt-in contract: the index is referenced only by the retrieval core
-    (``smart_retrieval.py``, the sanctioned host that imports it lazily behind
+    (``rhizoma_core.py``, the sanctioned host that imports it lazily behind
     the ``keyword_index`` flag -- the runtime test above pins that importing
     the retrieval path never loads the index unless the flag routes a search
-    through it) and the facade (``jai_context_retrieval.py``, which only
+    through it) and the facade (``rhizoma.py``, which only
     forwards the constructor flag and imports nothing). No other module may
     touch it, so the index stays a construct-the-index tool everywhere else."""
     src_dir = os.path.join(REPO, "src")
-    sanctioned = {"smart_retrieval.py", "jai_context_retrieval.py"}
+    sanctioned = {"rhizoma_core.py", "rhizoma.py"}
     referencing = []
     for name in sorted(os.listdir(src_dir)):
         if not name.endswith(".py") or name == "keyword_index.py":

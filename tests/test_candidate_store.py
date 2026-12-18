@@ -621,7 +621,7 @@ def mcp_env(monkeypatch, engram_db, tmp_path):
     monkeypatch.setenv("NAN_TELEMETRY_PATH", str(tmp_path / "events.jsonl"))
     monkeypatch.setenv("NAN_ENGRAM_DB", str(engram_db))
     monkeypatch.setenv("NAN_USE_ENGRAM_CANDIDATES", "true")
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     return mcp
 
@@ -723,7 +723,7 @@ def test_mcp_unknown_candidate_source_fails_loudly_in_smart_search(mcp_env, monk
 def test_mcp_unknown_candidate_source_fails_loudly_in_find_related(mcp_env, monkeypatch):
     """A typo must not be reported as a degraded read: it raises."""
     from providers import KeywordProvider
-    from smart_retrieval import SmartRetrieval
+    from rhizoma_core import SmartRetrieval
     from stores import EmbeddingStore, RerankStore
 
     retriever = SmartRetrieval(
@@ -741,7 +741,7 @@ def test_mcp_unknown_candidate_source_fails_loudly_in_find_related(mcp_env, monk
 
 def test_mcp_find_related_pool_comes_from_the_selected_store(mcp_env, monkeypatch, tmp_path):
     """Default path: the observation and its pool are the same read as before."""
-    from smart_retrieval import SmartRetrieval
+    from rhizoma_core import SmartRetrieval
     from stores import EmbeddingStore, RerankStore
 
     retriever = SmartRetrieval(
@@ -788,7 +788,7 @@ def test_mcp_never_writes_through_the_store(mcp_env, engram_db, tmp_path):
 
 
 def test_mcp_resolution_helper_names_the_store():
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     assert mcp.resolve_candidate_source_name({}) == "engram"
     assert mcp.resolve_candidate_source_name({"NAN_CANDIDATE_SOURCE": ""}) == "engram"

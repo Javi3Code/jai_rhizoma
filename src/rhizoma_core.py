@@ -1,0 +1,1227 @@
+"""
+Rhizoma core retrieval — surgical enhancement of Engram memory search.
+
+The engine was ``smart_retrieval.SmartRetrieval``; the T1 rebrand renames the
+module to ``rhizoma_core`` and adds the ``RhizomaCore`` alias, while the legacy
+module name stays importable as a re-export shim (S4).
+"""
+
+import math
+import os
+import warnings
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from candidate_store import normalize_scope, scope_matches
+from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
+from provider_config import (
+    LOCAL_ONLY_ENV,
+    PROVIDER_REGISTRY,
+    missing_semantic_provider_message,
+    resolve_strict_mode,
+)
+from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
+from fusion import RRFFusion, WeightedFusion
+from tiering import tiers
+from memory import MemoryFactors
+from memory_graph import (
+    EXPANSION_MIN_WEIGHT,
+    EXPANSION_PER_FACT,
+    EXPANSION_TOTAL_FACTOR,
+)
+from sources import TEMPORAL_METADATA_PREFIX, EngramSource
+from late_interaction import (
+    RERANKER_ENV,
+    LateInteractionReranker,
+    normalize_reranker,
+    resolve_reranker,
+    supports_token_vectors,
+)
+
+__all__ = [
+    "SmartRetrieval",
+    "RhizomaCore",
+    "NaNProvider",
+    "KeywordProvider",
+    "OpenAIProvider",
+    "Provider",
+    "resolve_explain",
+    "resolve_scope_filter",
+    "EXPLAIN_ENV",
+    "SCORE_PARTS_KEY",
+    "SCORE_PARTS_FIELDS",
+]
+
+
+# The opt-in explanation flag (T19 / P2-18). The result contract is frozen at ten
+# keys, so this is a variable rather than a new default: a debugging aid that
+# moves the shape of every answer is one nobody can leave on.
+EXPLAIN_ENV: str = "NAN_EXPLAIN"
+
+# The key the explanation travels under, and the components it carries, in a
+# fixed order: the three signals that entered fusion, fusion's own output, the
+# two multipliers applied to it, and the score they produced. Every value is a
+# number the stages already computed -- nothing is estimated, and nothing about
+# the query, the caller or an endpoint is echoed.
+SCORE_PARTS_KEY: str = "score_parts"
+SCORE_PARTS_FIELDS: tuple = (
+    "keyword",
+    "semantic",
+    "rerank",
+    "fusion",
+    "memory_boost",
+    "invalidation",
+    "hybrid",
+)
+
+
+def resolve_explain(
+    env: Optional[Dict[str, str]] = None, explicit: Optional[bool] = None
+) -> bool:
+    """Whether a result may carry ``score_parts``.
+
+    Only the literal ``1`` (surrounding whitespace ignored) turns it on. Every
+    other value -- unset, blank, ``0``, ``true``, ``yes``, a typo -- leaves it
+    off instead of raising: ``NAN_STRATEGY`` decides what runs and must fail
+    loudly, while this decides what is *reported* about a run that already
+    happened, so a mistyped diagnostic must not cost a query. An explicit
+    argument wins over the environment, as it does for ``reranker``.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    source = os.environ if env is None else env
+    return str(source.get(EXPLAIN_ENV, "")).strip() == "1"
+
+
+# The filter-only keys an S3 scope filter may carry beside the eight normalized
+# scope fields (audit S3 / T2). They are not part of a scope -- ``normalize_scope``
+# owns the eight -- so they are validated alongside it and carried through verbatim
+# into the mapping ``scope_matches`` reads.
+_SCOPE_FILTER_ONLY_KEYS: Tuple[str, ...] = (
+    "min_trust",
+    "since",
+    "until",
+    "include_private",
+    "include_expired",
+)
+
+
+def resolve_scope_filter(
+    scope: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """The validated, normalized scope filter, or ``None`` when unset or empty.
+
+    ``None`` and an empty mapping mean "no filter" and stay exactly that: the
+    caller's behavior is byte-for-byte unchanged. Otherwise the filter is
+    validated through ``candidate_store.normalize_scope`` -- an unknown kind or
+    visibility, or a non-mapping, raises here, before any candidate is read or
+    ranked, because a typo must not look like a working filter -- and the
+    normalized scope fields are merged with the filter-only keys
+    (``min_trust``, ``since``, ``until``, ``include_private``,
+    ``include_expired``), which ``scope_matches`` reads from the same mapping.
+    The matching itself stays ``scope_matches``' (T1); this function only
+    decides *which* mapping it is asked with.
+    """
+    if scope is None or not scope:
+        return None
+    normalized = normalize_scope(scope)
+    merged: Dict[str, Any] = dict(normalized)
+    for key in _SCOPE_FILTER_ONLY_KEYS:
+        if key in scope:
+            merged[key] = scope[key]
+    return merged
+
+
+# The project's one interpretation of a stored timestamp (ISO-8601 text or
+# numeric epoch), reused from the recency factor instead of re-implemented --
+# the same reuse ``contradiction`` makes for its own date reading.
+_TIMESTAMP_READER = MemoryFactors()
+
+
+def _row_instant(item: Mapping[str, Any]) -> Optional[float]:
+    """The comparable recency instant of a candidate row, or ``None``.
+
+    Reads the projected ``_temporal`` view exactly like ``MemoryFactors.boost``
+    does (``updated_at`` before ``created_at``, in the ``TemporalFields``
+    projection or in a plain mapping), then falls back to the bare
+    ``timestamp`` / ``updated_at`` / ``created_at`` keys a caller may carry on
+    the row. An absent or unparseable value is ``None``: the keyword tie-break
+    keeps the previous arrival order instead of inventing a date.
+    """
+    value: Any = None
+    temporal = item.get(TEMPORAL_METADATA_PREFIX)
+    if isinstance(temporal, Mapping):
+        updated = temporal.get("updated_at")
+        value = updated if updated is not None else temporal.get("created_at")
+    elif temporal is not None:
+        effective = getattr(temporal, "effective", None)
+        if callable(effective):
+            value = effective()
+    if value is None:
+        for key in ("timestamp", "updated_at", "created_at"):
+            value = item.get(key)
+            if value is not None:
+                break
+    if value is None:
+        return None
+    try:
+        parsed = _TIMESTAMP_READER._parse_timestamp(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+class SmartRetrieval:
+    """
+    Main class. Two components: smart_search and find_related.
+    
+    Uses embeddings and reranking to enhance keyword search results.
+    Provides graceful fallback to KeywordProvider if semantic provider is unavailable.
+    """
+
+    def __init__(
+        self, 
+        provider: Optional[Provider] = None,
+        fusion: Optional[Any] = None,
+        store: Optional[EmbeddingStore] = None,
+        rerank_store: Optional[RerankStore] = None,
+        rerank_depth: int = 20,
+        top_k: int = 10,
+        memory_factors: Optional[MemoryFactors] = None,
+        dedup: Optional[Any] = None,
+        invalidations: Optional[Any] = None,
+        relationships: Optional[Any] = None,
+        reranker: Optional[str] = None,
+        explain: Optional[bool] = None,
+        smart_threshold: float = 0.6,
+        soft_threshold: float = 0.3,
+        strict: Optional[bool] = None,
+        keyword_index: bool = False
+    ):
+        """
+        Args:
+            provider: Provider instance. If None, tries NaNProvider first,
+                     falls back to KeywordProvider automatically.
+            fusion: Fusion strategy. Defaults to ``WeightedFusion()``, whose
+                weights are the constants ``fusion.DEFAULT_W_KEYWORD`` /
+                ``DEFAULT_W_SEMANTIC`` / ``DEFAULT_W_RERANK`` (0.2 keyword + 0.5
+                semantic + 0.3 rerank). RRF is available and measured: on this
+                70-document corpus the default wins recall@1 (0.600 vs 0.473),
+                recall@5 (0.787 vs 0.647) and nDCG@5, and RRF takes only
+                recall@10 (0.887 vs 0.860). An earlier build measured RRF low
+                enough to look catastrophic, but that figure came from a
+                rerank-window bug and is retracted; see
+                bench/results/fusion_comparison.md.
+            store: EmbeddingStore for caching.
+            rerank_store: RerankStore for caching rerank scores. When omitted it
+                follows the embedding cache: ``NAN_RERANK_CACHE_PATH`` wins, and
+                otherwise the scores live next to the embeddings (in memory when
+                that store is in memory), so one configuration and the same ``-``
+                / ``off`` tokens govern both.
+            rerank_depth: How many docs to send to reranker.
+            top_k: Max number of results to return.
+            memory_factors: For recency/trust boosting. Its clock is read once
+                per search, before the boost loop.
+            dedup: Candidate deduplication stage, applied after fusion and before
+                tiers, so the tier distribution is computed over the pool that is
+                actually returned. ``None`` (the default) runs no such stage: the
+                output of a default search is exactly what it was before
+                ``dedup`` existed. Inject ``dedup.SemanticDedup()`` to collapse
+                near-duplicate candidates, keeping the highest ``hybrid_score`` of
+                each group. Like ``fusion`` it is an object with one method
+                (``keep_indices``), so a caller can supply its own rule. It applies
+                to the semantic path only: the keyword fallback has no fusion stage
+                to sit behind and is left untouched.
+            invalidations: Bi-temporal invalidation stage, applied inside the boost
+                loop so an invalidated memory scores ``0.0`` instead of being
+                deleted. ``None`` (the default) runs no such stage: with it, the
+                output of a default search is exactly what it was before the
+                stage existed. Inject ``contradiction.InvalidationStage()`` to
+                read the ``invalidations.json`` sidecar once per search; the
+                stage filters entries by id and by whether the superseding window
+                has opened, and never writes the file (``smart_search`` must not
+                create state). Because the factor multiplies the ordering score
+                before dedup and before tiers, an invalidated memory sinks to the
+                end of the pool and drops out of a narrow ``top_k`` by scoring,
+                not by removal. Like ``fusion`` and ``dedup`` it is an object with
+                one method (``factors``), so a caller can supply its own rule. It
+                applies to the semantic path, and -- since T22 -- to the keyword
+                fallback too, where it scales the keyword score the ordering key
+                holds: an explicitly invalidated record must lose to its current
+                replacement there as well.
+            relationships: Lightweight relationship sidecar (T17 / P2-15),
+                extending ``find_related`` with **one** budgeted expansion hop.
+                ``None`` (the default) runs no expansion: every result is a direct
+                neighbour, in the same order, with the same keys as before.
+                Inject ``memory_graph.MemoryGraph`` to read the recorded relations
+                of the direct neighbours and append the ones the budget allows —
+                ``weight >= 0.5``, at most ``3`` per fact and ``2·top_k`` in
+                total, never a second hop. An expanded item keeps the four result
+                keys (``id``, ``title``, ``content``, ``similarity``) because
+                ``expansion_source`` would change the contract §5.8 freezes;
+                attribution travels in ``related_diagnostics["expansion"]``
+                instead. Like ``fusion``, ``dedup`` and ``invalidations`` it is an
+                object with one method (``expand``), so a caller can supply its
+                own rule, and it applies to the semantic path only.
+            reranker: Which engine produces ``rerank_score``: ``"provider"``
+                (the shipped path, and the default when ``NAN_RERANKER`` is
+                unset or blank) or ``"maxsim"`` (the optional late-interaction
+                reranker in ``late_interaction.py``). An explicit argument wins
+                over the environment. With ``"provider"`` the engine *is* the
+                provider, so the rerank call, its cache key and every score are
+                byte-identical to what they were before this parameter existed.
+                With ``"maxsim"`` the scores come from per-token vectors through
+                ``LateInteractionReranker``, which is only used when the provider
+                declares ``token_vectors``; a provider that embeds whole texts
+                cannot support it, so the selection degrades to ``"provider"``
+                with a ``RuntimeWarning`` that names the variable and the missing
+                capability -- never silently, and never as a change to a result
+                key. An unknown value raises, like ``NAN_STRATEGY``.
+            explain: Whether each result carries ``score_parts``, the components
+                that produced its ``hybrid_score`` (T19 / P2-18). ``None`` (the
+                default) resolves ``NAN_EXPLAIN``, and only the literal ``1``
+                turns it on; an explicit argument wins over the environment.
+                Off, a result has exactly the ten keys of the frozen contract,
+                which is why the key is stripped in ``_apply_contract_keys``
+                even from a candidate a caller passed in carrying one. On, the
+                returned dicts grow one extra object mapping ``keyword``,
+                ``semantic``, ``rerank``, ``fusion``, ``memory_boost``,
+                ``invalidation`` and ``hybrid`` to numbers the stages already
+                computed -- ``hybrid == fusion × memory_boost × invalidation``,
+                with ``fusion`` stated *before* the two multipliers (the result's
+                own ``fusion_score`` key keeps its pre-existing post-boost
+                meaning). On the keyword and degraded paths no fused stage runs,
+                so the multipliers are ``1.0`` and ``fusion`` equals the keyword
+                score the ordering key already holds. A search that returns
+                before ranking anything (no candidate content, or no vector from
+                the store at all) has no components to report, so it returns the
+                ten keys untouched even with the flag on. It changes no ordering,
+                no score and no other key: this is explainability, not a
+                retrieval improvement.
+            smart_threshold: DEPRECATED and unused. Kept only so existing callers keep
+                working. Tier assignment is now derived from the per-query score
+                distribution in ``tiering.tiers`` -- a fixed absolute cut was the
+                documented failure mode this replaced.
+            soft_threshold: DEPRECATED and unused, for the same reason.
+            strict: Whether losing the semantic provider is an error instead of a
+                degradation (T1). ``None`` (the default) resolves
+                ``RHIZOMA_STRICT``, then the legacy ``JAI_CTX_STRICT`` and
+                ``NAN_STRICT``, and only the
+                literal ``1`` turns it on; an explicit argument wins over both.
+                Off -- which is what an interactive or MCP caller gets -- nothing
+                moves: an unavailable provider still falls back to
+                ``KeywordProvider`` with
+                ``_auto_fallback_reason="no_semantic_provider"``, and a provider
+                failure mid-search still returns the keyword-ordered pool with
+                ``degraded_reason``. On, ``_auto_select_provider`` raises instead
+                of settling for keyword ranking and ``smart_search`` re-raises a
+                failed stage, because a measurement run must not record a
+                non-ranking arm as a result. ``find_related`` keeps its own
+                contract either way: it returns ``[]`` with a recorded reason,
+                which is an answer, not a ranking.
+            keyword_index: Whether the keyword branch may rank through the
+                exact inverted index (``keyword_index.py``, P3b) instead of the
+                exhaustive per-row loop. ``False`` (the default) is the shipped
+                path, byte for byte: nothing imports the index unless this is
+                on and the keyword branch runs. On, the branch builds (or
+                reuses a content-keyed cache of) a ``KeywordIndex`` over the
+                eligible candidate rows and takes the ``k_top``-th best overlap
+                score from it as the selection boundary -- every output value
+                and ordering key still comes from the rows themselves, so the
+                output is byte-identical to the default path (same ids, order,
+                scores, contract keys, abstention, scope filtering,
+                invalidation stage and recency tie-break) for every input.
+                The indexed path **declines to ``None``** -- and the untouched
+                default loop runs -- for any input the boundary cannot cover:
+                a non-numeric score, a row the index refuses, an invalidation
+                factor outside ``{0.0, 1.0}``, or fewer hits or selected
+                candidates than ``top_k`` slots (the tail fill then needs the
+                whole pool ordered, which is the default path's exact job). The
+                index is cached on the retriever keyed by the pool's posting
+                content (``id``/``title``/``content`` per row -- the only
+                fields the postings depend on; recency fields stay out of the
+                key because the branch reads instants from the rows itself), so
+                repeated searches over one pool build it once. A new pool
+                replaces the cache entry. The index is derived data: it is never
+                persisted, and a stale entry is impossible because the key is
+                recomputed from the current pool on every search.
+        """
+        # Whether a lost semantic provider is an error (T1). Resolved before the
+        # provider so auto-selection can honour it.
+        self.strict: bool = (
+            resolve_strict_mode() if strict is None else bool(strict)
+        )
+        # Set by _auto_select_provider() when it could not get a semantic
+        # provider and had to settle for keyword ranking. Explicitly requested
+        # providers (NAN_PROVIDER=keyword) are a choice, not a degradation.
+        self._auto_fallback_reason: Optional[str] = None
+        # Filled by find_related() on every exit path: an empty return must be
+        # explainable, because "[] with no reason" is indistinguishable from a
+        # failed read in the telemetry log. Keys: reason, n_corpus,
+        # provider_called (+ error_type for provider_error).
+        self.related_diagnostics: Dict[str, Any] = {}
+        self.provider = provider or self._auto_select_provider()
+        self.fusion = fusion or WeightedFusion()
+        self.store = store or EmbeddingStore()
+        self.rerank_store = (
+            rerank_store
+            if rerank_store is not None
+            else RerankStore(
+                cache_path=resolve_rerank_cache_path(
+                    os.environ.get("NAN_RERANK_CACHE_PATH"),
+                    embedding_cache_path=getattr(self.store, "cache_path", None),
+                )
+            )
+        )
+        self.rerank_depth = rerank_depth
+        self.top_k = top_k
+        self.memory_factors = memory_factors or MemoryFactors()
+        self.dedup = dedup
+        self.invalidations = invalidations
+        # The relationship sidecar (T17 / P2-15): ``None`` runs no expansion at
+        # all, so the output of a default search is exactly what it was before
+        # the feature existed. Inject ``memory_graph.MemoryGraph`` to extend
+        # ``find_related`` with one budgeted hop over recorded relations.
+        self.relationships = relationships
+        # Which engine produces rerank_score (T15 / P2-14). ``provider`` keeps the
+        # engine identical to the provider, so the one rerank call below, its
+        # cache identity and every score are exactly what they were; ``maxsim``
+        # is taken only when the provider declares the capability it needs.
+        requested_reranker = (
+            normalize_reranker(reranker)
+            if str(reranker or "").strip()
+            else resolve_reranker(os.environ)
+        )
+        self.reranker_fallback_reason: Optional[str] = None
+        self.rerank_engine: Any = self.provider
+        if requested_reranker == "maxsim":
+            if supports_token_vectors(self.provider):
+                self.rerank_engine = LateInteractionReranker(provider=self.provider)
+            else:
+                # Loud and explicit, and still a degradation rather than a
+                # failure: the provider rerank is the shipped path, so a search
+                # keeps working, and the reason is readable on the instance.
+                requested_reranker = "provider"
+                self.reranker_fallback_reason = "provider_without_token_vectors"
+                warnings.warn(
+                    f"{RERANKER_ENV}=maxsim needs a provider that declares "
+                    f"token_vectors, and provider {self.provider.name()!r} does "
+                    "not; the provider's own rerank stays in place and no score "
+                    f"moves. Set {RERANKER_ENV}=provider to silence this.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        self.reranker = requested_reranker
+        # The opt-in score explanation (T19 / P2-18). Resolved once here, from
+        # the argument or NAN_EXPLAIN, so one retriever cannot explain one
+        # result and hide the next; the MCP builds a retriever per call, so a
+        # per-call environment still decides.
+        self.explain = resolve_explain(explicit=explain)
+        self.smart_threshold = smart_threshold
+        self.soft_threshold = soft_threshold
+        # The opt-in exact-index ranking of the keyword branch (P3b). Off by
+        # default: the shipped exhaustive loop is then exactly what it was.
+        # On, the branch ranks through ``keyword_index.KeywordIndex`` whenever
+        # the pool verifies as exact-index-shaped, and declines to the default
+        # loop otherwise (see ``_indexed_keyword_selection``).
+        self.keyword_index = bool(keyword_index)
+        # Single-slot cache of the pool index: ``(content_key, KeywordIndex)``.
+        # The key is recomputed from the current pool every search, so an entry
+        # can only ever match a pool whose postings are identical -- there is no
+        # invalidation path, because nothing about the index outlives its key.
+        self._keyword_index_cache: Optional[Tuple[Any, Any]] = None
+        
+        # Stats for degradation tracking
+        self._degraded_count = 0
+        self._total_calls = 0
+
+    def _auto_select_provider(self) -> Provider:
+        """Pick best available provider automatically.
+
+        Falling back to keyword ranking is recorded in ``_auto_fallback_reason``
+        instead of passing silently: without it a keyword-only run looked
+        identical to a healthy semantic run (0 ms latency, ``tier: keyword``,
+        ``degraded: 0.0%``) while reporting raw term counts as ``top_score``.
+        Losing the semantic layer must stay visible.
+
+        With ``strict`` on it raises instead, naming the variables to set: the
+        keyword pool is a legitimate answer for a human and a poison for a
+        measurement, because an arm that never ranked would be published as a
+        zero-gain result.
+
+        The local-only guard (S9 / T16) is the one construction failure that
+        degrades instead of breaking retrieval: a configuration the guard
+        refuses -- a configured non-loopback endpoint, or a credential on the
+        unconfigured remote default -- raises ``ValueError`` from the
+        resolution here, and auto-selection settles for the keyword pool with
+        ``_auto_fallback_reason="local_only_rejected"``, the same graceful
+        degradation as a missing key, because the semantic arm can never run
+        under the guard and keyword retrieval must stay available. Explicit
+        construction keeps raising the named error: the guard is a refusal at
+        the boundary (T6/T12), never something auto-selection talks down.
+        Under ``strict`` even the degradation raises, like every other lost
+        semantic arm. Only the guard's own named error degrades -- a
+        configuration typo elsewhere (a malformed timeout, say) keeps raising:
+        the check is ``LOCAL_ONLY_ENV`` in the error, which every guard path
+        produces via ``provider_config.local_only_rejection``.
+        """
+        factory = PROVIDER_REGISTRY.get("nan", NaNProvider)
+        try:
+            semantic = factory()
+        except ValueError as exc:
+            if self.strict or LOCAL_ONLY_ENV not in str(exc):
+                raise
+            self._auto_fallback_reason = "local_only_rejected"
+            return KeywordProvider()
+        if semantic.is_available():
+            return semantic
+        if self.strict:
+            raise RuntimeError(missing_semantic_provider_message())
+        self._auto_fallback_reason = "no_semantic_provider"
+        return KeywordProvider()
+
+    def _cosine_similarity(self, v1: List[float], v2: List[float]) -> float:
+        if len(v1) != len(v2) or not v1:
+            return 0.0
+        
+        dot_product = sum(a * b for a, b in zip(v1, v2))
+        norm_a = math.sqrt(sum(a * a for a in v1))
+        norm_b = math.sqrt(sum(b * b for b in v2))
+        
+        if norm_a == 0 or norm_b == 0:
+            return 0.0
+        return max(0.0, min(1.0, dot_product / (norm_a * norm_b)))
+
+    def _apply_contract_keys(self, r: Dict[str, Any]) -> Dict[str, Any]:
+        """Ensures every result dict carries all required keys.
+
+        The temporal view is separated here, before the defaults are merged: a
+        candidate carries ``created_at``/``updated_at`` under
+        ``TEMPORAL_METADATA_PREFIX`` only so ``MemoryFactors.boost`` has a real
+        instant to decay against, and the result contract does not grow a key, so
+        the view must not survive into a returned dict. Dropping it in this one
+        funnel covers every exit path — semantic, keyword fallback, degraded —
+        including a caller that passes candidates in already projected.
+
+        ``score_parts`` is dropped here for the same reason (T19 / P2-18): the
+        flag is the only thing that may add it, so a candidate that arrives
+        carrying one cannot leak it into an output whose contract is the ten
+        keys. The explained paths attach it *after* this funnel, never before.
+        """
+        new_r = {
+            k: v for k, v in r.items()
+            if k != SCORE_PARTS_KEY
+            and not str(k).startswith(TEMPORAL_METADATA_PREFIX)
+        }
+        
+        defaults = {
+            "id": None,
+            "title": "",
+            "content": "",
+            "keyword_score": 0.0,
+            "semantic_score": 0.0,
+            "rerank_score": 0.0,
+            "fusion_score": 0.0,
+            "hybrid_score": 0.0,
+            "provider": "",
+            "tier": "",
+        }
+        for k, v in defaults.items():
+            if k not in new_r:
+                new_r[k] = v
+        
+        # Ensure numeric types are correct
+        new_r["keyword_score"] = float(new_r["keyword_score"])
+        new_r["semantic_score"] = float(new_r["semantic_score"])
+        new_r["rerank_score"] = float(new_r["rerank_score"])
+        new_r["fusion_score"] = float(new_r["fusion_score"])
+        new_r["hybrid_score"] = float(new_r["hybrid_score"])
+        
+        return new_r
+
+    def _keyword_result_row(
+        self, r: Dict[str, Any], factor: float
+    ) -> Dict[str, Any]:
+        """One keyword-branch result row: contract keys, provider, tier, ordering key.
+
+        The single construction both the exhaustive loop and the indexed fast
+        path run over their rows, so the two paths cannot drift on any key.
+
+        The ordering key is the keyword score scaled by the opt-in invalidation
+        factor. With the stage off the factor is ``1.0`` and the multiplication
+        is exact, so this is byte-identical to the bare keyword score;
+        ``keyword_score`` itself never moves. No semantic, fusion or boost stage
+        runs on this path, so the explanation says exactly that: one signal,
+        the invalidation multiplier the stage produced (``1.0`` when it is off),
+        and a fused score equal to the pre-multiplier keyword score.
+        """
+        new_r = self._apply_contract_keys(r)
+        new_r["provider"] = self.provider.name()
+        new_r["tier"] = "keyword"
+        new_r["hybrid_score"] = new_r["keyword_score"] * factor
+        new_r["fusion_score"] = new_r["hybrid_score"]
+        if self._auto_fallback_reason:
+            new_r["degraded_reason"] = self._auto_fallback_reason
+        return self._explained(new_r, {
+            "keyword": new_r["keyword_score"],
+            "semantic": 0.0,
+            "rerank": 0.0,
+            "fusion": new_r["keyword_score"],
+            "memory_boost": 1.0,
+            "invalidation": factor,
+            "hybrid": new_r["hybrid_score"],
+        })
+
+    @staticmethod
+    def _keyword_order_key(pair: Tuple[Dict[str, Any], Optional[float]]) -> Tuple[float, float]:
+        """The keyword branch's ordering key: score, then recency.
+
+        The primary sort key is the ordering score (the keyword score itself
+        while the invalidation stage is off, which is the default); on ties the
+        more recent record leads, read from the row's own temporal view. Rows
+        without a usable instant sort as ``-inf``: among themselves they keep
+        the previous arrival order (the sort is stable), and a dated row
+        outranks an undated one on a tie. One key function for the exhaustive
+        sort and the indexed selection sort, so neither path can drift.
+        """
+        return (
+            pair[0]["hybrid_score"],
+            pair[1] if pair[1] is not None else float("-inf"),
+        )
+
+    def _indexed_keyword_selection(
+        self,
+        query: str,
+        keyword_results: List[Dict[str, Any]],
+        instants: List[Optional[float]],
+        factors: List[float],
+        k_top: int,
+    ) -> Optional[List[Tuple[Dict[str, Any], Optional[float], float]]]:
+        """The opt-in indexed ranking of the keyword branch, or ``None``.
+
+        ``None`` means *decline*: the caller runs the untouched default loop,
+        so every decline below is an exactness guarantee, not a failure path.
+        The fast path engages only for pools it can verify as exact-index-
+        shaped, and then returns ``(row, instant, factor)`` triples for the
+        ``k_top`` rows the default path would return, in the default path's
+        order.
+
+        Exactness argument. The index supplies one number the default path can
+        be proven against without: ``threshold``, the ``k_top``-th best overlap
+        score of the pool (``index.search(query, top_k=k_top)`` ranks by score
+        first, so its last hit carries exactly that score whatever the tie
+        order). Every output value and ordering key still comes from the rows
+        themselves -- ``keyword_score``, the row's own instant, the invalidation
+        factor -- exactly as the default path reads them, so the indexed path
+        cannot move a score. What the threshold does is delimit the selection:
+        with ``k_top > 0``, a threshold above zero and at least ``k_top`` rows
+        at ``keyword_score >= threshold`` with a non-zero factor (the guard
+        below), the rows of the default top ``k_top`` all sit at or above the
+        threshold -- the ``k_top``-th best hybrid score is at least the
+        threshold, and a factor-``0.0`` row's hybrid is ``0.0``, below it -- so
+        the default top ``k_top`` is a subset of the selected rows, and the
+        stable selection sort under the branch's own key (ordering score, then
+        recency with undated rows as ``-inf``, arrival order on equal keys)
+        reproduces the default sort's order over that subset. No property of
+        how the rows were scored is assumed: a pool of foreign scores simply
+        selects through the same threshold, and any pool that cannot clear the
+        guard declines.
+
+        Decline rules, each mapping to a case the selection cannot cover:
+        ``k_top <= 0`` (the default path's slice semantics stay its own); an
+        invalidation factor outside ``{0.0, 1.0}`` (the ordering key would
+        differ from the raw score the threshold delimits by); the index module
+        being unimportable; a row the index refuses (non-string title/content,
+        unhashable id); a non-numeric score (the default path raises in the
+        contract funnel, and declining keeps the same error); fewer hits than
+        ``k_top`` or fewer selected candidates than ``k_top`` (the tail fill
+        then needs the whole pool ordered, which is the default path's exact
+        job).
+
+        Lifecycle. The index is built from the eligible rows and cached on the
+        retriever under a key of ``(id, title, content)`` per row -- the only
+        fields the postings depend on. The cache is a single slot replaced
+        whenever the pool content changes; because the key is recomputed from
+        the current pool on every search, no entry can outlive its pool, and
+        no explicit invalidation exists or is needed. The index is derived
+        data and is never persisted.
+        """
+        if k_top <= 0:
+            return None
+        for factor in factors:
+            if factor != 0.0 and factor != 1.0:
+                return None
+        try:
+            from keyword_index import KeywordIndex
+        except ImportError:
+            return None
+        # The pool identity: the posting fields only. Recency fields stay out
+        # of the key -- the branch reads instants from the rows itself, and the
+        # index never supplies them to this path.
+        key = tuple(
+            (r.get("id"), r.get("title", ""), r.get("content", ""))
+            for r in keyword_results
+        )
+        cache = self._keyword_index_cache
+        if cache is not None and cache[0] == key:
+            index = cache[1]
+        else:
+            try:
+                index = KeywordIndex(keyword_results)
+            except (TypeError, ValueError):
+                return None
+            self._keyword_index_cache = (key, index)
+        # The k_top best hits carry the threshold as their last score: the
+        # partial-selection search is O(hits log k_top), never a full sort.
+        top_hits = index.search(query, top_k=k_top)
+        if len(top_hits) < k_top:
+            return None
+        threshold = top_hits[k_top - 1].score
+        effs: List[float] = []
+        for r in keyword_results:
+            raw = r.get("keyword_score")
+            try:
+                eff = 0.0 if raw is None else float(raw)
+            except (TypeError, ValueError):
+                # The default path raises here (the contract funnel floats
+                # every score); declining keeps the same error.
+                return None
+            effs.append(eff)
+        selected = [
+            i
+            for i in range(len(keyword_results))
+            if effs[i] >= threshold and factors[i] != 0.0
+        ]
+        if len(selected) < k_top:
+            return None
+        # Stable selection sort in pool order under the branch's own key: equal
+        # keys keep arrival order, dated ties order by recency, exactly as the
+        # exhaustive sort restricted to these rows would.
+        selected.sort(
+            key=lambda i: (
+                effs[i],
+                instants[i] if instants[i] is not None else float("-inf"),
+            ),
+            reverse=True,
+        )
+        return [
+            (keyword_results[i], instants[i], factors[i])
+            for i in selected[:k_top]
+        ]
+
+    def _explained(self, result: Dict[str, Any], parts: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach the explanation to *result*, or return it untouched.
+
+        The single place the flag is consulted for a result shape, so "no key
+        unless ``NAN_EXPLAIN=1``" is one branch instead of one per exit path.
+        Values are coerced through ``float`` so what a caller serialises is
+        always a JSON number, and the key order is ``SCORE_PARTS_FIELDS``'s so
+        two runs over the same data produce the same bytes.
+        """
+        if not self.explain:
+            return result
+        result[SCORE_PARTS_KEY] = {
+            name: float(parts[name]) for name in SCORE_PARTS_FIELDS
+        }
+        return result
+
+    def smart_search(
+        self, 
+        query: str, 
+        keyword_results: Optional[List[Dict[str, Any]]] = None, 
+        top_k: Optional[int] = None,
+        scope: Optional[Mapping[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Enhanced search combining keyword + semantic results.
+
+        ``scope`` (audit S3 / T2) is the optional agent-contextual filter --
+        agent, project, user, kind, date window, trust, permissions -- applied
+        through ``candidate_store.scope_matches`` before any ranking stage
+        runs: a filtered-out candidate never reaches scoring or output, and a
+        filter that excludes everything returns ``[]`` without error. ``None``
+        or an empty mapping leaves the behavior unchanged; an unknown
+        kind/visibility raises through ``resolve_scope_filter``.
+        """
+        self._total_calls += 1
+        k_top = top_k or self.top_k
+
+        # The scope filter runs before the empty check and before every
+        # ranking stage: whatever it excludes never reaches scoring, on any
+        # branch (keyword fallback, semantic, degraded).
+        scope_filter = resolve_scope_filter(scope)
+        if scope_filter is not None:
+            keyword_results = [
+                item for item in (keyword_results or ())
+                if scope_matches(item, scope_filter)
+            ]
+
+        if not keyword_results:
+            return []
+
+        # If provider is KeywordProvider, we just rank the results (already keyword-scored)
+        if isinstance(self.provider, KeywordProvider):
+            # Abstention on zero-overlap queries (T30, measured in
+            # bench/memory_eval.py's abstention slice): when every *scored*
+            # candidate has no lexical overlap with the query, the best keyword
+            # score is 0.0 -- the same "lexical signal is not conclusive"
+            # threshold ``gating.should_use_semantics`` uses (``top_score <=
+            # 0.0``). This branch used to return up to ``top_k`` rows, all
+            # scored 0.0, serving confident-looking junk; it now abstains and
+            # returns []. The rule reads the raw keyword score (the ordering
+            # signal before the opt-in invalidation multiplier, matching the
+            # gating threshold) and counts *scored* candidates only: a row that
+            # presents no numeric ``keyword_score`` carries no lexical
+            # measurement to judge, so a pool with no scored rows keeps the
+            # previous output instead of abstaining. It runs after the scope
+            # filter above so scope semantics are unchanged, and never touches
+            # positive-score ordering, tie-break or the result contract.
+            scored = []
+            for r in keyword_results:
+                raw = r.get("keyword_score")
+                if raw is None:
+                    continue
+                try:
+                    scored.append(float(raw))
+                except (TypeError, ValueError):
+                    continue
+            if scored and max(scored) <= 0.0:
+                return []
+            # Bi-temporal invalidation (opt-in), the same stage and the same
+            # multiplier the semantic branch runs: an invalidated memory is
+            # scored 0.0 and stays in the pool, never filtered out. With
+            # ``invalidations=None`` (the default) the factor is 1.0 for every
+            # candidate and this step moves nothing.
+            invalidation_factors = [1.0] * len(keyword_results)
+            if self.invalidations is not None:
+                invalidation_factors = list(
+                    self.invalidations.factors(
+                        [
+                            {"id": r.get("id"), "content": r.get("content", "")}
+                            for r in keyword_results
+                        ]
+                    )
+                )
+            # The tie-break instants, read from the rows before the contract
+            # funnel strips the temporal view: ``None`` when the row carries no
+            # usable instant, which keeps the previous arrival order.
+            instants = [_row_instant(r) for r in keyword_results]
+
+            # The opt-in indexed fast path (P3b integration). It engages only
+            # for pools it can verify as exact-index-shaped and returns the
+            # rows the default path would return, in the default path's order;
+            # on any decline it returns ``None`` and the loop below runs
+            # untouched, which is the shipped path byte for byte.
+            if self.keyword_index:
+                selected = self._indexed_keyword_selection(
+                    query, keyword_results, instants, invalidation_factors, k_top
+                )
+                if selected is not None:
+                    ranked = [
+                        (self._keyword_result_row(r, factor), instant)
+                        for r, instant, factor in selected
+                    ]
+                    # The same stable sort the exhaustive path runs -- over the
+                    # selected rows it is order-preserving, so the output is the
+                    # default path's output, keys included.
+                    ranked.sort(key=self._keyword_order_key, reverse=True)
+                    return [new_r for new_r, _ in ranked[:k_top]]
+
+            ranked = []
+            for r, instant, factor in zip(keyword_results, instants, invalidation_factors):
+                ranked.append((self._keyword_result_row(r, factor), instant))
+
+            # Primary sort by the ordering key -- the keyword score itself while
+            # the invalidation stage is off, which is the default -- and on ties
+            # the more recent record leads. The measured failure was a superseded
+            # fact beating its current replacement on a tie because stable
+            # arrival order won. Rows without a usable instant sort as
+            # ``-inf``: among themselves they keep the previous arrival order
+            # (the sort is stable), and a dated row outranks an undated one on a
+            # tie.
+            ranked.sort(key=self._keyword_order_key, reverse=True)
+            return [new_r for new_r, _ in ranked[:k_top]]
+
+        # Attempt semantic enhancement
+        try:
+            contents = [r.get("content", "") for r in keyword_results]
+            if not contents:
+                return [self._apply_contract_keys(r) for r in keyword_results]
+
+            # 1. Embed query and docs. The roles are stated, not implied: the
+            # query carries the task (and therefore the query-side instruction
+            # when one is configured), the candidates carry content. Annotating
+            # the documents too would erase the asymmetry the instruction exists
+            # to create.
+            query_vecs = self.store.vectors(self.provider, [query], role="query")
+            if not query_vecs:
+                return [self._apply_contract_keys(r) for r in keyword_results]
+            query_vec = query_vecs[0]
+
+            doc_vecs = self.store.vectors(self.provider, contents, role="document")
+            if not doc_vecs:
+                return [self._apply_contract_keys(r) for r in keyword_results]
+
+            # 2. Rerank only the HEAD of the first stage, chosen by first-stage
+            # relevance. Selecting `range(rerank_depth)` reranked the first N in
+            # arrival order: with 70 candidates every document past that window was
+            # pinned at rerank 0.0 no matter how relevant, which silently penalised
+            # most of the corpus and cost ~0.4 recall@1 against the same fusion
+            # computed over the full pool.
+            keyword_scores = [float(r.get("keyword_score", 0.0)) for r in keyword_results]
+            semantic_scores = [
+                self._cosine_similarity(query_vec, doc_vecs[i])
+                for i in range(len(keyword_results))
+            ]
+            prelim = [0.5 * k + 0.5 * s for k, s in zip(keyword_scores, semantic_scores)]
+            depth = max(1, min(len(contents), int(self.rerank_depth)))
+            subset_indices = sorted(
+                range(len(prelim)), key=lambda i: prelim[i], reverse=True
+            )[:depth]
+
+            rerank_map: Dict[int, float] = {}
+            subset_contents = [contents[i] for i in subset_indices]
+            if subset_contents:
+                # The one ranking rerank in the module. It goes through the
+                # score cache: the endpoint can only move a number by being
+                # asked a different question, and every such difference is in
+                # the key (endpoint, model, query, every document's content).
+                # The cache is asked with the *engine*, never with the provider
+                # directly: with reranker="provider" the two are the same object,
+                # so nothing changes; with "maxsim" the engine states its own
+                # rerank_fingerprint() and a provider's cached score can never be
+                # replayed as a MaxSim score.
+                rerank_results = self.rerank_store.scores(
+                    self.rerank_engine, query, subset_contents
+                )
+                for item in rerank_results:
+                    rerank_map[subset_indices[item["index"]]] = item["score"]
+
+            rerank_scores = [rerank_map.get(i, 0.0) for i in range(len(keyword_results))]
+
+            # 4. Fusion
+            fusion_scores = self.fusion.fuse(keyword_scores, semantic_scores, rerank_scores)
+
+            # 5. Apply Memory Factors and compute boosted hybrid scores.
+            # One instant for the whole search, resolved before the loop: reading
+            # the clock per item decayed two candidates of the same query against
+            # two different times, so nothing about the ordering was reproducible.
+            # boost() reads the projected ``_temporal`` view (updated_at first,
+            # created_at second) that EngramSource put on the candidate; that view
+            # is stripped again by _apply_contract_keys below.
+            now = self.memory_factors.now()
+            # Bi-temporal invalidation (opt-in): one sidecar read for the whole
+            # search, resolved here and multiplied into the same score the boost
+            # already scales. An invalidated memory scores 0.0 and stays in the
+            # pool — the card's rule, and the reason nothing grows a result key.
+            # With invalidations=None the multiplier is 1.0 for every candidate
+            # and this step moves nothing.
+            invalidation_factors = [1.0] * len(keyword_results)
+            if self.invalidations is not None:
+                invalidation_factors = list(
+                    self.invalidations.factors(
+                        [
+                            {"id": r.get("id"), "content": r.get("content", "")}
+                            for r in keyword_results
+                        ]
+                    )
+                )
+            boosted_scores = []
+            memory_boosts = []
+            for i, r in enumerate(keyword_results):
+                boost = self.memory_factors.boost(r, now=now)
+                memory_boosts.append(boost)
+                boosted_scores.append(
+                    fusion_scores[i] * boost * invalidation_factors[i]
+                )
+
+            # 6. Candidate deduplication (opt-in), after fusion and before tiers:
+            # two paraphrases of one memory must not occupy two slots of top_k,
+            # and the tier distribution must describe the pool that is returned.
+            # With dedup=None the survivor list is the whole pool, so this step
+            # moves nothing on the default path.
+            survivor_indices = list(range(len(keyword_results)))
+            if self.dedup is not None:
+                views = [
+                    {
+                        "id": r.get("id"),
+                        "content": r.get("content", ""),
+                        "hybrid_score": boosted_scores[i],
+                    }
+                    for i, r in enumerate(keyword_results)
+                ]
+                survivor_indices = list(self.dedup.keep_indices(views))
+
+            # 7. Tiers, over the surviving pool only.
+            survivor_tiers = tiers([boosted_scores[i] for i in survivor_indices])
+
+            # 8. Construct final results
+            enhanced_results = []
+            for position, i in enumerate(survivor_indices):
+                r = keyword_results[i]
+                new_r = self._apply_contract_keys(r)
+                new_r["provider"] = self.provider.name()
+                new_r["semantic_score"] = semantic_scores[i]
+                new_r["rerank_score"] = rerank_scores[i]
+                # hybrid_score is the documented ordering key and equals fusion_score;
+                # keeping the raw fusion here made the two diverge whenever
+                # MemoryFactors applied a boost.
+                new_r["fusion_score"] = boosted_scores[i]
+                new_r["hybrid_score"] = boosted_scores[i]
+                new_r["tier"] = survivor_tiers[position]
+                # The components, read from the lists the stages above filled:
+                # nothing is recomputed, so an explanation cannot disagree with
+                # the number it explains.
+                new_r = self._explained(new_r, {
+                    "keyword": keyword_scores[i],
+                    "semantic": semantic_scores[i],
+                    "rerank": rerank_scores[i],
+                    "fusion": fusion_scores[i],
+                    "memory_boost": memory_boosts[i],
+                    "invalidation": invalidation_factors[i],
+                    "hybrid": boosted_scores[i],
+                })
+                enhanced_results.append(new_r)
+
+            enhanced_results.sort(key=lambda x: x["hybrid_score"], reverse=True)
+            return enhanced_results[:k_top]
+
+        except Exception as e:
+            if self.strict:
+                # Strict mode: the caller must learn that nothing ranked. The
+                # original exception is re-raised untouched, so the message that
+                # names the missing variable (``missing_credential_message``)
+                # reaches whoever has to fix it instead of being flattened into a
+                # ``degraded_reason`` type name.
+                raise
+            self._degraded_count += 1
+            degraded = []
+            for r in keyword_results:
+                new_r = self._apply_contract_keys({
+                    **r,
+                    "provider": self.provider.name(),
+                    "tier": "keyword",
+                    "semantic_score": 0.0,
+                    "rerank_score": 0.0,
+                    "hybrid_score": float(r.get("keyword_score", 0.0)),
+                    "degraded_reason": type(e).__name__,
+                })
+                # A degraded result is still a result, and the stage it never
+                # reached is the reason its score is the keyword score: the
+                # explanation states the identity multipliers rather than
+                # leaving the reader to infer them from a missing key.
+                degraded.append(self._explained(new_r, {
+                    "keyword": new_r["keyword_score"],
+                    "semantic": 0.0,
+                    "rerank": 0.0,
+                    "fusion": new_r["hybrid_score"],
+                    "memory_boost": 1.0,
+                    "invalidation": 1.0,
+                    "hybrid": new_r["hybrid_score"],
+                }))
+            return degraded
+
+    # The closed reason vocabulary find_related() reports. Anything outside it
+    # would make the log unqueryable, so new branches must reuse a name here.
+    RELATED_REASONS = (
+        "content_unresolved",
+        "keyword_provider",
+        "no_candidates",
+        "no_corpus_content",
+        "empty_target_embedding",
+        "empty_corpus_embedding",
+        "only_self",
+        "provider_error",
+        # A caller asking for zero results is an explainable empty, never a
+        # provider failure: nothing was attempted, so nothing can have broken.
+        "top_k_zero",
+    )
+
+    def _empty(
+        self, reason: str, error_type: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Record *why* find_related() is returning nothing, then return [].
+
+        The reason vocabulary is closed: a name outside ``RELATED_REASONS``
+        would make the log unqueryable, so inventing one is a programming error
+        that fails loudly here instead of becoming a silently new log value.
+        """
+        if reason not in self.RELATED_REASONS:
+            raise ValueError(
+                f"unknown find_related empty reason {reason!r}; "
+                f"expected one of {', '.join(self.RELATED_REASONS)}"
+            )
+        self.related_diagnostics["reason"] = reason
+        if error_type is not None:
+            # The type name identifies the failure; the message may carry
+            # endpoints, payloads or credentials and must never be stored.
+            self.related_diagnostics["error_type"] = error_type
+        return []
+
+    def find_related(
+        self, 
+        obs_id: int, 
+        content: Optional[str] = None, 
+        corpus: Optional[List[Dict[str, Any]]] = None, 
+        top_k: int = 5,
+        scope: Optional[Mapping[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Auto-discover semantically related memories.
+
+        Every exit path leaves ``related_diagnostics`` filled (see
+        ``_empty``), so a caller can record *why* the result was empty
+        instead of guessing. The return contract is unchanged: an empty list.
+
+        ``scope`` (audit S3 / T2) filters *corpus* -- the caller's rows and,
+        on the tool path, the pool the transport resolved from the candidate
+        source -- through ``candidate_store.scope_matches`` before any
+        embedding or similarity is computed: a filtered-out candidate never
+        reaches scoring or output, and a filter that excludes everything is
+        the explainable ``no_candidates`` empty, never an error. ``None`` or an
+        empty mapping leaves the behavior unchanged.
+        """
+        scope_filter = resolve_scope_filter(scope)
+        if scope_filter is not None:
+            corpus = [
+                item for item in (corpus or ()) if scope_matches(item, scope_filter)
+            ]
+
+        self.related_diagnostics = {
+            "reason": None,
+            "n_corpus": len(corpus) if corpus else 0,
+            "provider_called": False,
+        }
+
+        # A width below 1 is a caller choice, decided before any provider is
+        # touched: reporting it as provider_error invented a failure that never
+        # happened and hid the real reason from the telemetry log.
+        if top_k < 1:
+            return self._empty("top_k_zero")
+
+        # A KeywordProvider can never rank a semantic neighbourhood, and there
+        # is nothing to embed without content: both are structural, not failures.
+        if isinstance(self.provider, KeywordProvider):
+            return self._empty("keyword_provider")
+        if content is None:
+            return self._empty("content_unresolved")
+
+        try:
+            # Past this point a provider call is attempted, successful or not.
+            self.related_diagnostics["provider_called"] = True
+            # What the caller is looking *for*: a query, so it gets the task
+            # instruction, while the corpus below stays documents.
+            target_vecs = self.store.vectors(self.provider, [content], role="query")
+            if not target_vecs or not target_vecs[0]:
+                return self._empty("empty_target_embedding")
+            target_vec = target_vecs[0]
+
+            corpus_contents = [r.get("content", "") for r in corpus] if corpus else []
+            if not corpus_contents:
+                return self._empty("no_candidates")
+            if not any(corpus_contents):
+                return self._empty("no_corpus_content")
+
+            corpus_vecs = self.store.vectors(
+                self.provider, corpus_contents, role="document"
+            )
+            # An all-empty corpus embedding ranks nothing: reporting it as a
+            # neighbourhood of 0.0 similarities would invent a result.
+            if not corpus_vecs or all(not vec for vec in corpus_vecs):
+                return self._empty("empty_corpus_embedding")
+
+            related = []
+            for i, r in enumerate(corpus):
+                if r.get("id") == obs_id:
+                    continue
+                
+                sim = self._cosine_similarity(target_vec, corpus_vecs[i])
+                related.append({
+                    "id": r.get("id"),
+                    "title": r.get("title", ""),
+                    "content": r.get("content", ""),
+                    "similarity": sim
+                })
+
+            if not related:
+                # Every candidate was the observation itself.
+                return self._empty("only_self")
+
+            related.sort(key=lambda x: x["similarity"], reverse=True)
+            direct = related[:top_k]
+            # One budgeted hop from the direct neighbours (T17 / P2-15). With
+            # ``relationships=None`` this returns [] and the result is exactly
+            # the direct neighbourhood, key for key.
+            return direct + self._expand_related(direct, related)
+
+        except Exception as e:
+            return self._empty("provider_error", type(e).__name__)
+
+    def _expand_related(
+        self, direct: List[Dict[str, Any]], pool: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """The additions one relationship hop allows, appended after *direct*.
+
+        The budget is §5.5's: ``weight >= 0.5``, ``EXPANSION_PER_FACT`` additions
+        per direct fact, ``EXPANSION_TOTAL_FACTOR * len(direct)`` in total and a
+        single hop — the adjacency read is asked for the direct ids only, so what
+        it adds is never expanded again. An addition keeps the four keys
+        ``find_related`` already returns: its ``similarity`` is the one the stage
+        above computed for it, nothing is invented, and the attribution the design
+        would attach as ``expansion_source`` travels in
+        ``related_diagnostics["expansion"]`` instead, because the result dictionary
+        is a frozen contract (§5.8).
+
+        A neighbour missing from *pool* is skipped — ``find_related`` has no row
+        store, so a relation to a memory it was not given cannot be followed.
+        Every failure of the layer is recorded and swallowed (§5.9): the direct
+        neighbourhood is still a complete answer.
+        """
+        if self.relationships is None or not direct:
+            return []
+
+        facts = [item.get("id") for item in direct if item.get("id") is not None]
+        try:
+            expansion = self.relationships.expand(facts)
+        except Exception as e:
+            # A damaged sidecar costs an expansion, never the query.
+            self.related_diagnostics["expansion"] = {
+                "facts": len(facts),
+                "candidates": 0,
+                "added": 0,
+                "error_type": type(e).__name__,
+            }
+            return []
+
+        direct_ids = set(facts)
+        by_id = {item.get("id"): item for item in pool}
+        added: List[Dict[str, Any]] = []
+        for relation in getattr(expansion, "added", ()) or ():
+            if relation.dst_id in direct_ids:
+                continue
+            item = by_id.get(relation.dst_id)
+            if item is None:
+                continue
+            added.append(item)
+
+        self.related_diagnostics["expansion"] = {
+            "facts": len(facts),
+            "candidates": len(getattr(expansion, "candidates", ()) or ()),
+            "added": len(added),
+            "per_fact": EXPANSION_PER_FACT,
+            "total": EXPANSION_TOTAL_FACTOR * len(facts),
+            "min_weight": EXPANSION_MIN_WEIGHT,
+        }
+        return added
+
+    def stats(self) -> Dict[str, Any]:
+        return {
+            "total_calls": self._total_calls,
+            "degraded_count": self._degraded_count,
+            "degradation_rate": self._degraded_count / self._total_calls if self._total_calls > 0 else 0.0
+        }
+
+
+# The T1 rebrand alias: ``RhizomaCore`` names the same engine the legacy
+# ``smart_retrieval`` module shipped as ``SmartRetrieval``. The class name stays
+# importable under both names (S4).
+RhizomaCore = SmartRetrieval

@@ -81,7 +81,7 @@ def _node(identifier, **extra):
 def test_fixture_nodes_and_edges_export_key_by_key(fixture_doc):
     """The fixture's own data re-exports to the same document, field for field."""
     graph = export_graph(fixture_doc["nodes"], fixture_doc["edges"])
-    assert graph["schema"] == SCHEMA_ID == "jai-memory-view/1"
+    assert graph["schema"] == SCHEMA_ID == "rhizoma-view/1"
     assert set(graph) == {"schema", "nodes", "edges"}
 
     exported_nodes = {n["id"]: n for n in graph["nodes"]}
@@ -522,7 +522,7 @@ def test_module_imports_only_stdlib_and_reads_no_env():
     assert "os.environ" not in source
     assert "getenv" not in source
     # Nothing on the retrieval path imports this module.
-    for sibling in ("smart_retrieval", "memory_manager", "memory_stack"):
+    for sibling in ("rhizoma_core", "memory_manager", "memory_stack"):
         path = REPO / "src" / f"{sibling}.py"
         assert "memory_view_export" not in path.read_text(encoding="utf-8")
 

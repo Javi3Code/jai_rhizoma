@@ -114,15 +114,48 @@ def test_cache_maintenance_is_shipped_by_the_package():
     assert "cache_maintenance" in _pyproject()["tool"]["setuptools"]["py-modules"]
 
 
-def test_jai_cli_is_shipped_by_the_package():
-    """The P1 pin: the unified product CLI must be installable with the wheel."""
+def test_legacy_cli_shim_is_shipped_by_the_package():
+    """The T1 rebrand pin: the legacy ``jai_cli`` shim stays installable."""
     assert "jai_cli" in _pyproject()["tool"]["setuptools"]["py-modules"]
 
 
-def test_jai_ctx_console_script_is_declared():
-    """The P1 pin: ``jai-ctx`` must be a declared console script over ``jai_cli:main``."""
+def test_rhizoma_cli_is_shipped_by_the_package():
+    """The T1 rebrand pin: the renamed CLI module must be installable."""
+    assert "rhizoma_cli" in _pyproject()["tool"]["setuptools"]["py-modules"]
+
+
+def test_rebrand_core_modules_are_shipped_by_the_package():
+    """The T1 rebrand pin: the renamed modules must ship with the wheel."""
+    modules = _pyproject()["tool"]["setuptools"]["py-modules"]
+    for module in ("rhizoma_core", "rhizoma", "rhizoma_cli"):
+        assert module in modules, f"{module} must be a py-module"
+
+
+def test_legacy_rebrand_shims_are_shipped_by_the_package():
+    """The T1 rebrand pin: the three legacy shims stay installable (S4)."""
+    modules = _pyproject()["tool"]["setuptools"]["py-modules"]
+    for shim in ("smart_retrieval", "jai_context_retrieval", "jai_cli"):
+        assert shim in modules, f"legacy shim {shim} must stay importable"
+
+
+def test_distribution_is_named_rhizoma():
+    """The T1 rebrand pin: the wheel installs as ``rhizoma``."""
+    assert _pyproject()["project"]["name"] == "rhizoma"
+
+
+def test_description_carries_the_rhizoma_brand_line():
+    """The T1 rebrand pin: the description opens with the brand tagline."""
+    description = _pyproject()["project"]["description"]
+    assert description.startswith("Rhizoma:"), description
+    assert "the root network that remembers" in description
+
+
+def test_rhiz_and_legacy_console_scripts_are_declared():
+    """The T1 rebrand pin: ``rhiz`` is the console script, ``jai-ctx`` the
+    legacy alias; both point at the renamed CLI module's ``main``."""
     scripts = _pyproject()["project"].get("scripts", {})
-    assert scripts.get("jai-ctx") == "jai_cli:main"
+    assert scripts.get("rhiz") == "rhizoma_cli:main"
+    assert scripts.get("jai-ctx") == "rhizoma_cli:main"
 
 
 def test_keyword_index_is_shipped_by_the_package():

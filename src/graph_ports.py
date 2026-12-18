@@ -47,7 +47,8 @@ Rules this module pins:
   fallback can serve is never emptied.
 * **Registry and env.** The registry holds ready adapter instances; a duplicate
   name raises ``ValueError`` rather than shadowing the shipped entry.
-  ``configured_graph_adapter`` reads ``JAI_CTX_GRAPH_ADAPTER`` from an injectable
+  ``configured_graph_adapter`` reads ``RHIZOMA_GRAPH_ADAPTER`` (legacy
+  ``JAI_CTX_GRAPH_ADAPTER``) from an injectable
   mapping: blank, ``off`` and ``-`` mean "no graph" (``None``), and an unknown
   name raises a ``ValueError`` naming the known adapters so a typo cannot look
   like a working configuration.
@@ -73,6 +74,7 @@ __all__ = [
     "ExpandPortAdapter",
     "GRAPH_ADAPTERS",
     "GRAPH_ADAPTER_ENV",
+    "GRAPH_ADAPTER_LEGACY_ENV",
     "GRAPH_DISABLE_VALUES",
     "GraphAdapterUnavailableError",
     "GraphEdge",
@@ -106,7 +108,8 @@ RELATION_KINDS: Tuple[str, ...] = (
 DEFAULT_WEIGHT = 0.5
 DEFAULT_MIN_WEIGHT = 0.5
 
-GRAPH_ADAPTER_ENV = "JAI_CTX_GRAPH_ADAPTER"
+GRAPH_ADAPTER_ENV = "RHIZOMA_GRAPH_ADAPTER"
+GRAPH_ADAPTER_LEGACY_ENV = "JAI_CTX_GRAPH_ADAPTER"
 GRAPH_DISABLE_VALUES = ("-", "off")
 
 # Node ids are stored as sortable text so SQLite's ORDER BY and Python's sort
@@ -819,7 +822,8 @@ def resolve_graph_adapter(name: str) -> GraphPort:
 def configured_graph_adapter(
     env: Optional[Mapping[str, str]] = None,
 ) -> Optional[GraphPort]:
-    """The adapter ``JAI_CTX_GRAPH_ADAPTER`` names, or ``None``.
+    """The adapter ``RHIZOMA_GRAPH_ADAPTER`` (or the legacy
+    ``JAI_CTX_GRAPH_ADAPTER``) names, or ``None``.
 
     Unset, blank, ``off`` and ``-`` mean "no graph adapter" and return ``None``.
     Any other value is normalised (case-insensitive, surrounding whitespace
@@ -830,6 +834,10 @@ def configured_graph_adapter(
     """
     source: Mapping[str, str] = os.environ if env is None else env
     value = str(source.get(GRAPH_ADAPTER_ENV) or "").strip()
+    if not value:
+        # Blank or absent at the head falls through to the legacy spelling
+        # (S4); an explicit ``off``/``-`` at the head is an answer, not a gap.
+        value = str(source.get(GRAPH_ADAPTER_LEGACY_ENV) or "").strip()
     if not value or value.lower() in GRAPH_DISABLE_VALUES:
         return None
     key = value.lower()

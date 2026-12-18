@@ -73,7 +73,7 @@ for _path in (REPO_ROOT / "src", REPO_ROOT / "tools" / "settings", REPO_ROOT / "
 
 import provider_config  # noqa: E402
 import providers  # noqa: E402
-import smart_retrieval as sr  # noqa: E402
+import rhizoma_core as sr  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 
 SETTINGS_BRIDGE = REPO_ROOT / "tools" / "settings" / "settings_bridge.py"
@@ -81,6 +81,16 @@ SETTINGS_BRIDGE = REPO_ROOT / "tools" / "settings" / "settings_bridge.py"
 # Every variable the guard and the resolution read. The host environment must
 # never decide what these tests resolve.
 PROVIDER_VARS = (
+    "RHIZOMA_LOCAL_ONLY",
+    "RHIZOMA_PROVIDER",
+    "RHIZOMA_STRICT",
+    "RHIZOMA_EMBED_BASE_URL",
+    "RHIZOMA_EMBED_API_KEY",
+    "RHIZOMA_EMBED_MODEL",
+    "RHIZOMA_TIMEOUT",
+    "RHIZOMA_RERANK_BASE_URL",
+    "RHIZOMA_RERANK_API_KEY",
+    "RHIZOMA_RERANK_MODEL",
     "JAI_CTX_LOCAL_ONLY",
     "JAI_CTX_PROVIDER",
     "JAI_CTX_STRICT",
@@ -189,7 +199,7 @@ def test_enabled_rejects_a_remote_configured_embed_url(clean_provider_env):
         provider_config.resolve_provider_config()
 
     message = str(excinfo.value)
-    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "RHIZOMA_LOCAL_ONLY" in message
     assert "embed" in message
     assert "https://embed.example/v1" in message
     assert "JAI_CTX_EMBED_BASE_URL" in message
@@ -272,7 +282,7 @@ def test_enabled_with_a_credential_and_the_unconfigured_default_url_raises(
         provider_config.resolve_provider_config()
 
     message = str(excinfo.value)
-    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "RHIZOMA_LOCAL_ONLY" in message
     assert "embed" in message
     assert provider_config.DEFAULT_BASE_URL in message
     assert "loopback" in message
@@ -347,11 +357,11 @@ def run_bridge(settings: dict) -> subprocess.CompletedProcess:
 def test_local_only_setting_converts_to_its_variable():
     result = run_bridge({"localOnly": True})
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "JAI_CTX_LOCAL_ONLY=true\n"
+    assert result.stdout == "RHIZOMA_LOCAL_ONLY=true\n"
 
     off = run_bridge({"localOnly": False})
     assert off.returncode == 0, off.stderr
-    assert off.stdout == "JAI_CTX_LOCAL_ONLY=false\n", "an explicit off stays explicable"
+    assert off.stdout == "RHIZOMA_LOCAL_ONLY=false\n", "an explicit off stays explicable"
 
     null = run_bridge({"localOnly": None})
     assert null.returncode == 0, null.stderr
@@ -372,9 +382,21 @@ def test_local_only_is_a_mapped_nullable_boolean_and_not_a_credential():
     sys.path.insert(0, str(REPO_ROOT / "tools" / "settings"))
     import settings_bridge
 
-    assert settings_bridge.MAPPING["localOnly"] == "JAI_CTX_LOCAL_ONLY"
+    assert settings_bridge.MAPPING["localOnly"] == "RHIZOMA_LOCAL_ONLY"
     assert settings_bridge.SCHEMA["localOnly"] == {"type": "boolean", "nullable": True}
     assert not settings_bridge.is_forbidden_key("localOnly")
+
+
+def test_the_rhizoma_head_and_the_legacy_fallback_both_turn_the_guard_on():
+    """``RHIZOMA_LOCAL_ONLY`` is the head of the chain (T1, S1); the legacy
+    ``JAI_CTX_LOCAL_ONLY`` keeps working when the new head is absent (S4)."""
+    assert (
+        provider_config.resolve_local_only(
+            {"RHIZOMA_LOCAL_ONLY": "1", "JAI_CTX_LOCAL_ONLY": "0"}
+        )
+        is True
+    ), "the Rhizoma head must win over the legacy variable"
+    assert provider_config.resolve_local_only({"JAI_CTX_LOCAL_ONLY": "1"}) is True
 
 
 def test_the_emitted_value_round_trips_into_the_resolver():
@@ -407,7 +429,7 @@ def test_enabled_rejects_a_directly_built_config_with_a_remote_url(clean_provide
         providers.NaNProvider(config=config)
 
     message = str(excinfo.value)
-    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "RHIZOMA_LOCAL_ONLY" in message
     assert "embed_base_url" in message
     assert "https://embed.example/v1" in message
     assert "loopback" in message
@@ -424,7 +446,7 @@ def test_enabled_rejects_a_directly_built_config_with_a_credential_on_the_defaul
         providers.NaNProvider(config=config)
 
     message = str(excinfo.value)
-    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "RHIZOMA_LOCAL_ONLY" in message
     assert "embed" in message
     assert provider_config.DEFAULT_BASE_URL in message
     assert "loopback" in message
@@ -495,7 +517,7 @@ def test_enabled_rejects_a_remote_openai_base_url_from_the_environment(
         providers.OpenAIProvider()
 
     message = str(excinfo.value)
-    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "RHIZOMA_LOCAL_ONLY" in message
     assert "OPENAI_BASE_URL" in message
     assert "https://openai.example/v1" in message
     assert "loopback" in message
@@ -514,7 +536,7 @@ def test_enabled_rejects_the_openai_default_base_url(clean_provider_env):
         providers.OpenAIProvider()
 
     message = str(excinfo.value)
-    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "RHIZOMA_LOCAL_ONLY" in message
     assert "https://api.openai.com/v1" in message
     assert "OPENAI_BASE_URL" in message
     assert "loopback" in message
@@ -572,7 +594,7 @@ def test_the_probe_raises_the_named_error_when_the_guard_rejects(clean_provider_
     here instead would hide an explicit misconfiguration the guard exists to
     surface.
     """
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
     clean_provider_env.setenv("JAI_CTX_EMBED_API_KEY", "sk-test")
@@ -581,7 +603,7 @@ def test_the_probe_raises_the_named_error_when_the_guard_rejects(clean_provider_
         mcp.semantic_provider_available()
 
     message = str(excinfo.value)
-    assert "JAI_CTX_LOCAL_ONLY" in message
+    assert "RHIZOMA_LOCAL_ONLY" in message
     assert provider_config.DEFAULT_BASE_URL in message
     assert "loopback" in message
 
@@ -590,7 +612,7 @@ def test_the_probe_stays_false_with_the_guard_on_and_nothing_configured(
     clean_provider_env,
 ):
     """No credential and no configured URL is not a violation: the probe answers."""
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
 
@@ -600,7 +622,7 @@ def test_the_probe_stays_false_with_the_guard_on_and_nothing_configured(
 def test_the_probe_answers_true_for_a_loopback_configuration_under_the_guard(
     clean_provider_env,
 ):
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
     clean_provider_env.setenv("JAI_CTX_EMBED_BASE_URL", "http://127.0.0.1:8000/v1")
@@ -704,7 +726,7 @@ def test_enabled_violating_config_still_raises_under_strict(
     with pytest.raises(ValueError) as excinfo:
         sr.SmartRetrieval(strict=True, store=EmbeddingStore(cache_path=None))
 
-    assert "JAI_CTX_LOCAL_ONLY" in str(excinfo.value)
+    assert "RHIZOMA_LOCAL_ONLY" in str(excinfo.value)
 
 
 def test_enabled_explicit_construction_still_raises_under_the_guard(clean_provider_env):
@@ -720,7 +742,7 @@ def test_enabled_explicit_construction_still_raises_under_the_guard(clean_provid
     with pytest.raises(ValueError) as excinfo:
         providers.NaNProvider()
 
-    assert "JAI_CTX_LOCAL_ONLY" in str(excinfo.value)
+    assert "RHIZOMA_LOCAL_ONLY" in str(excinfo.value)
 
     clean_provider_env.setenv("NAN_PROVIDER", "openai")
     clean_provider_env.setenv("OPENAI_API_KEY", "sk-openai")
@@ -728,7 +750,7 @@ def test_enabled_explicit_construction_still_raises_under_the_guard(clean_provid
     with pytest.raises(ValueError) as excinfo:
         providers.OpenAIProvider()
 
-    assert "JAI_CTX_LOCAL_ONLY" in str(excinfo.value)
+    assert "RHIZOMA_LOCAL_ONLY" in str(excinfo.value)
 
 
 def test_the_probe_answers_false_for_the_rejected_openai_config_under_the_guard(
@@ -740,7 +762,7 @@ def test_the_probe_answers_false_for_the_rejected_openai_config_under_the_guard(
     construction boundary rejects, so the probe answers the fact the guard
     enforces -- ``False`` -- without ever attempting a network call.
     """
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
     clean_provider_env.setenv("NAN_PROVIDER", "openai")
@@ -758,7 +780,7 @@ def test_the_probe_answers_false_for_the_openai_default_base_url_under_the_guard
     With the guard on the constructor refuses even an unkeyed client on the
     default URL, so a credential on it can never produce a usable provider.
     """
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
     clean_provider_env.setenv("NAN_PROVIDER", "openai")
@@ -771,7 +793,7 @@ def test_the_probe_answers_true_for_a_loopback_openai_config_under_the_guard(
     clean_provider_env, no_network
 ):
     """Accuracy runs both ways: a loopback override builds, so it is available."""
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     clean_provider_env.setenv("JAI_CTX_LOCAL_ONLY", "1")
     clean_provider_env.setenv("NAN_PROVIDER", "openai")
@@ -783,7 +805,7 @@ def test_the_probe_answers_true_for_a_loopback_openai_config_under_the_guard(
 
 def test_disabled_keeps_the_openai_probe_credential_only(clean_provider_env):
     """Guard off: the probe answers exactly what it always answered (PRESERVE)."""
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     clean_provider_env.setenv("NAN_PROVIDER", "openai")
     clean_provider_env.setenv("OPENAI_API_KEY", "sk-openai")

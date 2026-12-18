@@ -39,10 +39,10 @@ if os.path.join(REPO, "src") not in sys.path:
 
 import dedup  # noqa: E402
 from providers import KeywordProvider, Provider  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from stores import EmbeddingStore, RerankStore  # noqa: E402
 
-# The closed result contract (_apply_contract_keys, src/smart_retrieval.py).
+# The closed result contract (_apply_contract_keys, src/rhizoma_core.py).
 CONTRACT_KEYS = {
     "id",
     "title",

@@ -45,10 +45,10 @@ from candidate_store import (  # noqa: E402  (path setup must run first)
     VISIBILITY_LEVELS,
 )
 from providers import KeywordProvider, Provider  # noqa: E402
-from smart_retrieval import SmartRetrieval  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
 from stores import EmbeddingStore, RerankStore  # noqa: E402
 
-from jai_context_retrieval import ContextRetrieval  # noqa: E402
+from rhizoma import ContextRetrieval  # noqa: E402
 
 
 class FakeSemanticProvider(Provider):
@@ -541,7 +541,7 @@ def test_facade_search_and_related_filter_with_scope_end_to_end():
 
 
 def test_mcp_tools_publish_an_optional_scope_object():
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     for name in ("smart_search", "find_related"):
         schema = mcp.TOOLS[name]["inputSchema"]
@@ -570,7 +570,7 @@ def mcp_env(monkeypatch):
     monkeypatch.setenv("NAN_CACHE_PATH", "-")
     monkeypatch.setenv("NAN_RERANK_CACHE_PATH", "-")
     monkeypatch.setenv("NAN_USE_ENGRAM_CANDIDATES", "false")
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     return mcp
 
@@ -823,7 +823,7 @@ def test_settings_bridge_call_forwards_scope_to_find_related(monkeypatch, capsys
     any embedding runs."""
     sys.path.append(os.path.join(REPO, "tools", "settings"))
     import settings_bridge
-    import jai_context_retrieval_mcp as mcp
+    import rhizoma_mcp as mcp
 
     provider = FakeSemanticProvider()
     retrieval = SmartRetrieval(

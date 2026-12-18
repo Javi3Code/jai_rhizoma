@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 # Add src to sys.path
 sys.path.append(os.path.abspath("src"))
 
-from smart_retrieval import SmartRetrieval, NaNProvider, KeywordProvider, OpenAIProvider, Provider
+from rhizoma_core import SmartRetrieval, NaNProvider, KeywordProvider, OpenAIProvider, Provider
 from providers import Provider as ProviderBase
 from stores import EmbeddingStore
 from fusion import RRFFusion, WeightedFusion
@@ -156,7 +156,7 @@ def test_rerank_window_is_chosen_by_relevance_not_arrival_order():
     """
     from unittest.mock import MagicMock
     from providers import Provider as ProviderBase
-    from smart_retrieval import SmartRetrieval
+    from rhizoma_core import SmartRetrieval
     from fusion import WeightedFusion
 
     provider = MagicMock(spec=ProviderBase)
@@ -255,7 +255,7 @@ _TOOLS = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tools", 
 if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 
-import jai_context_retrieval_mcp
+import rhizoma_mcp
 
 
 class _CountingProvider:
@@ -491,19 +491,19 @@ def test_cache_path_resolution_unset_uses_engram_state_dir():
     expected = os.path.join(
         os.path.expanduser("~"), ".engram", "smart-retrieval", "embeddings.json"
     )
-    assert jai_context_retrieval_mcp.resolve_cache_path(None) == expected
-    assert jai_context_retrieval_mcp.resolve_cache_path("") == expected
-    assert jai_context_retrieval_mcp.resolve_cache_path("   ") == expected
+    assert rhizoma_mcp.resolve_cache_path(None) == expected
+    assert rhizoma_mcp.resolve_cache_path("") == expected
+    assert rhizoma_mcp.resolve_cache_path("   ") == expected
 
 
 def test_cache_path_resolution_explicit_path_wins(tmp_path):
     explicit = str(tmp_path / "elsewhere" / "cache.json")
-    assert jai_context_retrieval_mcp.resolve_cache_path(explicit) == explicit
+    assert rhizoma_mcp.resolve_cache_path(explicit) == explicit
 
 
 def test_cache_path_resolution_disable_value_means_in_memory():
     for value in ("-", "off", "OFF", " Off ", "OFF\n"):
-        assert jai_context_retrieval_mcp.resolve_cache_path(value) is None, value
+        assert rhizoma_mcp.resolve_cache_path(value) is None, value
 
 
 # --- T3 / P0-2: MemoryFactors trust repair and an injectable clock ----------
