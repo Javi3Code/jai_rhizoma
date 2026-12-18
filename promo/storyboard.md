@@ -5,8 +5,7 @@
 instrumentos → cierre de marca
 **Copy:** español · identificadores, comandos y tokens en inglés
 **Marca:** `Rhizoma — el pensamiento en red` (tagline en inglés en README: *the root network
-that remembers*). Cromo fijo: glifo de red de raíces + `RHIZOMA` arriba a la izquierda,
-capítulo activo (`A · GANCHO` … `E · CIERRE`) arriba a la derecha, raíl de progreso abajo
+that remembers*). Cromo fijo: glifo de red de raíces + `RHIZOMA` arriba a la izquierda, raíl de progreso abajo
 (1680 px) y rejilla de 64 px sobre fondo `#070b12`. Todos los elementos viven dentro del
 margen seguro de 64 px.
 **Capa de identidad:** red de raíces ambiental — 13 trazos cúbicos con semilla `20261218`
@@ -23,11 +22,11 @@ el fotograma 0.
 
 | t (s) | Fotogramas | Escena | Copy en pantalla | Movimiento |
 |---|---|---|---|---|
-| 0.0–6.5 | 0–194 (195 f) | A · Gancho | "memoria de agente · búsqueda semántica" · "Tu agente lo recuerda." · `smart_search("cómo conectar el servicio semántico")` · "0 resultados" · "Sin coincidencia léxica → respuesta vacía, no ruido." | Stagger kinético por palabra con subrayado que crece; query en mono revelada por clip; sello rojo de 0 resultados con overshoot y sacudida amortiguada; nota de abstención; la red de raíces crece detrás (13 trazos, stagger 0.18 s) y cada nodo aparece cuando su punta llega. |
-| 6.5–14.0 | 195–419 (225 f) | B · Capa semántica | Glifo + "Rhizoma" · "embeddings + rerank sobre las listas que ya tienes" · cadena `query → embeddings → rerank → fusión → tiers` (consulta · qwen3 · 4096d · top-N · 20 · weighted · rrf · z-score · margen) · `fallback KeywordProvider (stdlib) · 0.1 ms · sin red · 0 dependencias` · "smart_search reordena · find_related descubre · build_context empaqueta" · chips: `L0–L5 · MemoryManager` · `dreaming pass` · `build_context(max_tokens)` · `scope filters` · `RHIZOMA_LOCAL_ONLY` · `rhiz · CLI` | Nodos entran en cascada; aristas de 44 px con dos puntos de datos fluyendo en continuo; pulso de borde recorriendo la cadena; chips de memoria y capacidades aparecen escalonados en dos filas de tres. |
-| 14.0–22.0 | 420–659 (240 f) | C · Terminal | Ventana `smart_search — rhizoma`: `smart_search("cómo conectar el servicio semántico")`; tres tiers `smart / soft / weak` con `hybrid_score` y su memoria (`NAN_API_KEY`, proveedor NaN, `providers registry`); `build_context("errores de deploy", max_tokens=2000)`; `scope: {"project": "ai_suite"} · RHIZOMA_LOCAL_ONLY → solo loopback`; `text · items · dropped · tokens_used — presupuesto estricto`; `provider: nan · cache: content-hash · degrada y lo dice`; `fallback: KeywordProvider (stdlib) · 0.1 ms · sin red, nunca falla` | Máquina de escribir línea a línea por clip, cursor de bloque pegado al borde escrito que parpadea en reposo. |
-| 22.0–27.5 | 660–824 (165 f) | D · Benchmark | "Medido, no prometido." · "instrumentos offline · 2521 tests · 197 subtests · e2e 13/13" · tiles: `75` queries sin regresión léxica · `0` dependencias requeridas · `0.1 ms` fallback keyword · `3 tiers` smart · soft · weak + keyword · instrumentos: `6/6` metamórficas · `10/10` defectos sembrados detectados · `1.0 / 0.917` mutation score re-medido (context_builder / candidate_store) · `+0.240` bootstrap pareado recall@1 · CI 95% ±0.097 · badges: MCP server · Plugin Pi · CLI rhiz · Telemetría opt-in · NaN sin costo | Contadores de 75 ascendiendo; tiles, tarjetas de instrumentos y badges entran en cascada con easeOut. |
-| 27.5–30.0 | 825–899 (75 f) | E · Cierre | Glifo + "Rhizoma" · `pip install -e .` · "El pensamiento en red." · "Recupera lo que quieres decir, no solo lo que escribes." · "smart_search · find_related · build_context · MCP · Pi · CLI rhiz · stdlib fallback" | Marca con asentamiento de escala, chip de instalación, regla, tagline de marca, línea de recuperación y línea de herramientas; la red de raíces vuelve a 0.8 y se apaga antes del corte; se mantiene hasta el bucle. |
+| 0.0–6.5 | 0–194 (195 f) | Gancho | "memoria de agente · búsqueda semántica" · "Tu agente lo recuerda." · `smart_search("cómo conectar el servicio semántico")` · "0 resultados" · "Sin coincidencia léxica → respuesta vacía, no ruido." | Stagger kinético por palabra con subrayado que crece; query en mono revelada por clip; sello rojo de 0 resultados con overshoot y sacudida amortiguada; nota de abstención; la red de raíces crece detrás (13 trazos, stagger 0.18 s) y cada nodo aparece cuando su punta llega. |
+| 6.5–14.0 | 195–419 (225 f) | Capa semántica | Glifo + "Rhizoma" · "embeddings + rerank sobre las listas que ya tienes" · cadena `query → embeddings → rerank → fusión → tiers` (consulta · qwen3 · 4096d · top-N · 20 · weighted · rrf · z-score · margen) · `fallback KeywordProvider (stdlib) · 0.1 ms · sin red · 0 dependencias` · "smart_search reordena · find_related descubre · build_context empaqueta" · chips: `L0–L5 · MemoryManager` · `dreaming pass` · `build_context(max_tokens)` · `scope filters` · `RHIZOMA_LOCAL_ONLY` · `rhiz · CLI` | Nodos entran en cascada; aristas de 44 px con dos puntos de datos fluyendo en continuo; pulso de borde recorriendo la cadena; chips de memoria y capacidades aparecen escalonados en dos filas de tres. |
+| 14.0–22.0 | 420–659 (240 f) | Terminal | Ventana `smart_search — rhizoma`: `smart_search("cómo conectar el servicio semántico")`; tres tiers `smart / soft / weak` con `hybrid_score` y su memoria (`NAN_API_KEY`, proveedor NaN, `providers registry`); `build_context("errores de deploy", max_tokens=2000)`; `scope: {"project": "ai_suite"} · RHIZOMA_LOCAL_ONLY → solo loopback`; `text · items · dropped · tokens_used — presupuesto estricto`; `provider: nan · cache: content-hash · degrada y lo dice`; `fallback: KeywordProvider (stdlib) · 0.1 ms · sin red, nunca falla` | Máquina de escribir línea a línea por clip, cursor de bloque pegado al borde escrito que parpadea en reposo. |
+| 22.0–27.5 | 660–824 (165 f) | Benchmark | "Medido, no prometido." · "instrumentos offline · 2521 tests · 197 subtests · e2e 13/13" · tiles: `75` queries sin regresión léxica · `0` dependencias requeridas · `0.1 ms` fallback keyword · `3 tiers` smart · soft · weak + keyword · instrumentos: `6/6` metamórficas · `10/10` defectos sembrados detectados · `1.0 / 0.917` mutation score re-medido (context_builder / candidate_store) · `+0.240` bootstrap pareado recall@1 · CI 95% ±0.097 · badges: MCP server · Plugin Pi · CLI rhiz · Telemetría opt-in · NaN sin costo | Contadores de 75 ascendiendo; tiles, tarjetas de instrumentos y badges entran en cascada con easeOut. |
+| 27.5–30.0 | 825–899 (75 f) | Cierre | Glifo + "Rhizoma" · `pip install -e .` · "El pensamiento en red." · "Recupera lo que quieres decir, no solo lo que escribes." · "smart_search · find_related · build_context · MCP · Pi · CLI rhiz · stdlib fallback" | Marca con asentamiento de escala, chip de instalación, regla, tagline de marca, línea de recuperación y línea de herramientas; la red de raíces vuelve a 0.8 y se apaga antes del corte; se mantiene hasta el bucle. |
 
 ## Hechos usados (verificados en README.md, bench/README.md, design/audit-integration.md y odd/tasks/rhizoma-rebrand.md)
 
@@ -77,10 +76,14 @@ producto), igual que el `{"project": "ai_suite"}` de ejemplo para `scope`.
   `frame-0899.png` por CDP con `chrome-headless-shell` 1255; escribe `capture-receipt.json`).
 - Codificación: `promo/render/encode <framesDir> 30 <out.mp4> 1920 1080` (H.264 silencioso sin
   pista de audio, `AVAssetWriter`; `promo/render/encode.swift` es su fuente).
-- Stills: `promo/stills/01-…07-*.png`, copiados de los fotogramas 0, 155, 378, 420, 642, 816 y 894
-  del render de esta pasada.
+- Entregable: el video final es `promo/piece.mp4` (30 s, 1920×1080, 30 fps, mudo); es el único
+  artefacto de video conservado. Los fotogramas intermedios y los stills de esta pasada no se
+  conservan: los fotogramas se regeneran con el comando de captura documentado arriba y el video
+  con el de codificación.
 
 ## Registro de la pasada de cierre (2026-12-18)
 
 Run: `promo/run-2026-12-18-rhizoma-refresh/` (brief.md, DESIGN.md, storyboard.md,
-video-spec.json, gates/, render/, verdict.md). Numeros de gate y observaciones en su `verdict.md`.
+video-spec.json, gates/, verdict.md, stack-declaration.json). Numeros de gate y observaciones en
+su `verdict.md`. El directorio `render/` de esa pasada no se conserva: el video vigente es
+`promo/piece.mp4`.

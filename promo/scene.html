@@ -48,8 +48,6 @@
   #brandMark circle{fill:var(--teal)}
   #brandMark .tip{fill:var(--blue)}
   #brandText{font-family:var(--mono);font-size:29px;letter-spacing:.24em;color:var(--muted);line-height:36px}
-  .chap{position:absolute;right:0;top:0;font-family:var(--mono);font-size:29px;letter-spacing:.14em;
-    color:var(--muted);line-height:36px;opacity:0;white-space:nowrap}
   #railTrack{position:absolute;left:120px;right:120px;bottom:68px;height:4px;border-radius:2px;
     background:var(--line);pointer-events:none}
   #railFill{position:absolute;left:120px;bottom:68px;height:4px;border-radius:2px;
@@ -201,11 +199,6 @@
   <!-- persistent chrome -->
   <header id="chromeTop">
     <div id="brandBox"><svg id="brandMark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22 V13 M12 13 L5 7 M12 13 L19 7 M12 13 V4"/><circle cx="12" cy="13" r="2"/><circle class="tip" cx="5" cy="7" r="2"/><circle class="tip" cx="19" cy="7" r="2"/><circle class="tip" cx="12" cy="4" r="2"/></svg><span id="brandText">RHIZOMA</span></div>
-    <span class="chap" data-c="0">A · GANCHO</span>
-    <span class="chap" data-c="1">B · CAPA SEMÁNTICA</span>
-    <span class="chap" data-c="2">C · TERMINAL</span>
-    <span class="chap" data-c="3">D · BENCHMARK</span>
-    <span class="chap" data-c="4">E · CIERRE</span>
   </header>
   <div id="railTrack"></div>
   <div id="railFill"></div>
@@ -358,17 +351,7 @@ function sceneFade(el, t, tin, tout, inDur = 0.5, outDur = 0.42) {
   el.style.visibility = o <= 0.001 ? 'hidden' : 'visible';
 }
 
-const CHAP_STARTS = [-10, 6.5, 14.0, 22.0, 27.5];
-const CHAP_ENDS = [6.5, 14.0, 22.0, 27.5, 99];
-const chapEls = $$('.chap');
-
 function updateChrome(t) {
-  chapEls.forEach((el, i) => {
-    /* sequential, never overlapping: outgoing clears before the incoming label arrives */
-    const a = i === 0 ? 1 : easeOut(seg(t, CHAP_STARTS[i], CHAP_STARTS[i] + 0.16));
-    const b = i === chapEls.length - 1 ? 1 : 1 - easeOut(seg(t, CHAP_ENDS[i] - 0.16, CHAP_ENDS[i]));
-    el.style.opacity = (a * b).toFixed(3);
-  });
   $('#railFill').style.width = (clamp(t / DUR) * 1680).toFixed(1) + 'px';
 }
 
