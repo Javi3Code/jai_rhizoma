@@ -1,9 +1,9 @@
-# jai-memory-view
+# rhizoma-view
 
-Embeddable GPUI memory-graph visualization for JAI Context Retrieval: every
-memory as a node, every bitemporal relation as an edge, drawn with native
-canvas painting — **no webview, no HTML renderer, no external assets, no
-network at runtime**.
+Rhizoma — the root network that remembers. Embeddable GPUI memory-graph
+visualization for Rhizoma: every memory as a node, every bitemporal
+relation as an edge, drawn with native canvas painting — **no webview, no
+HTML renderer, no external assets, no network at runtime**.
 
 The crate is the implementation block of `odd/tasks/gpui-memory-view.md`
 (T42/T43), built from the design contract in `design/memory-view/`
@@ -20,7 +20,7 @@ is a theme token.
 
 ```rust
 use gpui_kit::*;
-use jai_memory_view::{MemoryGraphModel, MemoryView, LayoutMode, Palette};
+use rhizoma_view::{MemoryGraphModel, MemoryView, LayoutMode, Palette};
 
 fn mount(cx: &mut App, model: MemoryGraphModel) {
     // Any sized container works — panel, tab, docked pane. The layout is
@@ -66,15 +66,18 @@ With no arguments the built-in seeded fixture loads
 The demo never launches from tests; verify the window live in a GUI
 session.
 
-## JSON schema (`jai-memory-view/1`)
+## JSON schema (`rhizoma-view/1`)
 
-Top-level object with `nodes` and `edges` arrays. Unknown top-level keys
-(such as `schema`) are ignored; closed vocabularies are enforced by serde;
-a bad graph fails with a reason as data, never a panic.
+Top-level object with `nodes` and `edges` arrays. An optional top-level
+`schema` key must carry `rhizoma-view/1` (canonical) or the legacy
+`jai-memory-view/1` — views exported before the Rhizoma rebrand keep
+loading through the legacy id; any other id is rejected. Other unknown
+top-level keys are ignored; closed vocabularies are enforced by serde; a
+bad graph fails with a reason as data, never a panic.
 
 ```jsonc
 {
-  "schema": "jai-memory-view/1",
+  "schema": "rhizoma-view/1",
   "nodes": [
     {
       "id": "mem_0101",                      // required, unique, non-empty

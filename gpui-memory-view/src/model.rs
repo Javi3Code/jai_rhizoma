@@ -7,7 +7,7 @@
 //! as a render input and never writes back (GPUI-NOTES: "the view never
 //! writes").
 //!
-//! Schema (`jai-memory-view/1`, top-level object with `nodes` and `edges`):
+//! Schema (`rhizoma-view/1`, top-level object with `nodes` and `edges`):
 //!
 //! ```text
 //! Node { id, kind: semantic|episodic|procedural|relational,
@@ -36,6 +36,12 @@ use serde::{Deserialize, Serialize};
 
 pub type NodeId = String;
 pub type EdgeId = String;
+
+/// Canonical schema id of a Rhizoma view document.
+pub const SCHEMA_ID: &str = "rhizoma-view/1";
+/// Legacy schema id: views exported before the Rhizoma rebrand keep
+/// loading through it.
+pub const LEGACY_SCHEMA_ID: &str = "jai-memory-view/1";
 
 /// Node kind — the colour axis of every layout (GPUI-NOTES §3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -285,6 +291,10 @@ pub struct MemoryGraphModel {
 
 #[derive(Deserialize)]
 struct GraphJson {
+    /// Optional; when present it must be [`SCHEMA_ID`] or the legacy
+    /// [`LEGACY_SCHEMA_ID`] (validated in [`MemoryGraphModel::from_json_str`]).
+    #[serde(default)]
+    schema: Option<String>,
     #[serde(default)]
     nodes: Vec<Node>,
     #[serde(default)]
@@ -296,10 +306,20 @@ impl MemoryGraphModel {
         Self::default()
     }
 
-    /// Parse and validate a graph document. Unknown top-level keys (such
-    /// as `schema`) are ignored; closed vocabularies are enforced by serde.
+    /// Parse and validate a graph document. The optional top-level `schema`
+    /// key must carry [`SCHEMA_ID`] (`rhizoma-view/1`) or the legacy
+    /// [`LEGACY_SCHEMA_ID`] (`jai-memory-view/1`, so an old exported view
+    /// still loads); any other id is rejected. Other unknown top-level keys
+    /// are ignored; closed vocabularies are enforced by serde.
     pub fn from_json_str(source: &str) -> Result<Self, ModelError> {
         let raw: GraphJson = serde_json::from_str(source)?;
+        if let Some(schema) = raw.schema.as_deref() {
+            if schema != SCHEMA_ID && schema != LEGACY_SCHEMA_ID {
+                return Err(ModelError::new(format!(
+                    "unsupported schema {schema:?}: expected {SCHEMA_ID:?} or the legacy {LEGACY_SCHEMA_ID:?}"
+                )));
+            }
+        }
         Self::from_parts(raw.nodes, raw.edges)
     }
 

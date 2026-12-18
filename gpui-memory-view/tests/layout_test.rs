@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 
-use jai_memory_view::layout::*;
-use jai_memory_view::model::{Kind, Layer, MemoryGraphModel, Node};
+use rhizoma_view::layout::*;
+use rhizoma_view::model::{Kind, Layer, MemoryGraphModel, Node};
 
 const FIXTURE: &str = include_str!("../fixtures/sample-graph.json");
 

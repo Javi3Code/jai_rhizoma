@@ -1,5 +1,5 @@
 [package]
-name = "jai-memory-view"
+name = "rhizoma-view"
 version = "0.1.0"
 edition = "2024"
 description = "Embeddable GPUI memory-graph visualization: nodes, bitemporal edges, deterministic layouts, native canvas painting."
@@ -8,7 +8,7 @@ publish = false
 rust-version = "1.85"
 
 [lib]
-name = "jai_memory_view"
+name = "rhizoma_view"
 path = "src/lib.rs"
 
 # Standalone demo host. Requires the `ui` feature (the GPUI stack); the pure

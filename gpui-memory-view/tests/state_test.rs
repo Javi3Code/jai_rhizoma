@@ -3,9 +3,9 @@
 //! timeline. No window needed — the view (`ui` feature) consumes the same
 //! session through its public API.
 
-use jai_memory_view::layout::LayoutMode;
-use jai_memory_view::model::{Kind, Layer, MemoryGraphModel, State};
-use jai_memory_view::state::{DisplayState, EdgeDirection, ViewSession};
+use rhizoma_view::layout::LayoutMode;
+use rhizoma_view::model::{Kind, Layer, MemoryGraphModel, State};
+use rhizoma_view::state::{DisplayState, EdgeDirection, ViewSession};
 
 const FIXTURE: &str = include_str!("../fixtures/sample-graph.json");
 

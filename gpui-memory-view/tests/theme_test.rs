@@ -2,8 +2,8 @@
 //! the two token sets of GPUI-NOTES §2.1 and the kind/layer/state/edge
 //! mappings the canvas paint layer consumes. Pure — no window needed.
 
-use jai_memory_view::model::{Kind, State};
-use jai_memory_view::theme::*;
+use rhizoma_view::model::{Kind, State};
+use rhizoma_view::theme::*;
 
 #[test]
 fn observatory_dark_tokens() {

@@ -19,7 +19,7 @@
 //! reachable in-app through the search box and an empty fixture.
 
 use gpui_kit::*;
-use jai_memory_view::{DisplayState, LayoutMode, MemoryGraphModel, MemoryView, Palette};
+use rhizoma_view::{DisplayState, LayoutMode, MemoryGraphModel, MemoryView, Palette};
 
 const SEED_FIXTURE: &str = include_str!("../../fixtures/sample-graph.json");
 

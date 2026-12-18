@@ -1,8 +1,9 @@
-//! # jai-memory-view
+//! # rhizoma-view
 //!
-//! Embeddable GPUI memory-graph visualization for JAI Context Retrieval:
-//! every memory as a node, every bitemporal relation as an edge, drawn
-//! with native canvas painting — no webview, no HTML, no external assets.
+//! Rhizoma — the root network that remembers. Embeddable GPUI
+//! memory-graph visualization for Rhizoma: every memory as a node,
+//! every bitemporal relation as an edge, drawn with native canvas
+//! painting — no webview, no HTML, no external assets.
 //!
 //! The crate is the implementation block of `odd/tasks/gpui-memory-view.md`
 //! (T42 scaffold, T43 interactions), built from the design contract in
@@ -21,10 +22,13 @@
 //! `cargo run --bin memory-view-demo [path/to/graph.json]` (falls back to
 //! the seeded fixture in `fixtures/sample-graph.json`).
 //!
-//! ## JSON schema (`jai-memory-view/1`)
+//! ## JSON schema (`rhizoma-view/1`)
 //!
 //! Top-level object with `nodes` and `edges` arrays (see [`model`] for the
-//! exact contract, required fields and validation rules). The seeded
+//! exact contract, required fields and validation rules). An optional
+//! `schema` key must be [`model::SCHEMA_ID`] or the legacy
+//! [`model::LEGACY_SCHEMA_ID`] (`jai-memory-view/1`, so an old exported
+//! view still loads); any other id is rejected. The seeded fixture
 //! fixture reproduces the design corpus: 16 nodes
 //! (L0 1 · L1 2 · L2 7 · L3 2 · L4 2 · L5 2; semantic 7, episodic 3,
 //! procedural 4, relational 2; 1 superseded, 1 flagged) and 15 edges
@@ -73,8 +77,8 @@ pub use layout::{
     Band, KindBand, LayoutMode, Point, Transform, Viewport, compute_layout, layout_design,
 };
 pub use model::{
-    Edge, Filter, Interaction, Kind, Layer, MemoryGraphModel, ModelError, Node, Scope, State,
-    StatusCounts, VisibleCounts,
+    Edge, Filter, Interaction, Kind, Layer, LEGACY_SCHEMA_ID, MemoryGraphModel, ModelError, Node,
+    Scope, SCHEMA_ID, State, StatusCounts, VisibleCounts,
 };
 pub use state::{
     DisplayState, EdgeDirection, InspectorData, MonthCell, RelatedEdge, Timeline, ViewSession,

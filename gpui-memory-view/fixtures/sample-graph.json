@@ -1,5 +1,5 @@
 {
-  "schema": "jai-memory-view/1",
+  "schema": "rhizoma-view/1",
   "nodes": [
     {
       "id": "mem_0101",
@@ -86,7 +86,7 @@
       "trust": 0.9,
       "valid_from": "2026-11-08",
       "created": "2026-11-08T11:45:00Z",
-      "scope": { "project": "jai-context-retrieval", "agent": "pi", "visibility": "local" },
+      "scope": { "project": "rhizoma", "agent": "pi", "visibility": "local" },
       "recorded_via": "capture",
       "tags": ["build", "gpui-kit", "reproducibilidad"],
       "history": []

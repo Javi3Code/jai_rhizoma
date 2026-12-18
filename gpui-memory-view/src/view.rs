@@ -3,7 +3,7 @@
 //!
 //! ```no_run
 //! use gpui_kit::*;
-//! use jai_memory_view::{MemoryGraphModel, MemoryView};
+//! use rhizoma_view::{MemoryGraphModel, MemoryView};
 //!
 //! # fn mount(cx: &mut App, model: MemoryGraphModel) {
 //! // The host owns the window; the view owns header, rail, canvas,
@@ -1485,7 +1485,7 @@ impl Render for MemoryView {
             }));
 
         div()
-            .id("jai-memory-view")
+            .id("rhizoma-view")
             .size_full()
             .flex()
             .flex_col()
@@ -1499,7 +1499,7 @@ impl Render for MemoryView {
                     .children(rail.into_iter())
                     .child(
                         div()
-                            .id("jai-memory-view-canvas")
+                            .id("rhizoma-view-canvas")
                             .flex_1()
                             .relative()
                             .overflow_hidden()

@@ -2,7 +2,7 @@
 //! deterministic ordering, filters, selection/hover state and counts.
 //! All assertions go through the public API on a realistic seeded fixture.
 
-use jai_memory_view::model::*;
+use rhizoma_view::model::*;
 
 const FIXTURE: &str = include_str!("../fixtures/sample-graph.json");
 
@@ -127,6 +127,35 @@ fn deterministic_ordering() {
 
 fn invalid(json: &str) -> bool {
     MemoryGraphModel::from_json_str(json).is_err()
+}
+
+/// Schema-id contract (rhizoma-rebrand T4): the parser accepts the
+/// canonical `rhizoma-view/1` and the legacy `jai-memory-view/1` so an old
+/// exported view still loads, and rejects any other id. A document without
+/// the optional `schema` key keeps loading.
+#[test]
+fn schema_id_accepts_canonical_and_legacy_and_rejects_unknown() {
+    let node = r#"{"id":"mem_1","kind":"semantic","layer":"L0","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2026-01-01","created":"2026-01-01"}"#;
+    let graph = |schema: &str| {
+        format!(r#"{{"schema":"{schema}","nodes":[{node}],"edges":[]}}"#)
+    };
+
+    assert!(
+        MemoryGraphModel::from_json_str(&graph("rhizoma-view/1")).is_ok(),
+        "the canonical schema id must load"
+    );
+    assert!(
+        MemoryGraphModel::from_json_str(&graph("jai-memory-view/1")).is_ok(),
+        "the legacy schema id must keep loading"
+    );
+    assert!(
+        MemoryGraphModel::from_json_str(&graph("other-view/1")).is_err(),
+        "an unknown schema id must be rejected"
+    );
+    assert!(
+        MemoryGraphModel::from_json_str(&format!(r#"{{"nodes":[{node}],"edges":[]}}"#)).is_ok(),
+        "a document without a schema key must keep loading"
+    );
 }
 
 #[test]
