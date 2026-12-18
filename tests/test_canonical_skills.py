@@ -17,7 +17,7 @@ SKILLS_DIR = REPO / ".agents" / "skills"
 
 # The committed set of skills. A skill may only leave this list by an explicit
 # change here, so a silently dropped skill fails the suite.
-EXPECTED_SKILLS = {"jai-context-retrieval-master", "telemetry-review"}
+EXPECTED_SKILLS = {"rhizoma-master", "telemetry-review"}
 
 
 def _frontmatter(skill_md: str) -> dict:
