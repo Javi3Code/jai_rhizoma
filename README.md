@@ -442,7 +442,7 @@ The layer names' brain analogy is a metaphor for orientation, never a biological
 .venv/bin/python -m pytest
 ```
 
-**2521 passed, 197 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered. Packaging is pinned by test: `tests/test_packaging.py` asserts every `src/` module is registered in `py-modules` (no stale entries), `provider_config` ships, and `dependencies = []`. The offline integration scenario runs workspace-local with no network: `python3 tools/e2e/e2e_agentic.py --offline` → **PASS (13/13 checks)** — scoped multi-agent isolation, episode → manager/reflection → durable store, and budgeted `build_context`.
+**2546 passed, 197 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered. Packaging is pinned by test: `tests/test_packaging.py` asserts every `src/` module is registered in `py-modules` (no stale entries), `provider_config` ships, and `dependencies = []`. The offline integration scenario runs workspace-local with no network: `python3 tools/e2e/e2e_agentic.py --offline` → **PASS (13/13 checks)** — scoped multi-agent isolation, episode → manager/reflection → durable store, and budgeted `build_context`.
 
 ## License
 

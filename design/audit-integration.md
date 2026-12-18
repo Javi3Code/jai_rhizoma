@@ -464,7 +464,7 @@ tests** — parity across `top_k`, scopes, invalidation, ties, dedup, abstention
 candidate build + ranking) 13.95/16.45 → 12.74/16.08, 55.05/60.15 →
   47.76/51.74, 115.61/133.03 → 100.29/147.44 ms p50/p95; one-time pool index
   build 27.2/102.5/224.1 ms reported as `warmup_ms`.
-- Suite state at HEAD `e46e5e1` (re-baselined after the Rhizoma rebrand): **2521 passed, 197
+- Suite state at HEAD `989e1d6` (re-baselined after the Rhizoma rebrand): **2546 passed, 197
   subtests**, zero failures; sync check 6 OK; corpus 79 / baseline 75 unchanged.
 
 **Supersession pointers:** §5.10.2's and §5.11's "not wired into the default

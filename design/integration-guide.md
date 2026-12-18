@@ -167,7 +167,7 @@ Before shipping a change to any surface above:
 3. **RED-first contract tests**: behavior changes land test-first (RED observed failure → GREEN); the result contract and CLI exit codes are asserted through the public interface, never internal storage.
 4. **Bench slice** when behavior changes measurably: add/extend a `bench/` instrument, record figures, keep S18.
 5. **Sync check**: `python3 tools/settings/sync_installed_extension.py --check` (expect 6 OK; `tests/test_installed_extension_sync.py` pins the contract) after any extension-source change.
-6. **Full suite**: `.venv/bin/python -m pytest` — current record **2521 passed, 197 subtests**, zero failures; offline integration `python3 tools/e2e/e2e_agentic.py --offline` → PASS (13/13).
+6. **Full suite**: `.venv/bin/python -m pytest` — current record **2546 passed, 197 subtests**, zero failures; offline integration `python3 tools/e2e/e2e_agentic.py --offline` → PASS (13/13).
 
 ## Appendix — verification commands
 
