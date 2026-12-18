@@ -1,6 +1,6 @@
 # Local Neo4j support — opt-in `GraphPort` adapter
 
-Repository: `rhizoma` (directory `jai_org_tools/rhizoma/`; renamed from `jai-context-retrieval` — directory rename pending)
+Repository: `rhizoma` (directory `jai_org_tools/jai_rizhoma/`; renamed from `jai-context-retrieval`)
 Status: opt-in adapter shipped; default behaviour unchanged.
 Evidence base: `design/neo4j-spike.md` (structural parity spike, 2026-12-15).
 
