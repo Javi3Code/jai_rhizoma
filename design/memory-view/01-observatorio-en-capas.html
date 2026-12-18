@@ -281,10 +281,10 @@
 </style>
 </head>
 <body>
-<div class="artboard" role="application" aria-label="Memory Brain — observatorio en capas, módulo embebible para JAI Context Retrieval">
+<div class="artboard" role="application" aria-label="Memory Brain — observatorio en capas, módulo embebible para Rhizoma">
 
   <header class="hostbar">
-    <div class="host-crumb">AI Suite <span aria-hidden="true">/</span> <strong>Kanvas</strong> <span aria-hidden="true">/</span> jai-context-retrieval</div>
+    <div class="host-crumb">AI Suite <span aria-hidden="true">/</span> <strong>Kanvas</strong> <span aria-hidden="true">/</span> rhizoma</div>
     <nav class="host-tabs" aria-label="Secciones del host">
       <button class="host-tab" type="button">Tablero</button>
       <button class="host-tab" type="button" aria-current="page">Memoria</button>
@@ -318,7 +318,7 @@
       <section aria-labelledby="lbl-scope">
         <h2 id="lbl-scope">Alcance</h2>
         <div class="scope-rows">
-          <div class="scope-row"><span>proyecto</span><code>jai-context-retrieval</code></div>
+          <div class="scope-row"><span>proyecto</span><code>rhizoma</code></div>
           <div class="scope-row"><span>agente</span><code>research-agent</code></div>
           <div class="scope-row"><span>usuario</span><code>javitxy</code></div>
           <div class="scope-row"><span>visibilidad</span><code>private</code></div>
@@ -355,7 +355,7 @@
         <div class="layout-hint" aria-hidden="true">pan · zoom · clic para inspeccionar</div>
       </div>
       <svg id="graph" viewBox="0 0 860 604" role="img" aria-labelledby="graphTitle graphDesc">
-        <title id="graphTitle">Grafo de memoria del proyecto jai-context-retrieval</title>
+        <title id="graphTitle">Grafo de memoria del proyecto rhizoma</title>
         <desc id="graphDesc">16 nodos en seis columnas por capa L0 a L5, con 15 aristas dirigidas. La memoria mem_0417 está seleccionada.</desc>
       </svg>
       <div class="legend-strip" aria-label="Leyenda del grafo">
@@ -419,7 +419,7 @@
     <span class="counts" id="statusCounts" aria-live="polite"></span>
     <span>vista: grafo por capas · semilla determinista <code style="font-family:var(--mono)">seed=0x4D42</code></span>
     <span class="spacer"></span>
-    <span class="local-only"><i aria-hidden="true"></i>Solo local · <code style="font-family:var(--mono)">JAI_CTX_LOCAL_ONLY=1</code> · sin red</span>
+    <span class="local-only"><i aria-hidden="true"></i>Solo local · <code style="font-family:var(--mono)">RHIZOMA_LOCAL_ONLY=1</code> · sin red</span>
   </footer>
 </div>
 
@@ -466,7 +466,7 @@
     {id:"mem_0187", kind:"semantic", layer:"L2", state:"current", title:"Fallback de keyword sin API key",
      content:"Sin credencial o ante error del proveedor, `smart_search` degrada a `KeywordProvider` (stdlib, ~0,1 ms) y devuelve las filas con `degraded_reason`. El contrato de diez claves no cambia.",
      salience:0.88, valence:0.20, confidence:0.98, trust:0.95, valid_from:"2026-11-03", invalid_at:null, created:"2026-11-03",
-     source_path:"src/smart_retrieval.py", hash:"sha256:4e91b02c7a55", ingested_at:"2026-11-03T10:24:10Z", recorded_via:"ingest_note (wiki)",
+     source_path:"src/rhizoma_core.py", hash:"sha256:4e91b02c7a55", ingested_at:"2026-11-03T10:24:10Z", recorded_via:"ingest_note (wiki)",
      history:"Registro vigente.", tags:["fallback","keyword"]},
     {id:"mem_0311", kind:"procedural", layer:"L2", state:"current", title:"Worktree para mantener líneas vivas",
      content:"Un `git worktree` por rama de caso permite trabajar varias líneas a la vez sin tocar el checkout principal: `git worktree add ../caso-x feature/caso-x`.",
@@ -474,7 +474,7 @@
      source_path:"AGENTS.md", hash:"sha256:5f0d2ab8c714", ingested_at:"2026-11-20T08:55:12Z", recorded_via:"ingest_note (procedimiento)",
      history:"Registro vigente.", tags:["git","worktree"]},
     {id:"mem_0338", kind:"procedural", layer:"L1", state:"current", title:"Rotar la clave del proveedor sin reiniciar",
-     content:"La credencial se resuelve por invocación (`JAI_CTX_*` → `NAN_*` → defecto): cambiar la variable de entorno basta. La caché no se invalida porque el fingerprint no contiene la clave.",
+     content:"La credencial se resuelve por invocación (`RHIZOMA_*` → `JAI_CTX_*` → `NAN_*` → defecto): cambiar la variable de entorno basta. La caché no se invalida porque el fingerprint no contiene la clave.",
      salience:0.64, valence:-0.10, confidence:0.82, trust:0.75, valid_from:"2026-11-25", invalid_at:null, created:"2026-11-25",
      source_path:"docs/ecosistemas-llm.md", hash:"sha256:3c1f8a60b2d7", ingested_at:"2026-11-25T14:08:19Z", recorded_via:"ingest_note (procedimiento)",
      history:"Registro vigente.", tags:["credenciales","provider-config"]},
@@ -483,8 +483,8 @@
      salience:0.66, valence:0.25, confidence:0.87, trust:0.85, valid_from:"2026-12-02", invalid_at:null, created:"2026-12-02",
      source_path:"src/memory_manager.py", hash:"sha256:0b6e9d24a1f3", ingested_at:"2026-12-02T11:30:41Z", recorded_via:"apply_reflection (promote)",
      history:"Registro vigente; el historial conserva la entrada previa.", tags:["supersede","historial"]},
-    {id:"mem_0417", kind:"semantic", layer:"L2", state:"current", title:"Con JAI_CTX_LOCAL_ONLY=1 el endpoint debe ser loopback",
-     content:"Con `JAI_CTX_LOCAL_ONLY=1` cualquier endpoint de embedding o rerank fuera de loopback se rechaza en el constructor y la selección automática degrada a keyword. El endpoint remoto por defecto queda sustituido.",
+    {id:"mem_0417", kind:"semantic", layer:"L2", state:"current", title:"Con RHIZOMA_LOCAL_ONLY=1 el endpoint debe ser loopback",
+     content:"Con `RHIZOMA_LOCAL_ONLY=1` cualquier endpoint de embedding o rerank fuera de loopback se rechaza en el constructor y la selección automática degrada a keyword. El endpoint remoto por defecto queda sustituido.",
      salience:0.79, valence:-0.10, confidence:0.91, trust:0.90, valid_from:"2026-12-02", invalid_at:null, created:"2026-12-02",
      source_path:"design/memory-architecture.md", hash:"sha256:8d5e2f71a0c9", ingested_at:"2026-12-02T11:28:03Z", recorded_via:"apply_reflection (supersede)",
      history:"Ventana 2026-12-02 → vigente. Sustituye a `mem_0296` por veredicto `temporal_change`; el original se conserva con la ventana cerrada.",
@@ -511,7 +511,7 @@
      source_path:"design/memory-architecture.md", hash:"sha256:a3c7f19d8e02", ingested_at:"2026-11-03T18:40:00Z", recorded_via:"wiki (L3 knowledge)",
      history:"Registro vigente; página `[[formato-de-intercambio]]`.", tags:["wiki","intercambio"]},
     {id:"ep_0091", kind:"episodic", layer:"L4", state:"current", title:"Sesión: auditoría del guard local-only",
-     content:"Sesión de trabajo del 2026-12-02: al revisar `JAI_CTX_LOCAL_ONLY=1` se decide que el endpoint por defecto ya no puede ser remoto; se crea `mem_0417` y se cierra la ventana de `mem_0296`.",
+     content:"Sesión de trabajo del 2026-12-02: al revisar `RHIZOMA_LOCAL_ONLY=1` se decide que el endpoint por defecto ya no puede ser remoto; se crea `mem_0417` y se cierra la ventana de `mem_0296`.",
      salience:0.83, valence:-0.45, confidence:0.88, trust:0.80, valid_from:"2026-12-02", invalid_at:null, created:"2026-12-02",
      source_path:"sesión de trabajo · 2026-12-02", hash:"sha256:b9d41c7e0a63", ingested_at:"2026-12-02T11:20:00Z", recorded_via:"episodio (L4 episodic)",
      history:"Traza original; nunca se modifica. Origen del registro promovido `mem_0417`.", tags:["sesión","local-only"]},
@@ -520,8 +520,8 @@
      salience:0.52, valence:0.10, confidence:0.80, trust:0.70, valid_from:"2026-11-03", invalid_at:null, created:"2026-11-03",
      source_path:"sesión de trabajo · 2026-11-03", hash:"sha256:c0f3a2d85b71", ingested_at:"2026-11-03T18:30:00Z", recorded_via:"episodio (L4 episodic)",
      history:"Traza original; nunca se modifica.", tags:["sesión","wiki"]},
-    {id:"mem_0362", kind:"relational", layer:"L5", state:"current", title:"Acoplamiento de alcance: research-agent ↔ jai-context-retrieval",
-     content:"El alcance del agente de research incluye el proyecto `jai-context-retrieval` y excluye `nan-builders-infra`: la búsqueda no arrastra contexto de otras líneas de trabajo. Un alcance es un filtro, no una reescritura.",
+    {id:"mem_0362", kind:"relational", layer:"L5", state:"current", title:"Acoplamiento de alcance: research-agent ↔ rhizoma",
+     content:"El alcance del agente de research incluye el proyecto `rhizoma` y excluye `nan-builders-infra`: la búsqueda no arrastra contexto de otras líneas de trabajo. Un alcance es un filtro, no una reescritura.",
      salience:0.69, valence:0.10, confidence:0.84, trust:0.80, valid_from:"2026-11-18", invalid_at:null, created:"2026-11-18",
      source_path:"ledger de alcance (scope)", hash:"sha256:f2a8d10c6b93", ingested_at:"2026-11-18T12:15:22Z", recorded_via:"ledger de alcance",
      history:"Registro vigente.", tags:["scope","transactive"]},
@@ -634,7 +634,7 @@
     visibleNodes.forEach(function(n){ visible[n.id]=true; });
     const visibleEdges = EDGES.filter(function(e){ return visible[e.from] && visible[e.to]; });
 
-    let s = '<title id="graphTitle">Grafo de memoria del proyecto jai-context-retrieval</title><desc id="graphDesc">' + visibleNodes.length + ' nodos visibles en seis columnas por capa L0 a L5 con ' + visibleEdges.length + ' aristas dirigidas.</desc>';
+    let s = '<title id="graphTitle">Grafo de memoria del proyecto rhizoma</title><desc id="graphDesc">' + visibleNodes.length + ' nodos visibles en seis columnas por capa L0 a L5 con ' + visibleEdges.length + ' aristas dirigidas.</desc>';
     s += '<defs>';
     s += '<marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#5a7aa6"/></marker>';
     s += '<marker id="arrClosed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#566885"/></marker>';
@@ -817,7 +817,7 @@
     h += '</div></section>';
 
     h += '<section><h3>Alcance y etiquetas</h3><div class="tags">';
-    h += '<span class="tag">project=jai-context-retrieval</span><span class="tag">agent=research-agent</span><span class="tag">user=javitxy</span><span class="tag">visibility=private</span>';
+    h += '<span class="tag">project=rhizoma</span><span class="tag">agent=research-agent</span><span class="tag">user=javitxy</span><span class="tag">visibility=private</span>';
     n.tags.forEach(function(t){ h += '<span class="tag">#' + esc(t) + '</span>'; });
     h += '</div></section>';
 
@@ -846,7 +846,7 @@
     } else {
       const q = state.query.trim() || "rerank cuántico";
       card.innerHTML = '<h2>Ninguna memoria coincide con «' + esc(q) + '»</h2>' +
-        '<p>Se conservan tus criterios: alcance <code>project=jai-context-retrieval · agent=research-agent</code>, capas L0–L5 visibles y estado vigente.</p>' +
+        '<p>Se conservan tus criterios: alcance <code>project=rhizoma · agent=research-agent</code>, capas L0–L5 visibles y estado vigente.</p>' +
         '<div class="meta">16 memorias en el catálogo local · 0 coincidencias para esta consulta</div>' +
         '<div class="overlay-actions"><button class="btn-primary" type="button" id="ovClear">Limpiar búsqueda</button>' +
         '<button class="btn-secondary" type="button" id="ovWiden">Ampliar alcance a 16</button></div>';

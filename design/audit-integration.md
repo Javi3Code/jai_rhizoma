@@ -1,8 +1,14 @@
 # Integration audit and convergence analysis (S11)
 
 Tracked record for the 2026-12-16 request (`odd/tasks/audit-improvements.md`, specs S1–S18,
-task T7): the integration audit of JAI Context Retrieval against the local AI suite, plus the
-convergence analysis of the follow-up memory material (L2). Evidence labels follow the workspace
+task T7): the integration audit of JAI Context Retrieval (now **Rhizoma**) against the local AI suite, plus the
+convergence analysis of the follow-up memory material (L2). **Rhizoma rebrand note:** the product was
+renamed after this audit; the records below keep their historical commit facts, and the compatibility
+chain is: legacy import shims (`smart_retrieval`, `jai_context_retrieval`, `jai_cli`), env chain
+`RHIZOMA_*` > `JAI_CTX_*` > `NAN_*` > default, settings chain `rhizoma.json` →
+`jai-context-retrieval.json` → `smart-retrieval.json`, CLI alias `jai-ctx` for `rhiz`, MCP legacy shim
+`tools/mcp/jai_context_retrieval_mcp.py`, legacy schema `jai-memory-view/1` accepted beside
+`rhizoma-view/1`, and the unchanged derived state dir `~/.engram/smart-retrieval/`. Evidence labels follow the workspace
 evidence rule: **verified** (measured or read in this repository), **documented** (a user-provided
 summary of Anthropic *Components of Agent Memory*, Mastra Observational Memory, EverMemOS processes
 and LongMemEval — not independently verified here), **inferred** (our mapping). Commit SHAs are from
@@ -21,7 +27,7 @@ library (`pyproject.toml` `dependencies = []`).
 | S6 | Context builder (definitive context, token limits, priorities) | `src/context_builder.py`; facade `ContextRetrieval.context(query, max_tokens, scope, top_k)`; MCP/Pi tool `build_context` | `5bcefef`, `247b888` | shipped |
 | S7 | Memory manager (owner of save/update/delete/keep) | `src/memory_manager.py` `MemoryManager` with ownership ledger and decision log; `apply_reflection(report)` persists a dreaming-pass report through the same lifecycle rules | `5387d67`, `5df138d` | shipped |
 | S8 | Memory consolidation (conversations/experiences → durable knowledge) | `MemoryManager.consolidate(episode_keys)` — deterministic merge, provenance, idempotent | `5387d67` | shipped |
-| S9 | Local-first (local endpoints, local caches, no leakage) | `JAI_CTX_LOCAL_ONLY` guard rejecting non-loopback embed/rerank endpoints (`8a14a9f`), enforced at every construction boundary including directly built `ProviderConfig` and `OPENAI_BASE_URL` (`ce3d723`), `localOnly` settings-bridge passthrough; auto-selection degrades to keyword under a rejected config (`b162b83`, T16) | `8a14a9f`, `ce3d723`, `b162b83` | shipped |
+| S9 | Local-first (local endpoints, local caches, no leakage) | `RHIZOMA_LOCAL_ONLY` guard (shipped as `JAI_CTX_LOCAL_ONLY` at `8a14a9f`) rejecting non-loopback embed/rerank endpoints, enforced at every construction boundary including directly built `ProviderConfig` and `OPENAI_BASE_URL` (`ce3d723`), `localOnly` settings-bridge passthrough; auto-selection degrades to keyword under a rejected config (`b162b83`, T16) | `8a14a9f`, `ce3d723`, `b162b83` | shipped |
 | S10 | Own benchmarks before critical adoption | in-repo bench lab, scaling measurement, own memory scenario | `cd75bc7`, `d074e06` | shipped |
 | S11 | Integration audit (adopt / adapt / build, no duplicated functionality) | this document | T7 (commit 8) | shipped here |
 | S12 | When to remember, when to modify, avoid degradation (conflict resolution, temporal graphs, original-record consultation) | `src/memory_reflection.py` — classification through `contradiction` + temporal info; supersede closes the old validity window; original traces never modified | `6192453` | shipped as an explicit callable pass (no background observer, decision D1) |
@@ -239,7 +245,7 @@ search / inspector / timeline / switchers / overlays, canvas text, arrow-key sel
 `cargo test --offline` 40 passed — 39 pure without the `ui` feature, 0 warnings), with the design
 artboards `cc844ea` (`design/memory-view/`: 3 artboards + `design.json` + `GPUI-NOTES.md`) and the
 stdlib Python exporter T44 `091422c` (`src/memory_view_export.py` + CLI `python -m memory_view_export`,
-`jai-memory-view/1` JSON, canonical ordering, atomic write, loud validation mirrored from `model.rs`;
+`jai-memory-view/1` JSON at the time (schema since renamed `rhizoma-view/1` in the Rhizoma rebrand, the legacy id still accepted), canonical ordering, atomic write, loud validation mirrored from `model.rs`;
 42 exporter tests). Visual verification limit, recorded honestly: the demo binary launches OK
 (window 1164×783, pid observed, quit clean) but screenshots of the rendered view are blocked by the
 macOS Screen Recording permission — rendered pixels are unverified. The install preset `25e70e0`
@@ -326,8 +332,8 @@ Earlier wave-window commits: `a8b5e98` (DNA/RNA model docs), `44cf56e`
 
 | Task | Commit | Spec | Module / surface | Evidence (verified) |
 | --- | --- | --- | --- | --- |
-| P1 | `20e2e99` | S2, S6 | `src/jai_cli.py` — unified product CLI `jai-ctx` (console script `jai_cli:main`, `python -m jai_cli`): `search`, `context`, `export-view`, `backup`, `restore`, `cache stats\|verify\|compact\|reset`, `envelope merge`; stable JSON stdout, exit codes 0/1/2, never prints credentials | 26 tests + 2 packaging pins (`py-modules`, console script); inertness pins exempt `jai_cli` as the explicit wrapper |
-| P2 | `b50c68f` | S3, S6 | MCP server surface 3 → 6 tools: adds pure read-only `prospective_due`, `transactive_who_knows`, `schema_derive` (always published); the Pi extension keeps its three native registrations | 10 new test functions in `tools/mcp/test_jai_context_retrieval_mcp.py`; e2e oracle local-only (`tools/e2e` git-ignored) |
+| P1 | `20e2e99` | S2, S6 | `src/jai_cli.py` — unified product CLI `jai-ctx` (console script `jai_cli:main`, `python -m jai_cli`; module and script since renamed in the Rhizoma rebrand: `src/rhizoma_cli.py`, console script `rhiz`, legacy alias `jai-ctx`): `search`, `context`, `export-view`, `backup`, `restore`, `cache stats\|verify\|compact\|reset`, `envelope merge`; stable JSON stdout, exit codes 0/1/2, never prints credentials | 26 tests + 2 packaging pins (`py-modules`, console script); inertness pins exempt `jai_cli` as the explicit wrapper |
+| P2 | `b50c68f` | S3, S6 | MCP server surface 3 → 6 tools: adds pure read-only `prospective_due`, `transactive_who_knows`, `schema_derive` (always published); the Pi extension keeps its three native registrations | 10 new test functions in `tools/mcp/test_jai_context_retrieval_mcp.py` (file since renamed `tools/mcp/test_rhizoma_mcp.py` in the Rhizoma rebrand); e2e oracle local-only (`tools/e2e` git-ignored) |
 | P3 | measured | S4, S6 | `bench/scaling_bench.py` to 16k/32k/64k — the scale curve and the ANN reopen decision with real numbers | §5.10.1 below; verdict update in §27.3 of the local record |
 | P3b | `6a18247` | S4, S6 | `src/keyword_index.py` — exact inverted index over the keyword scoring path + `bench/keyword_index_bench.py`; derived RNA, no persistence, opt-in, not wired into the default retrieval path | exact `keyword_score` equality at all six sizes; 28 tests; numbers §5.10.2 |
 | P4 | `57a72f1` | S5, S6 | `design/integration-guide.md` — adoption/extension guide (surfaces, recipes, extension points, guarantees) | 153 lines; refreshed by P5 for six tools + measured verdict |
@@ -448,7 +454,8 @@ non-numeric score (same error), and fewer hits/selected candidates than `k_top`
 tests** — parity across `top_k`, scopes, invalidation, ties, dedup, abstention,
   explain, foreign scores, malformed rows, cache lifecycle, facade forwarding,
   and default-off PRESERVE; the `tests/test_keyword_index.py` hygiene pin
-  rewritten to a sanctioned-reference set (`smart_retrieval.py` + facade) while
+  rewritten to a sanctioned-reference set (`smart_retrieval.py` + facade — since
+  `rhizoma_core.py` + facade after the Rhizoma rebrand) while
   the runtime default-path import check stays.
 - Retrieval-level bench (`bench/keyword_index_bench.py --sizes 2000,8000,16000`,
   seed 42, 20 queries, top_k 10, correctness/equality true over all 20 queries
@@ -509,7 +516,7 @@ quality change.
   obsolete-recovery ranking fix with measured before/after (`83435c4`, §5.5 above,
   `tests/test_obsolete_ranking.py`); and T23 this docs/evidence refresh. T20 (`8631464`) added the
   independent verifier's durable regression test (`tests/test_local_only.py`: under the guard, a
-  non-guard config error such as a malformed `JAI_CTX_TIMEOUT` still raises from `SmartRetrieval`
+  non-guard config error such as a malformed `RHIZOMA_TIMEOUT` (legacy `JAI_CTX_TIMEOUT`) still raises from `SmartRetrieval`
   auto-selection — only the guard's own named error degrades to keyword). With all of them the full
   suite is green: **1543 passed, 186 subtests**. The self-improvement wave that followed
   (T24–T30, `e7a8209`…`626deaa`) is mapped in §5.6; the suite stands at **1628 passed, 186

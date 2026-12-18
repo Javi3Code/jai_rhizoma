@@ -1,5 +1,5 @@
 {
-  "title": "Memory Brain — explorador de memoria embebible para JAI Context Retrieval",
+  "title": "Memory Brain — explorador de memoria embebible para Rhizoma",
   "brief": "Módulo GPUI (Rust) embebible que muestra cada memoria como nodo y sus relaciones bitemporales como aristas: grafo pan/zoom, rail de capas L0–L5, alcances y filtros, inspector con procedencia y ventana de validez, tira temporal, estados vacío/cargando y encuadre de panel embebido en una app host.",
   "feature": "odd/tasks/brain-memory.md",
   "artboards": [

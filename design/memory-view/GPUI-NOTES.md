@@ -232,7 +232,7 @@ canvas frame):**
 - right inspector: heading, content, metric bars, provenance list/JSON block, validity window bar,
   related-edge buttons, tags;
 - timeline strip container and axis labels (cell fills may come from canvas paint or plain rects);
-- status bar: counts, layout/seed hint, local-only indicator (`JAI_CTX_LOCAL_ONLY=1`, green dot).
+- status bar: counts, layout/seed hint, local-only indicator (`RHIZOMA_LOCAL_ONLY=1`, legacy `JAI_CTX_LOCAL_ONLY=1`, green dot).
 
 Repaint triggers for panels: selection change (inspector only), filter/search change (rail counters
 + inspector), mode change, dataset refresh, theme change. Pan/zoom must not touch panels.

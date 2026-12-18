@@ -1,6 +1,6 @@
 # Local Neo4j support — opt-in `GraphPort` adapter
 
-Repository: `jai-context-retrieval`
+Repository: `rhizoma` (directory `jai_org_tools/rhizoma/`; renamed from `jai-context-retrieval` — directory rename pending)
 Status: opt-in adapter shipped; default behaviour unchanged.
 Evidence base: `design/neo4j-spike.md` (structural parity spike, 2026-12-15).
 
@@ -9,7 +9,7 @@ Evidence base: `design/neo4j-spike.md` (structural parity spike, 2026-12-15).
 `src/neo4j_port.py` exports `Neo4jGraphAdapter`, a `GraphPort` with
 `name == "neo4j"`, plus `register_neo4j_adapter(uri=None, *, auth=None,
 database=None, driver=None) -> Neo4jGraphAdapter` and
-`NEO4J_URI_ENV = "JAI_CTX_NEO4J_URI"` (default `bolt://127.0.0.1:7687`).
+`NEO4J_URI_ENV = "RHIZOMA_NEO4J_URI"` (default `bolt://127.0.0.1:7687`; legacy `JAI_CTX_NEO4J_URI` still read).
 
 It is **not** a dependency and **not** a default. `src/graph_ports.py` never
 imports it; the default registry stays stdlib-only (`InMemoryGraphAdapter`,
@@ -54,9 +54,9 @@ import os
 from graph_ports import configured_graph_adapter
 from neo4j_port import register_neo4j_adapter
 
-os.environ["JAI_CTX_GRAPH_ADAPTER"] = "neo4j"          # or set it in the environment
+os.environ["RHIZOMA_GRAPH_ADAPTER"] = "neo4j"          # or set it in the environment
 register_neo4j_adapter(
-    uri="bolt://127.0.0.1:7687",                        # or JAI_CTX_NEO4J_URI
+    uri="bolt://127.0.0.1:7687",                        # or RHIZOMA_NEO4J_URI
     auth=("neo4j", "..."),                              # passed by the caller
 )
 
@@ -71,7 +71,7 @@ Notes:
   `ValueError` rather than shadowing an entry.
 - `auth` is passed by the caller. The adapter never reads credentials from
   files and never prints them.
-- `uri` falls back to `NEO4J_URI_ENV` (`JAI_CTX_NEO4J_URI`), default
+- `uri` falls back to `NEO4J_URI_ENV` (`RHIZOMA_NEO4J_URI`, legacy `JAI_CTX_NEO4J_URI`), default
   `bolt://127.0.0.1:7687`.
 
 ## Licence responsibility

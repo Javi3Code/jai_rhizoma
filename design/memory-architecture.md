@@ -6,6 +6,12 @@ memory records. Audience: the implementation writers of `odd/tasks/graph-mem-wik
 (T4–T6) and future adapters. Every name below is either verified in source
 (`path:line`) or explicitly marked **new** (to be implemented).
 
+**Rhizoma rebrand note:** the product was renamed from JAI Context Retrieval after this design was
+written; module paths below are the current ones (`src/rhizoma_core.py`, `src/rhizoma.py`,
+`src/rhizoma_cli.py`; the legacy imports `smart_retrieval`, `jai_context_retrieval`, `jai_cli` stay
+as re-export shims), env names are the `RHIZOMA_*` head with the legacy chain `JAI_CTX_*` > `NAN_*`,
+and the derived state dir `~/.engram/smart-retrieval/` is unchanged on purpose.
+
 ## Decision
 
 **Do not adopt Neo4j — as a dependency or as a service.** It fails the
@@ -41,8 +47,8 @@ Keyword fallback still works with no API key.
 
 **Parent finding (L7, `odd/tasks/graph-mem-wiki-layers.md`): the decoupling
 mechanism already exists.** `candidate_store.py:134,465,472` (structural
-`CandidateStore` Protocol + registry), `smart_retrieval.py:95-115` (injection
-slots), `jai_context_retrieval.py:640-650` (facade injection with `env`), and
+`CandidateStore` Protocol + registry), `rhizoma_core.py:95-115` (injection
+slots), `rhizoma.py:640-650` (facade injection with `env`), and
 `pyproject.toml:20` already decouple the system. The `candidate_store.py:136-141`
 docstring says an external adapter satisfies the port "by having these members,
 not by importing a base class". Therefore the new ports below add **canonical
@@ -59,12 +65,12 @@ Constraints (inherited, non-negotiable):
 2. Keyword fallback works with no API key and no network.
 3. No result key is added, renamed or dropped in the existing pipeline
    (`src/memory_graph.py` header, §5.8 rule; `ContextRetrieval` delegates and
-   changes nothing, `src/jai_context_retrieval.py:1-60`).
+   changes nothing, `src/rhizoma.py:1-60`).
 4. A layer never raises into a query (§5.9 rule, `src/memory_graph.py` header).
 5. A search never writes state; writes belong to the explicit curation step
    (`MemoryGraph.add` docstring, `src/memory_graph.py:427`).
 6. New features are inert by default: unset env changes nothing
-   (`SmartRetrieval(relationships=None)` pattern, `src/smart_retrieval.py:105-106`).
+   (`SmartRetrieval(relationships=None)` pattern, `src/rhizoma_core.py:105-106`).
 7. No quality claim without a measured number; no third-party benchmark is ever
    our measurement.
 
@@ -136,7 +142,7 @@ class MemoryStack:
 Registry semantics copy `register_candidate_source` / `resolve_candidate_name`
 (`src/candidate_store.py:472,519,544`): names normalize to lowercase, an unknown
 name raises loudly (a typo must not look like a working configuration), and
-`replace=True` is the explicit override, never the default. `JAI_CTX_MEMORY_LAYERS`
+`replace=True` is the explicit override, never the default. `RHIZOMA_MEMORY_LAYERS`
 is a comma-separated list of adapter names; unset or blank yields an empty
 tuple — the stack is inert.
 
@@ -176,8 +182,8 @@ def log_md(entries: Iterable[str]) -> str: ...
 
 `extract_wikilinks` reuses the shipped link regex shape
 (`_LINK_RE = re.compile(r"\[\[([^\[\]]{1,200})\]\]")`,
-`src/jai_context_retrieval.py:199`) and the deterministic tokeniser rules of
-`derive_links` (`src/jai_context_retrieval.py:500`); it does not re-derive them
+`src/rhizoma.py:199`) and the deterministic tokeniser rules of
+`derive_links` (`src/rhizoma.py:500`); it does not re-derive them
 differently.
 
 ### `src/graph_ports.py` (new)
@@ -237,7 +243,7 @@ claim, and every `LayerSpec.brain_analogy` string carries that suffix.
 | `l2` candidate cache | JSON snapshot + JSONL journal (`src/stores.py:115`, journal/compaction `:238-369`; `src/candidate_store.py`) | durable, content-addressed | one atomic write per miss | provider-fingerprint keys and answers only; no query semantics | short-term buffer awaiting consolidation |
 | `ram` fusion / gating | in-process (`src/fusion.py:14`, `src/gating.py:475`) | per query | free | scores, plans, router features only | attention / decision |
 | `gpu` optional provider | external provider process (`src/providers.py:126`, `src/provider_config.py:126,312`) | per call | metered | text and vectors only | optional dedicated compute |
-| `disk` durable | `src/memory_graph.py` sqlite sidecar, `src/stores.py:407,599` caches, Markdown wiki under `JAI_CTX_WIKI_DIR` | durable | file writes | durable records, relations, provenance, deltas | neocortical long-term store |
+| `disk` durable | `src/memory_graph.py` sqlite sidecar, `src/stores.py:407,599` caches, Markdown wiki under `RHIZOMA_WIKI_DIR` | durable | file writes | durable records, relations, provenance, deltas | neocortical long-term store |
 
 Existing modules already occupy these layers; the stack names them, it does not
 replace them. `EmbeddingStore`/`RerankStore` (`src/stores.py:407,599`) are the
@@ -289,8 +295,8 @@ Observable invariants (each one testable):
    `(slug, reason)`.
 3. **Idempotent.** Re-running `digest` + `apply_deltas` on unchanged input
    writes **zero bytes**, exactly like `ingest_note`'s `(title, content_hash)`
-   idempotence (`src/jai_context_retrieval.py:808` docstring) and the
-   content-hash links sidecar (`src/jai_context_retrieval.py:1-60`).
+   idempotence (`src/rhizoma.py:808` docstring) and the
+   content-hash links sidecar (`src/rhizoma.py:1-60`).
 4. **Linted.** `lint` reports three classes, as data in `LintReport`:
    - *contradictions*: pairs whose `contradiction.decide` verdict is
      `contradiction` or `temporal_change` (`src/contradiction.py:412`);
@@ -321,13 +327,13 @@ append-only, one line per delta.
 memory system can coexist by emitting or consuming Markdown with wikilinks,
 with no import of, or coupling to, this module. Backlink derivation is the
 deterministic scan already shipped in `derive_links`
-(`src/jai_context_retrieval.py:500`); the wiki sidecars (provenance ledger,
-links, invalidations) live at `src/jai_context_retrieval.py:613,640-650` and
+(`src/rhizoma.py:500`); the wiki sidecars (provenance ledger,
+links, invalidations) live at `src/rhizoma.py:613,640-650` and
 are **not changed** — `src/wiki_form.py` reads the same note rows and writes
 beside them under the resolved wiki directory.
 
 The wiki directory is `resolve_wiki_dir(env)` (`src/wiki_form.py:507`):
-`WIKI_DIR_ENV = "JAI_CTX_WIKI_DIR"` (`src/wiki_form.py:123`), and unset or blank
+`WIKI_DIR_ENV = "RHIZOMA_WIKI_DIR"` (`src/wiki_form.py:123`), and unset or blank
 falls back to `~/.jai-context/wiki` (`DEFAULT_WIKI_DIR`, `src/wiki_form.py:124`)
 `[verified]`. Writes happen only through the explicit helpers
 `write_index(wiki_dir: Path, notes)` (`src/wiki_form.py:522`) and
@@ -337,7 +343,7 @@ calls never write `[verified]`.
 File layout under the resolved wiki directory:
 
 ```text
-<JAI_CTX_WIKI_DIR>/
+<RHIZOMA_WIKI_DIR>/
   index.md          # catalog, regenerated deterministically
   log.md            # append-only delta log
   <slug>.md         # one page per WikiNote
@@ -345,7 +351,7 @@ File layout under the resolved wiki directory:
 
 Interop with the shipped facade: a `WikiNote` maps to a wiki row by slug ↔
 `(title, content_hash)`; conversion is a pure function in `wiki_form.py`, and
-the existing `ContextRetrieval` pipeline (`src/jai_context_retrieval.py:613`)
+the existing `ContextRetrieval` pipeline (`src/rhizoma.py:613`)
 is untouched.
 
 ## Research in memory
@@ -423,7 +429,7 @@ query a graph DB would add (`https://sqlite.org/lang_with.html` `[documented]`).
 5. `dependencies = []` (`pyproject.toml:20`) unchanged; the three new modules
    import stdlib and sibling modules only.
 6. Keyword fallback works with no API key: `SmartRetrieval` falls back to
-   `KeywordProvider` automatically (`src/smart_retrieval.py:85-125` docstring);
+   `KeywordProvider` automatically (`src/rhizoma_core.py:85-125` docstring);
    no new module may become a prerequisite of a search.
 7. No layer raises into a query; a damaged adapter costs a feature, never a
    search (`src/memory_graph.py:_rows_for` sqlite-error path).
@@ -445,17 +451,17 @@ Existing knobs (verified, unchanged):
 | --- | --- | --- |
 | `NAN_MEMORY_GRAPH_PATH` | `src/memory_graph.py:261` | beside embedding cache; `-`/`off` = none |
 | `NAN_CANDIDATE_SOURCE` | `src/candidate_store.py` | `engram` |
-| `JAI_CTX_MODE` | `src/jai_context_retrieval.py:134` | `read` |
-| `JAI_CTX_WIKI_PATH` / `JAI_CTX_SIDECAR_PATH` | `src/jai_context_retrieval.py:143-144` | `~/.engram/smart-retrieval/jai-context/` |
+| `RHIZOMA_MODE` | `src/rhizoma.py:134` | `read` |
+| `RHIZOMA_WIKI_PATH` / `RHIZOMA_SIDECAR_PATH` | `src/rhizoma.py:143-144` | `~/.engram/smart-retrieval/jai-context/` |
 | `NAN_INVALIDATIONS_PATH` | `src/contradiction.py:143` | beside provenance ledger |
 
 New knobs (all **new**, all env-only; the first two are inert when unset):
 
 | Env | Module | Values | Default |
 | --- | --- | --- | --- |
-| `JAI_CTX_MEMORY_LAYERS` | `src/memory_stack.py` | comma-separated adapter names | unset = empty stack |
-| `JAI_CTX_GRAPH_ADAPTER` | `src/graph_ports.py` | registered graph adapter name | unset = no graph port |
-| `JAI_CTX_WIKI_DIR` | `src/wiki_form.py:123,507` | directory path | unset/blank → `~/.jai-context/wiki` `[verified]`; writes only via `write_index`/`append_log`, read-only/lint never write |
+| `RHIZOMA_MEMORY_LAYERS` | `src/memory_stack.py` | comma-separated adapter names | unset = empty stack |
+| `RHIZOMA_GRAPH_ADAPTER` | `src/graph_ports.py` | registered graph adapter name | unset = no graph port |
+| `RHIZOMA_WIKI_DIR` | `src/wiki_form.py:123,507` | directory path | unset/blank → `~/.jai-context/wiki` `[verified]`; writes only via `write_index`/`append_log`, read-only/lint never write |
 
 **Settings-bridge risk (recorded, L7):** `tools/settings/settings_bridge.py:46-77`
 is a shared surface (consumed by the plugin settings, `install.sh`, and
@@ -569,7 +575,7 @@ stdlib-only, inert by default, `dependencies = []` unchanged (commits from the t
   through `ContextRetrieval.context(query, max_tokens, scope, top_k)`, the MCP/Pi `build_context`
   tool and the settings bridge.
 - **Scope filters and local-only guard** (`c956d67`, `8a14a9f`, `ce3d723`): per-agent/project/user
-  scope filtering (S3) on the retrieval surfaces, and `JAI_CTX_LOCAL_ONLY` rejecting non-loopback
+  scope filtering (S3) on the retrieval surfaces, and `RHIZOMA_LOCAL_ONLY` rejecting non-loopback
   embed/rerank endpoints at every construction boundary (S9), with auto-selection degrading to
   keyword under a rejected configuration (`b162b83`).
 - **Measured reflection evidence** (`bench/reflection_eval.py`, `cd2a13e`): the dreaming pass
@@ -745,7 +751,7 @@ numbers are **verified** (read/measured in this repository).
 | --- | --- | --- | --- | --- |
 | DNA | MemoryManager durable ledger | `src/memory_manager.py` (`76e3a9d`) | opt-in `path=`, versioned deterministic JSON, atomic replace after every mutation | restart fidelity 34/34 exact values |
 | DNA | episodic log | `src/memory_stack.py` (`60f1764`) | versioned JSON append-only log, atomic, loud | 2/2 episodes exact, provenance 2/2, 0 duplicates across restart |
-| DNA | long-term adapter JSON; facade wiki/provenance/links/invalidations sidecars | `src/memory_stack.py`, `src/jai_context_retrieval.py` | durable records and append-only sidecars | checksum-exact across backup restore (4/4, `8d2c86c`) |
+| DNA | long-term adapter JSON; facade wiki/provenance/links/invalidations sidecars | `src/memory_stack.py`, `src/rhizoma.py` | durable records and append-only sidecars | checksum-exact across backup restore (4/4, `8d2c86c`) |
 | DNA | MemoryGraph sqlite sidecar | `src/memory_graph.py` | bitemporal relations with validity windows; no delete/invalidate verb | read-only, one-hop budget (storage audit, §5.8) |
 | DNA | retention archival | `src/memory_retention.py` (`89dafe7`) | append-only `archived_at` stamp; nothing deleted or edited | `no_item_deleted` true (retention slice) |
 | DNA | A2A envelope | `src/memory_envelope.py` (`2c33f6f`) | portable DNA transcript, `envelope_version` 1, append-only merge | merge conflict-preserving: added 2 / already_present 1 / conflicting 1 |
@@ -760,7 +766,7 @@ numbers are **verified** (read/measured in this repository).
 | RNA | metamemory confidence | `src/metamemory.py` (`7daff62`, `13b6146`) | confidence from ranking results | ECE 4/7 (≈0.571) on the calibration slice |
 | RNA | transactive index | `src/memory_transactive.py` (`d881f74`) | read-only who-knows-what index over DNA/scopes | transactive slice |
 | RNA | exact keyword index | `src/keyword_index.py` (`6a18247`, top-k optimization `5009b81`, opt-in wiring `de8b26a`) | token→posting inverted index; scores exactly the shipped `keyword_score`; partial-selection top-k search; opt-in, no persistence — rebuildable from the corpus; wired into the keyword branch behind `keyword_index=True` (`SmartRetrieval` / facade), default off, recomputed per search (no stale cache) | exact top-k equality at 500–64 000 docs; after the top-k optimization p50 speedup 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000; the 16 000 p95 anomaly eliminated (local record §28.1); opt-in integration (local record §29): byte-identical parity proven by 15 differential tests, ranking speedup 2.0–2.6x (p50/p95, 2 000–16 000 docs), end-to-end ~1.1x diluted by the shared candidate build, per-search index build 27–224 ms (`warmup_ms`) |
-| Translation | SmartRetrieval ranking/fusion, gating/tiering | `src/smart_retrieval.py`, `src/fusion.py`, `src/gating.py` | per-query output handed to the caller; never stored | measured ranking evidence (§5.5) |
+| Translation | SmartRetrieval ranking/fusion, gating/tiering | `src/rhizoma_core.py`, `src/fusion.py`, `src/gating.py` | per-query output handed to the caller; never stored | measured ranking evidence (§5.5) |
 | Translation | context builder bundle | `src/context_builder.py` | token-budgeted assembly; not stored | tokens/packing metrics |
 | Translation | scope guard (fidelity mechanism) | `src/memory_scope_guard.py` (`bb7c9b0`) | opt-in deny-unscoped enforcement at the storage boundary | guarded 3/12 vs raw 12/12, denied 9, 0 leaks |
 
@@ -840,7 +846,7 @@ staying gated on a measured semantic ANN bottleneck (`design/audit-integration.m
 6. **Resolved.** `ExpandPortAdapter` in `src/graph_ports.py` is the opt-in
    bridge from `GraphPort.traverse` (multi-hop) to the existing
    `SmartRetrieval(relationships=None)` slot that calls `.expand(facts)`
-   (`src/smart_retrieval.py:772-777`): a plain object returning the local
+   (`src/rhizoma_core.py:772-777`): a plain object returning the local
    `PortExpansion` twin (`facts`, `candidates`, `added`), never wired by
    default, with `depth=1` reproducing the one-hop semantics and `depth>1` an
    explicit caller choice. The §5.5 one-hop contract of `src/memory_graph.py`
@@ -874,13 +880,13 @@ Local evidence (`path:line`, all read for this document):
   `resolve_candidate_name:519`, `resolve_candidate_source:544`.
 - `src/stores.py`: `_JsonFileCache:115`, journal/compaction `:238-369`,
   `EmbeddingStore:407`, `RerankStore:599`.
-- `src/jai_context_retrieval.py`: `_LINK_RE:199`, `derive_links:500`,
+- `src/rhizoma.py`: `_LINK_RE:199`, `derive_links:500`,
   facade `ContextRetrieval:613`, injection slots `:640-650`,
   `ingest_note:808` (idempotence).
-- `src/smart_retrieval.py:95-115` injection slots; `src/fusion.py:14` weights;
+- `src/rhizoma_core.py:95-115` injection slots; `src/fusion.py:14` weights;
   `src/gating.py:475` `AdaptiveRouter` Protocol; `src/providers.py:126`
   `Provider` ABC; `src/provider_config.py:118,312` registry + `register_provider`.
-- `tools/mcp/jai_context_retrieval_mcp.py:354` `get_memory_graph` (read-only,
+- `tools/mcp/rhizoma_mcp.py:354` `get_memory_graph` (read-only,
   never created); `tools/settings/settings_bridge.py:46-77` shared settings→env
   map (risk recorded).
 - `pyproject.toml:20` `dependencies = []`; `:53` `testpaths` (parent spot-check

@@ -1,7 +1,7 @@
 # Neo4j Docker spike — structural parity of multi-hop traversal against the stdlib adapters
 
 Date: 2026-12-15
-Repository: `jai-context-retrieval`
+Repository: `jai-context-retrieval` (now `rhizoma`; directory rename pending)
 Scope: the structural half of falsifier 1 in
 `/Users/javitxy/workspaces/ai_suite/research/graph-memory-wiki-layers/conclusions.md`,
 run with a real local Neo4j under Docker after explicit human authorization

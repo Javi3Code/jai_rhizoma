@@ -1,6 +1,6 @@
 # Benchmark Results
 
-This directory contains the benchmarking suite for the `jai-context-retrieval` module and the LEGO composition.
+This directory contains the benchmarking suite for the `rhizoma` module (`rhizoma_core`; the legacy module name `smart_retrieval` stays importable as a shim) and the LEGO composition. The product CLI is `rhiz` (legacy alias `jai-ctx`); the env family is `RHIZOMA_*` with the legacy chain `JAI_CTX_*` > `NAN_*` > default. No measured number below changed with the rebrand.
 
 ## Arms
 

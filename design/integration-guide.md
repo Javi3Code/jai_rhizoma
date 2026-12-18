@@ -1,18 +1,26 @@
-# Integration and extension guide — adopting and scaling JAI Context Retrieval
+# Integration and extension guide — adopting and scaling Rhizoma
 
 Tracked guide for adopting the product and extending it without touching core.
 Every symbol and path below is verified in the repository at the time of writing;
 the ten-key result contract and `dependencies = []` are frozen (§4).
 
+**Rhizoma rebrand (T5):** the product was renamed from JAI Context Retrieval; every address below
+is the new one. The compatibility chain keeps the old installs working: the legacy import shims
+(`smart_retrieval`, `jai_context_retrieval`, `jai_cli`), the env chain `RHIZOMA_*` > `JAI_CTX_*` >
+`NAN_*` > default, the settings file chain `rhizoma.json` → `jai-context-retrieval.json` →
+`smart-retrieval.json` (overrides `RHIZOMA_SETTINGS` > `SMART_RETRIEVAL_SETTINGS`), the CLI alias
+`jai-ctx`, the MCP legacy shim `tools/mcp/jai_context_retrieval_mcp.py`, the legacy schema
+`jai-memory-view/1`, and the unchanged derived state dir `~/.engram/smart-retrieval/`.
+
 ## 1. Product surfaces
 
 | Surface | Entry point | What it is for | One-liner | Constraints |
 | --- | --- | --- | --- | --- |
-| Library | `from smart_retrieval import SmartRetrieval` (`src/smart_retrieval.py`); facade `from jai_context_retrieval import ContextRetrieval` (`src/jai_context_retrieval.py`) | rank/reorder candidates you already have; the facade adds wiki/provenance side channels | `SmartRetrieval().smart_search(q, keyword_results=rows)` | never raises at call time; degrades to keyword with `degraded_reason`; `ContextRetrieval` mode `read` (default) writes nothing, `full` writes only its own wiki/provenance sidecars (`JAI_CTX_MODE`) |
-| CLI | `jai-ctx` (`pyproject.toml` `[project.scripts]` → `jai_cli:main`, `src/jai_cli.py`; also `python -m jai_cli`) | unified product CLI: `search`, `context`, `export-view`, `backup`, `restore`, `cache` (`stats`/`verify`/`compact`/`reset`), `envelope merge` | `jai-ctx search --query "modelo NaN"` | exit codes 0 (JSON on stdout) / 1 (runtime or validation error) / 2 (usage); never prints a credential, starts no network of its own |
-| MCP server | `tools/mcp/jai_context_retrieval_mcp.py` (stdio; `main()` serves `tools/list` + `tools/call`) | expose the tools to Pi / Gentle Shell over MCP | registration key `smart_retrieval`, prefix `mcp__smart_retrieval__` | current shipped surface: exactly **6 tools** — `smart_search`, `find_related`, `build_context` plus the three pure read-only memory-OS curation tools `prospective_due`, `transactive_who_knows`, `schema_derive` (always published, no switch; `b50c68f`). The Pi extension keeps its own three native registrations. `tools/list` returns only enabled tools; a disabled tool fails with an error naming its switch |
-| Pi extension | `pi/jai-context-retrieval/index.ts` (`register(pi)`) | host plugin: settings → env, tool registration | settings file `~/.pi/agent/jai-context-retrieval.json` (legacy fallback `smart-retrieval.json`) | `transport` is `"native"` or `"mcp"`, never both; `enabled: false` registers nothing; `build_context` is always loaded in both transports; the native registration stays three tools (`smart_search`, `find_related`, `build_context`) — the six-tool surface belongs to the plain MCP server |
-| GPUI memory view | `gpui-memory-view/` crate (`jai-memory-view`) + demo binary | read-only native-canvas memory-graph view; offline, no webview | `cargo run --bin memory-view-demo` | view never writes the corpus; bad graphs fail with a reason as data, never a panic; embed via `MemoryView::new(model, cx)` (see [gpui-memory-view/README.md](../gpui-memory-view/README.md)) |
+| Library | `from rhizoma_core import SmartRetrieval` (`src/rhizoma_core.py`); facade `from rhizoma import ContextRetrieval` (`src/rhizoma.py`) — the legacy imports `smart_retrieval` / `jai_context_retrieval` / `jai_cli` stay as re-export shims | rank/reorder candidates you already have; the facade adds wiki/provenance side channels | `SmartRetrieval().smart_search(q, keyword_results=rows)` | never raises at call time; degrades to keyword with `degraded_reason`; `ContextRetrieval` mode `read` (default) writes nothing, `full` writes only its own wiki/provenance sidecars (`RHIZOMA_MODE`, legacy `JAI_CTX_MODE`) |
+| CLI | `rhiz` (`pyproject.toml` `[project.scripts]` → `rhizoma_cli:main`, `src/rhizoma_cli.py`; legacy alias `jai-ctx`; also `python -m rhizoma_cli`) | unified product CLI: `search`, `context`, `export-view`, `backup`, `restore`, `cache` (`stats`/`verify`/`compact`/`reset`), `envelope merge` | `rhiz search --query "modelo NaN"` | exit codes 0 (JSON on stdout) / 1 (runtime or validation error) / 2 (usage); never prints a credential, starts no network of its own |
+| MCP server | `tools/mcp/rhizoma_mcp.py` (stdio; `main()` serves `tools/list` + `tools/call`; the legacy path `tools/mcp/jai_context_retrieval_mcp.py` stays as a compatibility shim for direct callers) | expose the tools to Pi / Gentle Shell over MCP | registration key `rhizoma`, prefix `mcp__rhizoma__` | current shipped surface: exactly **6 tools** — `smart_search`, `find_related`, `build_context` plus the three pure read-only memory-OS curation tools `prospective_due`, `transactive_who_knows`, `schema_derive` (always published, no switch; `b50c68f`). The Pi extension keeps its own three native registrations. `tools/list` returns only enabled tools; a disabled tool fails with an error naming its switch |
+| Pi extension | `pi/rhizoma/index.ts` (`register(pi)`) | host plugin: settings → env, tool registration | settings file `~/.pi/agent/rhizoma.json` (env override `RHIZOMA_SETTINGS`, legacy `SMART_RETRIEVAL_SETTINGS`; legacy file chain `jai-context-retrieval.json` → `smart-retrieval.json`) | `transport` is `"native"` or `"mcp"`, never both; `enabled: false` registers nothing; `build_context` is always loaded in both transports; the native registration stays three tools (`smart_search`, `find_related`, `build_context`) — the six-tool surface belongs to the plain MCP server |
+| GPUI memory view | `gpui-memory-view/` crate (`rhizoma-view`, lib `rhizoma_view`, schema `rhizoma-view/1` with the legacy `jai-memory-view/1` still accepted) + demo binary `memory-view-demo` | read-only native-canvas memory-graph view; offline, no webview | `cargo run --bin memory-view-demo` | view never writes the corpus; bad graphs fail with a reason as data, never a panic; embed via `MemoryView::new(model, cx)` (see [gpui-memory-view/README.md](../gpui-memory-view/README.md)) |
 | A2A envelope | `src/memory_envelope.py` | portable scoped memory records between agents (`envelope_version` 1) | `write_envelope(path, export_envelope(records, agent=...))` | transport ≠ auth: no network, no signing, no encryption; the receiver must apply its own scope guard (§2) |
 
 ## 2. Adoption recipes
@@ -20,15 +28,15 @@ the ten-key result contract and `dependencies = []` are frozen (§4).
 **Local-only mode** — the privacy switch (`src/provider_config.py`: `resolve_local_only`, `enforce_local_only`):
 
 ```bash
-export JAI_CTX_LOCAL_ONLY=1        # truthy: 1/true/yes/on; no legacy name
+export RHIZOMA_LOCAL_ONLY=1        # truthy: 1/true/yes/on; legacy `JAI_CTX_LOCAL_ONLY`
 ```
 
 A stated non-loopback embed/rerank endpoint then raises `ValueError` naming the setting; auto-selection degrades to the keyword pool (reason `local_only_rejected`), explicit construction keeps raising. A remote default *without* a credential is not refused — nothing would send anywhere.
 
-**Install preset with local omlx embeddings** — shipped by `pi/jai-context-retrieval/settings.example.json` (a settings artifact, not code):
+**Install preset with local omlx embeddings** — shipped by `pi/rhizoma/settings.example.json` (a settings artifact, not code):
 
 ```bash
-./install.sh    # or copy settings.example.json to ~/.pi/agent/jai-context-retrieval.json
+./install.sh    # or copy settings.example.json to ~/.pi/agent/rhizoma.json
 # embeddings: http://127.0.0.1:8082/v1, Qwen3-Embedding-8B-4bit-DWQ; rerank stays on the shared fallback
 ```
 
@@ -85,12 +93,12 @@ build 27–224 ms reported as `warmup_ms`; the bench loop disables cyclic GC
 **Backup / restore and cache maintenance** (`src/memory_backup.py`, `src/cache_maintenance.py`):
 
 ```bash
-jai-ctx backup --out bundle.zip ~/.engram/smart-retrieval/embeddings.json   # deterministic, sha256 manifest
-jai-ctx restore bundle.zip --target ./restore          # two-phase: validate, then write; overwrite refused by name
-jai-ctx cache stats  ~/.engram/smart-retrieval/embeddings.json   # read-only JSON shape
-jai-ctx cache verify ~/.engram/smart-retrieval/embeddings.json   # replay snapshot + journal
-jai-ctx cache compact ~/.engram/smart-retrieval/embeddings.json  # fold journal, atomically
-jai-ctx cache reset  ~/.engram/smart-retrieval/embeddings.json --backup ./cache-backup   # verified move before purge
+rhiz backup --out bundle.zip ~/.engram/smart-retrieval/embeddings.json   # deterministic, sha256 manifest
+rhiz restore bundle.zip --target ./restore          # two-phase: validate, then write; overwrite refused by name
+rhiz cache stats  ~/.engram/smart-retrieval/embeddings.json   # read-only JSON shape
+rhiz cache verify ~/.engram/smart-retrieval/embeddings.json   # replay snapshot + journal
+rhiz cache compact ~/.engram/smart-retrieval/embeddings.json  # fold journal, atomically
+rhiz cache reset  ~/.engram/smart-retrieval/embeddings.json --backup ./cache-backup   # verified move before purge
 ```
 
 `migrate_sidecar` refuses unknown sidecar versions loudly (`UnsupportedSidecarVersionError`).
@@ -105,15 +113,15 @@ write_envelope("outbox.json", env)
 report = merge_envelopes(parse_envelope(local), parse_envelope(incoming))  # append-only, MergeReport
 ```
 
-Or `jai-ctx envelope merge local.json incoming.json --out merged.json`. **Warning:** the envelope carries scope but the library does not enforce it on import — the receiver must apply its own `GuardedCandidateSource` (or `enforce_scope`) before ingesting; transport is not auth.
+Or `rhiz envelope merge local.json incoming.json --out merged.json`. **Warning:** the envelope carries scope but the library does not enforce it on import — the receiver must apply its own `GuardedCandidateSource` (or `enforce_scope`) before ingesting; transport is not auth.
 
 **Export to the GPUI view + embedding the crate**:
 
 ```bash
-jai-ctx export-view --out graph.json --demo            # or --from-file nodes.json --relations-file rels.json
+rhiz export-view --out graph.json --demo            # or --from-file nodes.json --relations-file rels.json
 ```
 
-`src/memory_view_export.py` (`export_graph`, `graph_to_json`, `write_graph`, `SCHEMA_ID = "jai-memory-view/1"`) writes the canonical, atomically-written graph JSON. The Rust host embeds it (`gpui-memory-view/README.md`):
+`src/memory_view_export.py` (`export_graph`, `graph_to_json`, `write_graph`, `SCHEMA_ID = "rhizoma-view/1"`; the reader still accepts the legacy `jai-memory-view/1`) writes the canonical, atomically-written graph JSON. The Rust host embeds it (`gpui-memory-view/README.md`):
 
 ```rust
 let view = cx.new(|cx| MemoryView::new(model, cx)
@@ -123,17 +131,17 @@ let view = cx.new(|cx| MemoryView::new(model, cx)
 
 ## 3. Extension points (add without modifying core)
 
-**Provider** — `register_provider(name, factory)` in `src/provider_config.py` adds a name to `PROVIDER_REGISTRY` (duplicate names raise unless `replace=True`; `auto` is refused). Config chains are ordered tuples — `EMBED_BASE_URL_CHAIN`, `EMBED_API_KEY_CHAIN`, `EMBED_MODEL_CHAIN` (+ `RERANK_*`) — most specific first: `JAI_CTX_EMBED_*` beats `NAN_EMBED_*` beats the shared `NAN_BASE_URL`/`NAN_API_KEY`. Resolution order overall: explicit argument → `JAI_CTX_*` → legacy `NAN_*` → default.
+**Provider** — `register_provider(name, factory)` in `src/provider_config.py` adds a name to `PROVIDER_REGISTRY` (duplicate names raise unless `replace=True`; `auto` is refused). Config chains are ordered tuples — `EMBED_BASE_URL_CHAIN`, `EMBED_API_KEY_CHAIN`, `EMBED_MODEL_CHAIN` (+ `RERANK_*`) — most specific first: `RHIZOMA_EMBED_*` beats `JAI_CTX_EMBED_*` beats `NAN_EMBED_*` beats the shared `NAN_BASE_URL`/`NAN_API_KEY`. Resolution order overall: explicit argument → `RHIZOMA_*` → legacy `JAI_CTX_*` → legacy `NAN_*` → default.
 
 **Candidate source** — `src/candidate_store.py`. `CandidateStore` is a structural Protocol (`name`, `last_error`, `is_available`, `search`, `add`, `upsert`, `delete`); register with `register_candidate_source(name, factory, *, replace=False)` (shipped names — `engram`, `memory`, `caller` — are not taken over without `replace=True`), select with `NAN_CANDIDATE_SOURCE` via `resolve_candidate_name` (unknown value raises; a typo never looks like a working configuration). Read-only adapters (`EngramCandidateStore`) refuse writes with `ReadOnlyCandidateStoreError`; writable ones (`InMemoryCandidateStore`, `CallerCandidateStore`) are all-or-nothing on batches. Scope filtering reuses `normalize_scope` / `scope_matches` (`kind`, `project`, `user`, `agent`, `visibility` exact; `min_trust`; inclusive `since`/`until`).
 
-**Memory port adapter** — `src/memory_stack.py`. `MemoryPort` is structural (`name`, `read`, `write`); register with `register_adapter(name, adapter)`, select with `JAI_CTX_MEMORY_LAYERS` (blank/`off`/`-` = empty stack; unknown raises). `LAYER_ORDER` (`l1`, `l2`, `ram`, `gpu`, `disk`) and `FUNCTIONAL_LEVELS` (L0–L5: `working`, `short_term`, `long_term`, `knowledge`, `episodic`, `relational`) are disjoint vocabularies; `MemoryManager` composes the functional levels.
+**Memory port adapter** — `src/memory_stack.py`. `MemoryPort` is structural (`name`, `read`, `write`); register with `register_adapter(name, adapter)`, select with `RHIZOMA_MEMORY_LAYERS` (legacy `JAI_CTX_MEMORY_LAYERS`; blank/`off`/`-` = empty stack; unknown raises). `LAYER_ORDER` (`l1`, `l2`, `ram`, `gpu`, `disk`) and `FUNCTIONAL_LEVELS` (L0–L5: `working`, `short_term`, `long_term`, `knowledge`, `episodic`, `relational`) are disjoint vocabularies; `MemoryManager` composes the functional levels.
 
-**Graph port** — `src/graph_ports.py`. `register_graph_adapter(name, adapter)` / `resolve_graph_adapter` / `configured_graph_adapter` (`JAI_CTX_GRAPH_ADAPTER`; blank/`off`/`-` → `None`, unknown raises). Shipped adapters: `InMemoryGraphAdapter` and `SqliteCTEAdapter` (stdlib recursive CTE, cycle-safe, budgeted; read-only never creates or writes); `adapt_relations` bridges a `MemoryGraph`. `ExpandPortAdapter(port, depth=1)` is the opt-in bridge to `SmartRetrieval(relationships=...)`, never wired by default. Local Neo4j: `src/neo4j_port.py`, registered explicitly with `register_neo4j_adapter()`, driver imported lazily ([design/neo4j-local-support.md](neo4j-local-support.md)).
+**Graph port** — `src/graph_ports.py`. `register_graph_adapter(name, adapter)` / `resolve_graph_adapter` / `configured_graph_adapter` (`RHIZOMA_GRAPH_ADAPTER`, legacy `JAI_CTX_GRAPH_ADAPTER`; blank/`off`/`-` → `None`, unknown raises). Shipped adapters: `InMemoryGraphAdapter` and `SqliteCTEAdapter` (stdlib recursive CTE, cycle-safe, budgeted; read-only never creates or writes); `adapt_relations` bridges a `MemoryGraph`. `ExpandPortAdapter(port, depth=1)` is the opt-in bridge to `SmartRetrieval(relationships=...)`, never wired by default. Local Neo4j: `src/neo4j_port.py`, registered explicitly with `register_neo4j_adapter()`, driver imported lazily ([design/neo4j-local-support.md](neo4j-local-support.md)).
 
 **Vector index seam** — the seam is `register_candidate_source`, and the lazy-import rule is testable: `OPTIONAL_VECTOR_MODULES` (`faiss`, `faiss_cpu`, `hnswlib`, `pgvector`, `psycopg`, `psycopg2`, `qdrant_client`, `chromadb`) is never imported at load — an adapter for one is a factory registered at runtime, and its import lives there (`tests/test_candidate_store.py` pins both). Qdrant-class vector backends stay **deferred** — they are not required and must not be added on preference. The measured reopen condition (`design/audit-integration.md` §5.10.1, `design/memory-architecture.md`): the p95/corpus clauses are **triggered** — `bench/scaling_bench.py` (seed 42, 20 queries, top_k 10) measured p95 crossing 200 ms between 16 000 and 32 000 docs (p50/p95 126.80/182.42 → 261.54/370.79 ms) and 500 ms between 32 000 and 64 000 (261.54/370.79 → 507.55/636.46 ms); the ≳50 000 clause is met at 64 000 (p95 636.46 ms) — linear (128× corpus → 140× p50, 147× p95). The first answer shipped: the stdlib **exact keyword index** (`src/keyword_index.py`, opt-in) — scores exactly the shipped `keyword_score`, no persistence (derived RNA); measured exact at 500–64 000 docs; after the top-k partial-selection optimization (`5009b81`) the p50 speedup is 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000, and the recorded 16 000-doc p95 dense-posting anomaly is **eliminated** (index p95 2.025 ms vs exhaustive 115.60 ms at 16 000; the residual 64 000 p95 is an intermittent GC/allocation pause in the bench process, not algorithmic; `bench/keyword_index_bench.py`; local record §27.4 and §28.1). It is now **wired behind the explicit opt-in flag** (`de8b26a`, local record §29): `SmartRetrieval(keyword_index=True)` / `ContextRetrieval(keyword_index=True)`, default off with byte-identical parity proven (15 differential tests); ranking speedup 2.0–2.6x, end-to-end ~1.1x diluted by the shared candidate build. A semantic ANN bottleneck remains a separate, untested clause. The criterion is a measured trigger, never a preference.
 
-**New MCP tool** — add the descriptor to the `TOOLS` dict in `tools/mcp/jai_context_retrieval_mcp.py` (name, description, `inputSchema`), a `run_*` handler on the shared execution path, and a structured error for the disabled case naming the switch; `tools/list` and `handle_call` pick it up through `enabled_tool_names()`. Test it in `tools/mcp/test_mcp.py`, which sets `NAN_TELEMETRY_MODE=test` itself so harness calls never pollute the real log.
+**New MCP tool** — add the descriptor to the `TOOLS` dict in `tools/mcp/rhizoma_mcp.py` (name, description, `inputSchema`), a `run_*` handler on the shared execution path, and a structured error for the disabled case naming the switch; `tools/list` and `handle_call` pick it up through `enabled_tool_names()`. Test it in `tools/mcp/test_mcp.py`, which sets `NAN_TELEMETRY_MODE=test` itself so harness calls never pollute the real log.
 
 **New bench instrument** — `bench/` is the lab: add a deterministic, offline, seeded slice (pattern: `bench/memory_eval.py` ability keys, `bench/scaling_bench.py`, `bench/reflection_eval.py`), record figures in `bench/README.md` and the local `docs/benchmark.md` record, and keep the rule: own scenario only, no external dataset, no comparative percentage claims (S18, §4).
 
@@ -172,5 +180,5 @@ python3 bench/scaling_bench.py                              # linear-scan scalin
 python3 bench/audit_queries.py                              # proves paraphrases share no content word
 ```
 
-The CLI itself is verifiable with `jai-ctx --help` and each subcommand's `--help`;
-every command documents its exit codes in its epilog (`src/jai_cli.py`).
+The CLI itself is verifiable with `rhiz --help` and each subcommand's `--help` (legacy alias
+`jai-ctx`); every command documents its exit codes in its epilog (`src/rhizoma_cli.py`).
