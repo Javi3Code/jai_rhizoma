@@ -1,0 +1,2 @@
+error: E_UNRESOLVED_AXIS: declared path does not exist: design/video/runs/2026-12-18-rhizoma-promo-refresh/verdict.md (from design/video/runs/2026-12-18-rhizoma-promo-refresh/verdict.md)
+exit=1

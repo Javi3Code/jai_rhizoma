@@ -1,0 +1,16 @@
+{
+  "engine": "canvas-svg (promo/scene.html) via chrome-headless-shell CDP",
+  "browser": "/Users/javitxy/Library/Caches/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell",
+  "browserVersion": "HeadlessChrome/159.0.8154.6",
+  "scene": "promo/scene.html",
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "frames": 900,
+  "prefix": "frame-",
+  "firstTime": 0,
+  "lastTime": 29.966666666666665,
+  "startedAt": "2026-12-18T20:53:54.535Z",
+  "finishedAt": "2026-12-18T20:55:35.435Z",
+  "ok": true
+}

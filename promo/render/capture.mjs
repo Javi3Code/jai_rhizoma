@@ -6,6 +6,9 @@
  *
  *   node promo/render/capture.mjs <outDir> --times 1.5,3,5.5
  *   node promo/render/capture.mjs <outDir> --all [--fps 30]
+ *
+ * Frames are written as frame-0000.png … (4-digit index, the name gate 3 reads),
+ * plus a receipt.json with the times, the browser binary and the wall time.
  */
 import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -23,13 +26,16 @@ mkdirSync(outDir, { recursive: true })
 
 let times = []
 let fps = 30
+let prefix = 'frame-'
 for (let i = 1; i < argv.length; i++) {
   if (argv[i] === '--times') times = argv[++i].split(',').map(Number)
   else if (argv[i] === '--all') { const dur = 30; for (let f = 0; f < dur * fps; f++) times.push(f / fps) }
   else if (argv[i] === '--fps') fps = Number(argv[++i])
+  else if (argv[i] === '--prefix') prefix = argv[++i]
 }
 if (!times.length) { console.error('need --times or --all'); process.exit(1) }
 
+const startedAt = new Date().toISOString()
 const chrome = spawn(CHROME, [
   `--remote-debugging-port=${PORT}`,
   '--headless', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
@@ -100,12 +106,23 @@ for (let i = 0; i < times.length; i++) {
     format: 'png', captureBeyondViewport: false,
     clip: { x: 0, y: 0, width: W, height: H, scale: 1 }
   }, S)
-  const name = `f_${String(i).padStart(5, '0')}_t${t.toFixed(3)}.png`
+  const name = `${prefix}${String(i).padStart(4, '0')}.png`
   writeFileSync(join(outDir, name), Buffer.from(shot.data, 'base64'))
   written++
   if (i % 100 === 0 || i === times.length - 1) process.stdout.write(`\r${i + 1}/${times.length} t=${t.toFixed(2)}s`)
 }
 console.log(`\ncaptured ${written} frames -> ${outDir}`)
+const receipt = {
+  engine: 'canvas-svg (promo/scene.html) via chrome-headless-shell CDP',
+  browser: CHROME,
+  browserVersion: ver.Browser,
+  scene: 'promo/scene.html',
+  width: W, height: H, fps, frames: written,
+  prefix, firstTime: times[0], lastTime: times[times.length - 1],
+  startedAt, finishedAt: new Date().toISOString(),
+  ok: true,
+}
+writeFileSync(join(outDir, '..', 'capture-receipt.json'), JSON.stringify(receipt, null, 2) + '\n')
 try { ws.close() } catch {}
 chrome.kill('SIGKILL')
 process.exit(0)

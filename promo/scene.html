@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=1920, height=1080">
-<title>JAI Context Retrieval — promo 30s</title>
+<title>Rhizoma — el pensamiento en red — promo 30s</title>
 <style>
   :root{
     --bg:#070b12; --panel:#0d1420; --panel2:#111a29; --line:#1c2839; --line2:#2a3a52;
@@ -31,11 +31,23 @@
   #vignette{position:absolute;inset:24px;pointer-events:none;
     background:radial-gradient(120% 100% at 50% 50%, transparent 58%, rgba(0,0,0,.42) 100%)}
 
+  /* ambient rhizome root network: inset 64px, the same safe margin the text obeys */
+  #roots{position:absolute;inset:64px;pointer-events:none;opacity:0;overflow:hidden;
+    -webkit-mask-image:radial-gradient(68% 70% at 50% 50%, black 30%, transparent 88%);
+    mask-image:radial-gradient(68% 70% at 50% 50%, black 30%, transparent 88%)}
+  #rootSvg{position:absolute;left:0;top:0;width:1792px;height:952px}
+  #rootSvg .root{fill:none;stroke:var(--teal);stroke-width:1.6;stroke-linecap:round;opacity:.42}
+  #rootSvg .node{fill:var(--teal);opacity:.55}
+  #rootSvg .pulse{fill:#d9fff7;opacity:0}
+
   /* ---------- persistent chrome ---------- */
   #chromeTop{position:absolute;left:120px;right:120px;top:66px;height:36px;pointer-events:none}
   #brandBox{display:flex;align-items:center;gap:14px}
-  #brandMark{width:12px;height:12px;border-radius:3px;background:var(--teal)}
-  #brandText{font-family:var(--mono);font-size:29px;letter-spacing:.16em;color:var(--dim);line-height:36px}
+  #brandMark{width:26px;height:26px;display:block}
+  #brandMark path{fill:none;stroke:var(--teal);stroke-width:2.4;stroke-linecap:round}
+  #brandMark circle{fill:var(--teal)}
+  #brandMark .tip{fill:var(--blue)}
+  #brandText{font-family:var(--mono);font-size:29px;letter-spacing:.24em;color:var(--muted);line-height:36px}
   .chap{position:absolute;right:0;top:0;font-family:var(--mono);font-size:29px;letter-spacing:.14em;
     color:var(--muted);line-height:36px;opacity:0;white-space:nowrap}
   #railTrack{position:absolute;left:120px;right:120px;bottom:68px;height:4px;border-radius:2px;
@@ -78,8 +90,12 @@
 
   /* ---------- B · semantic layer ---------- */
   #scB{padding:118px 120px 128px;display:flex;flex-direction:column;justify-content:center}
-  #bTitle{font-size:88px;line-height:1.05;font-weight:780;letter-spacing:-.02em}
+  #bTitle{font-size:88px;line-height:1.05;font-weight:780;letter-spacing:-.02em;display:flex;align-items:center;gap:26px}
   #bTitle span{color:var(--teal)}
+  #bGlyph{width:84px;height:84px;flex:0 0 84px}
+  #bGlyph path{fill:none;stroke:var(--teal);stroke-width:2.4;stroke-linecap:round}
+  #bGlyph circle{fill:var(--teal)}
+  #bGlyph .tip{fill:var(--blue)}
   #bSub{margin-top:12px;font-size:34px;line-height:42px;color:var(--muted)}
   #flow{display:flex;align-items:center;margin-top:40px;height:160px}
   .node{position:relative;flex:1;height:160px;display:flex;flex-direction:column;align-items:center;
@@ -88,8 +104,8 @@
     background:linear-gradient(180deg, rgba(17,26,41,.94), rgba(10,16,26,.94))}
   .node .lbl{font-size:32px;font-weight:680;line-height:38px}
   .node .tech{font-family:var(--mono);font-size:29px;line-height:36px;color:var(--dim);white-space:nowrap}
-  .arrow{flex:0 0 60px;display:flex;align-items:center;justify-content:center}
-  .arrow svg{width:60px;height:22px;overflow:visible}
+  .arrow{flex:0 0 44px;display:flex;align-items:center;justify-content:center}
+  .arrow svg{width:44px;height:22px;overflow:visible}
   .arrow path{stroke:var(--line2);stroke-width:2;fill:none}
   .arrow polygon{fill:var(--line2)}
   .arrow .pdot{fill:var(--teal);opacity:0}
@@ -160,8 +176,14 @@
   /* ---------- E · close ---------- */
   #scE{display:flex;flex-direction:column;align-items:center;justify-content:center;
     padding:120px 120px 130px;gap:28px;text-align:center}
-  #eBrand{font-size:112px;line-height:1.04;font-weight:800;letter-spacing:-.03em}
+  #eBrand{font-size:128px;line-height:1.04;font-weight:800;letter-spacing:-.02em;
+    display:flex;align-items:center;gap:34px;justify-content:center}
   #eBrand span{color:var(--teal)}
+  #eGlyph{width:118px;height:118px;flex:0 0 118px}
+  #eGlyph path{fill:none;stroke:var(--teal);stroke-width:2.2;stroke-linecap:round}
+  #eGlyph circle{fill:var(--teal)}
+  #eGlyph .tip{fill:var(--blue)}
+  #eTag2{font-size:32px;line-height:42px;color:var(--muted)}
   #ePipe{font-family:var(--mono);font-size:34px;line-height:42px;color:var(--amber);
     border:1px solid var(--line);border-radius:14px;padding:14px 32px;background:rgba(13,20,32,.88)}
   #eRule{width:340px;height:2px;background:linear-gradient(90deg,transparent,var(--line2),transparent)}
@@ -173,11 +195,12 @@
 <body>
 <div id="stage">
   <div id="grid"></div>
+  <div id="roots"><svg id="rootSvg" viewBox="0 0 1792 952" width="1792" height="952"></svg></div>
   <div id="vignette"></div>
 
   <!-- persistent chrome -->
   <header id="chromeTop">
-    <div id="brandBox"><span id="brandMark"></span><span id="brandText">JAI CONTEXT RETRIEVAL</span></div>
+    <div id="brandBox"><svg id="brandMark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22 V13 M12 13 L5 7 M12 13 L19 7 M12 13 V4"/><circle cx="12" cy="13" r="2"/><circle class="tip" cx="5" cy="7" r="2"/><circle class="tip" cx="19" cy="7" r="2"/><circle class="tip" cx="12" cy="4" r="2"/></svg><span id="brandText">RHIZOMA</span></div>
     <span class="chap" data-c="0">A · GANCHO</span>
     <span class="chap" data-c="1">B · CAPA SEMÁNTICA</span>
     <span class="chap" data-c="2">C · TERMINAL</span>
@@ -204,7 +227,7 @@
 
   <!-- B · semantic layer -->
   <section class="scene" id="scB">
-    <div id="bTitle">JAI <span>Context Retrieval</span></div>
+    <div id="bTitle"><svg id="bGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22 V13 M12 13 L5 7 M12 13 L19 7 M12 13 V4 M5 7 L2.5 3 M19 7 L21.5 3"/><circle cx="12" cy="13" r="1.6"/><circle class="tip" cx="5" cy="7" r="1.6"/><circle class="tip" cx="19" cy="7" r="1.6"/><circle class="tip" cx="12" cy="4" r="1.6"/><circle class="tip" cx="2.5" cy="3" r="1.3"/><circle class="tip" cx="21.5" cy="3" r="1.3"/></svg><span>Rhizoma</span></div>
     <div id="bSub">embeddings + rerank sobre las listas que ya tienes</div>
     <div id="flow">
       <div class="node" data-n="0"><div class="lbl">query</div><div class="tech">consulta</div></div>
@@ -224,7 +247,8 @@
       <div class="chip">dreaming pass</div>
       <div class="chip">build_context(max_tokens)</div>
       <div class="chip">scope filters</div>
-      <div class="chip">local-only guard</div>
+      <div class="chip">RHIZOMA_LOCAL_ONLY</div>
+      <div class="chip">rhiz · CLI</div>
     </div>
   </section>
 
@@ -235,7 +259,7 @@
         <span class="dot3" style="background:#ff5f57"></span>
         <span class="dot3" style="background:#febc2e"></span>
         <span class="dot3" style="background:#28c840"></span>
-        <span id="termTitle">smart_search — jai-context-retrieval</span>
+        <span id="termTitle">smart_search — rhizoma</span>
       </div>
       <div id="termBody"></div>
     </div>
@@ -244,7 +268,7 @@
   <!-- D · benchmark -->
   <section class="scene" id="scD">
     <div id="dTitle">Medido, no <span>prometido</span>.</div>
-    <div id="dSub">instrumentos offline · 1.628 tests · e2e 13/13</div>
+    <div id="dSub">instrumentos offline · 2521 tests · 197 subtests · e2e 13/13</div>
     <div id="tiles">
       <div class="tile" data-t="0"><div class="big" data-count="75">0</div><div class="cap">queries en el benchmark, sin regresión léxica</div></div>
       <div class="tile" data-t="1"><div class="big" data-count="0">0</div><div class="cap">dependencias requeridas — fallback puro stdlib</div></div>
@@ -254,25 +278,26 @@
     <div id="insts">
       <div class="inst" data-i="0"><div class="v">6/6</div><div class="cap">metamórficas · invariantes de rank</div></div>
       <div class="inst" data-i="1"><div class="v">10/10</div><div class="cap">defectos sembrados detectados</div></div>
-      <div class="inst" data-i="2"><div class="v">0.583 <span class="u">/ 0.333</span></div><div class="cap">mutation score + survivor backlog</div></div>
+      <div class="inst" data-i="2"><div class="v">1.0 <span class="u">/ 0.917</span></div><div class="cap">mutation score re-medido · context_builder / candidate_store</div></div>
       <div class="inst" data-i="3"><div class="v">+0.240</div><div class="cap">bootstrap pareado recall@1 · CI 95% ±0.097</div></div>
     </div>
     <div id="badges">
       <div class="badge">MCP server</div>
       <div class="badge">Plugin Pi</div>
-      <div class="badge">Caché por hash</div>
-      <div class="badge">Telemetría opcional</div>
+      <div class="badge">CLI rhiz</div>
+      <div class="badge">Telemetría opt-in</div>
       <div class="badge">NaN sin costo</div>
     </div>
   </section>
 
   <!-- E · close -->
   <section class="scene" id="scE">
-    <div id="eBrand">JAI <span>Context Retrieval</span></div>
+    <div id="eBrand"><svg id="eGlyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22 V13 M12 13 L5 7 M12 13 L19 7 M12 13 V4 M5 7 L2.5 3 M19 7 L21.5 3"/><circle cx="12" cy="13" r="1.4"/><circle class="tip" cx="5" cy="7" r="1.4"/><circle class="tip" cx="19" cy="7" r="1.4"/><circle class="tip" cx="12" cy="4" r="1.4"/><circle class="tip" cx="2.5" cy="3" r="1.2"/><circle class="tip" cx="21.5" cy="3" r="1.2"/></svg>Rhizoma</div>
     <div id="ePipe">pip install -e .</div>
     <div id="eRule"></div>
-    <div id="eTag">Recupera lo que quieres decir, no solo lo que escribes.</div>
-    <div id="eTools"><b>smart_search</b> · <b>find_related</b> · <b>build_context</b> · MCP · Pi · stdlib fallback</div>
+    <div id="eTag">El pensamiento en red.</div>
+    <div id="eTag2">Recupera lo que quieres decir, no solo lo que escribes.</div>
+    <div id="eTools"><b>smart_search</b> · <b>find_related</b> · <b>build_context</b> · MCP · Pi · CLI rhiz · stdlib fallback</div>
   </section>
 </div>
 
@@ -289,7 +314,7 @@ const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 
 /* ---------- B flow arrows + flowing particles ---------- */
-const arrowSVG = '<svg viewBox="0 0 60 22"><path d="M0 11 H44"/><polygon points="44,4 56,11 44,18"/>' +
+const arrowSVG = '<svg viewBox="0 0 44 22"><path d="M0 11 H29"/><polygon points="29,4 40,11 29,18"/>' +
   '<circle class="pdot" r="4.5"/><circle class="pdot" r="4.5"/></svg>';
 $$('.arrow').forEach(a => { a.innerHTML = arrowSVG; });
 const nodes = $$('.node');
@@ -303,7 +328,7 @@ const TERM_LINES = [
   [15.95, 0.50, '<span class="sf">tier: soft </span> <span class="mt">·</span> <span class="kw">hybrid 0.52</span>  <span class="mt">|</span> <span class="st">proveedor NaN — modelo por defecto</span>'],
   [16.60, 0.50, '<span class="wk">tier: weak </span> <span class="mt">·</span> <span class="kw">hybrid 0.31</span>  <span class="mt">|</span> <span class="st">providers registry — registro</span>'],
   [17.30, 0.70, '<span class="pr">&gt;&gt;&gt;</span> <span class="sm">build_context</span>(<span class="st">"errores de deploy"</span>, <span class="cm">max_tokens=2000</span>)'],
-  [18.20, 0.45, '<span class="sc">scope:</span> <span class="st">{"project": "ai_suite"}</span> <span class="mt">·</span> <span class="ok">local-only → solo loopback</span>'],
+  [18.20, 0.45, '<span class="sc">scope:</span> <span class="st">{"project": "ai_suite"}</span> <span class="mt">·</span> <span class="ok">RHIZOMA_LOCAL_ONLY → solo loopback</span>'],
   [18.85, 0.45, '<span class="mt">text · items · dropped · tokens_used — presupuesto estricto</span>'],
   [19.50, 0.45, '<span class="mt">provider: nan · cache: content-hash · degrada y lo dice</span>'],
   [20.10, 0.65, '<span class="ok">fallback: KeywordProvider (stdlib) · 0.1 ms · sin red, nunca falla</span>'],
@@ -565,10 +590,108 @@ function renderE(t) {
   tag.style.opacity = pT.toFixed(3);
   tag.style.transform = `translateY(${((1 - pT) * 16).toFixed(2)}px)`;
 
+  const pT2 = easeOut(seg(t, 28.72, 29.25));
+  const tag2 = $('#eTag2');
+  tag2.style.opacity = pT2.toFixed(3);
+  tag2.style.transform = `translateY(${((1 - pT2) * 14).toFixed(2)}px)`;
+
   const pTool = easeOut(seg(t, 28.95, 29.45));
   const tools = $('#eTools');
   tools.style.opacity = pTool.toFixed(3);
   tools.style.transform = `translateY(${((1 - pTool) * 14).toFixed(2)}px)`;
+}
+
+/* ---------- ambient rhizome root network (seeded, deterministic) ---------- */
+function seededRng(seed) {
+  let s = seed >>> 0;
+  return () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
+}
+const rootSvg = document.getElementById('rootSvg');
+const SVGNS = 'http://www.w3.org/2000/svg';
+const rootPaths = [];
+const rootPulses = [];
+const rootNodes = [];
+(function buildRoots() {
+  const rnd = seededRng(20261218);
+  const CX = 896, CY = 476;
+  for (let i = 0; i < 13; i++) {
+    const a0 = (i / 13) * Math.PI * 2 + (rnd() - 0.5) * 0.34;
+    let x = CX, y = CY, ang = a0;
+    let d = `M${CX.toFixed(1)} ${CY.toFixed(1)}`;
+    const segs = 3 + Math.floor(rnd() * 2);
+    const start = 0.1 + i * 0.18, dur = 1.9 + rnd() * 0.7;
+    for (let k = 0; k < segs; k++) {
+      const len = 120 + rnd() * 150;
+      ang += (rnd() - 0.5) * 0.85;
+      const nx = x + Math.cos(ang) * len, ny = y + Math.sin(ang) * len * 0.82;
+      const cx1 = x + Math.cos(ang - 0.35) * len * 0.55, cy1 = y + Math.sin(ang - 0.35) * len * 0.45;
+      const cx2 = nx - Math.cos(ang + 0.30) * len * 0.35, cy2 = ny - Math.sin(ang + 0.30) * len * 0.30;
+      d += ` C${cx1.toFixed(1)} ${cy1.toFixed(1)} ${cx2.toFixed(1)} ${cy2.toFixed(1)} ${nx.toFixed(1)} ${ny.toFixed(1)}`;
+      x = nx; y = ny;
+      const nodeAt = k / segs;
+      if (k > 0 && rnd() < 0.5) {
+        const c = document.createElementNS(SVGNS, 'circle');
+        c.setAttribute('class', 'node');
+        c.setAttribute('cx', x.toFixed(1)); c.setAttribute('cy', y.toFixed(1));
+        c.setAttribute('r', (2.6 + rnd() * 2.2).toFixed(1));
+        rootSvg.appendChild(c);
+        rootNodes.push({ el: c, start: start + dur * nodeAt, dur: dur * 0.4 });
+      }
+    }
+    const end = document.createElementNS(SVGNS, 'circle');
+    end.setAttribute('class', 'node');
+    end.setAttribute('cx', x.toFixed(1)); end.setAttribute('cy', y.toFixed(1));
+    end.setAttribute('r', (3.0 + rnd() * 2.0).toFixed(1));
+    rootSvg.appendChild(end);
+    rootNodes.push({ el: end, start: start + dur * 0.92, dur: dur * 0.25 });
+    const p = document.createElementNS(SVGNS, 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('class', 'root');
+    rootSvg.appendChild(p);
+    const len = p.getTotalLength();
+    p.style.strokeDasharray = `${len.toFixed(1)} ${len.toFixed(1)}`;
+    rootPaths.push({ el: p, len, start, dur });
+    if (i % 4 === 0) {
+      const q = document.createElementNS(SVGNS, 'circle');
+      q.setAttribute('class', 'pulse');
+      q.setAttribute('r', '4');
+      rootSvg.appendChild(q);
+      rootPulses.push({ el: q, path: p, len, phase: rnd() });
+    }
+  }
+})();
+
+function rootGain(t) {
+  /* roots are identity ground: strong in the hook and close, quiet behind data shots */
+  const cuts = [6.5, 14.0, 22.0, 27.5];
+  const vals = [0.8, 0.4, 0.2, 0.34, 0.8];
+  let g = vals[0];
+  for (let i = 0; i < cuts.length; i++) {
+    const p = easeInOut(seg(t, cuts[i] - 0.45, cuts[i] + 0.35));
+    g = g + (vals[i + 1] - g) * p;
+  }
+  return g;
+}
+
+function renderRoots(t) {
+  const vis = easeOut(seg(t, 0, 1.4)) * (1 - easeInOut(seg(t, 28.8, 29.8)));
+  const layer = document.getElementById('roots');
+  layer.style.opacity = (vis * rootGain(t)).toFixed(3);
+  if (vis <= 0.001) return;
+  for (const r of rootPaths) {
+    const p = easeOut(seg(t, r.start, r.start + r.dur));
+    r.el.style.strokeDashoffset = (r.len * (1 - p)).toFixed(1);
+  }
+  for (const n of rootNodes) {
+    n.el.style.opacity = (easeOut(seg(t, n.start, n.start + n.dur)) * 0.6).toFixed(3);
+  }
+  for (const q of rootPulses) {
+    const u = (t * 0.13 + q.phase) % 1;
+    const pt = q.path.getPointAtLength(u * q.len);
+    q.el.setAttribute('cx', pt.x.toFixed(1));
+    q.el.setAttribute('cy', pt.y.toFixed(1));
+    q.el.style.opacity = (Math.sin(Math.PI * u) * 0.75).toFixed(3);
+  }
 }
 
 /* ---------- master render ---------- */
@@ -576,6 +699,7 @@ function renderAt(t) {
   t = clamp(t, 0, DUR);
   updateChrome(t);
   updateWipe(t);
+  renderRoots(t);
   sceneFade($('#scA'), t, -0.6, 6.72);
   sceneFade($('#scB'), t, 6.30, 14.20);
   sceneFade($('#scC'), t, 13.80, 22.20);

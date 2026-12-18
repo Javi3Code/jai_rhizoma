@@ -1,0 +1,43 @@
+{
+  "brief": "Refresh and improve the existing Rhizoma promo/announcement video material under promo/: rebrand the 30 s silent hero loop from JAI Context Retrieval to Rhizoma, refresh the verified product numbers, fix composition defects and re-render under the video front gates.",
+  "declared_deliverables": 1,
+  "deliverables": [
+    {
+      "front": "video",
+      "description": "30 s silent Rhizoma promo hero loop, 1920x1080, 30 fps, single deliverable",
+      "path": "design/video/runs/2026-12-18-rhizoma-promo-refresh/verdict.md"
+    }
+  ],
+  "fronts": {
+    "video": {
+      "refs": [
+        "design/video/.agents/skills/video-studio/references/recipes/editorial-grid-lockup.md",
+        "design/video/.agents/skills/video-studio/references/recipes/kinetic-type-stagger.md",
+        "design/video/.agents/skills/video-studio/references/recipes/chart-race-sweep.md",
+        "design/video/.agents/skills/video-studio/references/recipes/spring-overshoot-hold.md",
+        "design/video/.agents/skills/video-studio/references/recipes/luminance-wipe.md",
+        "design/video/.agents/skills/video-studio/references/recipes/type-mask-reveal.md"
+      ],
+      "roles": [
+        "design/video/.agents/skills/video-studio/references/roles/creative-director.md",
+        "design/video/.agents/skills/video-studio/references/roles/art-direction.md",
+        "design/video/.agents/skills/video-studio/references/roles/scriptwriter.md",
+        "design/video/.agents/skills/video-studio/references/roles/storyboard-designer.md",
+        "design/video/.agents/skills/video-studio/references/roles/motion-designer.md",
+        "design/video/.agents/skills/video-studio/references/roles/video-editor.md",
+        "design/video/.agents/skills/video-studio/references/roles/quality-control.md"
+      ],
+      "skills": ["design/video/.agents/skills/video-studio/SKILL.md"],
+      "gates": [
+        { "gate": 1, "class": "script", "command": "npx -y @google/design.md@0.4.0 lint <run>/DESIGN.md" },
+        { "gate": 2, "class": "script", "command": "node design/video/scripts/studio-spec.mjs <run>/video-spec.json --json" },
+        { "gate": 3, "class": "script", "command": "python3 design/video/scripts/studio-gates.py --spec <run>/video-spec.json --run <run> --json" },
+        { "gate": 4, "class": "headless", "command": "keyframe contrast, bounds and console checks through the pinned browser MCP" }
+      ]
+    }
+  },
+  "agent_artifact": {
+    "name": "design-video",
+    "path": "design/.agents/skills/design-full/agents/design-video.md"
+  }
+}
