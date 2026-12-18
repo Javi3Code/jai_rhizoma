@@ -465,7 +465,13 @@ candidate build + ranking) 13.95/16.45 → 12.74/16.08, 55.05/60.15 →
   47.76/51.74, 115.61/133.03 → 100.29/147.44 ms p50/p95; one-time pool index
   build 27.2/102.5/224.1 ms reported as `warmup_ms`.
 - Suite state at HEAD `989e1d6` (re-baselined after the Rhizoma rebrand): **2546 passed, 197
-  subtests**, zero failures; sync check 6 OK; corpus 79 / baseline 75 unchanged.
+  subtests**, zero failures; sync check 6 OK; the published record is now the **79-query run**
+  (`bench/results/summary.json`, `run_benchmark.py --allow-long-run`, `generated_at
+  2026-12-18T22:57:31+0100`), and the earlier 75-query record remains as history. One
+  recorded error belongs to that run: `engram+pipeline` lost one conceptual query
+  (`RemoteDisconnected: Remote end closed connection without response`) and is scored over
+  78 queries; `throttling.total` 0, `degraded.total` 0, requests 489 (260 embed + 229
+  rerank) at 10 rpm. Single run, not a paired improvement claim.
 
 **Supersession pointers:** §5.10.2's and §5.11's "not wired into the default
 retrieval path" statements remain true for the default (off by default, shipped
