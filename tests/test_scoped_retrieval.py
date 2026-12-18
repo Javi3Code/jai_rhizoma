@@ -727,7 +727,7 @@ def test_run_find_related_filters_the_resolved_pool_with_scope(mcp_env, monkeypa
 # --------------------------------------------------------------------------
 
 BRIDGE = os.path.join(REPO, "tools", "settings", "settings_bridge.py")
-EXTENSION = os.path.join(REPO, "pi", "jai-context-retrieval", "index.ts")
+EXTENSION = os.path.join(REPO, "pi", "rhizoma", "index.ts")
 
 # Everything that could let the developer's own shell change what these tests
 # observe: a credential, an endpoint, a cache path, or a switch left exported.

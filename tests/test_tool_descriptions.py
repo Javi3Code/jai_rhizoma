@@ -4,7 +4,7 @@ import pathlib
 import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-PI_INDEX_PATH = REPO_ROOT / "pi/jai-context-retrieval/index.ts"
+PI_INDEX_PATH = REPO_ROOT / "pi/rhizoma/index.ts"
 MCP_PATH = REPO_ROOT / "tools/mcp/rhizoma_mcp.py"
 
 def get_ts_tool_info(path: pathlib.Path):

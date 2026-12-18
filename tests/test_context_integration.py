@@ -42,7 +42,7 @@ from rhizoma import (  # noqa: E402
 from test_tool_loading import NODE, Server, base_settings, run_extension  # noqa: E402
 
 BRIDGE = os.path.join(REPO_ROOT, "tools", "settings", "settings_bridge.py")
-PI_INDEX = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "index.ts")
+PI_INDEX = os.path.join(REPO_ROOT, "pi", "rhizoma", "index.ts")
 
 BUNDLE_KEYS = {"text", "items", "dropped", "tokens_used", "max_tokens"}
 

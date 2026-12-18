@@ -1,14 +1,17 @@
-# jai-context-retrieval — Pi plugin
+# Rhizoma — Pi plugin
 
-Plugin de Pi / Gentle Shell para **JAI Context Retrieval**. Exposes `smart_search` and `find_related` to Pi / Gentle Shell. It does **not** reimplement retrieval: the
+Plugin de Pi / Gentle Shell para **Rhizoma** — el pensamiento en red. Exposes `smart_search` and `find_related` to Pi / Gentle Shell. It does **not** reimplement retrieval: the
 pieces live in `src/`, and this plugin decides how the capability is reached and how it is configured.
 
 ## Settings
 
-Copy `settings.example.json` to `~/.pi/agent/jai-context-retrieval.json` and edit. Never put an API key in it — the
-key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outright. An install that still
-carries the pre-rename `~/.pi/agent/smart-retrieval.json` keeps working: the extension reads the new file first
-and falls back to the legacy one when the new file is absent.
+Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put an API key in it — the
+key belongs in the environment (`NAN_API_KEY`), and a key field is rejected outright. An install that
+still carries a pre-rename settings file keeps working: the extension reads the new file first and
+falls back to the legacy ones when the new file is absent — `~/.pi/agent/jai-context-retrieval.json`,
+then `~/.pi/agent/smart-retrieval.json`. The settings file can also be pointed at explicitly with the
+`RHIZOMA_SETTINGS` environment variable (the legacy `SMART_RETRIEVAL_SETTINGS` override still works,
+behind the new one).
 
 | Setting | Default | Effect |
 | :--- | :--- | :--- |
@@ -31,19 +34,19 @@ and falls back to the legacy one when the new file is absent.
 | `rerankBaseUrl` | `null` | rerank endpoint; `null` falls back to the shared base URL |
 | `rerankModel` | `null` | rerank model id; `null` keeps the module's own default |
 | `reviewMode` | `null` | **ignored by design** — see below |
-| `enableSmartSearch` | `null` (enabled) | `false` retires `smart_search`; maps to `JAI_CTX_ENABLE_SMART_SEARCH` |
-| `enableFindRelated` | `null` (enabled) | `false` retires `find_related`; maps to `JAI_CTX_ENABLE_FIND_RELATED` |
-| `jaiContextMode` | `null` (`read`) | `read` (default) delegates and writes nothing; `full` lets `src/jai_context_retrieval.py` own its `jaiWikiPath` / `jaiSidecarPath` sidecars. Maps to `JAI_CTX_MODE` |
-| `jaiWikiPath` | `null` | where `full` keeps its note rows; maps to `JAI_CTX_WIKI_PATH` |
-| `jaiSidecarPath` | `null` | where `full` keeps its provenance ledger; maps to `JAI_CTX_SIDECAR_PATH` |
-| `jaiProvider` / `jaiEmbedBaseUrl` / `jaiEmbedModel` / `jaiRerankBaseUrl` / `jaiRerankModel` / `jaiTimeoutSeconds` / `jaiMaxRetries` / `jaiMaxRetryWaitSeconds` / `jaiStrict` | `null` | the provider-neutral family: each key emits its `JAI_CTX_*` variable, and the generic name wins over the legacy `NAN_*` one |
+| `enableSmartSearch` | `null` (enabled) | `false` retires `smart_search`; maps to `RHIZOMA_ENABLE_SMART_SEARCH` |
+| `enableFindRelated` | `null` (enabled) | `false` retires `find_related`; maps to `RHIZOMA_ENABLE_FIND_RELATED` |
+| `rhizomaMode` | `null` (`read`) | `read` (default) delegates and writes nothing; `full` lets `src/rhizoma.py` own its `jaiWikiPath` / `jaiSidecarPath` sidecars. Maps to `RHIZOMA_MODE`. Legacy key: `jaiContextMode` still works — when `rhizomaMode` is absent or null its value is read into `rhizomaMode` |
+| `jaiWikiPath` | `null` | where `full` keeps its note rows; maps to `RHIZOMA_WIKI_PATH` |
+| `jaiSidecarPath` | `null` | where `full` keeps its provenance ledger; maps to `RHIZOMA_SIDECAR_PATH` |
+| `jaiProvider` / `jaiEmbedBaseUrl` / `jaiEmbedModel` / `jaiRerankBaseUrl` / `jaiRerankModel` / `jaiTimeoutSeconds` / `jaiMaxRetries` / `jaiMaxRetryWaitSeconds` / `jaiStrict` | `null` | the provider-neutral family: each key emits its `RHIZOMA_*` variable, and the legacy `JAI_CTX_*` / `NAN_*` names keep resolving through the chain |
 
 ## Moving one capability
 
 `embedBaseUrl` / `rerankBaseUrl` and their models move the embeddings stage and the rerank stage
 independently, so one of them can run on a local OpenAI-compatible server while the other stays remote.
-The plugin converts these four settings to `NAN_EMBED_BASE_URL`, `NAN_EMBED_MODEL`, `NAN_RERANK_BASE_URL`
-and `NAN_RERANK_MODEL` in the child process environment: the settings file is what you install, the
+The plugin converts these four settings to `RHIZOMA_EMBED_BASE_URL`, `RHIZOMA_EMBED_MODEL`,
+`RHIZOMA_RERANK_BASE_URL` and `RHIZOMA_RERANK_MODEL` in the child process environment: the settings file is what you install, the
 variables are the interface the Python module reads.
 
 ```json
@@ -90,10 +93,10 @@ cache — 39.0 s cold → 3.4 s warm.
 ## Why `transport` exists
 
 Registering both routes exposes the same capability twice (`smart_search` and
-`mcp__smart_retrieval__smart_search`), and the model then calls whichever it notices first. Pick one:
+`mcp__rhizoma__smart_search`), and the model then calls whichever it notices first. Pick one:
 
 - `native` — the tools appear like built-ins. Good default.
-- `mcp` — one stdio server, visible as `mcp__smart_retrieval__*`. Good when you also want `/mcp` inspection.
+- `mcp` — one stdio server, registered under the key `rhizoma`, visible as `mcp__rhizoma__*`. Good when you also want `/mcp` inspection.
 
 `enabled: false` is the clean way to turn the plugin off without uninstalling: nothing is registered and one line
 says so.
@@ -114,17 +117,17 @@ Las dos herramientas son **cargables**, y la configuración no está atada a un 
   herramientas aparecen. Ausente o `null` significa activada, así que un fichero que nunca los menciona carga
   exactamente las dos de siempre. Un valor que no es booleano se rechaza al cargar; un valor booleano raro se
   trata como errata, deja la herramienta cargada y escribe un aviso en stderr.
-- **Claves `JAI_CTX_*`.** La familia genérica viaja como `JAI_CTX_PROVIDER`, `JAI_CTX_EMBED_BASE_URL`,
-  `JAI_CTX_EMBED_MODEL`, `JAI_CTX_RERANK_BASE_URL`, `JAI_CTX_RERANK_MODEL`, `JAI_CTX_TIMEOUT`,
-  `JAI_CTX_MAX_RETRIES`, `JAI_CTX_MAX_RETRY_WAIT` y `JAI_CTX_STRICT`, más `JAI_CTX_MODE`,
-  `JAI_CTX_ENABLE_SMART_SEARCH` y `JAI_CTX_ENABLE_FIND_RELATED`. Los nombres antiguos `NAN_*` siguen funcionando
-  campo por campo, y un `JAI_CTX_*` explícito gana.
+- **Claves `RHIZOMA_*`.** La familia genérica viaja como `RHIZOMA_PROVIDER`, `RHIZOMA_EMBED_BASE_URL`,
+  `RHIZOMA_EMBED_MODEL`, `RHIZOMA_RERANK_BASE_URL`, `RHIZOMA_RERANK_MODEL`, `RHIZOMA_TIMEOUT`,
+  `RHIZOMA_MAX_RETRIES`, `RHIZOMA_MAX_RETRY_WAIT` y `RHIZOMA_STRICT`, más `RHIZOMA_MODE`,
+  `RHIZOMA_ENABLE_SMART_SEARCH` y `RHIZOMA_ENABLE_FIND_RELATED`. Los nombres antiguos `JAI_CTX_*` y `NAN_*` siguen funcionando
+  campo por campo a través de la cadena legacy, y un `RHIZOMA_*` explícito gana.
 - **Modo.** `read` es el valor por defecto y el comportamiento de hoy: la fachada delega y no escribe nada. `full`
   permite que el módulo de contexto mantenga su propio estado, y solo bajo las dos rutas que le dés.
 
 ## Install
 
-The installed copies are **generated artifacts**. The source of truth is `pi/jai-context-retrieval/` in this
+The installed copies are **generated artifacts**. The source of truth is `pi/rhizoma/` in this
 repository, and one command copies it into every host, creating the installed directory if a host does not have
 one yet:
 
@@ -144,7 +147,7 @@ Editing an installed copy by hand makes it drift,
 which is why the next step is a settings file and not a second implementation:
 
 ```bash
-cp pi/jai-context-retrieval/settings.example.json ~/.pi/agent/jai-context-retrieval.json
+cp pi/rhizoma/settings.example.json ~/.pi/agent/rhizoma.json
 ```
 
 Requires `python3` on PATH and this repository at a stable path (the extension resolves paths relative to its
@@ -153,8 +156,8 @@ own location, so a different working directory is fine).
 ## Verify
 
 ```bash
-python3 tools/settings/settings_bridge.py ~/.pi/agent/jai-context-retrieval.json        # prints the env mapping, or an error
-python3 tools/settings/settings_bridge.py ~/.pi/agent/jai-context-retrieval.json \
+python3 tools/settings/settings_bridge.py ~/.pi/agent/rhizoma.json        # prints the env mapping, or an error
+python3 tools/settings/settings_bridge.py ~/.pi/agent/rhizoma.json \
   --call smart_search --args '{"query":"git worktree"}'                  # one real call, no Pi needed
 ```
 

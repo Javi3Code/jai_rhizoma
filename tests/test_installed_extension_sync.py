@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SOURCE_DIR = REPO_ROOT / "pi" / "jai-context-retrieval"
+SOURCE_DIR = REPO_ROOT / "pi" / "rhizoma"
 SYNC_SCRIPT = REPO_ROOT / "tools" / "settings" / "sync_installed_extension.py"
 
 # The exact surface the extension loads; the script must sync nothing else.
@@ -36,8 +36,8 @@ SOURCE_FILES = ("index.ts", "settings.example.json", "README.md")
 
 # Host -> installed extension directory, relative to `$HOME`.
 INSTALLED_RELATIVE = {
-    "gentle-shell": Path(".gentle-shell/agent/extensions/jai-context-retrieval"),
-    "pi": Path(".pi/agent/extensions/jai-context-retrieval"),
+    "gentle-shell": Path(".gentle-shell/agent/extensions/rhizoma"),
+    "pi": Path(".pi/agent/extensions/rhizoma"),
 }
 HOSTS = tuple(sorted(INSTALLED_RELATIVE))
 

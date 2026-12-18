@@ -18,10 +18,11 @@ the server publishes them alongside the retrieval tools. The Pi extension
 keeps registering its own three tool definitions; the curation tools live on
 the MCP server surface only.
 
-One variable per switchable tool, named after it:
+One variable per switchable tool, named after it, with the legacy spelling as
+the chain's second link (S4):
 
-    smart_search  <->  JAI_CTX_ENABLE_SMART_SEARCH  <->  enableSmartSearch
-    find_related  <->  JAI_CTX_ENABLE_FIND_RELATED  <->  enableFindRelated
+    smart_search  <->  RHIZOMA_ENABLE_SMART_SEARCH  (legacy JAI_CTX_ENABLE_SMART_SEARCH)  <->  enableSmartSearch
+    find_related  <->  RHIZOMA_ENABLE_FIND_RELATED  (legacy JAI_CTX_ENABLE_FIND_RELATED)  <->  enableFindRelated
 
 A disabled tool is *absent* from ``tools/list`` and a call to it is refused with a
 message that names the switch — never a silent success and never a changed
@@ -46,11 +47,11 @@ for _path in (os.path.join(REPO_ROOT, "src"), os.path.join(REPO_ROOT, "tools", "
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import jai_context_retrieval_mcp as mcp  # noqa: E402
+import rhizoma_mcp as mcp  # noqa: E402
 
-MCP_SERVER = os.path.join(REPO_ROOT, "tools", "mcp", "jai_context_retrieval_mcp.py")
+MCP_SERVER = os.path.join(REPO_ROOT, "tools", "mcp", "rhizoma_mcp.py")
 BRIDGE = os.path.join(REPO_ROOT, "tools", "settings", "settings_bridge.py")
-EXTENSION = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "index.ts")
+EXTENSION = os.path.join(REPO_ROOT, "pi", "rhizoma", "index.ts")
 
 # The tools the MCP server publishes, in declaration order. ``build_context``
 # (T15) and the three memory-OS curation tools (P2) have no switch, so they are
@@ -70,7 +71,9 @@ EXTENSION_TOOL_NAMES = ["smart_search", "find_related", "build_context"]
 
 # Everything that could let the developer's own shell change what these tests
 # observe: a credential, an endpoint, a cache path, or a switch left exported.
-SCRUBBED_PREFIXES = ("NAN_", "JAI_CTX_", "OPENAI_", "SMART_RETRIEVAL_")
+# The legacy prefixes stay in the scrub set: an exported legacy switch must not
+# change what these tests observe either.
+SCRUBBED_PREFIXES = ("NAN_", "JAI_CTX_", "RHIZOMA_", "OPENAI_", "SMART_RETRIEVAL_")
 
 
 def server_env(extra=None):
@@ -243,7 +246,7 @@ def test_the_result_envelope_is_unchanged_for_an_enabled_tool():
 
 
 def test_an_explicit_true_loads_the_tool():
-    with Server({"JAI_CTX_ENABLE_SMART_SEARCH": "true"}) as server:
+    with Server({"RHIZOMA_ENABLE_SMART_SEARCH": "true"}) as server:
         assert server.tool_names() == MCP_TOOL_NAMES
 
 
@@ -255,9 +258,9 @@ def test_an_explicit_true_loads_the_tool():
 @pytest.mark.parametrize(
     "variable, disabled, remaining",
     [
-        ("JAI_CTX_ENABLE_SMART_SEARCH", "smart_search",
+        ("RHIZOMA_ENABLE_SMART_SEARCH", "smart_search",
          ["find_related", "build_context", "prospective_due", "transactive_who_knows", "schema_derive"]),
-        ("JAI_CTX_ENABLE_FIND_RELATED", "find_related",
+        ("RHIZOMA_ENABLE_FIND_RELATED", "find_related",
          ["smart_search", "build_context", "prospective_due", "transactive_who_knows", "schema_derive"]),
     ],
 )
@@ -273,8 +276,8 @@ def test_both_switches_off_still_publishes_build_context():
     """``build_context`` (T15) has no switch: the two tool switches cannot hide it."""
     with Server(
         {
-            "JAI_CTX_ENABLE_SMART_SEARCH": "false",
-            "JAI_CTX_ENABLE_FIND_RELATED": "false",
+            "RHIZOMA_ENABLE_SMART_SEARCH": "false",
+            "RHIZOMA_ENABLE_FIND_RELATED": "false",
         }
     ) as server:
         assert server.tool_names() == [
@@ -287,7 +290,7 @@ def test_both_switches_off_still_publishes_build_context():
 
 @pytest.mark.parametrize("value", ["false", "FALSE", " false ", "0", "off", "no"])
 def test_every_off_spelling_disables_the_tool(value):
-    with Server({"JAI_CTX_ENABLE_SMART_SEARCH": value}) as server:
+    with Server({"RHIZOMA_ENABLE_SMART_SEARCH": value}) as server:
         assert server.tool_names() == [
             "find_related",
             "build_context",
@@ -299,12 +302,26 @@ def test_every_off_spelling_disables_the_tool(value):
 
 @pytest.mark.parametrize("value", ["true", "TRUE", "1", "on", "yes"])
 def test_every_on_spelling_keeps_the_tool(value):
-    with Server({"JAI_CTX_ENABLE_SMART_SEARCH": value}) as server:
+    with Server({"RHIZOMA_ENABLE_SMART_SEARCH": value}) as server:
         assert server.tool_names() == MCP_TOOL_NAMES
 
 
+@pytest.mark.parametrize(
+    "variable",
+    ["JAI_CTX_ENABLE_SMART_SEARCH", "JAI_CTX_ENABLE_FIND_RELATED"],
+)
+def test_preserve_the_legacy_switch_still_disables_the_tool(variable):
+    """PRESERVE (S4): the pre-rename ``JAI_CTX_*`` spelling keeps working as
+    the chain's second link — a legacy install that exported the old variable
+    still retires its tool after the rename."""
+    with Server({variable: "false"}) as server:
+        disabled = "smart_search" if "SMART" in variable else "find_related"
+        assert disabled not in server.tool_names()
+        assert len(server.tool_names()) == len(MCP_TOOL_NAMES) - 1
+
+
 def test_calling_a_disabled_tool_is_refused_with_a_clear_error():
-    with Server({"JAI_CTX_ENABLE_SMART_SEARCH": "false"}) as server:
+    with Server({"RHIZOMA_ENABLE_SMART_SEARCH": "false"}) as server:
         response = server.call("smart_search", search_arguments())
 
     assert "result" not in response, response
@@ -315,7 +332,7 @@ def test_calling_a_disabled_tool_is_refused_with_a_clear_error():
     # two names the switch has (the variable and the settings key).
     assert "smart_search" in message
     assert "disabled" in message
-    assert "JAI_CTX_ENABLE_SMART_SEARCH" in message
+    assert "RHIZOMA_ENABLE_SMART_SEARCH" in message
     assert "enableSmartSearch" in message
 
 
@@ -325,20 +342,20 @@ def test_a_disabled_tool_is_refused_by_handle_call_directly():
         mcp.handle_call(
             "find_related",
             related_arguments(),
-            env={"JAI_CTX_ENABLE_FIND_RELATED": "false"},
+            env={"RHIZOMA_ENABLE_FIND_RELATED": "false"},
         )
     assert "find_related" in str(raised.value)
-    assert "JAI_CTX_ENABLE_FIND_RELATED" in str(raised.value)
+    assert "RHIZOMA_ENABLE_FIND_RELATED" in str(raised.value)
 
 
 def test_an_unrecognised_value_keeps_the_tool_and_says_so():
     """A typo must never look like a deliberate off: the tool stays and stderr says why."""
-    with Server({"JAI_CTX_ENABLE_SMART_SEARCH": "flase"}) as server:
+    with Server({"RHIZOMA_ENABLE_SMART_SEARCH": "flase"}) as server:
         assert server.tool_names() == MCP_TOOL_NAMES
 
     # Read after the process is gone: the warning is written when the list is
     # built, not at exit.
-    assert "JAI_CTX_ENABLE_SMART_SEARCH" in server.stderr
+    assert "RHIZOMA_ENABLE_SMART_SEARCH" in server.stderr
     assert "flase" in server.stderr
     assert "enabled" in server.stderr
 
@@ -350,6 +367,11 @@ def test_an_unrecognised_value_keeps_the_tool_and_says_so():
 
 def test_the_switches_are_one_variable_per_tool():
     assert mcp.TOOL_SWITCHES == {
+        "smart_search": "RHIZOMA_ENABLE_SMART_SEARCH",
+        "find_related": "RHIZOMA_ENABLE_FIND_RELATED",
+    }
+    # The legacy spelling stays as the chain's second link (S4).
+    assert mcp.TOOL_SWITCHES_LEGACY == {
         "smart_search": "JAI_CTX_ENABLE_SMART_SEARCH",
         "find_related": "JAI_CTX_ENABLE_FIND_RELATED",
     }
@@ -367,7 +389,7 @@ def test_the_switches_are_one_variable_per_tool():
 def test_only_a_disabled_switch_removes_a_tool():
     assert mcp.enabled_tool_names(env={}) == MCP_TOOL_NAMES
     assert "smart_search" not in mcp.enabled_tool_names(
-        env={"JAI_CTX_ENABLE_SMART_SEARCH": "false"}
+        env={"RHIZOMA_ENABLE_SMART_SEARCH": "false"}
     )
 
 
@@ -376,8 +398,8 @@ def test_the_settings_schema_declares_both_switches_as_nullable_booleans():
     import settings_bridge
 
     for key, env_var in (
-        ("enableSmartSearch", "JAI_CTX_ENABLE_SMART_SEARCH"),
-        ("enableFindRelated", "JAI_CTX_ENABLE_FIND_RELATED"),
+        ("enableSmartSearch", "RHIZOMA_ENABLE_SMART_SEARCH"),
+        ("enableFindRelated", "RHIZOMA_ENABLE_FIND_RELATED"),
     ):
         assert settings_bridge.SCHEMA[key] == {"type": "boolean", "nullable": True}
         assert settings_bridge.MAPPING[key] == env_var
@@ -396,8 +418,8 @@ def test_the_bridge_converts_each_switch_to_its_variable(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
-        "JAI_CTX_ENABLE_SMART_SEARCH=false",
-        "JAI_CTX_ENABLE_FIND_RELATED=true",
+        "RHIZOMA_ENABLE_SMART_SEARCH=false",
+        "RHIZOMA_ENABLE_FIND_RELATED=true",
     ]
 
 
@@ -435,11 +457,13 @@ writeFileSync(process.argv[2], JSON.stringify({ tools, servers }));
 """
 
 
-def run_extension(work, settings):
+def run_extension(work, settings, settings_env_var="RHIZOMA_SETTINGS"):
     """Run the extension's `register()` against a stub Pi and return what it did.
 
     The real bridge validates the settings file, so the harness exercises the
-    same load path the host uses; only Pi itself is stubbed.
+    same load path the host uses; only Pi itself is stubbed. `settings_env_var`
+    names the settings-file env override the harness exports, so a PRESERVE
+    test can drive the legacy `SMART_RETRIEVAL_SETTINGS` spelling.
     """
     os.makedirs(os.path.join(work, "node_modules", "typebox"), exist_ok=True)
     with open(
@@ -470,7 +494,7 @@ def run_extension(work, settings):
         for key, value in os.environ.items()
         if not key.startswith(SCRUBBED_PREFIXES)
     }
-    env["SMART_RETRIEVAL_SETTINGS"] = settings_path
+    env[settings_env_var] = settings_path
     result = subprocess.run(
         [
             NODE,
@@ -537,8 +561,9 @@ def test_extension_still_registers_build_context_when_both_switches_are_off(tmp_
 
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")
 def test_mcp_transport_registration_is_unchanged_and_carries_the_switches(tmp_path):
-    """With transport=mcp the server is registered as today, and the switches
-    travel to it through the bridge's own environment."""
+    """With transport=mcp the server is registered under the new `rhizoma`
+    registration key, and the switches travel to it through the bridge's own
+    environment."""
     observed = run_extension(
         str(tmp_path),
         base_settings(transport="mcp", enableFindRelated=False),
@@ -546,12 +571,24 @@ def test_mcp_transport_registration_is_unchanged_and_carries_the_switches(tmp_pa
     assert observed["tools"] == []
     assert len(observed["servers"]) == 1
     server = observed["servers"][0]
-    assert server["name"] == "smart_retrieval"
+    assert server["name"] == "rhizoma"
     assert server["options"]["command"] == "python3"
-    assert server["options"]["args"] == [os.path.join(REPO_ROOT, "tools", "mcp", "jai_context_retrieval_mcp.py")]
+    assert server["options"]["args"] == [os.path.join(REPO_ROOT, "tools", "mcp", "rhizoma_mcp.py")]
     assert server["options"]["exposure"] == "direct"
-    assert server["options"]["env"]["JAI_CTX_ENABLE_FIND_RELATED"] == "false"
-    assert "JAI_CTX_ENABLE_SMART_SEARCH" not in server["options"]["env"]
+    assert server["options"]["env"]["RHIZOMA_ENABLE_FIND_RELATED"] == "false"
+    assert "RHIZOMA_ENABLE_SMART_SEARCH" not in server["options"]["env"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not on PATH")
+def test_preserve_the_legacy_settings_env_override_still_loads(tmp_path):
+    """PRESERVE (S4): the pre-rename `SMART_RETRIEVAL_SETTINGS` override keeps
+    working, behind the new `RHIZOMA_SETTINGS` override in the chain."""
+    observed = run_extension(
+        str(tmp_path),
+        base_settings(),
+        settings_env_var="SMART_RETRIEVAL_SETTINGS",
+    )
+    assert [tool["name"] for tool in observed["tools"]] == EXTENSION_TOOL_NAMES
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")

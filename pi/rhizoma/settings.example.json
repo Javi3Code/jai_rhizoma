@@ -23,6 +23,7 @@
   "rerankBaseUrl": null,
   "rerankModel": null,
   "reviewMode": null,
+  "rhizomaMode": null,
   "jaiContextMode": null,
   "jaiWikiPath": null,
   "jaiSidecarPath": null

@@ -1,8 +1,8 @@
-# JAI Context Retrieval MCP Server
+# Rhizoma MCP Server
 
-Standalone MCP server for semantic enhancement of Engram memory search. It is the server behind **JAI Context
-Retrieval**, the display name of this repository: the registration key stays `smart_retrieval` and the tools
-keep their names, so an install that already works keeps working.
+Standalone MCP server for semantic enhancement of Engram memory search. It is the server behind **Rhizoma** —
+el pensamiento en red — the display name of this repository: the registration key is `rhizoma` and the tools
+keep their names, so the capability an install already runs keeps working.
 
 ## Layout
 
@@ -10,7 +10,7 @@ keep their names, so an install that already works keeps working.
 
 | Directory | Contents | Versioned |
 |---|---|---|
-| `tools/mcp/` | the MCP server (`jai_context_retrieval_mcp.py`) and its tests | yes |
+| `tools/mcp/` | the MCP server (`rhizoma_mcp.py`) and its tests; `jai_context_retrieval_mcp.py` stays as a legacy re-export shim | yes |
 | `tools/settings/` | the plugin settings bridge (`settings_bridge.py`) and its tests | yes |
 | `tools/e2e/` | the agentic end-to-end harness (`e2e_agentic.py`) and its tests | **no — local only** |
 | `tools/telemetry/` | the telemetry tool (`telemetry_tool.py`) and its tests | **no — local only** |
@@ -22,10 +22,10 @@ tracked suite.
 
 ## How to run manually
 Run the server in your terminal:
-`python3 tools/mcp/jai_context_retrieval_mcp.py`
+`python3 tools/mcp/rhizoma_mcp.py`
 
 Then pipe JSON-RPC requests via stdin:
-`echo '{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}' | python3 tools/mcp/jai_context_retrieval_mcp.py`
+`echo '{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}' | python3 tools/mcp/rhizoma_mcp.py`
 
 ## Registration in Pi
 Add the following to your `~/.pi/agent/mcp.json`:
@@ -33,9 +33,9 @@ Add the following to your `~/.pi/agent/mcp.json`:
 ```json
 {
   "mcpServers": {
-    "smart_retrieval": {
+    "rhizoma": {
       "command": "python3",
-      "args": ["/absolute/path/to/tools/mcp/jai_context_retrieval_mcp.py"],
+      "args": ["/absolute/path/to/tools/mcp/rhizoma_mcp.py"],
       "env": {
         "NAN_API_KEY": "${NAN_API_KEY}"
       },
@@ -51,17 +51,20 @@ The top-level key is `mcpServers`, not `mcp.servers`; Pi reads user-level server
 and project servers from `.pi/mcp.json` (project trust required). `${NAN_API_KEY}` is substituted from the
 environment by Pi — never paste a real key into the file.
 
-Alternatively, from a shell: `pi mcp add smart_retrieval -- python3 /absolute/path/to/tools/mcp/jai_context_retrieval_mcp.py`.
-Tools then appear to the model as `mcp__smart_retrieval__smart_search` and `mcp__smart_retrieval__find_related`.
+Alternatively, from a shell: `pi mcp add rhizoma -- python3 /absolute/path/to/tools/mcp/rhizoma_mcp.py`.
+Tools then appear to the model under the `mcp__rhizoma__` prefix — `mcp__rhizoma__smart_search`,
+`mcp__rhizoma__find_related`, and so on — and the six tool function names never moved:
+`smart_search`, `find_related`, `build_context`, `prospective_due`, `transactive_who_knows` and
+`schema_derive`.
 
 ## Where each capability points
 `embed` and `rerank` are resolved independently — base URL, credential and model, first match wins — and
 the server reads them from the environment it inherits, so the registration above needs no new `env`
-entry. The generic names are `JAI_CTX_*` (`JAI_CTX_EMBED_BASE_URL`, `JAI_CTX_EMBED_MODEL`,
-`JAI_CTX_EMBED_API_KEY`, `JAI_CTX_RERANK_BASE_URL`, `JAI_CTX_RERANK_MODEL`, `JAI_CTX_RERANK_API_KEY`,
-`JAI_CTX_PROVIDER`, `JAI_CTX_TIMEOUT`, `JAI_CTX_MAX_RETRIES`, `JAI_CTX_MAX_RETRY_WAIT`), and the legacy
-`NAN_*` names below keep working field by field: an explicit `JAI_CTX_*` wins, a blank value falls through to
-the next link, and a `JAI_CTX_*`-only environment behaves exactly like the `NAN_*` one it mirrors.
+entry. The generic names are `RHIZOMA_*` (`RHIZOMA_EMBED_BASE_URL`, `RHIZOMA_EMBED_MODEL`,
+`RHIZOMA_EMBED_API_KEY`, `RHIZOMA_RERANK_BASE_URL`, `RHIZOMA_RERANK_MODEL`, `RHIZOMA_RERANK_API_KEY`,
+`RHIZOMA_PROVIDER`, `RHIZOMA_TIMEOUT`, `RHIZOMA_MAX_RETRIES`, `RHIZOMA_MAX_RETRY_WAIT`), and the legacy
+chain keeps working field by field: an explicit `RHIZOMA_*` wins, then `JAI_CTX_*`, then the `NAN_*` names
+below, and a `RHIZOMA_*`-only environment behaves exactly like the `NAN_*` one it mirrors.
 
 | Variable | Falls back to | Meaning |
 |---|---|---|
@@ -89,7 +92,8 @@ key — the historical behaviour. `NAN_TIMEOUT`, `NAN_MAX_RETRIES` and `NAN_MAX_
 
 ### From a plugin settings file
 Nothing above has to be exported by hand when the capability is reached through the plugin: its settings
-file carries the same split, and `tools/settings/settings_bridge.py` converts one key to one variable, so the two
+file — `~/.pi/agent/rhizoma.json`, or whatever `RHIZOMA_SETTINGS` points at — carries the same split, and
+`tools/settings/settings_bridge.py` converts one key to one variable, so the two
 capabilities move independently. `embedBaseUrl`, `embedModel`, `rerankBaseUrl` and `rerankModel` are the
 four endpoint variables in this table; the knobs that act on those same two paths — `rerankCachePath`,
 `embedInstruction`, `embedMaxChars` — are converted beside them, each to its own variable, and `cachePath`,
@@ -129,16 +133,20 @@ line breaks before parsing, so the endpoint keys are covered by the same rule.
 ## Loadable tools and the context mode
 
 Both tools are **loadable**, and the context module is switchable. The names never move: `smart_search` and
-`find_related`, published as `mcp__smart_retrieval__smart_search` and `mcp__smart_retrieval__find_related` under
-the same registration key.
+`find_related`, published under the `rhizoma` registration key as
+`mcp__rhizoma__smart_search` and `mcp__rhizoma__find_related`.
 
 | Variable | Settings key | Default | Effect |
 |---|---|---|---|
-| `JAI_CTX_ENABLE_SMART_SEARCH` | `enableSmartSearch` | enabled | `false` retires `smart_search` from `tools/list` |
-| `JAI_CTX_ENABLE_FIND_RELATED` | `enableFindRelated` | enabled | `false` retires `find_related` from `tools/list` |
-| `JAI_CTX_MODE` | `jaiContextMode` | `read` | `read` delegates and writes nothing; `full` lets `src/jai_context_retrieval.py` own its sidecars |
-| `JAI_CTX_WIKI_PATH` | `jaiWikiPath` | `~/.engram/smart-retrieval/jai-context/wiki.json` | where `full` keeps its note rows |
-| `JAI_CTX_SIDECAR_PATH` | `jaiSidecarPath` | `~/.engram/smart-retrieval/jai-context/provenance.json` | where `full` keeps its provenance ledger |
+| `RHIZOMA_ENABLE_SMART_SEARCH` | `enableSmartSearch` | enabled | `false` retires `smart_search` from `tools/list` |
+| `RHIZOMA_ENABLE_FIND_RELATED` | `enableFindRelated` | enabled | `false` retires `find_related` from `tools/list` |
+| `RHIZOMA_MODE` | `rhizomaMode` (legacy `jaiContextMode`) | `read` | `read` delegates and writes nothing; `full` lets `src/rhizoma.py` own its sidecars |
+| `RHIZOMA_WIKI_PATH` | `jaiWikiPath` | `~/.engram/smart-retrieval/jai-context/wiki.json` | where `full` keeps its note rows |
+| `RHIZOMA_SIDECAR_PATH` | `jaiSidecarPath` | `~/.engram/smart-retrieval/jai-context/provenance.json` | where `full` keeps its provenance ledger |
+
+The legacy `JAI_CTX_*` spellings of the first three keep resolving as the chain's second link (S4), and an
+existing settings file carrying `jaiContextMode` keeps working: the bridge maps both spellings to the same
+variable.
 
 A retired tool is not merely hidden: a call to it is refused with a message that names the switch, so the caller
 learns which setting to flip instead of seeing an unexplained failure. Absent or `null` means enabled, so nothing
@@ -147,7 +155,7 @@ modes.
 
 ## Installed extension copies are generated artifacts
 
-The extension that a host loads is a copy of `pi/jai-context-retrieval/` in this repository. Sync it instead of
+The extension that a host loads is a copy of `pi/rhizoma/` in this repository. Sync it instead of
 editing it, so the running tool can never be older than the source:
 
 ```bash
@@ -156,8 +164,8 @@ python3 tools/settings/sync_installed_extension.py --check   # compare only
 ```
 
 The script copies exactly the three files the extension loads and documents (`index.ts`,
-`settings.example.json`, `README.md`) into `~/.gentle-shell/agent/extensions/jai-context-retrieval` and
-`~/.pi/agent/extensions/jai-context-retrieval`. It never reads or writes an installed `settings.json` and never
+`settings.example.json`, `README.md`) into `~/.gentle-shell/agent/extensions/rhizoma` and
+`~/.pi/agent/extensions/rhizoma`. It never reads or writes an installed `settings.json` and never
 touches `scripts/`. A sync creates a missing installed extension directory (reported as `CREATED` on stderr,
 naming `install.sh` for the full migration route); under `--check` a missing directory is reported as `DRIFT` and
 nothing is created.

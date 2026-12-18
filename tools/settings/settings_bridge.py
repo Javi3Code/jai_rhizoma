@@ -68,12 +68,20 @@ MAPPING = {
     # mentions them keeps emitting exactly the lines it emitted before.
     "enableSmartSearch": "RHIZOMA_ENABLE_SMART_SEARCH",
     "enableFindRelated": "RHIZOMA_ENABLE_FIND_RELATED",
-    # The retrieval mode (T3, jai-context-retrieval): `read` keeps the module a
-    # read-only helper alongside gentle Engram, `full` lets it own its sidecars.
-    # Appended last for the same reason as the two families above: a settings
-    # file that never mentions it keeps emitting exactly the lines it emitted
-    # before, and `null` (what the shipped example holds) emits nothing, so the
-    # untouched install stays in the shipped `read` mode.
+    # The rebrand key (rhizoma-rebrand T2): the new head name for the retrieval
+    # mode, mapped to the same variable as the legacy `jaiContextMode` below.
+    # Inserted immediately BEFORE the legacy key so the position-pinned
+    # line-order guards of older installs do not move: `jaiContextMode` stays
+    # the third-from-last mapped key, and a settings file that never mentions
+    # `rhizomaMode` emits exactly the lines it emitted before. Edge case, by
+    # construction of the additive change: a file that sets BOTH spellings
+    # prints `RHIZOMA_MODE` twice and the legacy line wins in the environment;
+    # the extension's own read falls the other way (rhizomaMode first), so the
+    # two surfaces agree only for files that set one key — the shipped shape.
+    "rhizomaMode": "RHIZOMA_MODE",
+    # Legacy key (S4): kept accepted as the pre-rename spelling; it maps to the
+    # same variable as `rhizomaMode`, above, so an existing settings file keeps
+    # working whether or not it was migrated.
     "jaiContextMode": "RHIZOMA_MODE",
     # The two files full mode owns (T4). T3 shipped these two names as
     # environment-only, so a settings-file user could switch the module to `full`
@@ -153,7 +161,14 @@ SCHEMA = {
     # `src/rhizoma.resolve_mode` raise, so the settings file must
     # refuse it at load time instead of handing the module a value it would
     # crash on. `null` emits nothing and resolves to `read`, today's behaviour.
+    # `jaiContextMode` is the legacy spelling (S4); `rhizomaMode` is the rebrand
+    # head (rhizoma-rebrand T2) and carries the identical shape.
     "jaiContextMode": {
+        "type": "string",
+        "enum": ["read", "full"],
+        "nullable": True,
+    },
+    "rhizomaMode": {
         "type": "string",
         "enum": ["read", "full"],
         "nullable": True,

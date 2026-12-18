@@ -12,11 +12,11 @@ and any operator command name this file, never the old `tools/` location.
 Two hosts load this extension from an installed copy that drifts from the
 repository, so the tool a user already runs can be older than the code we ship:
 
-    ~/.gentle-shell/agent/extensions/jai-context-retrieval   (Gentle Shell)
-    ~/.pi/agent/extensions/jai-context-retrieval             (Pi)
+    ~/.gentle-shell/agent/extensions/rhizoma   (Gentle Shell)
+    ~/.pi/agent/extensions/rhizoma             (Pi)
 
 This script compares or copies exactly the three files the extension loads and
-documents from `pi/jai-context-retrieval/`:
+documents from `pi/rhizoma/`:
 
     index.ts, settings.example.json, README.md
 
@@ -62,15 +62,15 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-SOURCE_DIR = REPO_ROOT / "pi" / "jai-context-retrieval"
+SOURCE_DIR = REPO_ROOT / "pi" / "rhizoma"
 
 # The exact surface the extension loads; nothing else is synced.
 SOURCE_FILES = ("index.ts", "settings.example.json", "README.md")
 
 # Host -> installed extension directory. Order only affects output.
 INSTALLED_RELATIVE = {
-    "gentle-shell": Path(".gentle-shell/agent/extensions/jai-context-retrieval"),
-    "pi": Path(".pi/agent/extensions/jai-context-retrieval"),
+    "gentle-shell": Path(".gentle-shell/agent/extensions/rhizoma"),
+    "pi": Path(".pi/agent/extensions/rhizoma"),
 }
 
 OK = "OK"
@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="tools/settings/sync_installed_extension.py",
         description=(
-            "Copy pi/jai-context-retrieval/{index.ts,settings.example.json,README.md} "
+            "Copy pi/rhizoma/{index.ts,settings.example.json,README.md} "
             "into the installed extension copies; --check only compares."
         ),
     )

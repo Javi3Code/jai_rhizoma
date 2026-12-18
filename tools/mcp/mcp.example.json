@@ -1,9 +1,9 @@
 {
   "mcpServers": {
-    "smart_retrieval": {
+    "rhizoma": {
       "command": "python3",
       "args": [
-        "/absolute/path/to/jai-context-retrieval/tools/mcp/jai_context_retrieval_mcp.py"
+        "/absolute/path/to/rhizoma/tools/mcp/rhizoma_mcp.py"
       ],
       "env": {
         "NAN_API_KEY": "${NAN_API_KEY}"

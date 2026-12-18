@@ -1,5 +1,5 @@
 /**
- * jai-context-retrieval — Pi extension.
+ * rhizoma — Pi extension.
  *
  * Exposes `smart_search`, `find_related` and `build_context` to Pi / Gentle
  * Shell, configured by a single settings file. Composition, not duplication:
@@ -10,7 +10,7 @@
  *   - `enabled`   master switch. When false, nothing is registered at all.
  *   - `transport` which route is used: native tools, or the MCP server. Never
  *                 both, because registering both exposes the same capability
- *                 twice (`smart_search` and `mcp__smart_retrieval__smart_search`)
+ *                 twice (`smart_search` and `mcp__rhizoma__smart_search`)
  *                 and invites the model to call whichever it notices first.
  *   - `enableSmartSearch` / `enableFindRelated` which tools are loaded at all.
  *                 Both default to on; `false` removes that one tool from the
@@ -31,7 +31,7 @@ import { Type } from "typebox";
 function resolveNanKey(env: Record<string, string>): string | null {
   if ("NAN_API_KEY" in env) return env["NAN_API_KEY"];
 
-  // Repo layout: pi/jai-context-retrieval/../../scripts; installed layout: <ext>/scripts.
+  // Repo layout: pi/rhizoma/../../scripts; installed layout: <ext>/scripts.
   const scriptPath = [
     path.join(HERE, "..", "..", "scripts", "nan_api_key.sh"),
     path.join(HERE, "scripts", "nan_api_key.sh"),
@@ -55,12 +55,14 @@ function extendEnv(env: Record<string, string>): void {
 /** Directory of this extension, so nothing depends on the caller's cwd. */
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_DIR = path.join(process.env.HOME ?? "~", ".pi", "agent");
-const USER_SETTINGS = path.join(AGENT_DIR, "jai-context-retrieval.json");
-/** Legacy pre-rename settings file. settingsPath() reads this only when the
- *  new `jai-context-retrieval.json` is absent, so an install that never
- *  migrated keeps working. The rename deliberately leaves the tool names and
- *  the MCP registration key unchanged. */
-const LEGACY_USER_SETTINGS = path.join(AGENT_DIR, "smart-retrieval.json");
+const USER_SETTINGS = path.join(AGENT_DIR, "rhizoma.json");
+/** Legacy settings file from the jai-context-retrieval rename. settingsPath()
+ *  reads this only when the new `rhizoma.json` is absent, so an install that
+ *  never migrated keeps working (S4). */
+const LEGACY_JAI_CONTEXT_SETTINGS = path.join(AGENT_DIR, "jai-context-retrieval.json");
+/** Legacy settings file from the pre-rename smart-retrieval era. Read only
+ *  when both newer files are absent, for the same reason. */
+const LEGACY_SMART_RETRIEVAL_SETTINGS = path.join(AGENT_DIR, "smart-retrieval.json");
 const BUNDLED_SETTINGS = path.join(HERE, "settings.example.json");
 
 type Settings = {
@@ -73,10 +75,18 @@ type Settings = {
   /** Per-tool switches (T2). `false` is the only value that removes a tool;
    *  absent or `null` loads it, so an install that never mentions them
    *  registers exactly the two tools it registered before. The same two keys
-   *  reach the MCP server through the bridge (JAI_CTX_ENABLE_*), so either
+   *  reach the MCP server through the bridge (RHIZOMA_ENABLE_*), so either
    *  transport publishes the same list. */
   enableSmartSearch: boolean | null;
   enableFindRelated: boolean | null;
+  /** The retrieval mode: `read` (default) delegates and writes nothing; `full`
+   *  lets the module own its sidecars. The bridge maps this key, and the
+   *  legacy `jaiContextMode` below, to `RHIZOMA_MODE`. */
+  rhizomaMode: string | null;
+  /** Legacy spelling of `rhizomaMode` (S4): an existing settings file keeps
+   *  working, and loadSettings() reads it into `rhizomaMode` when the new key
+   *  is absent or null. */
+  jaiContextMode?: string | null;
   [key: string]: unknown;
 };
 
@@ -89,18 +99,22 @@ function resolveRepoRoot(settings: Settings): string {
   const guess = path.resolve(HERE, "..", "..");
   if (!existsSync(path.join(guess, "tools", "settings", "settings_bridge.py"))) {
     throw new Error(
-      "jai-context-retrieval: cannot find the repository. Set \"repoRoot\" in the settings file to its absolute path.",
+      "rhizoma: cannot find the repository. Set \"repoRoot\" in the settings file to its absolute path.",
     );
   }
   return guess;
 }
 
 function settingsPath(): string {
+  if (process.env.RHIZOMA_SETTINGS) return process.env.RHIZOMA_SETTINGS;
+  // Legacy env override (S4): the pre-rename spelling keeps working, behind
+  // the new one.
   if (process.env.SMART_RETRIEVAL_SETTINGS) return process.env.SMART_RETRIEVAL_SETTINGS;
   if (existsSync(USER_SETTINGS)) return USER_SETTINGS;
-  // Legacy fallback: read only when the new settings file is absent, so an
-  // install that never migrated keeps working.
-  if (existsSync(LEGACY_USER_SETTINGS)) return LEGACY_USER_SETTINGS;
+  // Legacy fallbacks: read only when the new settings file is absent, so an
+  // install that never migrated keeps working. Each is a single live guard.
+  if (existsSync(LEGACY_JAI_CONTEXT_SETTINGS)) return LEGACY_JAI_CONTEXT_SETTINGS;
+  if (existsSync(LEGACY_SMART_RETRIEVAL_SETTINGS)) return LEGACY_SMART_RETRIEVAL_SETTINGS;
   return BUNDLED_SETTINGS;
 }
 
@@ -113,7 +127,7 @@ function loadSettings(file: string): { settings: Settings; env: Record<string, s
   const raw = JSON.parse(readFileSync(file, "utf8")) as Settings;
   if ("apiKey" in raw || "NAN_API_KEY" in raw) {
     throw new Error(
-      "jai-context-retrieval: settings must not contain an API key. Set NAN_API_KEY in the environment.",
+      "rhizoma: settings must not contain an API key. Set NAN_API_KEY in the environment.",
     );
   }
   const settings: Settings = {
@@ -121,20 +135,29 @@ function loadSettings(file: string): { settings: Settings; env: Record<string, s
     transport: "native",
     reviewMode: null,
     repoRoot: null,
+    rhizomaMode: null,
     enableSmartSearch: null,
     enableFindRelated: null,
     ...raw,
   };
+  // Legacy fallback (S4): an existing settings file carries the pre-rename
+  // `jaiContextMode`; the new head key is `rhizomaMode`. When the new key is
+  // absent or null, the legacy value is read into it so one code path sees a
+  // single key. The bridge maps either key to `RHIZOMA_MODE`, so an existing
+  // file keeps working whether or not it was migrated.
+  if (settings.rhizomaMode == null && settings.jaiContextMode != null) {
+    settings.rhizomaMode = settings.jaiContextMode;
+  }
   if (!["native", "mcp"].includes(settings.transport)) {
     throw new Error(
-      `jai-context-retrieval: transport must be "native" or "mcp", got ${JSON.stringify(settings.transport)}`,
+      `rhizoma: transport must be "native" or "mcp", got ${JSON.stringify(settings.transport)}`,
     );
   }
 
   const bridge = path.join(resolveRepoRoot(settings), "tools", "settings", "settings_bridge.py");
   const validation = spawnSync("python3", [bridge, file], { encoding: "utf8" });
   if (validation.status !== 0) {
-    throw new Error(`jai-context-retrieval: invalid settings — ${(validation.stderr || "").trim()}`);
+    throw new Error(`rhizoma: invalid settings — ${(validation.stderr || "").trim()}`);
   }
   const env: Record<string, string> = {};
   for (const line of validation.stdout.split("\n")) {
@@ -211,32 +234,32 @@ export default function register(pi: any): void {
   const { settings, env } = loadSettings(file);
   const repoRoot = resolveRepoRoot(settings);
   const bridge = path.join(repoRoot, "tools", "settings", "settings_bridge.py");
-  const mcpServer = path.join(repoRoot, "tools", "mcp", "jai_context_retrieval_mcp.py");
+  const mcpServer = path.join(repoRoot, "tools", "mcp", "rhizoma_mcp.py");
 
   if (settings.reviewMode !== null) {
     // The native review switch is owned by gentle-ai and toggled from the app's
     // Review chip. A plugin cannot honestly flip it, so say so instead of
     // pretending, and never let this setting break retrieval.
     console.warn(
-      "jai-context-retrieval: reviewMode is ignored — the native review switch is human-owned " +
+      "rhizoma: reviewMode is ignored — the native review switch is human-owned " +
         "(Gentle Shell: the Review chip beside the permissions chip).",
     );
   }
 
   if (!settings.enabled) {
-    console.info(`jai-context-retrieval: disabled by ${file} (enabled=false); no tools registered.`);
+    console.info(`rhizoma: disabled by ${file} (enabled=false); no tools registered.`);
     return;
   }
 
   if (settings.transport === "mcp") {
-    pi.registerMcpServer("smart_retrieval", {
+    pi.registerMcpServer("rhizoma", {
       command: "python3",
       args: [mcpServer],
       env,
       exposure: "direct",
       description: "Semantic search, related-memory discovery and token-budgeted context assembly over Engram memory.",
     });
-    console.info("jai-context-retrieval: registered as an MCP server (transport=mcp).");
+    console.info("rhizoma: registered as an MCP server (transport=mcp).");
     return;
   }
 
@@ -300,7 +323,7 @@ export default function register(pi: any): void {
   for (const tool of loaded) tool.register();
 
   console.info(
-    `jai-context-retrieval: registered ${loaded.map((tool) => tool.name).join(", ")} ` +
+    `rhizoma: registered ${loaded.map((tool) => tool.name).join(", ")} ` +
       `(transport=native, settings=${file}).`,
   );
 }

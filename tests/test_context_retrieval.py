@@ -73,7 +73,7 @@ from rhizoma import (  # noqa: E402
 
 BRIDGE = REPO / "tools" / "settings" / "settings_bridge.py"
 GOLDEN = REPO / "tools" / "settings" / "test_plugin_settings.py"
-EXAMPLE = REPO / "pi" / "jai-context-retrieval" / "settings.example.json"
+EXAMPLE = REPO / "pi" / "rhizoma" / "settings.example.json"
 
 # The result contract the facade must not grow. `degraded_reason` is the one key
 # a degraded path adds and no path here degrades, so a search result is exactly

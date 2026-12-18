@@ -291,7 +291,7 @@ class TestSplitEndpointSettings(unittest.TestCase):
         # embeddings server and persists the embedding cache explicitly; rerank
         # keeps the shared fallback (null keys emit nothing) and no credential
         # can ship in the file.
-        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
         result = subprocess.run(
             ['python3', 'tools/settings/settings_bridge.py', example],
             capture_output=True,
@@ -401,7 +401,7 @@ class TestRerankCachePathSetting(unittest.TestCase):
         self.assertIn("must be a string", result.stderr)
 
     def test_shipped_example_ships_it_as_null(self):
-        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertIn("rerankCachePath", shipped)
@@ -472,7 +472,7 @@ class TestEmbedInstructionSetting(unittest.TestCase):
     def test_shipped_example_ships_the_instruction_and_emits_it(self):
         # The fresh-install embedding preset carries the query-side task
         # instruction that made the shipped model win the measured comparison.
-        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertIn("embedInstruction", shipped)
@@ -575,7 +575,7 @@ class TestEmbedMaxCharsSetting(unittest.TestCase):
         )
 
     def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
-        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertIn("embedMaxChars", shipped)
@@ -599,14 +599,14 @@ class TestToolSwitches(unittest.TestCase):
     """
 
     SWITCHES = {
-        "enableSmartSearch": "JAI_CTX_ENABLE_SMART_SEARCH",
-        "enableFindRelated": "JAI_CTX_ENABLE_FIND_RELATED",
+        "enableSmartSearch": "RHIZOMA_ENABLE_SMART_SEARCH",
+        "enableFindRelated": "RHIZOMA_ENABLE_FIND_RELATED",
     }
 
     def test_each_switch_converts_to_its_variable(self):
         for key, expected in (
-            ("enableSmartSearch", "JAI_CTX_ENABLE_SMART_SEARCH=false"),
-            ("enableFindRelated", "JAI_CTX_ENABLE_FIND_RELATED=false"),
+            ("enableSmartSearch", "RHIZOMA_ENABLE_SMART_SEARCH=false"),
+            ("enableFindRelated", "RHIZOMA_ENABLE_FIND_RELATED=false"),
         ):
             with self.subTest(key=key):
                 result = run_bridge(json.dumps({key: False}))
@@ -617,7 +617,7 @@ class TestToolSwitches(unittest.TestCase):
         result = run_bridge(json.dumps({"enableSmartSearch": True}))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            result.stdout.strip().split('\n'), ["JAI_CTX_ENABLE_SMART_SEARCH=true"]
+            result.stdout.strip().split('\n'), ["RHIZOMA_ENABLE_SMART_SEARCH=true"]
         )
 
     def test_absent_and_null_emit_nothing(self):
@@ -648,28 +648,36 @@ class TestToolSwitches(unittest.TestCase):
 
 
 class TestContextModeSetting(unittest.TestCase):
-    """The retrieval mode: read-only alongside gentle Engram, or full (T3).
+    """The retrieval mode: read-only alongside gentle Engram, or full.
 
-    `JAI_CTX_MODE` is the one setting that decides whether the module may write
-    at all, so it has exactly two accepted values and no third. Absent or `null`
-    emits nothing, which is what keeps an untouched install in `read` mode --
-    today's behaviour -- and the bridge's output byte-identical.
+    `RHIZOMA_MODE` is the one setting that decides whether the module may write
+    at all, so it has exactly two accepted values and no third. The settings key
+    is `rhizomaMode` (the rebrand head, rhizoma-rebrand T2) with the pre-rename
+    `jaiContextMode` kept as the legacy fallback (S4): both keys print the same
+    variable, so an existing settings file keeps working whether or not it was
+    migrated. Absent or `null` emits nothing, which is what keeps an untouched
+    install in `read` mode -- today's behaviour -- and the bridge's output
+    byte-identical.
     """
 
-    KEY = "jaiContextMode"
-    VARIABLE = "JAI_CTX_MODE"
+    KEYS = {
+        "rhizomaMode": "RHIZOMA_MODE",
+        "jaiContextMode": "RHIZOMA_MODE",  # legacy fallback (S4)
+    }
 
-    def test_each_mode_converts_to_its_variable(self):
-        for mode in ("read", "full"):
-            with self.subTest(mode=mode):
-                result = run_bridge(json.dumps({self.KEY: mode}))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(
-                    result.stdout.strip().split('\n'), [f"{self.VARIABLE}={mode}"]
-                )
+    def test_each_key_converts_its_mode_to_the_variable(self):
+        for key in self.KEYS:
+            for mode in ("read", "full"):
+                with self.subTest(key=key, mode=mode):
+                    result = run_bridge(json.dumps({key: mode}))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        result.stdout.strip().split('\n'),
+                        [f"{self.KEYS[key]}={mode}"],
+                    )
 
     def test_absent_and_null_emit_nothing(self):
-        for settings in ({}, {self.KEY: None}):
+        for settings in ({}, {key: None for key in self.KEYS}):
             with self.subTest(settings=settings):
                 result = run_bridge(json.dumps(settings))
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -677,41 +685,51 @@ class TestContextModeSetting(unittest.TestCase):
 
     def test_a_third_mode_is_refused_by_name(self):
         # A value the module would raise on must not reach the environment:
-        # the bridge names the setting here, at load time.
-        result = run_bridge(json.dumps({self.KEY: "write"}))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Validation Error", result.stderr)
-        self.assertIn("invalid value 'write'", result.stderr)
-        self.assertIn("read", result.stderr)
-        self.assertIn("full", result.stderr)
-        self.assertEqual(result.stdout, "")
-
-    def test_a_non_string_is_refused(self):
-        for value in (True, 1, ["read"]):
-            with self.subTest(value=json.dumps(value)):
-                result = run_bridge(json.dumps({self.KEY: value}))
+        # the bridge names the setting here, at load time, for both keys.
+        for key in self.KEYS:
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({key: "write"}))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Validation Error", result.stderr)
-                self.assertIn(self.KEY, result.stderr)
+                self.assertIn("invalid value 'write'", result.stderr)
+                self.assertIn(key, result.stderr)
+                self.assertIn("read", result.stderr)
+                self.assertIn("full", result.stderr)
                 self.assertEqual(result.stdout, "")
 
-    def test_the_key_is_mapped_last_and_is_not_a_credential(self):
+    def test_a_non_string_is_refused(self):
+        for key in self.KEYS:
+            for value in (True, 1, ["read"]):
+                with self.subTest(key=key, value=json.dumps(value)):
+                    result = run_bridge(json.dumps({key: value}))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Validation Error", result.stderr)
+                    self.assertIn(key, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_both_keys_map_to_the_variable_and_are_not_credentials(self):
         sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
         import settings_bridge
 
-        self.assertEqual(settings_bridge.MAPPING[self.KEY], self.VARIABLE)
-        # Appended last, like the generic family and the tool switches, so a
-        # legacy settings file keeps its line order. T4 appended the two write
-        # locations after it, so it is now the third from last.
-        self.assertEqual(list(settings_bridge.MAPPING)[-3], self.KEY)
-        self.assertFalse(settings_bridge.is_forbidden_key(self.KEY))
+        for key, variable in self.KEYS.items():
+            with self.subTest(key=key):
+                self.assertEqual(settings_bridge.MAPPING[key], variable)
+                self.assertFalse(settings_bridge.is_forbidden_key(key))
+        # The legacy key keeps its pinned position -- third from last -- so the
+        # line-order guards of older installs do not move. The rebrand key sits
+        # immediately before it: an append at the end would shift `jaiContextMode`
+        # off that pinned position.
+        mapping = list(settings_bridge.MAPPING)
+        self.assertEqual(mapping[-3], "jaiContextMode")
+        self.assertEqual(mapping[mapping.index("jaiContextMode") - 1], "rhizomaMode")
 
-    def test_shipped_example_ships_it_as_null_and_emits_nothing_new(self):
-        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
+    def test_shipped_example_ships_both_keys_as_null_and_emits_nothing_new(self):
+        example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
-        self.assertIn(self.KEY, shipped)
-        self.assertIsNone(shipped[self.KEY])
+        for key in self.KEYS:
+            self.assertIn(key, shipped)
+            self.assertIsNone(shipped[key])
         result = subprocess.run(
             ['python3', 'tools/settings/settings_bridge.py', example],
             capture_output=True,
@@ -719,22 +737,24 @@ class TestContextModeSetting(unittest.TestCase):
             cwd=REPO_ROOT,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(self.VARIABLE, result.stdout)
+        self.assertNotIn("RHIZOMA_MODE", result.stdout)
 
 
 class TestContextPathSettings(unittest.TestCase):
-    """The two files full mode owns, as settings keys (T4).
+    """The two files full mode owns, as settings keys.
 
-    T3 shipped `JAI_CTX_WIKI_PATH` / `JAI_CTX_SIDECAR_PATH` as environment-only
-    names, which meant a settings-file user could switch the module to `full`
-    and could not move the write. The keys are appended **last** so a file that
-    never mentions them keeps emitting exactly the lines it emitted before, and
-    `null` (what the shipped example holds) emits nothing at all.
+    The write locations shipped as environment-only names
+    (`RHIZOMA_WIKI_PATH` / `RHIZOMA_SIDECAR_PATH`, legacy `JAI_CTX_*` chain),
+    which meant a settings-file user could switch the module to `full` and
+    could not move the write. Both mode keys sit before them in the mapping,
+    so a file that never mentions them keeps emitting exactly the lines it
+    emitted before, and `null` (what the shipped example holds) emits nothing
+    at all.
     """
 
     KEYS = {
-        "jaiWikiPath": "JAI_CTX_WIKI_PATH",
-        "jaiSidecarPath": "JAI_CTX_SIDECAR_PATH",
+        "jaiWikiPath": "RHIZOMA_WIKI_PATH",
+        "jaiSidecarPath": "RHIZOMA_SIDECAR_PATH",
     }
 
     def test_each_path_converts_to_its_variable(self):
@@ -748,12 +768,12 @@ class TestContextPathSettings(unittest.TestCase):
                 )
 
     def test_a_tilde_path_is_passed_through_untouched(self):
-        # The module expands `~` (`jai_context_retrieval.resolve_wiki_path`); a
+        # The module expands `~` (`rhizoma.resolve_wiki_path`); a
         # bridge that expanded it would put the writer's `$HOME` in the file.
         result = run_bridge(json.dumps({"jaiSidecarPath": "~/notes/provenance.json"}))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            result.stdout.strip(), "JAI_CTX_SIDECAR_PATH=~/notes/provenance.json"
+            result.stdout.strip(), "RHIZOMA_SIDECAR_PATH=~/notes/provenance.json"
         )
 
     def test_the_disable_value_and_a_relative_path_are_legal(self):
@@ -761,7 +781,7 @@ class TestContextPathSettings(unittest.TestCase):
             with self.subTest(value=value):
                 result = run_bridge(json.dumps({"jaiWikiPath": value}))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), f"JAI_CTX_WIKI_PATH={value}")
+                self.assertEqual(result.stdout.strip(), f"RHIZOMA_WIKI_PATH={value}")
 
     def test_absent_and_null_emit_nothing(self):
         for settings in ({}, {key: None for key in self.KEYS}):
@@ -779,7 +799,7 @@ class TestContextPathSettings(unittest.TestCase):
                 self.assertIn("jaiWikiPath", result.stderr)
                 self.assertEqual(result.stdout, "")
 
-    def test_the_keys_are_mapped_last_and_are_not_credentials(self):
+    def test_the_keys_are_mapped_in_order_and_are_not_credentials(self):
         sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
         import settings_bridge
 
@@ -790,12 +810,16 @@ class TestContextPathSettings(unittest.TestCase):
                 self.assertEqual(
                     settings_bridge.SCHEMA[key], {"type": "string", "nullable": True}
                 )
-        # Appended last, like every family before them: the line order of a
-        # settings file that never mentions them cannot move.
-        self.assertEqual(list(settings_bridge.MAPPING)[-2:], list(self.KEYS))
+        # The two write locations stay the last two, and both mode keys sit
+        # before them: the line order of a settings file that never mentions
+        # the new keys cannot move.
+        mapping = list(settings_bridge.MAPPING)
+        self.assertEqual(mapping[-2:], ["jaiWikiPath", "jaiSidecarPath"])
+        self.assertLess(mapping.index("rhizomaMode"), mapping.index("jaiWikiPath"))
+        self.assertLess(mapping.index("jaiContextMode"), mapping.index("jaiWikiPath"))
 
     def test_shipped_example_ships_them_as_null_and_emits_nothing_new(self):
-        example = os.path.join(REPO_ROOT, "pi", "jai-context-retrieval", "settings.example.json")
+        example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
         self.assertEqual(list(shipped)[-2:], list(self.KEYS))
@@ -994,7 +1018,7 @@ class TestBooleanIsNotAnInteger(unittest.TestCase):
                 lines = result.stdout.strip().split('\n')
                 self.assertEqual(len(lines), 1)
                 name, _, emitted = lines[0].partition('=')
-                self.assertTrue(name.startswith(("NAN_", "JAI_CTX_")), name)
+                self.assertTrue(name.startswith(("NAN_", "JAI_CTX_", "RHIZOMA_")), name)
                 self.assertEqual(int(emitted), value)
 
     def test_boolean_keys_still_take_true_and_false(self):
@@ -1145,6 +1169,11 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         # emits no line.
         "jaiWikiPath": None,
         "jaiSidecarPath": None,
+        # The rebrand key added by rhizoma-rebrand T2, null for the same
+        # reason: an untouched install stays in `read` mode and emits no line.
+        # It is mapped after the two write locations, last of all, so the line
+        # order every position-pinned test asserts cannot move.
+        "rhizomaMode": None,
     }
 
     EXPECTED_STDOUT = (
