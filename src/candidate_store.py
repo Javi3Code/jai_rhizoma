@@ -781,6 +781,175 @@ def scope_matches(
     return True
 
 
+class CompiledScopeFilter:
+    """One scope filter compiled once per call, for hot loops over a pool.
+
+    ``scope_matches`` re-reads and re-parses the filter on every row it is
+    asked about: ``since``/``until`` go through ``_normalize_timestamp`` per
+    call and the clock is read per call. A loop that filters a candidate pool
+    row by row pays that per row. This class compiles the filter once --
+    ``compile_scope_filter`` below -- and matches every row against the
+    compiled structure: the per-row work is a constant number of lookups and
+    comparisons, and the decisions are the same ones ``scope_matches`` makes,
+    field for field (pinned by the equivalence test in
+    ``tests/test_efficiency_invariants.py``).
+
+    One instant per compile. ``scope_matches`` reads the clock per call, so a
+    row-by-row loop could decide two rows of the same pool against two
+    different instants; the compiled filter resolves one instant for the whole
+    call -- the same reproducibility rule ``MemoryFactors`` states for its
+    boost -- and an explicit *now* keeps the comparison against
+    ``scope_matches(item, filter, now=X)`` exact.
+
+    The scope-less fast path: a row that carries no scope shape at all (the
+    common candidate row) normalizes to an all-``None`` scope, which an exact
+    field or a stated ``min_trust`` always refuses and a date window, an
+    expiry or the private rule never touches. The compile precomputes whether
+    such a row can ever match, so a scope-less row's answer is the precomputed
+    one after the shape check -- no scope dict built, no timestamp parsed for
+    it.
+
+    Deliberate boundaries:
+
+    * Decisions, not a new rule: every branch mirrors ``scope_matches`` on the
+      same fields, including its raise shapes. A junk ``min_trust`` raises on
+      the first item that carries a trust (where ``scope_matches`` floats it),
+      never at compile time -- a filter over a pool of trust-less rows must not
+      raise where the public contract would not.
+    * Unreadable ``since``/``until`` bounds are parsed once at compile and
+      refused per dated row exactly where ``scope_matches`` refuses them; an
+      undated row skips the window on both paths.
+    * The compiled filter carries no lock and is stateless per call: reuse
+      across calls is the caller's, and each compile resolves its own instant.
+    """
+
+    __slots__ = (
+        "kind", "project", "user", "agent", "visibility",
+        "min_trust_raw", "since", "until", "since_unreadable", "until_unreadable",
+        "include_expired", "include_private", "now", "rejects_scopeless",
+    )
+
+    def __init__(self, scope_filter: Mapping[str, Any], *, now: Optional[float] = None):
+        if not isinstance(scope_filter, Mapping):
+            raise TypeError(
+                f"expected a scope filter mapping, got {type(scope_filter).__name__}"
+            )
+        # Exact fields: the same values ``scope_matches`` compares against.
+        self.kind = scope_filter.get("kind")
+        self.project = scope_filter.get("project")
+        self.user = scope_filter.get("user")
+        self.agent = scope_filter.get("agent")
+        self.visibility = scope_filter.get("visibility")
+        # ``min_trust`` stays raw: ``scope_matches`` floats it per row and only
+        # when an item carries a trust, so the float (and its raise) happens at
+        # the same place here.
+        self.min_trust_raw = scope_filter.get("min_trust")
+        # Date bounds: parsed once; unreadable stays unreadable (refused per
+        # dated row, exactly where ``scope_matches`` refuses it).
+        raw_since = scope_filter.get("since")
+        self.since = _normalize_timestamp(raw_since) if raw_since is not None else None
+        self.since_unreadable = raw_since is not None and self.since is None
+        raw_until = scope_filter.get("until")
+        self.until = _normalize_timestamp(raw_until) if raw_until is not None else None
+        self.until_unreadable = raw_until is not None and self.until is None
+        self.include_expired = bool(scope_filter.get("include_expired", False))
+        self.include_private = bool(scope_filter.get("include_private", False))
+        self.now = time.time() if now is None else float(now)
+        # A scope-less row normalizes to an all-``None`` scope: an exact field
+        # with a stated value refuses it (``None != wanted``) and a stated
+        # ``min_trust`` refuses it (an item without trust fails the cut). A
+        # date window, an expiry and the private rule never touch it.
+        self.rejects_scopeless = any(
+            value is not None
+            for value in (self.kind, self.project, self.user, self.agent, self.visibility)
+        ) or self.min_trust_raw is not None
+
+    def matches(self, item: Any) -> bool:
+        """Whether *item* passes the compiled filter -- ``scope_matches``' answer.
+
+        Same shapes as ``scope_matches`` (a ``Candidate``, a row mapping or a
+        scope mapping), same raise shapes, same decisions; the difference is
+        what the compile already paid: one instant, parsed bounds, and the
+        scope-less answer precomputed.
+        """
+        # The scope-less fast path: no scope shape anywhere on the row (the
+        # same negative condition ``_extract_scope_mapping`` ends on), so the
+        # normalized scope is all ``None`` and the answer is precomputed.
+        if isinstance(item, Mapping) and not isinstance(item, Candidate):
+            if not any(key in item for key in _SCOPE_FIELDS) and not isinstance(
+                item.get("scope"), Mapping
+            ):
+                meta = item.get("metadata")
+                if not isinstance(meta, Mapping) or not (
+                    isinstance(meta.get("scope"), Mapping)
+                    or any(key in meta for key in _SCOPE_FIELDS)
+                ):
+                    return not self.rejects_scopeless
+
+        item_scope = normalize_scope(item)
+        if self.kind is not None and item_scope["kind"] != self.kind:
+            return False
+        if self.project is not None and item_scope["project"] != self.project:
+            return False
+        if self.user is not None and item_scope["user"] != self.user:
+            return False
+        if self.agent is not None and item_scope["agent"] != self.agent:
+            return False
+        if self.visibility is not None and item_scope["visibility"] != self.visibility:
+            return False
+
+        if self.min_trust_raw is not None:
+            if item_scope["trust"] is None or item_scope["trust"] < float(
+                self.min_trust_raw
+            ):
+                return False
+
+        # Date window: inclusive, and only against an item that carries created_at.
+        created = item_scope["created_at"]
+        if created is not None:
+            if self.since_unreadable or self.until_unreadable:
+                return False
+            if self.since is not None and created < self.since:
+                return False
+            if self.until is not None and created > self.until:
+                return False
+
+        # Expiry: expires_at <= now is expired, unless the filter says otherwise.
+        expires = item_scope["expires_at"]
+        if expires is not None and expires <= self.now:
+            if not self.include_expired:
+                return False
+
+        # The private rule.
+        if item_scope["visibility"] == "private":
+            item_agent = item_scope["agent"]
+            item_user = item_scope["user"]
+            if item_agent is not None and self.agent == item_agent:
+                pass
+            elif item_user is not None and self.user == item_user:
+                pass
+            elif item_agent is None and item_user is None and self.include_private:
+                pass
+            else:
+                return False
+        return True
+
+
+def compile_scope_filter(
+    scope_filter: Optional[Mapping[str, Any]], *, now: Optional[float] = None
+) -> Optional[CompiledScopeFilter]:
+    """The compiled form of *scope_filter*, or ``None`` when there is no filter.
+
+    ``None`` passes through: a search with no scope filter runs no per-row
+    matching at all, and the caller keeps its previous behavior. A non-mapping
+    raises ``TypeError`` here, once, where the per-row loop would have raised
+    on the first row.
+    """
+    if scope_filter is None:
+        return None
+    return CompiledScopeFilter(scope_filter, now=now)
+
+
 __all__ = [
     "SOURCE_KINDS",
     "VISIBILITY_LEVELS",
@@ -795,10 +964,12 @@ __all__ = [
     "CandidateId",
     "CandidateStore",
     "CandidateStoreError",
+    "CompiledScopeFilter",
     "DuplicateCandidateError",
     "EngramCandidateStore",
     "InMemoryCandidateStore",
     "ReadOnlyCandidateStoreError",
+    "compile_scope_filter",
     "keyword_score",
     "normalize_scope",
     "query_terms",

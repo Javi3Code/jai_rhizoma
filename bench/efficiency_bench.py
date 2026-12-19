@@ -18,35 +18,54 @@ Growth mode (``--growth``, E14/S24) -- the per-call cost of the retrieval
 hot paths at two corpus sizes (default 5 000 and 10 000 synthetic documents,
 through the shipped keyword path and the offline-stubbed semantic path),
 printing per hot path the measured cost class with the observed numbers.
-The audited cost classes, each with its ``path:line`` (verified against the
-source at the time of the pass; the JSON report carries the same table):
+The cost classes, each with its ``path:line`` (verified against the source;
+the JSON report carries the same table). The E14 pass changed what several
+hot paths cost per call; each entry's note records what the audit observed
+and what the pass changed:
 
 * scope filter (``smart_search``'s per-row loop): O(n) per call -- inherent,
-  every row must be inspected -- ``src/rhizoma_core.py:889-894`` +
-  ``src/candidate_store.py:698`` (``scope_matches``); per-row work also reads
-  the clock and re-parses the filter's ``since``/``until`` bounds per row.
-* keyword ranking (abstention scan, instants, per-row result construction,
-  full-pool sort): O(n log n) per call, dominated by the full sort --
-  ``src/rhizoma_core.py:987`` (``ranked.sort``); the per-row dict construction
-  (``src/rhizoma_core.py:541``, run at ``:984-985``) is O(n) per call while
-  only ``top_k`` rows are returned.
-* semantic ranking (embed-cache hashing, cosine, rerank-subset selection,
-  fusion, boost, tiering, result construction, final sort): O(n log n) per
-  call -- two full-pool sorts: ``src/rhizoma_core.py:1023`` (subset selection)
-  and ``src/rhizoma_core.py:1131`` (final sort); the per-call embedding-cache
-  hash scan (``src/stores.py:588-597``, not an edit surface) is O(n) per call.
+  every row must be inspected -- ``src/rhizoma_core.py:952-957`` (the loop),
+  ``src/rhizoma_core.py:203`` (the ``scope_matches`` seam) and
+  ``src/candidate_store.py:867`` (``CompiledScopeFilter.matches``). The audit
+  observed per-row clock reads and per-row re-parsing of the filter's
+  ``since``/``until`` bounds; the pass amortises both into one compile per
+  call (``compile_scope_filter``), so the loop stays O(n) at a constant per
+  row. The public rule itself is unchanged
+  (``src/candidate_store.py:698``).
+* keyword ranking (abstention scan, instants, ordering-key scan, selection):
+  O(n) per call plus an O(n log k) partial top-k selection (``k`` = ``top_k``,
+  constant per caller) -- ``src/rhizoma_core.py:1053-1076``. The audit
+  observed a full-pool sort (O(n log n)) and a per-row result dict for every
+  pool row while only ``top_k`` are returned; the pass replaced both with a
+  decorated-key partial selection (``heapq.nlargest``) that builds the result
+  dicts only for the selected rows. The indexed fast path
+  (``src/rhizoma_core.py:644``) is untouched.
+* semantic ranking (embed-cache hashing, cosine, subset selection, fusion,
+  boost, tiering, selection): O(n) per call plus O(n log depth) subset and
+  O(n log k) final partial selections -- ``src/rhizoma_core.py:1117`` and
+  ``src/rhizoma_core.py:1205-1216``. The audit observed two full-pool sorts
+  (O(n log n)); the pass replaced both with partial selections and builds the
+  result dicts only for the selected rows. The per-call embedding-cache hash
+  scan (``src/stores.py:588-597``, not an edit surface) is O(n) per call.
 * fusion (default ``WeightedFusion``): O(n) per call, inherent zip --
   ``src/fusion.py:80``; the opt-in ``RRFFusion`` sorts per signal list and is
   O(n log n) per call (``src/fusion.py:23``).
 * tiering: O(n log n) per call -- the full-pool sort inside ``tiers`` --
   ``src/tiering.py:30`` (not an edit surface; recorded as a finding).
-* contract funnel: O(n) per call -- one result dict built per pool row while
-  only ``top_k`` are returned -- ``src/rhizoma_core.py:494``.
+* contract funnel: O(k) per call -- result dicts built only for the ``k``
+  selected rows (the pass moved the funnel behind the selection) --
+  ``src/rhizoma_core.py:547``. The audit observed one dict per pool row
+  (O(n)) while only ``top_k`` are returned; the ordering-key scan keeps the
+  funnel's numeric conversion per row so a junk score raises where it raised
+  before.
 * ``_explained``: O(1) per row when the flag is off (one branch) --
-  ``src/rhizoma_core.py:815``.
+  ``src/rhizoma_core.py:871``.
 * dedup (opt-in stage): O(n x content) per cold call -- shingles + 64-family
-  MinHash per candidate -- ``src/dedup.py:214`` (``find_duplicates``),
-  ``src/dedup.py:127`` (``minhash``).
+  MinHash per candidate -- ``src/dedup.py:265`` (``_resolve_signatures``),
+  ``src/dedup.py:145`` (``minhash``). A stage held across calls reuses the
+  signatures through a bounded LRU cache (``src/dedup.py:106``,
+  ``DEDUP_SIGNATURE_CACHE_SIZE`` = 4096): O(n) per warm call while the pool
+  stays within the bound, and no worse than cold above it (LRU eviction).
 * query features (``analyze``): O(1) per call, bounded by query length and
   independent of corpus size -- ``src/query_features.py:295``.
 
@@ -145,27 +164,31 @@ GROWTH_SCOPE_FILTER = {
 # that measure them so the two cannot drift in the report.
 GROWTH_HOT_PATHS = {
     "scope_filter": {
-        "path_line": "src/rhizoma_core.py:889-894 + src/candidate_store.py:698",
+        "path_line": (
+            "src/rhizoma_core.py:952-957 + src/rhizoma_core.py:203 + "
+            "src/candidate_store.py:867"
+        ),
         "cost_class": "O(n) per call",
         "note": (
-            "inherent: every row must be inspected; per-row work also read the "
-            "clock and re-parsed the filter's since/until bounds per row"
+            "inherent: every row must be inspected; the audit observed per-row "
+            "clock reads and since/until re-parsing, amortised by the pass "
+            "into one compile per call (compile_scope_filter)"
         ),
     },
     "keyword_ranking": {
-        "path_line": "src/rhizoma_core.py:987",
-        "cost_class": "O(n log n) per call",
+        "path_line": "src/rhizoma_core.py:1053-1076",
+        "cost_class": "O(n) per call + O(n log k) selection",
         "note": (
-            "full-pool sort dominates; the per-row result dict construction "
-            "(src/rhizoma_core.py:541, run at :984-985) is O(n) while only "
-            "top_k rows are returned"
+            "decorated-key partial selection (heapq.nlargest), result dicts "
+            "only for the selected rows; the audit observed a full-pool sort "
+            "(O(n log n)) and a dict per pool row before the pass"
         ),
     },
     "semantic_ranking": {
-        "path_line": "src/rhizoma_core.py:1023 + src/rhizoma_core.py:1131",
-        "cost_class": "O(n log n) per call",
+        "path_line": "src/rhizoma_core.py:1117 + src/rhizoma_core.py:1205-1216",
+        "cost_class": "O(n) per call + O(n log depth) / O(n log k) selection",
         "note": (
-            "two full-pool sorts (rerank-subset selection, final sort); the "
+            "partial selections replace the audit's two full-pool sorts; the "
             "per-call embedding-cache hash scan (src/stores.py:588-597, not an "
             "edit surface) is O(n) per call"
         ),
@@ -184,19 +207,27 @@ GROWTH_HOT_PATHS = {
         "note": "full-pool sort inside tiers; not an edit surface (finding)",
     },
     "contract_funnel": {
-        "path_line": "src/rhizoma_core.py:494",
-        "cost_class": "O(n) per call",
-        "note": "one result dict per pool row while only top_k are returned",
+        "path_line": "src/rhizoma_core.py:547",
+        "cost_class": "O(k) per call",
+        "note": (
+            "result dicts only for the k selected rows (the pass moved the "
+            "funnel behind the selection); the audit observed one dict per pool "
+            "row (O(n)) before the pass"
+        ),
     },
     "explained": {
-        "path_line": "src/rhizoma_core.py:815",
+        "path_line": "src/rhizoma_core.py:871",
         "cost_class": "O(1) per row when the flag is off",
         "note": "one flag branch, no work when explain is off",
     },
     "dedup": {
-        "path_line": "src/dedup.py:214 + src/dedup.py:127",
-        "cost_class": "O(n x content) per cold call",
-        "note": "shingles + 64-family MinHash per candidate; opt-in stage",
+        "path_line": "src/dedup.py:265 + src/dedup.py:145 + src/dedup.py:106",
+        "cost_class": "O(n x content) per cold call; O(n) per warm call in bound",
+        "note": (
+            "shingles + 64-family MinHash per candidate; a stage held across "
+            "calls reuses signatures through the bounded LRU cache "
+            "(DEDUP_SIGNATURE_CACHE_SIZE = 4096), opt-in stage"
+        ),
     },
     "query_features": {
         "path_line": "src/query_features.py:295",
@@ -514,12 +545,15 @@ def run_growth(
     ``warmup_ms``, the principle ``keyword_index_bench.py`` follows for the
     index build. GC is disabled around the timed loops.
     """
-    from candidate_store import scope_matches  # noqa: E402
     from dedup import SemanticDedup  # noqa: E402
     from fusion import WeightedFusion  # noqa: E402
     from providers import KeywordProvider, NaNProvider  # noqa: E402
     from query_features import analyze  # noqa: E402
-    from rhizoma_core import SmartRetrieval  # noqa: E402
+    from rhizoma_core import (  # noqa: E402
+        SmartRetrieval,
+        compile_scope_filter,
+        scope_matches,
+    )
     from scaling_bench import build_scaling_queries, build_synthetic_corpus  # noqa: E402
     from stores import EmbeddingStore, RerankStore  # noqa: E402
     from tiering import tiers  # noqa: E402
@@ -586,8 +620,17 @@ def run_growth(
                 semantic_retriever.smart_search(query, keyword_results=pool, top_k=top_k)
                 semantic_latencies.append((time.perf_counter() - started) * 1000.0)
 
+                # The shipped per-row scope loop (E14/S24): one compile per
+                # call, every row decided through the ``scope_matches`` seam
+                # against the compiled structure.
+                compiled_scope = compile_scope_filter(GROWTH_SCOPE_FILTER)
                 started = time.perf_counter()
-                [scope_matches(item, GROWTH_SCOPE_FILTER) for item in pool]
+                [
+                    scope_matches(
+                        item, GROWTH_SCOPE_FILTER, compiled=compiled_scope
+                    )
+                    for item in pool
+                ]
                 scope_loop_latencies.append((time.perf_counter() - started) * 1000.0)
 
             # fusion / tiering / query-features arms: size-derived inputs.

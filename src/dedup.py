@@ -46,6 +46,11 @@ Deliberate boundaries:
 * **No evidence is not duplication.** A candidate with no content has no
   shingles, so its ``jaccard`` against anything — including another empty one —
   is ``0.0`` and it is never suppressed.
+* **Bounded signature cache.** A ``SemanticDedup`` stage carries an LRU cache
+  of at most ``DEDUP_SIGNATURE_CACHE_SIZE`` content signatures (E14/S24), so
+  repeat calls over overlapping pools do not recompute them. The cache saves
+  computation only: the decisions are the stateless rule's, and a miss
+  recomputes to the same value.
 """
 
 import hashlib
@@ -53,6 +58,7 @@ import math
 import os
 import re
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -60,6 +66,7 @@ __all__ = [
     "DEFAULT_DEDUP_THRESHOLD",
     "DEFAULT_NUM_HASHES",
     "DEFAULT_SHINGLE_SIZE",
+    "DEDUP_SIGNATURE_CACHE_SIZE",
     "NAN_DEDUP_THRESHOLD",
     "DuplicateGroup",
     "SemanticDedup",
@@ -86,6 +93,17 @@ DEFAULT_DEDUP_THRESHOLD: float = 0.8
 DEFAULT_NUM_HASHES: int = 64
 
 DEFAULT_SHINGLE_SIZE: int = 3
+
+# The bound of the signature cache a ``SemanticDedup`` stage carries (E14/S24):
+# shingling and the MinHash signature are pure functions of the content's token
+# list, so a stage held across calls over overlapping pools reuses them instead
+# of recomputing. Bounded at this many entries with LRU eviction -- a miss
+# recomputes to the same value because the rule is pure, and the bound keeps a
+# stage's memory flat no matter how many pools pass through it. The entry shape
+# (a token tuple, a shingle set, a 64-integer signature) is documented in
+# ``design/efficiency.md``; the same 4096-entry bound the canonical-key cache
+# in ``memory_ontology`` already uses.
+DEDUP_SIGNATURE_CACHE_SIZE: int = 4096
 
 _WORD = re.compile(r"\w+", re.UNICODE)
 
@@ -232,14 +250,73 @@ def find_duplicates(
     if count < 2:
         return []
 
+    shingle_sets, signatures = _resolve_signatures(
+        candidates, shingle_size=shingle_size, num_hashes=num_hashes
+    )
+    return _group_from_signatures(
+        candidates,
+        shingle_sets,
+        signatures,
+        threshold=threshold,
+        num_hashes=num_hashes,
+    )
+
+
+def _resolve_signatures(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    shingle_size: int,
+    num_hashes: int,
+    cache: Optional["OrderedDict[Tuple[str, ...], Tuple[Set[str], Tuple[int, ...]]]"] = None,
+) -> Tuple[List[Set[str]], List[Tuple[int, ...]]]:
+    """The shingle sets and signatures of *candidates*, from *cache* where possible.
+
+    Both are pure functions of the content's token list, so an entry keyed by
+    the token tuple can be reused across calls: a miss computes the same value
+    the uncached path computes, and a hit returns it. The cache is the caller's
+    (a ``SemanticDedup`` stage carries one); ``None`` runs uncached, which is
+    the stateless ``find_duplicates`` contract. Insert-and-evict keeps the
+    length at ``DEDUP_SIGNATURE_CACHE_SIZE`` in LRU order: the oldest entry
+    goes when the bound is exceeded. Like the repo's other derived-data
+    caches, this one carries no lock -- a concurrent race costs at most a
+    redundant recompute or an extra eviction, never a different decision,
+    because the rule is pure.
+    """
     shingle_sets: List[Set[str]] = []
     signatures: List[Tuple[int, ...]] = []
     for candidate in candidates:
-        current = shingles(
-            normalize_tokens(candidate.get("content")), size=shingle_size
-        )
-        shingle_sets.append(current)
-        signatures.append(minhash(current, num_hashes=num_hashes))
+        tokens = tuple(normalize_tokens(candidate.get("content")))
+        hit = cache.get(tokens) if cache is not None else None
+        if hit is None:
+            current = shingles(list(tokens), size=shingle_size)
+            signature = minhash(current, num_hashes=num_hashes)
+            hit = (current, signature)
+            if cache is not None:
+                cache[tokens] = hit
+                while len(cache) > DEDUP_SIGNATURE_CACHE_SIZE:
+                    cache.popitem(last=False)
+        else:
+            cache.move_to_end(tokens)
+        shingle_sets.append(hit[0])
+        signatures.append(hit[1])
+    return shingle_sets, signatures
+
+
+def _group_from_signatures(
+    candidates: Sequence[Mapping[str, Any]],
+    shingle_sets: List[Set[str]],
+    signatures: List[Tuple[int, ...]],
+    *,
+    threshold: float,
+    num_hashes: int,
+) -> List[DuplicateGroup]:
+    """Duplication groups from precomputed shingle sets and signatures.
+
+    The rest of ``find_duplicates``' rule, verbatim: banded LSH proposes, an
+    explicit jaccard decides, components close transitively, and the winner is
+    the highest ``hybrid_score`` with arrival order breaking ties.
+    """
+    count = len(candidates)
 
     # Banded LSH: only candidates sharing a band are ever compared. A candidate
     # with no signature proposes nothing and can therefore never be suppressed.
@@ -373,14 +450,36 @@ class SemanticDedup:
         self.threshold = resolved
         self.num_hashes = num_hashes
         self.shingle_size = shingle_size
+        # Bounded LRU of content -> (shingle set, signature): the expensive
+        # part of the rule, reusable across calls over overlapping pools. The
+        # bound and its eviction are documented at ``DEDUP_SIGNATURE_CACHE_SIZE``.
+        self._signature_cache: "OrderedDict[Tuple[str, ...], Tuple[Set[str], Tuple[int, ...]]]" = OrderedDict()
 
     def groups(self, candidates: Sequence[Mapping[str, Any]]) -> List[DuplicateGroup]:
-        """The duplication groups of *candidates*, in survivor order."""
-        return find_duplicates(
+        """The duplication groups of *candidates*, in survivor order.
+
+        The signatures come from the stage's bounded cache (E14/S24): a stage
+        held across calls over overlapping pools reuses the shingle sets and
+        signatures of the contents it has seen, instead of recomputing them per
+        call. The decisions are the stateless rule's -- the cache only saves
+        the computation, it never changes a decision -- and a miss recomputes
+        to the same value.
+        """
+        count = len(candidates)
+        if count < 2:
+            return []
+        shingle_sets, signatures = _resolve_signatures(
             candidates,
+            shingle_size=self.shingle_size,
+            num_hashes=self.num_hashes,
+            cache=self._signature_cache,
+        )
+        return _group_from_signatures(
+            candidates,
+            shingle_sets,
+            signatures,
             threshold=self.threshold,
             num_hashes=self.num_hashes,
-            shingle_size=self.shingle_size,
         )
 
     def keep_indices(self, candidates: Sequence[Mapping[str, Any]]) -> List[int]:

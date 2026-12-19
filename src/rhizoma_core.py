@@ -6,12 +6,18 @@ module to ``rhizoma_core`` and adds the ``RhizomaCore`` alias, while the legacy
 module name stays importable as a re-export shim (S4).
 """
 
+import heapq
 import math
 import os
 import warnings
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-from candidate_store import normalize_scope, scope_matches
+from candidate_store import (
+    CompiledScopeFilter,
+    compile_scope_filter,
+    normalize_scope,
+    scope_matches as _scope_rule,
+)
 from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
 from provider_config import (
     LOCAL_ONLY_ENV,
@@ -168,6 +174,53 @@ def _row_instant(item: Mapping[str, Any]) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+# The five numeric keys the contract funnel converts per row (E14/S24): the
+# ordering-key scan runs the same conversion the funnel would, so a
+# non-numeric score raises at the same point the per-row construction raised
+# before the selection moved ahead of it.
+_NUMERIC_RESULT_KEYS = (
+    "keyword_score", "semantic_score", "rerank_score", "fusion_score", "hybrid_score",
+)
+
+
+def _selection_take(k_top: Optional[int], n: int) -> int:
+    """How many rows a partial top-k selection returns: ``rows[:k_top]``'s count.
+
+    The selection must reproduce the caller's slice exactly -- ``None`` keeps
+    everything, a negative ``k_top`` drops the last ``-k_top`` rows, and a
+    ``k_top`` past the pool keeps the pool -- so the count is the slice's, and
+    ``heapq.nlargest`` then returns that many rows in the stable sort's order.
+    """
+    if k_top is None:
+        return n
+    if k_top < 0:
+        return max(n + k_top, 0)
+    return min(k_top, n)
+
+
+def scope_matches(
+    item: Any,
+    scope_filter: Optional[Mapping[str, Any]] = None,
+    *,
+    compiled: Optional[CompiledScopeFilter] = None,
+    now: Optional[float] = None,
+) -> bool:
+    """The per-row scope decision (E14/S24): the compiled filter's matcher when
+    one is stated, else the public rule.
+
+    The hot loops compile the filter once per call (``compile_scope_filter``)
+    and decide every row through this seam, so the expensive per-row work --
+    bound parsing, clock reads, scope normalization -- is paid once per call
+    instead of once per row. With no compiled filter stated this is exactly
+    ``candidate_store.scope_matches``. The seam stays a module attribute
+    because the defect bank injects its scope faults into it
+    (``bench/defect_bank.py``): a fault there must break the shipped loops.
+    """
+    if compiled is not None:
+        return compiled.matches(item)
+    return _scope_rule(item, scope_filter, now=now)
 
 
 class SmartRetrieval:
@@ -766,9 +819,12 @@ class SmartRetrieval:
         try:
             corpus_rows = list(expansion_corpus)
             if scope_filter is not None:
+                # One compile per call (E14/S24): the same decisions as
+                # ``scope_matches``, at a constant number of lookups per row.
+                compiled_scope = compile_scope_filter(scope_filter)
                 corpus_rows = [
                     item for item in corpus_rows
-                    if scope_matches(item, scope_filter)
+                    if scope_matches(item, scope_filter, compiled=compiled_scope)
                 ]
             existing_ids = {r.get("id") for r in keyword_results}
             candidates = [
@@ -842,9 +898,10 @@ class SmartRetrieval:
 
         ``scope`` (audit S3 / T2) is the optional agent-contextual filter --
         agent, project, user, kind, date window, trust, permissions -- applied
-        through ``candidate_store.scope_matches`` before any ranking stage
-        runs: a filtered-out candidate never reaches scoring or output, and a
-        filter that excludes everything returns ``[]`` without error. ``None``
+        through ``candidate_store.scope_matches``'s compiled form
+        (``compile_scope_filter``) before any ranking stage runs: a
+        filtered-out candidate never reaches scoring or output, and a filter
+        that excludes everything returns ``[]`` without error. ``None``
         or an empty mapping leaves the behavior unchanged; an unknown
         kind/visibility raises through ``resolve_scope_filter``.
 
@@ -888,9 +945,14 @@ class SmartRetrieval:
         # branch (keyword fallback, semantic, degraded).
         scope_filter = resolve_scope_filter(scope)
         if scope_filter is not None:
+            # One compile per call (E14/S24): the filter's bounds and its
+            # instant are resolved once, and every row is matched against the
+            # compiled structure -- the same decisions ``scope_matches`` makes,
+            # at a constant number of lookups per row instead of a re-parse.
+            compiled_scope = compile_scope_filter(scope_filter)
             keyword_results = [
                 item for item in (keyword_results or ())
-                if scope_matches(item, scope_filter)
+                if scope_matches(item, scope_filter, compiled=compiled_scope)
             ]
 
         if not keyword_results:
@@ -972,20 +1034,47 @@ class SmartRetrieval:
                     ranked.sort(key=self._keyword_order_key, reverse=True)
                     return [new_r for new_r, _ in ranked[:k_top]]
 
-            ranked = []
-            for r, instant, factor in zip(keyword_results, instants, invalidation_factors):
-                ranked.append((self._keyword_result_row(r, factor), instant))
+            # The ordering key per row, and the contract funnel's numeric
+            # conversion run here for the same reason the shipped path ran it
+            # per row before selection: a non-numeric score must raise inside
+            # the try below -- so the degradation handler owns it -- exactly
+            # where the per-row construction raised. The selection key carries
+            # the recency tie-break and the arrival position, so the partial
+            # top-k reproduces the stable sort's order exactly: the keyword
+            # score itself while the invalidation stage is off, which is the
+            # default, and on ties the more recent record leads (the measured
+            # failure was a superseded fact beating its current replacement on
+            # a tie because stable arrival order won). Rows without a usable
+            # instant sort as ``-inf``: among themselves they keep the previous
+            # arrival order, and a dated row outranks an undated one on a tie.
+            # The result dicts are built only for the selected rows (E14/S24):
+            # the pool scan is the key scan plus a partial selection, not a
+            # dict per row and a full-pool sort.
+            keyword_decorated: List[Tuple[float, float, int]] = []
+            for position, (r, factor) in enumerate(
+                zip(keyword_results, invalidation_factors)
+            ):
+                for key in _NUMERIC_RESULT_KEYS:
+                    if key in r:
+                        float(r[key])
+                score = float(r["keyword_score"]) if "keyword_score" in r else 0.0
+                instant = instants[position]
+                keyword_decorated.append((
+                    score * factor,
+                    instant if instant is not None else float("-inf"),
+                    -position,
+                ))
 
-            # Primary sort by the ordering key -- the keyword score itself while
-            # the invalidation stage is off, which is the default -- and on ties
-            # the more recent record leads. The measured failure was a superseded
-            # fact beating its current replacement on a tie because stable
-            # arrival order won. Rows without a usable instant sort as
-            # ``-inf``: among themselves they keep the previous arrival order
-            # (the sort is stable), and a dated row outranks an undated one on a
-            # tie.
-            ranked.sort(key=self._keyword_order_key, reverse=True)
-            return [new_r for new_r, _ in ranked[:k_top]]
+            take = _selection_take(k_top, len(keyword_results))
+            selected = heapq.nlargest(
+                take, range(len(keyword_decorated)), key=keyword_decorated.__getitem__
+            )
+            return [
+                self._keyword_result_row(
+                    keyword_results[position], invalidation_factors[position]
+                )
+                for position in selected
+            ]
 
         # Attempt semantic enhancement
         try:
@@ -1020,9 +1109,14 @@ class SmartRetrieval:
             ]
             prelim = [0.5 * k + 0.5 * s for k, s in zip(keyword_scores, semantic_scores)]
             depth = max(1, min(len(contents), int(self.rerank_depth)))
-            subset_indices = sorted(
-                range(len(prelim)), key=lambda i: prelim[i], reverse=True
-            )[:depth]
+            # Partial selection for the rerank window (E14/S24): the top
+            # *depth* by prelim, ties in arrival order -- the decorated key
+            # makes the selection's tie-break the stable sort's own, at O(n log
+            # depth) instead of a full-pool sort. The window contents and their
+            # order are identical, so the rerank map and every score below are.
+            subset_indices = heapq.nlargest(
+                depth, range(len(prelim)), key=lambda i: (prelim[i], -i)
+            )
 
             rerank_map: Dict[int, float] = {}
             subset_contents = [contents[i] for i in subset_indices]
@@ -1100,9 +1194,30 @@ class SmartRetrieval:
             # 7. Tiers, over the surviving pool only.
             survivor_tiers = tiers([boosted_scores[i] for i in survivor_indices])
 
-            # 8. Construct final results
-            enhanced_results = []
+            # 8. The ordering key per survivor plus the contract funnel's
+            # numeric conversion, before selection: a junk numeric key anywhere
+            # in the pool still degrades exactly where the shipped path
+            # degraded (the guard raises inside the try, the degradation handler
+            # below floats the keyword score and raises as before). The
+            # decorated key's arrival position reproduces the stable sort's
+            # tie-break exactly, and the result dicts are built only for the
+            # selected rows (E14/S24).
+            survivor_decorated: List[Tuple[float, int]] = []
             for position, i in enumerate(survivor_indices):
+                r = keyword_results[i]
+                for key in _NUMERIC_RESULT_KEYS:
+                    if key in r:
+                        float(r[key])
+                survivor_decorated.append((boosted_scores[i], -position))
+
+            take = _selection_take(k_top, len(survivor_indices))
+            selected = heapq.nlargest(
+                take, range(len(survivor_decorated)), key=survivor_decorated.__getitem__
+            )
+
+            enhanced_results = []
+            for position in selected:
+                i = survivor_indices[position]
                 r = keyword_results[i]
                 new_r = self._apply_contract_keys(r)
                 new_r["provider"] = self.provider.name()
@@ -1128,8 +1243,7 @@ class SmartRetrieval:
                 })
                 enhanced_results.append(new_r)
 
-            enhanced_results.sort(key=lambda x: x["hybrid_score"], reverse=True)
-            return enhanced_results[:k_top]
+            return enhanced_results
 
         except Exception as e:
             if self.strict:
@@ -1220,16 +1334,20 @@ class SmartRetrieval:
 
         ``scope`` (audit S3 / T2) filters *corpus* -- the caller's rows and,
         on the tool path, the pool the transport resolved from the candidate
-        source -- through ``candidate_store.scope_matches`` before any
-        embedding or similarity is computed: a filtered-out candidate never
-        reaches scoring or output, and a filter that excludes everything is
-        the explainable ``no_candidates`` empty, never an error. ``None`` or an
-        empty mapping leaves the behavior unchanged.
+        source -- through ``candidate_store.scope_matches``'s compiled form
+        before any embedding or similarity is computed: a filtered-out
+        candidate never reaches scoring or output, and a filter that excludes
+        everything is the explainable ``no_candidates`` empty, never an error.
+        ``None`` or an empty mapping leaves the behavior unchanged.
         """
         scope_filter = resolve_scope_filter(scope)
         if scope_filter is not None:
+            # One compile per call (E14/S24): the same decisions as
+            # ``scope_matches``, at a constant number of lookups per row.
+            compiled_scope = compile_scope_filter(scope_filter)
             corpus = [
-                item for item in (corpus or ()) if scope_matches(item, scope_filter)
+                item for item in (corpus or ())
+                if scope_matches(item, scope_filter, compiled=compiled_scope)
             ]
 
         self.related_diagnostics = {
