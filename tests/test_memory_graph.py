@@ -469,6 +469,38 @@ def test_the_path_setting_follows_the_cache_conventions(tmp_path):
     assert resolve_memory_graph_path({}, embedding_cache_path=None) is None
 
 
+def test_the_explicit_path_value_expands_a_leading_tilde(tmp_path, monkeypatch):
+    """Explicit ``~`` values expand at resolution (installer-skills I3c / S3,
+    the same rule the cache-path resolvers got in cfead41): a literal ``~``
+    handed to sqlite is a directory *name*, never the home. The sibling
+    derivation expands too, and blank/disable/relative semantics stay
+    byte-identical (``expanduser`` only rewrites a leading ``~``)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    assert (
+        resolve_memory_graph_path(
+            {"NAN_MEMORY_GRAPH_PATH": "~/graph/memory_graph.sqlite3"}
+        )
+        == str(home / "graph" / "memory_graph.sqlite3")
+    )
+    assert (
+        resolve_memory_graph_path(
+            {}, embedding_cache_path="~/emb/embeddings.json"
+        )
+        == str(home / "emb" / "memory_graph.sqlite3")
+    )
+    for value in ("-", "off", "OFF", " Off "):
+        assert (
+            resolve_memory_graph_path({"NAN_MEMORY_GRAPH_PATH": value}) is None
+        ), value
+    assert (
+        resolve_memory_graph_path({"NAN_MEMORY_GRAPH_PATH": "rel/graph.db"})
+        == "rel/graph.db"
+    )
+    assert resolve_memory_graph_path({}, embedding_cache_path=None) is None
+
+
 def test_the_default_weight_and_threshold_are_the_documented_ones():
     assert Relation(1, 2, "mentions").weight == 0.5
     assert DEFAULT_MIN_WEIGHT == 0.5

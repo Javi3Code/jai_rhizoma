@@ -52,10 +52,11 @@ def repo_skill_names() -> list[str]:
 def run_install(home: Path, pi_home: Path, *args: str) -> subprocess.CompletedProcess:
     """Run install.sh against a fake home; never the real one.
 
-    cwd is the fake home, not the repository: the smoke call persists the
-    embedding cache at the settings' cachePath verbatim (rhizoma_mcp's
-    resolve_cache_path does not expand `~`), so a cwd inside the repository
-    would leave a literal `~/.engram/` directory behind in the worktree.
+    cwd is the fake home, not the repository: kept there for isolation. The
+    smoke call persists the embedding cache under the fake HOME -- rhizoma_mcp's
+    resolve_cache_path expands a leading `~` now (pinned by
+    tests/test_cache_path_expansion.py), so a cwd inside the repository no
+    longer risks a literal `~/.engram/` directory in the worktree either way.
     """
     env = dict(os.environ)
     env["HOME"] = str(home)

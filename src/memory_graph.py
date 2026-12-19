@@ -258,28 +258,46 @@ def _order_key(relation: Relation) -> Tuple[Any, ...]:
     )
 
 
+def _expand_user(value: str) -> str:
+    """Expand a leading ``~``/``~user`` in a path to the user's home.
+
+    The same rule ``stores._expand_user`` applies to the cache paths (cfead41):
+    a literal ``~`` handed to ``Path(...)``/``open`` is a directory *name*, so
+    an explicit ``NAN_MEMORY_GRAPH_PATH`` of ``~/…`` would create a ``./~/``
+    tree under the cwd instead of writing under ``$HOME``. Nothing else changes
+    -- ``expanduser`` only rewrites a leading ``~``, so blank/unset,
+    ``-``/``off``, precedence and relative/absolute non-tilde paths keep their
+    documented meanings.
+    """
+    return os.path.expanduser(value)
+
+
 def resolve_memory_graph_path(
     env: Optional[Mapping[str, str]] = None,
     embedding_cache_path: Optional[Any] = None,
 ) -> Optional[str]:
     """Turn ``NAN_MEMORY_GRAPH_PATH`` into the sidecar path, cache-style.
 
-    explicit path  -> that path, verbatim
+    explicit path  -> that path, with a leading ``~`` expanded (see ``_expand_user``)
     "-" or "off"   -> None: no sidecar is read
     unset / blank  -> beside the embedding cache, when there is one on disk
                       (``~/.engram/smart-retrieval/memory_graph.sqlite3`` by
                       default); the library default is an in-memory graph, and a
-                      library must not read a surprise file.
+                      library must not read a surprise file. The sibling
+                      derivation expands as well, so a ``~`` embedding path
+                      still yields an expanded sibling.
     """
     source: Mapping[str, str] = os.environ if env is None else env
     value = (source.get(NAN_MEMORY_GRAPH_PATH) or "").strip()
     if value.lower() in CACHE_DISABLE_VALUES:
         return None
     if value:
-        return value
+        return _expand_user(value)
     if not embedding_cache_path:
         return None
-    return str(Path(str(embedding_cache_path)).with_name(MEMORY_GRAPH_FILENAME))
+    return str(
+        Path(_expand_user(str(embedding_cache_path))).with_name(MEMORY_GRAPH_FILENAME)
+    )
 
 
 def select_expansion(
