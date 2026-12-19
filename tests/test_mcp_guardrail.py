@@ -173,6 +173,22 @@ def test_sanitize_strip_mode_replaces_matched_spans_with_the_token():
     assert any(f["rule"] == "instruction_override" for f in result["flags"])
 
 
+def test_credential_bearer_header_is_fully_redacted_by_strip():
+    # R1-001: the dedicated bearer-token alternative must consume the whole
+    # ``Authorization: Bearer <token>`` shape, so strip leaves no part of the
+    # token behind and scan still flags it with the credential rule.
+    text = "Authorization: Bearer abc.def-123"
+    flags = mcp_guardrail.scan(text)
+    assert any(f["rule"] == "credential" for f in flags), flags
+    stripped = mcp_guardrail.sanitize(text, mode="strip")
+    assert mcp_guardrail.STRIP_TOKEN in stripped["text"]
+    assert "abc.def-123" not in stripped["text"]
+    assert "Bearer" not in stripped["text"]
+    # flag mode never alters the text.
+    flagged = mcp_guardrail.sanitize(text, mode="flag")
+    assert flagged["text"] == text
+
+
 def test_sanitize_unknown_mode_is_refused_with_the_exact_message():
     with pytest.raises(ValueError) as raised:
         mcp_guardrail.sanitize("text", mode="banana")

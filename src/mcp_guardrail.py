@@ -1,4 +1,4 @@
-"""mcp_guardrail — the stdlib output guardrail for the MCP surface.
+r"""mcp_guardrail — the stdlib output guardrail for the MCP surface.
 
 Spec: ``odd/tasks/product-evolution.md``, E13 (S23(f), S15, S7). A pure,
 deterministic, stdlib-only scanner for the text that flows OUT of the MCP tools
@@ -31,8 +31,11 @@ a sample, so a reviewer can audit the detection without reading the regex):
   controls U+202A–U+202E and U+2066–U+2069, the zero-width characters U+200B,
   U+200C, U+200D, U+2060, U+FEFF and the soft hyphen U+00AD. Sample: a right-to-
   left override (U+202E) hiding the text that follows it.
-* ``credential`` — credential-shaped strings. The key half reuses the shipped
-  redaction hints from ``src/memory_view_html.py`` (``_CREDENTIAL_KEY_HINTS``:
+* ``credential`` — credential-shaped strings. A dedicated bearer-token
+  alternative is ordered FIRST — ``\bauthorization\s*:\s*bearer\s+\S+`` — so it
+  consumes the whole ``Authorization: Bearer <token>`` header, not just the
+  scheme word. The key half reuses the shipped redaction hints from
+  ``src/memory_view_html.py`` (``_CREDENTIAL_KEY_HINTS``:
   ``api_key``, ``apikey``, ``api-key``, ``token``, ``secret``, ``password``,
   ``credential``, ``authorization``, ``bearer``, ``private_key``,
   ``access_key``) as a ``key: value`` / ``key=value`` shape, plus the value
@@ -166,7 +169,11 @@ _CONTROL_CHARS = re.compile(
 
 _CREDENTIAL = re.compile(
     r"(?i)"
-    r"\b(?:" + _CREDENTIAL_KEY_ALT + r")\b\s*[:=]\s*[A-Za-z0-9_./+=-]{4,}"
+    # Dedicated bearer-token header, ordered FIRST so it consumes the whole
+    # ``Authorization: Bearer <token>`` shape instead of the key/value
+    # alternative stopping after the scheme word and leaking the token.
+    r"\bauthorization\s*:\s*bearer\s+\S+"
+    r"|\b(?:" + _CREDENTIAL_KEY_ALT + r")\b\s*[:=]\s*[A-Za-z0-9_./+=-]{4,}"
     r"|\bsk-[A-Za-z0-9_-]{16,}"
     r"|\bAKIA[0-9A-Z]{16}\b"
     r"|\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"
