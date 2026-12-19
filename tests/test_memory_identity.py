@@ -8,6 +8,12 @@ Rules pinned here, through the public interface only:
   ``str.casefold``, whitespace trim and internal-whitespace collapse), is
   idempotent and deterministic across runs, and refuses blank/non-str input
   loudly with the exact messages;
+* the pure normalization behind ``canonical_key`` is memoized in a bounded
+  LRU cache (``CANONICAL_KEY_CACHE_SIZE``): a repeated surface form
+  normalizes exactly once, error inputs keep raising the exact messages and
+  are never cached as values (an unhashable input still raises the loud
+  ``ValueError``, never the cache machinery's ``TypeError``), and past the
+  bound the least-recently-used entry is evicted and re-normalized;
 * ``EntityIdentity`` is a frozen value: canonical key normalized, aliases
   canonicalized, sorted, deduplicated and never holding the canonical itself;
 * ``IdentityRegistry`` resolves any surface form to its canonical key (or
@@ -52,6 +58,7 @@ Rules pinned here, through the public interface only:
 import os
 import subprocess
 import sys
+import unicodedata
 from dataclasses import FrozenInstanceError
 
 import pytest
@@ -179,6 +186,99 @@ def test_canonical_key_rejects_blank_and_non_string_input_loudly():
         with pytest.raises(ValueError) as excinfo:
             canonical_key(value)
         assert str(excinfo.value) == f"canonical_key needs a string, got {type_name}"
+
+
+# --- canonical_key: the bounded memoization of the pure rule (efficiency-pass E2, S2) ---
+
+
+class CountingUnicodedata:
+    """Stand-in for ``unicodedata`` that counts every ``normalize`` call.
+
+    Swapped into ``memory_identity.unicodedata`` via monkeypatch (restored
+    afterwards): the real normalize still runs, so results stay exact while
+    the test observes how often the pure normalization actually executes.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def normalize(self, form, text):
+        self.calls.append((form, text))
+        return unicodedata.normalize(form, text)
+
+
+def test_canonical_key_memoizes_repeated_normalization(monkeypatch):
+    # Probes unique to this test, so the cache is cold for them regardless
+    # of what earlier tests in this process normalized.
+    counter = CountingUnicodedata()
+    monkeypatch.setattr(memory_identity, "unicodedata", counter)
+    probe = "  e2 memo probe \u00c9COLE  "
+    first = canonical_key(probe)
+    assert first == "e2 memo probe \u00e9cole"
+    assert len(counter.calls) == 1  # normalized exactly once ...
+    second = canonical_key(probe)
+    assert second == first
+    assert len(counter.calls) == 1  # ... and the repeat is a cache hit
+    # a different surface form normalizes exactly once in turn
+    other = canonical_key("e2 memo probe other")
+    assert other == "e2 memo probe other"
+    assert len(counter.calls) == 2
+    assert canonical_key("e2 memo probe other") == other
+    assert len(counter.calls) == 2  # still a hit, never a second normalization
+
+
+def test_canonical_key_error_inputs_raise_exact_messages_and_are_not_cached(monkeypatch):
+    counter = CountingUnicodedata()
+    monkeypatch.setattr(memory_identity, "unicodedata", counter)
+    # blank input: the exact message on every call, never cached as a value
+    for _ in range(2):
+        with pytest.raises(ValueError) as excinfo:
+            canonical_key("   ")
+        assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    # non-str input: the exact message -- and validation must run BEFORE any
+    # cache lookup, so an unhashable input still raises the loud ValueError,
+    # never the cache machinery's TypeError
+    for value, type_name in (
+        (None, "NoneType"),
+        (42, "int"),
+        (b"x", "bytes"),
+        (["a", "b"], "list"),
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            canonical_key(value)
+        assert str(excinfo.value) == f"canonical_key needs a string, got {type_name}"
+    # the error calls poisoned nothing: a fresh valid input normalizes exactly
+    # once, and its repeat is still a cache hit
+    valid = "e2 error probe valid"
+    assert canonical_key(valid) == "e2 error probe valid"
+    assert counter.calls.count(("NFKC", valid)) == 1
+    assert canonical_key(valid) == "e2 error probe valid"
+    assert counter.calls.count(("NFKC", valid)) == 1
+
+
+def test_canonical_key_cache_is_bounded_with_lru_eviction(monkeypatch):
+    # The bound is a documented module constant; the cache is an LRU
+    # (functools.lru_cache): past the bound the least-recently-used entry is
+    # evicted and re-normalized on its next call, so memory stays bounded and
+    # determinism is unaffected (the rule is a pure function of its input).
+    bound = memory_identity.CANONICAL_KEY_CACHE_SIZE
+    assert isinstance(bound, int) and bound > 0
+    counter = CountingUnicodedata()
+    monkeypatch.setattr(memory_identity, "unicodedata", counter)
+    sentinel = "e2 lru sentinel"
+    assert canonical_key(sentinel) == "e2 lru sentinel"
+    # Fill the cache past the bound with distinct inputs: the sentinel is then
+    # the least-recently-used entry touched, so it is evicted for sure.
+    for i in range(bound):
+        canonical_key(f"e2 lru fill {i}")
+    calls_after_fill = len(counter.calls)
+    # The sentinel was evicted: its next call re-normalizes (a miss).
+    assert canonical_key(sentinel) == "e2 lru sentinel"
+    assert len(counter.calls) == calls_after_fill + 1
+    # A recently-seen input is still a hit: no new normalization.
+    calls_before = len(counter.calls)
+    assert canonical_key(f"e2 lru fill {bound - 1}") == f"e2 lru fill {bound - 1}"
+    assert len(counter.calls) == calls_before
 
 
 # --- EntityIdentity ---------------------------------------------------------

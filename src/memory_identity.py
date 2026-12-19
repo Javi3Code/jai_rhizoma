@@ -74,11 +74,12 @@ Identity records travel as ``Observation`` records through the layer stack
 exactly like any other port's records, and the adapter is in-memory only.
 
 The standard library is the entire dependency list -- ``unicodedata``,
-``dataclasses`` and ``typing`` -- so ``dependencies = []`` stays.
+``functools``, ``dataclasses`` and ``typing`` -- so ``dependencies = []`` stays.
 """
 
 import unicodedata
 from dataclasses import dataclass, replace as dataclass_replace
+from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -92,6 +93,31 @@ from typing import (
 
 if TYPE_CHECKING:  # annotations only: this module never imports memory_stack
     from memory_stack import Observation
+
+# The bound of the ``canonical_key`` normalization memo (efficiency-pass E2,
+# S2). The memo is a ``functools.lru_cache``: when it holds
+# ``CANONICAL_KEY_CACHE_SIZE`` entries, the least-recently-used entry is
+# evicted and re-normalized on its next call, so memory stays bounded. The
+# rule is a pure function of its input, so eviction never changes any result,
+# error message, determinism guarantee or inertness property -- an evicted
+# entry recomputes to the same key.
+CANONICAL_KEY_CACHE_SIZE = 4096
+
+
+@lru_cache(maxsize=CANONICAL_KEY_CACHE_SIZE)
+def _normalize(text: str) -> str:
+    """The pure normalization core of ``canonical_key``, memoized.
+
+    NFKC normalization, ``str.casefold`` and whitespace trim/collapse -- the
+    whole rule except the input validation and the blank refusal, which stay
+    in ``canonical_key`` so the cache never sees an error input: the loud
+    ``ValueError``s are raised on every call and never cached as values, and
+    an unhashable input never reaches the cache machinery. Repeated surface
+    forms therefore normalize exactly once; the result is idempotent and
+    deterministic like the rule itself.
+    """
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    return " ".join(folded.split())
 
 
 def canonical_key(text: str) -> str:
@@ -115,11 +141,17 @@ def canonical_key(text: str) -> str:
     ``"canonical_key needs a string, got <type>"``; a string that is blank
     (empty, or whitespace-only after normalization) raises ``ValueError``
     with the exact text ``"canonical_key needs a non-blank string"``.
+
+    Repeated calls with the same string are O(1): the pure normalization core
+    is memoized in a bounded LRU cache (``CANONICAL_KEY_CACHE_SIZE``; the
+    least-recently-used entry is evicted past the bound). The memo changes no
+    result, error message, determinism or inertness property -- validation
+    and the blank refusal run outside the cache, so error inputs keep raising
+    the exact messages above and are never cached as values.
     """
     if not isinstance(text, str):
         raise ValueError(f"canonical_key needs a string, got {type(text).__name__}")
-    folded = unicodedata.normalize("NFKC", text).casefold()
-    key = " ".join(folded.split())
+    key = _normalize(text)
     if not key:
         raise ValueError("canonical_key needs a non-blank string")
     return key
