@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Sync the repo extension source of truth into the installed host copies.
+"""Sync the repo source of truth into the installed host copies and the
+user-level agent skills.
 
-Spec: odd/tasks/jai-context-retrieval.md, T0 (S1, S5).
+Spec: odd/tasks/jai-context-retrieval.md, T0 (S1, S5);
+odd/tasks/installer-skills.md, I1 (S2).
 
 It lives in `tools/settings/` with the rest of the settings surface because
 `tools/` tracks no loose files: every tracked tool sits in a context directory
@@ -34,6 +36,21 @@ Everything else is out of bounds on purpose:
   reported as `DRIFT` and nothing is created, so a machine that never
   installed a host stays clean until the operator syncs or runs `install.sh`.
 
+The same tool carries the repository's agent skills: every directory under
+`.agents/skills/` that holds a `SKILL.md` is compared or copied recursively
+into the user-level Agent Skills directory
+
+    ~/.agents/skills/<skill-name>/
+
+where Pi and Gentle Shell load user skills (Pi docs/skills.md) — one shared
+destination for both hosts; the extension host map above is unchanged by it.
+Skills use the same file-level semantics: `OK` per in-sync or copied file,
+`DRIFT` per differing or missing file and per missing destination skill
+directory under `--check` (never created there), `CREATED` notes for
+directories a sync creates. A directory without a `SKILL.md` is not a skill,
+and junk entries named `__pycache__` or `.DS_Store` at any depth are never
+copied. A sync copies and updates; it never deletes.
+
 Output carries paths and status tokens only, never file content, and every token
 has one documented stream. Status tokens go to stdout: `OK <path>` for a file
 that already matches or was just copied, and `DRIFT <path>` for a file that
@@ -50,8 +67,8 @@ Usage:
 Exit codes:
     0   in sync (or, without --check, successfully synced)
     1   --check found drift; nothing was written
-    2   a source file is missing, an installed directory could not be created,
-        or a copy failed
+    2   a source file is missing, the skills source directory is missing, an
+        installed directory could not be created, or a copy failed
 """
 
 from __future__ import annotations
@@ -63,15 +80,21 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SOURCE_DIR = REPO_ROOT / "pi" / "rhizoma"
+SKILLS_SOURCE_DIR = REPO_ROOT / ".agents" / "skills"
 
 # The exact surface the extension loads; nothing else is synced.
 SOURCE_FILES = ("index.ts", "settings.example.json", "README.md")
 
-# Host -> installed extension directory. Order only affects output.
+# Host -> installed extension directory. Order only affects output. The
+# skills surface deliberately does not extend this map: it has one shared
+# user-level destination (`skills_root`), not per-host copies.
 INSTALLED_RELATIVE = {
     "gentle-shell": Path(".gentle-shell/agent/extensions/rhizoma"),
     "pi": Path(".pi/agent/extensions/rhizoma"),
 }
+
+# Junk names that are never copied out of a skill source tree, at any depth.
+SKILLS_JUNK = frozenset({"__pycache__", ".DS_Store"})
 
 OK = "OK"
 DRIFT = "DRIFT"
@@ -81,6 +104,47 @@ def installed_dirs(home: Path | None = None) -> tuple[Path, ...]:
     """Installed extension directories, resolved against `home`."""
     base = Path.home() if home is None else home
     return tuple(base / rel for rel in INSTALLED_RELATIVE.values())
+
+
+def skills_root(home: Path | None = None) -> Path:
+    """The user-level Agent Skills dir the installed skill copies live in.
+
+    Pi and Gentle Shell load user skills from `<home>/.agents/skills/`
+    (Pi docs/skills.md), so both hosts share this one destination.
+    """
+    base = Path.home() if home is None else home
+    return base / ".agents" / "skills"
+
+
+def discover_skills(source_dir: Path | None = None) -> tuple[Path, ...]:
+    """Every skill in the source tree: a directory that holds a `SKILL.md`,
+    sorted by name. A directory without a `SKILL.md` is not a skill."""
+    base = SKILLS_SOURCE_DIR if source_dir is None else source_dir
+    return tuple(
+        sorted(
+            (p for p in base.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()),
+            key=lambda p: p.name,
+        )
+    )
+
+
+def _skill_files(skill_dir: Path):
+    """Every file of a skill tree, sorted, skipping junk names
+    (`__pycache__`, `.DS_Store`) at any depth."""
+    for path in sorted(skill_dir.rglob("*")):
+        if any(part in SKILLS_JUNK for part in path.relative_to(skill_dir).parts):
+            continue
+        if path.is_file():
+            yield path
+
+
+def _note_created(path: Path) -> None:
+    """The stderr note marking a directory a sync just created."""
+    print(
+        f"CREATED {path} — it was not installed; run install.sh "
+        "for the full migration route",
+        file=sys.stderr,
+    )
 
 
 def _matches(source: Path, target: Path) -> bool:
@@ -94,8 +158,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="tools/settings/sync_installed_extension.py",
         description=(
-            "Copy pi/rhizoma/{index.ts,settings.example.json,README.md} "
-            "into the installed extension copies; --check only compares."
+            "Copy pi/rhizoma/{index.ts,settings.example.json,README.md} into "
+            "the installed extension copies and .agents/skills/* into "
+            "~/.agents/skills/; --check only compares."
         ),
     )
     parser.add_argument(
@@ -109,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         for source in missing:
             print(f"MISSING {source}", file=sys.stderr)
+        return 2
+
+    if not SKILLS_SOURCE_DIR.is_dir():
+        print(f"MISSING {SKILLS_SOURCE_DIR}", file=sys.stderr)
         return 2
 
     drift = 0
@@ -137,11 +206,7 @@ def main(argv: list[str] | None = None) -> int:
                 # one; the failure reason stays out of the token stream.
                 print(f"{DRIFT} {installed}")
                 return 2
-            print(
-                f"CREATED {installed} — it was not installed; run install.sh "
-                "for the full migration route",
-                file=sys.stderr,
-            )
+            _note_created(installed)
         for name in SOURCE_FILES:
             source = SOURCE_DIR / name
             target = installed / name
@@ -159,7 +224,82 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             print(f"{OK} {target}")
 
-    return 1 if drift else 0
+    skills_drift, failure = _sync_skills(args.check)
+    if failure is not None:
+        return failure
+
+    return 1 if (drift or skills_drift) else 0
+
+
+def _sync_skills(check: bool) -> tuple[int, int | None]:
+    """Sync or check the user-level skill copies into `skills_root()`.
+
+    Returns `(drift, failure)`: `failure` is 2 when a directory could not be
+    created or a copy failed (DRIFT already reported on stdout), else None.
+    Settings files are never read or written; only skill trees are touched.
+    """
+    root = skills_root()
+    drift = 0
+    if not check and not root.is_dir():
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            # DRIFT is a status token and lives on stdout like every other
+            # one; the failure reason stays out of the token stream.
+            print(f"{DRIFT} {root}")
+            return drift, 2
+        _note_created(root)
+    for skill in discover_skills():
+        target = root / skill.name
+        if not target.is_dir():
+            if check:
+                # Never create a directory under --check; report it as drift
+                # so the operator sees the host has no copy of this skill.
+                print(f"{DRIFT} {target}")
+                print(
+                    f"note: {target} is not installed — run install.sh to "
+                    "migrate this host, or the sync without --check to create "
+                    "it",
+                    file=sys.stderr,
+                )
+                drift += 1
+                continue
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                print(f"{DRIFT} {target}")
+                return drift, 2
+            _note_created(target)
+        for source in _skill_files(skill):
+            dest = target / source.relative_to(skill)
+            if _matches(source, dest):
+                print(f"{OK} {dest}")
+                continue
+            if check:
+                print(f"{DRIFT} {dest}")
+                drift += 1
+                continue
+            try:
+                _ensure_dirs(dest.parent, target)
+                shutil.copyfile(source, dest)
+            except OSError:
+                print(f"{DRIFT} {dest}")
+                return drift, 2
+            print(f"{OK} {dest}")
+    return drift, None
+
+
+def _ensure_dirs(dest_parent: Path, skill_target: Path) -> None:
+    """Create the missing ancestor directories of `dest_parent` below
+    `skill_target`, reporting each created directory as CREATED."""
+    missing = []
+    parent = dest_parent
+    while parent != skill_target and not parent.exists():
+        missing.append(parent)
+        parent = parent.parent
+    for directory in reversed(missing):
+        directory.mkdir(parents=True, exist_ok=True)
+        _note_created(directory)
 
 
 if __name__ == "__main__":
