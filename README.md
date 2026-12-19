@@ -11,6 +11,54 @@
 - **No vector database, no ANN index, no daemon** — a linear cosine scan over tens of thousands of memories is exact and fast enough.
 - **Six tools, one contract** — retrieval, context packing and read-only memory curation, over a library, an MCP server, a Pi extension or a CLI.
 
+## Five-minute quick start (no API key)
+
+Everything below runs with no API key and no network: the keyword path is fully covered, and every semantic piece is opt-in.
+
+**1. Install the local suite.**
+
+```bash
+./install.sh               # install / clean reinstall (idempotent)
+./install.sh --dry-run     # show what would change, touch nothing
+./install.sh --uninstall   # remove the installed copies; keeps your settings
+```
+
+It installs the Pi / Gentle Shell extension copies, the agent skills, the `rhiz` CLI launcher and its legacy alias `jai-ctx` (both in `~/.local/bin`), and runs the local-first bootstrap: `rhiz init` when no settings file exists, then `rhiz doctor --no-probe`.
+
+**2. Write the local-first settings and check readiness.**
+
+```bash
+rhiz init                  # writes ~/.pi/agent/rhizoma.json, embed and rerank both on loopback
+rhiz doctor --no-probe     # read-only readiness report, one JSON document on stdout
+```
+
+`rhiz init` refuses to overwrite an existing file without `--force` (exit 1, exact message) and writes atomically. `rhiz doctor` exits `0` when ready, `1` on a runtime or validation error — including the shipped local-only rejection when `RHIZOMA_LOCAL_ONLY` is on and a non-loopback endpoint is configured — and `2` on usage; `--no-probe` skips the network probe (every endpoint reports `reachable: null`). It never prints a credential.
+
+**3. First search.**
+
+```bash
+rhiz search --query "deployment"             # keyword ranking: no API key, no network
+rhiz search --query "deployment" --expand    # opt-in semantic candidate expansion, this invocation only
+jai-ctx search --query "deployment"          # the same CLI under its legacy alias
+```
+
+**4. Reach it from an agent.** The Pi / Gentle Shell extension ([pi/rhizoma/README.md](pi/rhizoma/README.md)) registers the retrieval tools natively, or the stdio MCP server ([tools/README.md](tools/README.md)) publishes the six tools — `smart_search`, `find_related`, `build_context`, `prospective_due`, `transactive_who_knows`, `schema_derive` — and publishes only the tools the resolved configuration enables for the workspace it serves: per-scope `RHIZOMA_ENABLE_*` / `enable*` switches, a `.rhizoma.json` per workspace inherited up the tree, and a per-session `RHIZOMA_TOOL_DENY` (see [Capabilities and switches](#capabilities-and-switches)).
+
+## Capabilities and switches
+
+Every capability is declared once (`src/capabilities.py`) and resolved once: environment beats workspace, workspace beats global. The workspace layer is `.rhizoma.json`, found by walking up from the workspace directory to the nearest one, so subdirectories inherit the rule; the global layer is the settings file chain (`~/.pi/agent/rhizoma.json`, then the legacy files). `rhiz capabilities` prints the resolved catalogue for one workspace as a machine envelope (`kind: rhizoma.capabilities`, contract fingerprint, per-capability `enabled` / `source` / `source_path`, denied tools, published tools) and never grants anything.
+
+| Capability | Env variable | Settings key | Default | Turning it on |
+| :--- | :--- | :--- | :--- | :--- |
+| Candidate expansion | `RHIZOMA_CANDIDATE_EXPANSION` | `candidateExpansion` | **off** | `smart_search` and `rhiz search` merge a bounded corpus slice into the candidate pool before ranking; `rhiz search --expand` enables it for one invocation |
+| Keyword index | — (constructor flag) | — | **off** | `SmartRetrieval(keyword_index=True)` ranks the keyword branch through the exact inverted index; derived state, rebuildable from the corpus |
+| Parallel scoring | `RHIZOMA_PARALLEL_SCORING` (worker count) | — | **off** (sequential) | large candidate pools score through dynamically claimed chunks. Honest note: threads do not scale under the GIL (measured 1.00–1.11× at every pool size in `bench/parallel_scoring_bench.py`); the process arm crosses over at ~5 000 docs (2.6–2.7× at 60 000), and the core never wires the process executor |
+| Model-backed placement planner | `RHIZOMA_MODEL_PLACEMENT` | `modelPlacement` | **off** | the optional small-model planner proposes placement plans; invalid, unavailable or slow output falls back to the deterministic planner |
+| Output guardrail | `RHIZOMA_OUTPUT_GUARDRAIL` | `outputGuardrail` | **off** | the MCP server fences untrusted result text and records `guardrail` metadata; off keeps tool output byte-identical |
+| Local-only guard | `RHIZOMA_LOCAL_ONLY` (legacy `JAI_CTX_LOCAL_ONLY`) | `localOnly` | **off** | truthy values require loopback embed/rerank endpoints and refuse anything else |
+| Per-tool switches | `RHIZOMA_ENABLE_<TOOL>` (legacy `JAI_CTX_ENABLE_*` for the two that shipped with one) | `enableSmartSearch`, `enableFindRelated`, `enableBuildContext`, `enableProspectiveDue`, `enableTransactiveWhoKnows`, `enableSchemaDerive` | **on** (all six) | `false` hides the tool from `tools/list` **and** refuses it on call |
+| Per-session narrowing | `RHIZOMA_TOOL_DENY` (comma-separated tool names) | — | unset | removes tools for this process only; never edits a stored rule |
+
 ## Why
 
 Keyword search misses semantic connections: "proveedor inference" will not find "configurar modelo NaN", and when no word is shared there is no result at all. Rhizoma layers on top of keyword results, scores them semantically and re-ranks them — it enhances keyword search where it falls short, it never replaces your memory store.
@@ -54,7 +102,7 @@ For the Pi / Gentle Shell hosts, `./install.sh` is the idempotent installer (ext
 
 A fresh plugin install ships an embeddings preset pointed at a local OpenAI-compatible server (see [pi/rhizoma/README.md](pi/rhizoma/README.md)); any OpenAI-compatible endpoint works, and either capability — embeddings or rerank — can point anywhere independently.
 
-## Quick start
+## Quick start (library)
 
 ```python
 from rhizoma_core import SmartRetrieval
@@ -82,8 +130,8 @@ Nothing raises at call time: every failure mode degrades to a documented outcome
 
 | Command | What it does |
 | :--- | :--- |
-| `rhiz search` / `rhiz context` | rank the wiki's notes through the retrieval facade (keyword path needs no API key) |
-| `rhiz export-view` | emit a `rhizoma-view/1` memory-graph document (optionally `--html PATH`) |
+| `rhiz search` / `rhiz context` | rank the wiki's notes through the retrieval facade (keyword path needs no API key); `rhiz search --expand` enables the opt-in candidate expansion for one invocation |
+| `rhiz export-view` | emit a `rhizoma-view/1` memory-graph document (optionally `--html PATH`, a self-contained static HTML view) |
 | `rhiz backup` / `rhiz restore` | deterministic, checksum-verified memory bundles |
 | `rhiz cache stats\|verify\|compact\|reset` | embedding-cache maintenance |
 | `rhiz envelope merge` | merge two portable memory envelopes |
@@ -135,6 +183,18 @@ The small composable pieces, each independently testable:
 
 Opt-in, stdlib-only extensions sit on the same seams and are inert by default: semantic dedup (`src/dedup.py`), bi-temporal contradiction invalidation (`src/contradiction.py`), memory relations (`src/memory_graph.py`), per-query routing (`src/gating.py`), late-interaction MaxSim (`src/late_interaction.py`), an exact keyword index (`src/keyword_index.py`), a durable memory lifecycle (`src/memory_manager.py`, `src/memory_reflection.py`), scope enforcement (`src/memory_scope_guard.py`), portable envelopes (`src/memory_envelope.py`) and backup/restore (`src/memory_backup.py`).
 
+## Opt-in pieces
+
+Four shipped pieces that are inert by default — a host that never configures them keeps today's behaviour byte for byte:
+
+**Local persistence (`LocalStore`).** `src/local_store.py` is an opt-in local `MemoryPort` persistence adapter on stdlib `sqlite3`, no dependency: `LocalStore(path, *, name="local", clock=None)` with `read` / `write` / `vector` / `metadata` / `stats` / `verify` / `compact` / `backup` / `reset` / `close`. The store file is versioned (`PRAGMA user_version` 1; an unknown version refuses loudly before any report), vectors are float32 little-endian blobs, and the store is registered only through `memory_stack.register_adapter("local", store)` — never by default. Engram stays the system of record for every non-opting host.
+
+**Structure-aware compaction (`compact_context`).** `src/context_compaction.py` ships two documented modes: `mode="deterministic"` is the shipped budget packing (byte-identical to `build_context`'s packing), and `mode="structure_aware"` compacts only the declared compactable kinds (episodes → gists through the shipped `memory_schema.derive_schemas`), never touches pinned or canonical records, and records what it dropped, summarised or retracted with its provenance. Intelligence (a model) stays optional; the structure standard is the default path.
+
+**Memory placement planner.** `src/memory_placement.py` decides, per record, its destination and form — layer, store, format (episode, gist, wiki, typed relation) and action (keep, promote, merge, supersede, evict) — through deterministic procedures the repository owns: `plan_placement`, `validate_plan`, `apply_plan`, `revert_plan`, with ledgered provenance and reversible application. `src/memory_placement_model.py` adds the optional model-backed path behind `RHIZOMA_MODEL_PLACEMENT` / `modelPlacement`: `plan_placement_with_model` / `plan_placement_auto` / `openai_compatible_complete`, where model output is validated as a typed plan and falls back to the deterministic planner when invalid, unavailable or slow. No new user-facing tool: its effects show as placement quality and in the ledger.
+
+**MCP output guardrail.** `src/mcp_guardrail.py` is a stdlib regex guardrail over the MCP surface's untrusted text: six rules (`instruction_override`, `role_marker`, `exfiltration`, `control_chars`, `credential`, `fence_breakout`), three sanitize modes (`flag` / `wrap` / `strip`), fenced in the documented delimiters `<<RHIZOMA-UNTRUSTED>> … <<RHIZOMA-UNTRUSTED-END>>`. Opt-in via `RHIZOMA_OUTPUT_GUARDRAIL` / `outputGuardrail`; with the capability off the MCP tool output is byte-identical to before.
+
 ## Configuration
 
 Provider-neutral names are `RHIZOMA_*`; the legacy `JAI_CTX_*` and `NAN_*` names keep working field by field, and an explicit `RHIZOMA_*` wins. Resolution order: constructor argument → `RHIZOMA_*` → `JAI_CTX_*` → `NAN_*` → default. Blank means "not set". Credentials never live in a settings file — only in the environment.
@@ -170,7 +230,7 @@ Tool loading and context mode (settings file `~/.pi/agent/rhizoma.json`, env ove
 | `enableFindRelated` | `RHIZOMA_ENABLE_FIND_RELATED` | enabled | `false` removes `find_related` |
 | `rhizomaMode` | `RHIZOMA_MODE` | `read` | `read` writes nothing; `full` writes only its own wiki and provenance sidecars |
 
-The full variable list, the plugin settings schema and the validation rules are in [tools/README.md](tools/README.md) and [pi/rhizoma/README.md](pi/rhizoma/README.md).
+The full variable list, the plugin settings schema and the validation rules are in [tools/README.md](tools/README.md) and [pi/rhizoma/README.md](pi/rhizoma/README.md); the per-tool and per-capability switches are in [Capabilities and switches](#capabilities-and-switches).
 
 ## Graceful degradation
 
@@ -206,7 +266,7 @@ The first stage puts at least one relevant memory in its top 40 for 72% of queri
 python -m pytest                    # full suite: tests/, tools/ and bench/; no API key needed
 ```
 
-The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`).
+The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at this commit: **3015 passed, 202 subtests** (`.venv/bin/python -m pytest`, exit 0); re-run it as the baseline check whenever the suite changes.
 
 The Rust memory-view crate tests offline:
 

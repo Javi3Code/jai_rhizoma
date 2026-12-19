@@ -89,13 +89,42 @@ Both refusals exit non-zero with a `Validation Error` naming the setting, which 
 
 | Variable | Settings key | Default | Effect |
 |---|---|---|---|
-| `RHIZOMA_ENABLE_SMART_SEARCH` | `enableSmartSearch` | enabled | `false` retires `smart_search` from `tools/list` |
-| `RHIZOMA_ENABLE_FIND_RELATED` | `enableFindRelated` | enabled | `false` retires `find_related` from `tools/list` |
+| `RHIZOMA_ENABLE_SMART_SEARCH` | `enableSmartSearch` | enabled | `false` retires `smart_search` |
+| `RHIZOMA_ENABLE_FIND_RELATED` | `enableFindRelated` | enabled | `false` retires `find_related` |
+| `RHIZOMA_ENABLE_BUILD_CONTEXT` | `enableBuildContext` | enabled | `false` retires `build_context` |
+| `RHIZOMA_ENABLE_PROSPECTIVE_DUE` | `enableProspectiveDue` | enabled | `false` retires `prospective_due` |
+| `RHIZOMA_ENABLE_TRANSACTIVE_WHO_KNOWS` | `enableTransactiveWhoKnows` | enabled | `false` retires `transactive_who_knows` |
+| `RHIZOMA_ENABLE_SCHEMA_DERIVE` | `enableSchemaDerive` | enabled | `false` retires `schema_derive` |
 | `RHIZOMA_MODE` | `rhizomaMode` (legacy `jaiContextMode`) | `read` | `read` delegates and writes nothing; `full` lets `src/rhizoma.py` own its sidecars |
 | `RHIZOMA_WIKI_PATH` | `jaiWikiPath` | `~/.engram/smart-retrieval/jai-context/wiki.json` | where `full` keeps its note rows |
 | `RHIZOMA_SIDECAR_PATH` | `jaiSidecarPath` | `~/.engram/smart-retrieval/jai-context/provenance.json` | where `full` keeps its provenance ledger |
 
-A retired tool is not merely hidden: a call to it is refused with a message that names the switch, so the caller learns which setting to flip instead of seeing an unexplained failure. Absent or `null` means enabled, so nothing changes by default, and the result contracts are the same in both modes.
+Absent or `null` means enabled, so nothing changes by default, and the result contracts are the same in both modes. `smart_search` and `find_related` keep their legacy env spellings (`JAI_CTX_ENABLE_SMART_SEARCH`, `JAI_CTX_ENABLE_FIND_RELATED`) behind the new heads; the four newer tools never had one, and none is invented.
+
+### Per-scope publication and refusal
+
+The server publishes only the tools the resolved configuration enables for the workspace it serves (`RHIZOMA_WORKSPACE`, else the process working directory). One decision feeds both surfaces: a disabled tool is **hidden from `tools/list` and refused on call** — a hard boundary, not just omission. Resolution order, first layer that decides wins: environment (`RHIZOMA_*`, including `RHIZOMA_ENABLE_*`) beats the workspace settings file, which beats the global settings file chain (`~/.pi/agent/rhizoma.json`, then the legacy files).
+
+The workspace layer is `.rhizoma.json`, found by walking up from the workspace directory to the nearest one, so subdirectories inherit the rule. A per-session narrowing, `RHIZOMA_TOOL_DENY` (comma-separated tool names), removes tools for this process only and never edits any stored rule.
+
+The refusal texts are shipped and byte-identical; the one additive extension names the workspace settings file when the workspace file is what decided, because that is the surface the caller may not have in hand:
+
+```text
+Tool '<name>' is disabled. Set RHIZOMA_ENABLE_<TOOL>=true in the environment, or "<enableKey>": true in the plugin settings file, to load it.
+Disabled by the workspace settings file <path>.        <- appended only when the workspace file decided
+```
+
+A tool removed by the per-session narrowing gets its own text naming the session variable, because setting the stored switch would not bring the tool back:
+
+```text
+Tool '<name>' is not served in this session: RHIZOMA_TOOL_DENY denies it for this process only and never edits the stored rule. Remove '<name>' from RHIZOMA_TOOL_DENY (or unset it) to serve it again.
+```
+
+A typo never hides a tool: an unrecognised value for a switch is reported on stderr naming the variable and the accepted spellings, and the tool stays enabled. `rhiz capabilities` prints the machine readout of the same resolution — `kind: rhizoma.capabilities`, contract fingerprint, per-capability `enabled` / `source` / `source_path`, denied tools, published tools — and never grants anything.
+
+### Output guardrail metadata
+
+When the `outputGuardrail` capability (`RHIZOMA_OUTPUT_GUARDRAIL`, default off) is on, the MCP server runs the shipped stdlib guardrail (`src/mcp_guardrail.py`) over a tool result's untrusted text: every string field is fenced in the documented delimiters `<<RHIZOMA-UNTRUSTED>> … <<RHIZOMA-UNTRUSTED-END>>` and the findings are recorded in a `guardrail` metadata key added to the result (the content keys become `content` + `guardrail`). With the capability off — the default — the result is exactly what it was: no `guardrail` key, byte-identical to the pre-guardrail server. A scan never raises into the tool path.
 
 ## Installed extension copies are generated artifacts
 

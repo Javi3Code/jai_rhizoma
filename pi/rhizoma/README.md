@@ -28,6 +28,13 @@ Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put a
 | `reviewMode` | `null` | accepted and ignored by design — the native review switch is owned by the host app, not by user config |
 | `enableSmartSearch` | `null` (enabled) | `false` retires `smart_search`; maps to `RHIZOMA_ENABLE_SMART_SEARCH` |
 | `enableFindRelated` | `null` (enabled) | `false` retires `find_related`; maps to `RHIZOMA_ENABLE_FIND_RELATED` |
+| `enableBuildContext` | `null` (enabled) | `false` retires `build_context`; maps to `RHIZOMA_ENABLE_BUILD_CONTEXT` |
+| `enableProspectiveDue` | `null` (enabled) | `false` retires `prospective_due`; maps to `RHIZOMA_ENABLE_PROSPECTIVE_DUE` |
+| `enableTransactiveWhoKnows` | `null` (enabled) | `false` retires `transactive_who_knows`; maps to `RHIZOMA_ENABLE_TRANSACTIVE_WHO_KNOWS` |
+| `enableSchemaDerive` | `null` (enabled) | `false` retires `schema_derive`; maps to `RHIZOMA_ENABLE_SCHEMA_DERIVE` |
+| `candidateExpansion` | `null` (off) | `true` turns on the opt-in semantic candidate expansion for the MCP `smart_search` tool and the CLI; maps to `RHIZOMA_CANDIDATE_EXPANSION` |
+| `modelPlacement` | `null` (off) | `true` turns on the optional model-backed placement planner; resolved directly by the capability resolver (`src/capabilities.py`) — the settings bridge does not map this key yet, so a settings file carrying it fails bridge validation until that follow-up unit lands |
+| `outputGuardrail` | `null` (off) | `true` turns on the MCP output guardrail; same resolver-direct status as `modelPlacement` (env head `RHIZOMA_OUTPUT_GUARDRAIL`) |
 | `rhizomaMode` | `null` (`read`) | `read` (default) delegates and writes nothing; `full` lets `src/rhizoma.py` own its `jaiWikiPath` / `jaiSidecarPath` sidecars. Maps to `RHIZOMA_MODE`; legacy key `jaiContextMode` still works |
 | `jaiWikiPath` / `jaiSidecarPath` | `null` | where `full` keeps its note rows and provenance ledger; map to `RHIZOMA_WIKI_PATH` / `RHIZOMA_SIDECAR_PATH` |
 | `jaiProvider` / `jaiEmbedBaseUrl` / `jaiEmbedModel` / `jaiRerankBaseUrl` / `jaiRerankModel` / `jaiTimeoutSeconds` / `jaiMaxRetries` / `jaiMaxRetryWaitSeconds` / `jaiStrict` | `null` | the provider-neutral family: each key emits its `RHIZOMA_*` variable, and the legacy `JAI_CTX_*` / `NAN_*` names keep resolving through the chain |
@@ -67,6 +74,12 @@ Registering both routes exposes the same capability twice (`smart_search` and `m
 ## Loadable tools
 
 `enableSmartSearch` and `enableFindRelated` decide what is published on each transport. The names never move (`smart_search`, `find_related`) and the result envelope is unchanged; the only thing that changes is which tools appear. Absent or `null` means enabled. A non-boolean value is rejected at load; a boolean-ish typo leaves the tool loaded and writes a stderr warning naming the variable.
+
+The same switches generalise to all six published tools (`enableBuildContext`, `enableProspectiveDue`, `enableTransactiveWhoKnows`, `enableSchemaDerive`, table above): the MCP server publishes only the tools the resolved configuration enables for the workspace it serves, and a disabled tool is both hidden from `tools/list` and refused on call, with the shipped refusal text naming both surfaces ([tools/README.md](../tools/README.md)).
+
+## Workspace settings (`.rhizoma.json`)
+
+The capability resolver reads one more layer between the global settings file and the environment: a `.rhizoma.json` workspace file, found by walking up from the workspace directory to the nearest one, so a subdirectory inherits its parent's rule. Precedence, first layer that decides wins: **environment (`RHIZOMA_*`, including `RHIZOMA_ENABLE_*` and the per-session `RHIZOMA_TOOL_DENY`) beats workspace, workspace beats global**. A missing file is not an error; a malformed JSON file is a loud error naming the path. `rhiz capabilities` prints the honest readout of what was resolved for one workspace (per-capability `enabled` / `source` / `source_path`, denied tools, published tools) and never grants anything.
 
 ## Install
 

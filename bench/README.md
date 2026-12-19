@@ -126,6 +126,17 @@ env -u NAN_API_KEY python3 bench/keyword_index_bench.py --sizes 500,2000,8000,16
 
 **Keyword index guarantees.** The index's scores are exactly the shipped `keyword_score` (bench tokenizer and stopwords reproduced verbatim and pinned equal), so correctness is exact top-k id equality against the exhaustive reference. The index is opt-in (`SmartRetrieval(keyword_index=True)`), default off, with no persistence — it is derived state, rebuildable from the corpus. Read the bench's caveats before quoting a speedup: the two arms are not symmetric by design (the exhaustive arm times the whole per-query retrieval, the index arm times `KeywordIndex.search` only), and the end-to-end gain is diluted by the shared candidate build the index does not replace.
 
+## Product-evolution instruments
+
+The measurement instruments shipped by the product-evolution wave, one line each — all offline and stdlib-only, except the expansion evaluation, which needs the local omlx embeddings server (`http://127.0.0.1:8082/v1`, model `Qwen3-Embedding-8B-4bit-DWQ`, by default; rerank stays offline-stubbed because no local rerank endpoint is verified):
+
+| Script | What it measures | Command |
+| :--- | :--- | :--- |
+| `pipeline_loss_diag.py` | loss decomposition of the `engram+pipeline` arm on the published 79-query corpus: first-stage ceiling at the pool width the arm uses (40 and 100), recall after the semantic stage, recall after rerank/fusion, per class | `env -u NAN_API_KEY python3 bench/pipeline_loss_diag.py` |
+| `expansion_eval.py` | paired candidate-expansion evaluation (baseline vs expansion, per query class) on the published corpus against the local omlx embeddings server | `env -u NAN_API_KEY python3 bench/expansion_eval.py` |
+| `parallel_scoring_bench.py` | sequential vs thread vs process scoring arms over synthetic vector pools, with the measured crossover (threads do not scale under the GIL; processes cross over at ~5 000 docs) | `env -u NAN_API_KEY python3 bench/parallel_scoring_bench.py` |
+| `efficiency_bench.py --growth` | the complexity mode: per-hot-path growth ratios (N → 2N) of the retrieval hot paths, each stated with its `path:line` cost class | `env -u NAN_API_KEY python3 bench/efficiency_bench.py --growth` |
+
 ## Judged oracle
 
 `bench/judged_scenarios.jsonl` + `bench/judged_oracle.py` define the judged-oracle contract and the paired measurement plan for baseline-vs-candidate comparison (3-run median rule, stats_compare verdict, honest caveats). See [oracle.md](oracle.md).
@@ -148,6 +159,7 @@ env -u NAN_API_KEY python3 bench/keyword_index_bench.py --sizes 500,2000,8000,16
 - `corpus.jsonl` / `queries.jsonl` — the corpus and the queries with ground truth.
 - `judged_scenarios.jsonl` / `judged_oracle.py` — the judged oracle and its scorer.
 - `paired_eval.py`, `memory_eval.py`, `reflection_eval.py`, `metamorphic_eval.py`, `mutation_check.py`, `stats_compare.py`, `defect_bank.py`, `scaling_bench.py`, `keyword_index_bench.py` — the evaluation tools above.
+- `pipeline_loss_diag.py`, `expansion_eval.py`, `parallel_scoring_bench.py`, `efficiency_bench.py --growth` — the product-evolution instruments above.
 - `aggregate_runs.py` — folds runs into a distribution (refuses throttled ones).
 - `audit_queries.py` — class audit; proves paraphrases share no content word.
 - `rate_limit.py` — the token-bucket pacing and throttle accounting.
