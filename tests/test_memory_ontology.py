@@ -25,7 +25,20 @@ Rules pinned here, through the public interface only:
   network), and importing the module registers nothing: the default
   ``memory_stack`` registry stays empty;
 * explicit registration through ``memory_stack.register_adapter`` lets
-  ontology records travel as ``Observation`` records through the layer stack.
+  ontology records travel as ``Observation`` records through the layer stack;
+* ``build_relation_record`` builds a typed relation record that carries the
+  ``Observation`` contract by value (id/title/content/source/tags/valid_from)
+  plus the typed payload (subject/entity key, concept type, predicate, object
+  entity key, concept type) and JSON-safe metadata -- normalized concept
+  types and predicate, entity keys untouched (canonicalization belongs to the
+  identity layer), generated id/title/content in the shape
+  ``RelationalMemoryAdapter._relation_observation`` uses, loud exact refusals
+  for malformed shapes;
+* ``read_relation_record`` extracts the typed record or ``None``;
+* ``OntologyLayerAdapter.write`` validates typed relation records through
+  ``OntologySchema.validate_relation`` (the exact schema message propagates),
+  passes plain records through untouched, and is batch-atomic: a refused
+  batch stores nothing, whatever the record kinds in the batch.
 """
 
 import json
@@ -56,6 +69,9 @@ from memory_ontology import (  # noqa: E402
     OntologySchema,
     OntologyValidationError,
     RelationPredicate,
+    RelationRecord,
+    build_relation_record,
+    read_relation_record,
 )
 
 
@@ -725,6 +741,347 @@ def test_adapter_round_trips_records_in_memory_and_validates_loudly():
     assert adapter.read("  ") == ()
 
 
+# --- typed relation records: builder and reader --------------------------------
+
+
+def _record_fields(**overrides):
+    fields = {
+        "subject_key": "ada",
+        "subject_type": "manager",
+        "predicate": "employs",
+        "object_key": "acme",
+        "object_type": "company",
+    }
+    fields.update(overrides)
+    return fields
+
+
+def test_build_relation_record_carries_the_observation_contract_and_normalizes():
+    record = build_relation_record(
+        subject_key="ada",
+        subject_type="  MANAGER ",
+        predicate="Employs",
+        object_key="Acme",
+        object_type="STARTUP",
+        tags=["work"],
+    )
+    # typed payload: concept types and the predicate normalized, entity keys
+    # stored exactly as given (canonicalization belongs to the identity layer)
+    assert record.subject_key == "ada"
+    assert record.subject_type == "manager"
+    assert record.predicate == "employs"
+    assert record.object_key == "Acme"
+    assert record.object_type == "startup"
+    # the Observation contract, generated in the shape the relational layer uses
+    assert record.id == "ada|employs|Acme"
+    assert record.title == "employs"
+    assert record.content == "ada employs Acme"
+    assert record.source == "ontology"
+    assert record.tags == ("work",)
+    assert record.valid_from is None
+    assert dict(record.metadata) == {}
+    # entity keys are never folded or trimmed here: two spellings are two keys
+    other = build_relation_record(**_record_fields(subject_key="ADA", object_key="acme"))
+    assert other.subject_key == "ADA"
+    assert other != record
+    # an explicit id/title/content/source overrides the generated default
+    explicit = build_relation_record(
+        **_record_fields(),
+        id="custom-1",
+        title="hired",
+        content="ada hired at acme",
+        source="hr",
+    )
+    assert (explicit.id, explicit.title, explicit.content, explicit.source) == (
+        "custom-1",
+        "hired",
+        "ada hired at acme",
+        "hr",
+    )
+    # tags coerce like an Observation's; a single string or a non-iterable is
+    # refused loudly instead of being split into characters
+    assert build_relation_record(**_record_fields(), tags=("x", "y")).tags == ("x", "y")
+    with pytest.raises(ValueError) as excinfo:
+        build_relation_record(**_record_fields(), tags="xy")
+    assert str(excinfo.value) == (
+        "ontology relation record tags must be an iterable of strings, "
+        "not a single string 'xy'"
+    )
+    with pytest.raises(ValueError) as excinfo:
+        build_relation_record(**_record_fields(), tags=42)
+    assert str(excinfo.value) == (
+        "ontology relation record tags must be an iterable of strings"
+    )
+    # two independent builds of the same triple are equal records
+    twin = build_relation_record(
+        subject_key="ada",
+        subject_type="MANAGER",
+        predicate="employs",
+        object_key="Acme",
+        object_type="STARTUP",
+        tags=["work"],
+    )
+    assert twin == record
+    # direct construction of the same dataclass is the same validated record
+    assert RelationRecord("ada", "manager", "employs", "Acme", "startup", tags=["work"]) == record
+
+
+def test_build_relation_record_refuses_malformed_shapes_loudly():
+    # a missing (None) or malformed field is a loud ValueError, one exact
+    # message per position, in the documented fixed order
+    cases = [
+        ({"subject_key": None},
+         "ontology relation record subject_key needs a string, got NoneType"),
+        ({"subject_key": 42},
+         "ontology relation record subject_key needs a string, got int"),
+        ({"subject_key": "  "},
+         "ontology relation record subject_key needs a non-blank string"),
+        ({"subject_type": None},
+         "ontology relation subject type needs a string, got NoneType"),
+        ({"subject_type": "  "},
+         "ontology relation subject type needs a non-blank string"),
+        ({"predicate": 42},
+         "ontology relation predicate needs a string, got int"),
+        ({"predicate": "  "},
+         "ontology relation predicate needs a non-blank string"),
+        ({"object_key": None},
+         "ontology relation record object_key needs a string, got NoneType"),
+        ({"object_key": "   "},
+         "ontology relation record object_key needs a non-blank string"),
+        ({"object_type": 42},
+         "ontology relation object type needs a string, got int"),
+        ({"object_type": "  "},
+         "ontology relation object type needs a non-blank string"),
+        ({"id": "   "}, "ontology relation record id needs a non-blank string"),
+        ({"id": 42}, "ontology relation record id needs a string, got int"),
+        ({"title": 42}, "ontology relation record title needs a string, got int"),
+        ({"content": 42},
+         "ontology relation record content needs a string, got int"),
+        ({"metadata": "x"},
+         "ontology relation record metadata must be a mapping, got str"),
+        ({"metadata": [{"k": 1}]},
+         "ontology relation record metadata must be a mapping, got list"),
+        ({"metadata": {1: "a"}},
+         "ontology relation record metadata keys need strings, got int"),
+        ({"metadata": {"v": {1, 2}}},
+         "ontology relation record metadata must be JSON-safe: "
+         "Object of type set is not JSON serializable"),
+    ]
+    for overrides, message in cases:
+        with pytest.raises(ValueError) as excinfo:
+            build_relation_record(**_record_fields(**overrides))
+        assert str(excinfo.value) == message, overrides
+
+
+def test_relation_record_to_dict_is_json_safe_and_deterministic():
+    record = build_relation_record(
+        **_record_fields(),
+        metadata={"level": 3, "note": None, "tags_seen": ["a"]},
+        tags=["work"],
+    )
+    payload = record.to_dict()
+    assert payload == {
+        "id": "ada|employs|acme",
+        "title": "employs",
+        "content": "ada employs acme",
+        "subject_key": "ada",
+        "subject_type": "manager",
+        "predicate": "employs",
+        "object_key": "acme",
+        "object_type": "company",
+        "source": "ontology",
+        "tags": ["work"],
+        "valid_from": None,
+        "metadata": {"level": 3, "note": None, "tags_seen": ["a"]},
+    }
+    # JSON-safe and byte-stable: the same triple serializes identically
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    twin = build_relation_record(
+        **_record_fields(),
+        tags=["work"],
+        metadata={"level": 3, "note": None, "tags_seen": ["a"]},
+    )
+    assert twin == record
+    assert text == json.dumps(twin.to_dict(), sort_keys=True, ensure_ascii=False)
+    # the same build in two independent processes is byte-identical
+    script = (
+        "import sys, json\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from memory_ontology import build_relation_record\n"
+        "rec = build_relation_record(subject_key='ada', subject_type='manager', "
+        "predicate='employs', object_key='acme', object_type='company')\n"
+        "print(json.dumps(rec.to_dict(), sort_keys=True))\n"
+    )
+    first = _run(script)
+    second = _run(script)
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 0, second.stderr
+    assert first.stdout == second.stdout
+
+
+def test_read_relation_record_extracts_only_typed_records():
+    record = build_relation_record(**_record_fields())
+    assert read_relation_record(record) is record
+    # the documented not-found result: a plain Observation, or anything else,
+    # is not a typed relation record
+    assert read_relation_record(Observation(id="x", title="t", content="c")) is None
+    assert read_relation_record(None) is None
+    assert read_relation_record("rel") is None
+    assert read_relation_record({"subject_key": "ada"}) is None
+
+
+# --- typed relation records: adapter validation --------------------------------
+
+
+def test_adapter_write_validates_typed_relation_records_through_the_schema():
+    adapter = OntologyLayerAdapter(schema=_relation_schema())
+    good = build_relation_record(
+        subject_key="ada", subject_type="manager", predicate="employs",
+        object_key="acme", object_type="startup",
+    )
+    assert adapter.write([good]) == 1
+    assert adapter.read(good.id) == (good,)
+    assert adapter.read("nobody") == ()
+    # subtype compatibility on either side satisfies the domain/range types
+    ok = build_relation_record(
+        subject_key="bob", subject_type="person", predicate="employs",
+        object_key="globex", object_type="company",
+    )
+    assert adapter.write([ok]) == 1
+    assert adapter.read(ok.id) == (ok,)
+    # every schema violation propagates its exact validate_relation message
+    unknown_predicate = build_relation_record(
+        subject_key="ada", subject_type="person", predicate="hates",
+        object_key="acme", object_type="company",
+    )
+    with pytest.raises(OntologyValidationError) as excinfo:
+        adapter.write([unknown_predicate])
+    assert str(excinfo.value) == (
+        "ontology schema validate_relation: unknown predicate 'hates'"
+    )
+    unknown_subject = build_relation_record(
+        subject_key="ada", subject_type="ghost", predicate="employs",
+        object_key="acme", object_type="company",
+    )
+    with pytest.raises(OntologyValidationError) as excinfo:
+        adapter.write([unknown_subject])
+    assert str(excinfo.value) == (
+        "ontology schema validate_relation: unknown subject type 'ghost'"
+    )
+    unknown_object = build_relation_record(
+        subject_key="ada", subject_type="person", predicate="employs",
+        object_key="acme", object_type="ghost",
+    )
+    with pytest.raises(OntologyValidationError) as excinfo:
+        adapter.write([unknown_object])
+    assert str(excinfo.value) == (
+        "ontology schema validate_relation: unknown object type 'ghost'"
+    )
+    domain_mismatch = build_relation_record(
+        subject_key="acme", subject_type="company", predicate="employs",
+        object_key="acme", object_type="company",
+    )
+    with pytest.raises(OntologyValidationError) as excinfo:
+        adapter.write([domain_mismatch])
+    assert str(excinfo.value) == (
+        "ontology schema validate_relation: subject type 'company' does not "
+        "satisfy the domain of predicate 'employs'; allowed: 'person'"
+    )
+    range_mismatch = build_relation_record(
+        subject_key="ada", subject_type="person", predicate="employs",
+        object_key="bob", object_type="person",
+    )
+    with pytest.raises(OntologyValidationError) as excinfo:
+        adapter.write([range_mismatch])
+    assert str(excinfo.value) == (
+        "ontology schema validate_relation: object type 'person' does not "
+        "satisfy the range of predicate 'employs'; allowed: 'company'"
+    )
+    # nothing was stored by any refused write
+    assert adapter.read(unknown_predicate.id) == ()
+    assert adapter.read(domain_mismatch.id) == ()
+
+
+def test_adapter_write_batch_refusal_stores_nothing():
+    adapter = OntologyLayerAdapter(schema=_relation_schema())
+    stored = build_relation_record(
+        subject_key="ada", subject_type="person", predicate="employs",
+        object_key="acme", object_type="company",
+    )
+    adapter.write([stored])
+    good = build_relation_record(
+        subject_key="bob", subject_type="manager", predicate="employs",
+        object_key="globex", object_type="startup",
+    )
+    bad = build_relation_record(
+        subject_key="bob", subject_type="person", predicate="hates",
+        object_key="globex", object_type="company",
+    )
+    # one good + one bad, good first: the refusal leaves the store untouched
+    with pytest.raises(OntologyValidationError):
+        adapter.write([good, bad])
+    assert adapter.read(good.id) == ()
+    assert adapter.read(stored.id) == (stored,)
+    # bad first, good second: same batch atomicity
+    with pytest.raises(OntologyValidationError):
+        adapter.write([bad, good])
+    assert adapter.read(good.id) == ()
+    # a malformed batch member (no usable id) refuses the whole batch too
+    class NoId:
+        pass
+
+    with pytest.raises(ValueError):
+        adapter.write([good, NoId()])
+    assert adapter.read(good.id) == ()
+
+
+def test_adapter_write_passes_plain_observations_through_unchanged():
+    # the documented pass-through rule: only typed relation records are
+    # schema-validated; every other record travels through untouched
+    adapter = OntologyLayerAdapter(schema=_relation_schema())
+    record = Observation(id="plain-1", title="note", content="a plain observation", source="test")
+    assert adapter.write([record]) == 1
+    assert adapter.read("plain-1") == (record,)
+    assert read_relation_record(record) is None
+    # a plain record stored beside a typed one keeps its own identity
+    typed = build_relation_record(
+        subject_key="ada", subject_type="person", predicate="employs",
+        object_key="acme", object_type="company",
+    )
+    assert adapter.write([record, typed]) == 2
+    assert adapter.read("plain-1") == (record,)
+    assert adapter.read(typed.id) == (typed,)
+
+
+def test_adapter_round_trips_typed_records_with_last_write_winning():
+    adapter = OntologyLayerAdapter(schema=_relation_schema())
+    first = build_relation_record(**_record_fields())
+    assert adapter.write([]) == 0
+    assert adapter.write([first]) == 1
+    assert adapter.read(first.id) == (first,)
+    # the same triple generates the same id: last write wins per id
+    replacement = build_relation_record(**_record_fields(), metadata={"rev": 2})
+    assert replacement.id == first.id
+    assert adapter.write([replacement]) == 1
+    assert adapter.read(first.id) == (replacement,)
+    assert adapter.read("missing") == ()
+    with pytest.raises(ValueError) as excinfo:
+        adapter.read(42)
+    assert str(excinfo.value) == "ontology layer read needs a string key"
+
+
+def test_adapter_accepts_typed_records_for_a_predicate_with_empty_domain_and_range():
+    schema = _relation_schema()
+    schema.register_predicate("relates")  # no domain, no range: no constraint
+    adapter = OntologyLayerAdapter(schema=schema)
+    record = build_relation_record(
+        subject_key="acme", subject_type="company", predicate="relates",
+        object_key="ada", object_type="startup",
+    )
+    assert adapter.write([record]) == 1
+    assert adapter.read(record.id) == (record,)
+
+
 # --- inertness and the wire-through proof -------------------------------------
 
 
@@ -762,3 +1119,60 @@ def test_explicit_registration_lets_ontology_records_travel_through_the_stack():
     # never through stack composition.
     with pytest.raises(ValueError, match=r"ontology"):
         MemoryStack({"ontology": OntologyLayerAdapter()})
+
+
+def test_building_and_writing_records_never_imports_memory_stack():
+    # the documented zero-coupling decision: building a typed relation record
+    # and validating it through the adapter never imports memory_stack, not
+    # even lazily; the registry stays empty until explicit registration
+    script = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import memory_ontology\n"
+        "assert 'memory_stack' not in sys.modules\n"
+        "rec = memory_ontology.build_relation_record(\n"
+        "    subject_key='ada', subject_type='person', predicate='employs',\n"
+        "    object_key='acme', object_type='company')\n"
+        "assert 'memory_stack' not in sys.modules\n"
+        "adapter = memory_ontology.OntologyLayerAdapter()\n"
+        "adapter.schema.register_type('person')\n"
+        "adapter.schema.register_type('company')\n"
+        "adapter.schema.register_predicate(\n"
+        "    'employs', domain=['person'], range=['company'])\n"
+        "assert adapter.write([rec]) == 1\n"
+        "assert adapter.read(rec.id) == (rec,)\n"
+        "assert memory_ontology.read_relation_record(adapter.read(rec.id)[0]) is rec\n"
+        "import memory_stack\n"
+        "assert memory_stack.ADAPTERS == {}, memory_stack.ADAPTERS\n"
+        "print('ok')\n"
+    )
+    completed = _run(script)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "ok"
+
+
+def test_explicit_registration_carries_typed_records_and_stays_inert():
+    adapter = OntologyLayerAdapter(schema=_relation_schema())
+    register_adapter("ontology", adapter)
+    resolved = resolve_adapter("ontology")
+    assert resolved is adapter
+    record = build_relation_record(
+        subject_key="ada", subject_type="manager", predicate="employs",
+        object_key="acme", object_type="startup",
+    )
+    assert resolved.write([record]) == 1
+    assert resolved.read(record.id) == (record,)
+    # the registry holds only the explicit entry: inert otherwise
+    assert set(memory_stack.ADAPTERS) == {"ontology"}
+    # an invalid record is refused through the registered adapter too, loudly
+    invalid = build_relation_record(
+        subject_key="acme", subject_type="company", predicate="employs",
+        object_key="acme", object_type="company",
+    )
+    with pytest.raises(OntologyValidationError) as excinfo:
+        resolved.write([invalid])
+    assert str(excinfo.value) == (
+        "ontology schema validate_relation: subject type 'company' does not "
+        "satisfy the domain of predicate 'employs'; allowed: 'person'"
+    )
+    assert resolved.read(invalid.id) == ()

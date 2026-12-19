@@ -1,14 +1,17 @@
 """Typed ontology for the memory stack: concept types, relation predicates, schema validation.
 
-Spec: ``odd/tasks/identity-ontology.md`` T3 (S2).
+Spec: ``odd/tasks/identity-ontology.md`` T3 (S2); typed relation records per
+``odd/tasks/identity-ontology-wiring.md`` W2 (S3).
 
 This module is the ontology layer of the layered memory stack. Its job is
 narrow and deterministic: hold a validated schema of concept types with a
 subtype hierarchy (``OntologySchema.register_type`` / ``is_subtype``),
 relation predicates with domain/range typing and documented flags
 (``register_predicate``), loud relation validation against that schema
-(``validate_relation``), and a deterministic snapshot/export of the schema
-(``to_dict`` / ``from_dict``).
+(``validate_relation``), a deterministic snapshot/export of the schema
+(``to_dict`` / ``from_dict``), and typed relation records carried and
+validated by the layer (``build_relation_record`` / ``RelationRecord`` /
+``read_relation_record``).
 
 Inert by default. Importing this module registers nothing: it never imports
 ``memory_stack`` at runtime, never touches a file, an environment variable
@@ -30,8 +33,49 @@ never patches, subclasses or modifies ``RelationalMemoryAdapter`` or
 ``memory_graph``; those layers keep working exactly as they shipped, and the
 ontology is an optional schema surface beside them.
 
-The standard library is the entire dependency list -- ``dataclasses``,
-``collections.abc`` and ``typing`` -- so ``dependencies = []`` stays.
+Typed relation records (W2, S3): ``build_relation_record`` builds a
+``RelationRecord`` -- a frozen, JSON-safe record that carries the
+``Observation`` contract by value (``id``, ``title``, ``content``,
+``source``, ``tags``, ``valid_from``) plus the typed payload
+(``subject_key``, ``subject_type``, ``predicate``, ``object_key``,
+``object_type``) and JSON-safe ``metadata``. The module keeps its zero
+runtime coupling to ``memory_stack``: the builder generates the
+Observation-contract fields by value instead of constructing an
+``Observation``, so ``RelationRecord`` is not an instance of
+``memory_stack.Observation`` but carries the same contract field for
+field, and building or validating a record never imports ``memory_stack``
+(not even lazily; pinned in ``tests/test_memory_ontology.py``). The choice
+is the module's own documented contract -- this module, like
+``memory_identity``, never imports ``memory_stack`` at runtime -- and the
+``TYPE_CHECKING`` import above stays annotations-only. ``read_relation_record``
+is the documented reader: the record itself when the given object is a
+typed relation record, ``None`` otherwise -- the same documented-not-found
+family as ``IdentityRegistry.resolve`` and ``OntologyLayerAdapter.read``.
+``RelationRecord.to_dict`` exports one record as a JSON-safe payload.
+
+Concept types and the predicate are normalized (trimmed + casefolded) at
+construction; entity keys (``subject_key`` / ``object_key``) are stored
+exactly as given -- canonicalizing them is the identity layer's job, never
+this one. Generated ``id`` / ``title`` / ``content`` mirror the shape
+``RelationalMemoryAdapter._relation_observation`` uses
+(``"<subject>|<predicate>|<object>"``, the predicate, the triple spelled
+out); ``source`` defaults to ``"ontology"`` (provenance, never an entity
+key).
+
+Layer contract for ``OntologyLayerAdapter.write``: a ``RelationRecord`` is
+validated through ``OntologySchema.validate_relation`` -- an invalid triple
+raises ``OntologyValidationError`` carrying the exact schema message --
+while any other record passes through untouched after the non-blank ``id``
+check (the documented pass-through rule: the layer validates typed relation
+records, it never polices arbitrary records). Validation runs over the
+whole batch before the first store: a refused batch stores nothing,
+whatever the record kinds in the batch. Malformed record shapes are refused
+loudly at construction (``ValueError``s with the exact messages pinned in
+the tests); schema-level refusals stay ``OntologyValidationError``.
+
+The standard library is the entire dependency list -- ``collections.abc``,
+``dataclasses``, ``json``, ``types`` and ``typing`` -- so
+``dependencies = []`` stays.
 
 Key normalization: every name this module accepts (types, predicates,
 inverse predicates, relation sides) is trimmed and casefolded --
@@ -49,8 +93,10 @@ violates the schema, a malformed snapshot) raises the dedicated
 ``tests/test_memory_ontology.py``.
 """
 
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -157,6 +203,257 @@ class RelationPredicate:
     symmetric: bool = False
     inverse: Optional[str] = None
     transitive: bool = False
+
+
+@dataclass(frozen=True)
+class RelationRecord:
+    """One typed relation record: the ``Observation`` contract plus a triple.
+
+    The record carries the ``Observation`` contract by value -- ``id``,
+    ``title``, ``content``, ``source``, ``tags``, ``valid_from`` -- plus the
+    typed payload ``subject_key`` / ``subject_type`` / ``predicate`` /
+    ``object_key`` / ``object_type`` and JSON-safe ``metadata``. It is not an
+    instance of ``memory_stack.Observation`` (this module never imports it,
+    not even lazily); it carries the same contract field for field, and the
+    port protocol moves records opaquely, so a record travels through the
+    layer stack exactly like any other port's record.
+
+    Validation happens once, at construction, in a fixed order, so a held
+    record is always canonical and the dataclass is frozen: nothing can be
+    mutated behind a caller's back.
+
+    * ``subject_key`` / ``object_key``: entity keys, non-blank strings,
+      stored exactly as given -- canonicalizing them is the identity layer's
+      job (``memory_identity``), never this one. A non-string raises
+      ``ValueError`` (``"ontology relation record <field> needs a string,
+      got <type>"``); a blank one raises ``ValueError``
+      (``"ontology relation record <field> needs a non-blank string"``).
+    * ``subject_type`` / ``predicate`` / ``object_type``: concept types and
+      the predicate, normalized with the module's one rule (trimmed +
+      casefolded); blank or non-str input raises from ``_name_key`` with the
+      same contexts ``validate_relation`` uses.
+    * ``id`` / ``title`` / ``content``: ``None`` generates the defaults in
+      the shape ``RelationalMemoryAdapter._relation_observation`` uses
+      (``"<subject>|<predicate>|<object>"``, the predicate, the triple
+      spelled out); an explicit value must be a non-blank string (``id``)
+      or a string (``title`` / ``content``), refused loudly otherwise.
+    * ``tags``: coerced to a tuple like an ``Observation``'s; a single string
+      is refused instead of split into characters
+      (``"ontology relation record tags must be an iterable of strings, not
+      a single string ..."`` / ``"... must be an iterable of strings"``).
+    * ``metadata``: a mapping of string keys to JSON-safe values (``json.dumps``
+      serializes it without ``TypeError``); anything else raises ``ValueError``
+      (``"ontology relation record metadata must be a mapping, got <type>"``,
+      ``"... metadata keys need strings, got <type>"`` or ``"... metadata must
+      be JSON-safe: <the json error>"``). It is stored as a read-only
+      ``MappingProxyType`` copy.
+
+    ``to_dict()`` exports the record as a JSON-safe, deterministic payload.
+    A record is addressed by its ``id``, never hashed: the frozen dataclass
+    hash would trip over the metadata mapping, so use the id for addressing.
+    """
+
+    subject_key: str
+    subject_type: str
+    predicate: str
+    object_key: str
+    object_type: str
+    id: Optional[str] = None
+    title: Optional[str] = None
+    content: Optional[str] = None
+    source: str = "ontology"
+    tags: Tuple[str, ...] = ()
+    valid_from: Optional[str] = None
+    metadata: Mapping[str, object] = MappingProxyType({})
+
+    def __post_init__(self) -> None:
+        # entity keys: non-blank strings, stored exactly as given
+        subject_key = self.subject_key
+        if not isinstance(subject_key, str):
+            raise ValueError(
+                f"ontology relation record subject_key needs a string, "
+                f"got {type(subject_key).__name__}"
+            )
+        if not subject_key.strip():
+            raise ValueError(
+                "ontology relation record subject_key needs a non-blank string"
+            )
+        # concept types and predicate: the module's one normalization rule
+        object.__setattr__(
+            self,
+            "subject_type",
+            _name_key(self.subject_type, context="ontology relation subject type"),
+        )
+        object.__setattr__(
+            self,
+            "predicate",
+            _name_key(self.predicate, context="ontology relation predicate"),
+        )
+        object_key = self.object_key
+        if not isinstance(object_key, str):
+            raise ValueError(
+                f"ontology relation record object_key needs a string, "
+                f"got {type(object_key).__name__}"
+            )
+        if not object_key.strip():
+            raise ValueError(
+                "ontology relation record object_key needs a non-blank string"
+            )
+        object.__setattr__(
+            self,
+            "object_type",
+            _name_key(self.object_type, context="ontology relation object type"),
+        )
+        # id: generated from the triple in the relational layer's shape, or an
+        # explicit non-blank string
+        if self.id is None:
+            object.__setattr__(
+                self,
+                "id",
+                f"{self.subject_key}|{self.predicate}|{self.object_key}",
+            )
+        elif not isinstance(self.id, str):
+            raise ValueError(
+                f"ontology relation record id needs a string, "
+                f"got {type(self.id).__name__}"
+            )
+        elif not self.id.strip():
+            raise ValueError("ontology relation record id needs a non-blank string")
+        # title/content: generated defaults in the relational layer's shape, or
+        # explicit strings
+        if self.title is None:
+            object.__setattr__(self, "title", self.predicate)
+        elif not isinstance(self.title, str):
+            raise ValueError(
+                f"ontology relation record title needs a string, "
+                f"got {type(self.title).__name__}"
+            )
+        if self.content is None:
+            object.__setattr__(
+                self,
+                "content",
+                f"{self.subject_key} {self.predicate} {self.object_key}",
+            )
+        elif not isinstance(self.content, str):
+            raise ValueError(
+                f"ontology relation record content needs a string, "
+                f"got {type(self.content).__name__}"
+            )
+        # tags: coerced to a tuple like an Observation's; a single string is
+        # refused instead of split into characters
+        if isinstance(self.tags, str):
+            raise ValueError(
+                "ontology relation record tags must be an iterable of "
+                f"strings, not a single string {self.tags!r}"
+            )
+        try:
+            tag_batch = tuple(self.tags)
+        except TypeError:
+            raise ValueError(
+                "ontology relation record tags must be an iterable of strings"
+            ) from None
+        object.__setattr__(self, "tags", tag_batch)
+        # metadata: a mapping of string keys to JSON-safe values
+        if not isinstance(self.metadata, Mapping):
+            raise ValueError(
+                f"ontology relation record metadata must be a mapping, "
+                f"got {type(self.metadata).__name__}"
+            )
+        data = dict(self.metadata)
+        for key in data:
+            if not isinstance(key, str):
+                raise ValueError(
+                    f"ontology relation record metadata keys need strings, "
+                    f"got {type(key).__name__}"
+                )
+        try:
+            json.dumps(data)
+        except TypeError as exc:
+            raise ValueError(
+                f"ontology relation record metadata must be JSON-safe: {exc}"
+            ) from None
+        object.__setattr__(self, "metadata", MappingProxyType(data))
+
+    def to_dict(self) -> Dict[str, object]:
+        """The record as a JSON-safe, deterministic payload.
+
+        A plain dict of the record's fields with ``tags`` as a list and
+        ``metadata`` as a dict copy: ``json.dumps(record.to_dict(),
+        sort_keys=True)`` always serializes, and two independent builds of
+        the same triple serialize byte-identically.
+        """
+        return {
+            "id": self.id,
+            "title": self.title,
+            "content": self.content,
+            "subject_key": self.subject_key,
+            "subject_type": self.subject_type,
+            "predicate": self.predicate,
+            "object_key": self.object_key,
+            "object_type": self.object_type,
+            "source": self.source,
+            "tags": list(self.tags),
+            "valid_from": self.valid_from,
+            "metadata": dict(self.metadata),
+        }
+
+
+def build_relation_record(
+    *,
+    subject_key: str,
+    subject_type: str,
+    predicate: str,
+    object_key: str,
+    object_type: str,
+    id: Optional[str] = None,
+    title: Optional[str] = None,
+    content: Optional[str] = None,
+    source: str = "ontology",
+    tags: Iterable[str] = (),
+    metadata: Mapping[str, object] = MappingProxyType({}),
+) -> RelationRecord:
+    """Build one typed relation record; the public entry point (W2, S3).
+
+    The builder validates record *shape* only -- the exact messages are the
+    ``RelationRecord`` ones documented on the class -- and never touches a
+    schema: schema validation happens when the record travels through
+    ``OntologyLayerAdapter.write``, which validates the triple through
+    ``OntologySchema.validate_relation``. It never imports ``memory_stack``:
+    the Observation-contract fields are generated by value (see the module
+    docstring), so building a record keeps the module's zero runtime coupling.
+
+    Concept types and the predicate are normalized; entity keys are stored
+    exactly as given (canonicalization belongs to the identity layer). The
+    generated ``id`` / ``title`` / ``content`` mirror the shape
+    ``RelationalMemoryAdapter._relation_observation`` uses; ``source``
+    defaults to ``"ontology"`` (provenance).
+    """
+    return RelationRecord(
+        subject_key=subject_key,
+        subject_type=subject_type,
+        predicate=predicate,
+        object_key=object_key,
+        object_type=object_type,
+        id=id,
+        title=title,
+        content=content,
+        source=source,
+        tags=tags,
+        metadata=metadata,
+    )
+
+
+def read_relation_record(record: object) -> Optional[RelationRecord]:
+    """The typed relation record carried by *record*, or ``None``.
+
+    The documented reader: the record itself when the given object is a
+    ``RelationRecord``, ``None`` otherwise -- the same documented-not-found
+    result family as ``IdentityRegistry.resolve`` (``None`` for an unknown
+    name) and ``OntologyLayerAdapter.read`` (``()`` for an unknown key). A
+    plain ``Observation`` passing through the layer is not a typed relation
+    record and reads as ``None``.
+    """
+    return record if isinstance(record, RelationRecord) else None
 
 
 class OntologySchema:
@@ -823,12 +1120,22 @@ class OntologyLayerAdapter:
     importing ``memory_ontology`` leaves the default registry empty.
 
     In-memory only: no file, no environment variable, no network. Records
-    travel as ``Observation`` instances (``memory_stack.Observation``); the
-    adapter stores them addressed by their exact ``id`` with last write
-    winning per id. ``write`` validates every item before storing any (an
-    item must carry a non-empty string ``id``), so a rejected batch leaves the
-    store untouched. The adapter owns a fresh ``OntologySchema`` unless one is
-    injected, exposes it via ``schema``, and exports it deterministically via
+    travel through the layer addressed by their exact ``id``, with last write
+    winning per id. ``write`` is batch-atomic: every item is validated before
+    the first store, so a rejected batch leaves the store untouched.
+
+    Validation split (the documented layer contract): a ``RelationRecord``
+    (built with ``build_relation_record``) is validated through
+    ``OntologySchema.validate_relation`` -- an invalid triple raises
+    ``OntologyValidationError`` carrying the exact schema message -- while
+    any other record passes through untouched after the non-blank ``id``
+    check (the pass-through rule: the layer validates typed relation records,
+    it never polices arbitrary records). ``read(key)`` round-trips whatever
+    was stored -- typed records come back identical, and
+    ``read_relation_record`` extracts them.
+
+    The adapter owns a fresh ``OntologySchema`` unless one is injected,
+    exposes it via ``schema``, and exports it deterministically via
     ``snapshot()`` (delegating to ``OntologySchema.to_dict``), so a caller can
     carry the schema between processes and rebuild it with
     ``OntologySchema.from_dict``.
@@ -862,17 +1169,27 @@ class OntologyLayerAdapter:
         return self._schema.to_dict()
 
     def read(self, key: str) -> Tuple["Observation", ...]:
-        """The record stored under *key*, or ``()`` when there is none."""
+        """The record stored under *key*, or ``()`` when there is none.
+
+        Round-trips whatever was stored: typed ``RelationRecord``s come back
+        identical (extract them with ``read_relation_record``) and plain
+        records come back untouched.
+        """
         if not isinstance(key, str):
             raise ValueError("ontology layer read needs a string key")
         record = self._records.get(key)
         return (record,) if record is not None else ()
 
-    def write(self, items: Iterable["Observation"]) -> int:
+    def write(self, items: Iterable[object]) -> int:
         """Store every item under its ``id`` (last write wins); return the count.
 
-        Validation runs over the whole batch before the first store, so a
-        rejected batch leaves the store exactly as it was.
+        The documented layer contract: a ``RelationRecord`` is validated
+        through ``OntologySchema.validate_relation`` -- an invalid triple
+        raises ``OntologyValidationError`` carrying the exact schema message
+        -- while any other record passes through untouched after the non-blank
+        ``id`` check. Validation runs over the whole batch before the first
+        store, so a refused batch leaves the store exactly as it was, whatever
+        the record kinds in the batch.
         """
         batch = tuple(items)
         for item in batch:
@@ -881,6 +1198,12 @@ class OntologyLayerAdapter:
                 raise ValueError(
                     "ontology layer write needs items with a non-empty string "
                     f"id, got {item_id!r}"
+                )
+            if isinstance(item, RelationRecord):
+                # typed relation record: validate the triple through the schema;
+                # the exact schema message propagates (unknown parts, mismatches)
+                self._schema.validate_relation(
+                    item.subject_type, item.predicate, item.object_type
                 )
         for item in batch:
             self._records[item.id] = item
