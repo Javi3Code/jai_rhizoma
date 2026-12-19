@@ -708,6 +708,110 @@ class SmartRetrieval:
             for i in selected[:k_top]
         ]
 
+    @staticmethod
+    def _expansion_id_key(row: Mapping[str, Any]) -> Tuple[int, float, str]:
+        """The expansion tie-break key: id ascending, never raising.
+
+        Numeric ids compare numerically (``bool`` excluded: it is an ``int``,
+        and a row carrying ``True`` as an id is a caller shape this must not
+        reinterpret); everything else -- including ``None`` -- compares by its
+        string form, so a mixed-type corpus still orders deterministically and
+        two rows with equal cosine always rank the same way.
+        """
+        rid = row.get("id")
+        if isinstance(rid, (int, float)) and not isinstance(rid, bool):
+            return (0, float(rid), "")
+        return (1, 0.0, "" if rid is None else str(rid))
+
+    def _expand_candidate_pool(
+        self,
+        query: str,
+        keyword_results: List[Dict[str, Any]],
+        scope_filter: Optional[Dict[str, Any]],
+        expansion_corpus: Optional[List[Dict[str, Any]]],
+        expansion_limit: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """The opt-in expansion merge, or *keyword_results* untouched.
+
+        Off unless a corpus is stated and the provider is semantic: a
+        ``KeywordProvider``/``None`` provider, a ``None`` corpus or a limit of
+        0 or less return the input list exactly. A non-integer
+        ``expansion_limit`` raises here, before any work -- a typo must not look
+        like a working expansion -- while every provider failure inside (embed
+        or cosine raising) degrades to the untouched list, never raising: the
+        shipped semantic stages then run on the unexpanded pool and their own
+        degradation path keeps the ``degraded_reason`` contract.
+
+        The selection is the documented S13 one: the already-resolved scope
+        filter runs on the corpus rows FIRST (a filtered-out row is never
+        embedded or scored), ids already present in ``keyword_results`` are
+        excluded, the survivors are ranked by cosine against the query --
+        corpus contents embedded through the shipped ``EmbeddingStore`` cache
+        with ``role="document"``, the query with the shipped query role, so a
+        repeated ask is a content-hash cache hit and no new endpoint is
+        contacted -- and the top ``expansion_limit`` (default: the retriever's
+        ``rerank_depth``) are appended, tie-broken by id ascending. A merged
+        row carries exactly ``id``, ``title`` and ``content``: the shipped
+        stages read a missing ``keyword_score`` as ``0.0`` and the contract
+        funnel fills the frozen defaults, so no result-contract key is invented
+        or dropped.
+        """
+        if expansion_corpus is None:
+            return keyword_results
+        if self.provider is None or isinstance(self.provider, KeywordProvider):
+            return keyword_results
+        limit = self.rerank_depth if expansion_limit is None else int(expansion_limit)
+        if limit <= 0:
+            return keyword_results
+        try:
+            corpus_rows = list(expansion_corpus)
+            if scope_filter is not None:
+                corpus_rows = [
+                    item for item in corpus_rows
+                    if scope_matches(item, scope_filter)
+                ]
+            existing_ids = {r.get("id") for r in keyword_results}
+            candidates = [
+                row for row in corpus_rows if row.get("id") not in existing_ids
+            ]
+            if not candidates:
+                return keyword_results
+
+            contents = [row.get("content", "") for row in candidates]
+            query_vecs = self.store.vectors(self.provider, [query], role="query")
+            if not query_vecs or not query_vecs[0]:
+                return keyword_results
+            query_vec = query_vecs[0]
+
+            corpus_vecs = self.store.vectors(self.provider, contents, role="document")
+            if not corpus_vecs:
+                return keyword_results
+
+            scored: List[Tuple[Dict[str, Any], float]] = []
+            for i, row in enumerate(candidates):
+                vec = corpus_vecs[i] if i < len(corpus_vecs) else []
+                if not vec:
+                    continue
+                scored.append((row, self._cosine_similarity(query_vec, vec)))
+            # Cosine descending, id ascending on ties: one deterministic
+            # order for equal scores (see _expansion_id_key).
+            scored.sort(key=lambda pair: (-pair[1], self._expansion_id_key(pair[0])))
+
+            merged = [
+                {
+                    "id": row.get("id"),
+                    "title": row.get("title", ""),
+                    "content": row.get("content", ""),
+                }
+                for row, _ in scored[:limit]
+            ]
+            return list(keyword_results) + merged
+        except Exception:
+            # A provider failure during expansion costs the expansion, never
+            # the query: the shipped stages run on the unexpanded pool and,
+            # if they fail too, their own degradation path answers.
+            return keyword_results
+
     def _explained(self, result: Dict[str, Any], parts: Dict[str, Any]) -> Dict[str, Any]:
         """Attach the explanation to *result*, or return it untouched.
 
@@ -730,6 +834,8 @@ class SmartRetrieval:
         keyword_results: Optional[List[Dict[str, Any]]] = None, 
         top_k: Optional[int] = None,
         scope: Optional[Mapping[str, Any]] = None,
+        expansion_corpus: Optional[List[Dict[str, Any]]] = None,
+        expansion_limit: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         Enhanced search combining keyword + semantic results.
@@ -741,6 +847,38 @@ class SmartRetrieval:
         filter that excludes everything returns ``[]`` without error. ``None``
         or an empty mapping leaves the behavior unchanged; an unknown
         kind/visibility raises through ``resolve_scope_filter``.
+
+        ``expansion_corpus`` / ``expansion_limit`` (E3 / S13) are the optional
+        semantic candidate expansion, off by default: with ``expansion_corpus``
+        ``None`` -- or a ``KeywordProvider``/``None`` provider -- or an
+        ``expansion_limit`` of 0 or less, the function behaves exactly as it
+        did before the arguments existed, byte for byte. With a corpus, a
+        semantic provider and a positive limit, the same resolved scope filter
+        runs on the corpus rows FIRST (a filtered-out row is never embedded or
+        scored, so the corpus cannot leak ids the scope excludes), the corpus
+        contents are embedded through the shipped ``EmbeddingStore`` cache with
+        ``role="document"`` and the query with the shipped query role, and the
+        top ``expansion_limit`` rows by cosine -- excluding ids already present
+        in ``keyword_results``, ties broken by id ascending -- are merged into
+        the candidate list as rows carrying exactly ``id``, ``title`` and
+        ``content`` before the shipped ranking stages run, which stay
+        unchanged. The stages read a missing ``keyword_score`` as ``0.0``, so a
+        merged row competes on the semantic signal alone; no temporal view is
+        carried, so the recency boost is the identity on it; and
+        ``_apply_contract_keys`` fills the frozen defaults, so a merged row
+        neither invents nor drops a result-contract key. ``expansion_limit``
+        ``None`` (the default) uses the retriever's ``rerank_depth`` (20 by
+        default); a non-integer value raises loudly, like a scope typo. A
+        provider failure during expansion (embed or cosine raising) degrades
+        exactly like the shipped semantic degradation path: the unexpanded
+        ranking is returned, the shipped ``degraded_reason`` contract holds and
+        nothing raises. Cost bound: in the worst case the first call embeds
+        ``len(expansion_corpus)`` texts (fewer once ids already in
+        ``keyword_results`` are excluded) and every later call is a cache hit
+        by content hash; no new endpoint is contacted -- the same provider and
+        store the shipped semantic path uses. Empty candidates stay ``[]``:
+        expansion augments an existing pool, it never creates a ranking from
+        nothing.
         """
         self._total_calls += 1
         k_top = top_k or self.top_k
@@ -757,6 +895,14 @@ class SmartRetrieval:
 
         if not keyword_results:
             return []
+
+        # Opt-in semantic candidate expansion (E3 / S13). With the corpus
+        # absent the helper returns the list untouched, so the default path is
+        # byte-identical; with it present the merged pool feeds the shipped
+        # ranking stages below, which stay unchanged.
+        keyword_results = self._expand_candidate_pool(
+            query, keyword_results, scope_filter, expansion_corpus, expansion_limit
+        )
 
         # If provider is KeywordProvider, we just rank the results (already keyword-scored)
         if isinstance(self.provider, KeywordProvider):
