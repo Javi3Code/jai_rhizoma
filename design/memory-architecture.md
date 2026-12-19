@@ -886,8 +886,9 @@ stdlib-only layers on the same port seam as the audit-wave modules: canonical en
 (`src/memory_identity.py`, T2 `a0adea9`) and a typed ontology (`src/memory_ontology.py`, T3
 `473bbfc`). Both are in-memory, inert by default, and `dependencies = []` is unchanged. Every
 fact below is **verified** (read in this repository); every behavior is pinned by the focused
-contract tests `tests/test_memory_identity.py` (19 tests) and `tests/test_memory_ontology.py`
-(19 tests). No comparative percentage claim (S18).
+contract tests `tests/test_memory_identity.py` (19 tests at T2; 44 at `8a92bf5`, including the
+10 graph-boundary decorator tests below) and `tests/test_memory_ontology.py` (19 tests). No
+comparative percentage claim (S18).
 
 ### Identity layer — `src/memory_identity.py`
 
@@ -1023,6 +1024,60 @@ import inertness.
 The wave adds no new open question: the existing ones below (scheduling, the `l1` runtime
 adapter, wiki sync direction, the research-card store, the source gap) are unchanged — none is
 resolved or reopened by these layers.
+
+### Identity at the graph boundary — `IdentityGraphPort` (identity-graph-port, T1, `8a92bf5`)
+
+The identity layer's second opt-in wiring point is at the graph boundary
+(`odd/tasks/identity-graph-port.md` T1, spec S2): `IdentityGraphPort`
+(`src/memory_identity.py:560`) is a structural decorator that wraps any structural
+`GraphPort` — an object with `name`, `neighbours` and `traverse`, per the protocol at
+`src/graph_ports.py:144-145` — plus an `IdentityRegistry`, and answers the same protocol
+with canonical entity ids at the boundary. Every fact below is **verified** (read in this
+repository at `8a92bf5`); the behavior is pinned by the 10 graph-boundary tests in
+`tests/test_memory_identity.py` (the file carries 44 tests at `8a92bf5`). Composition over
+inheritance: T1 touches only `src/memory_identity.py` and its tests — `src/graph_ports.py`
+and `src/memory_stack.py` are untouched.
+
+- **Query inputs canonicalize before the wrapped port sees them.** The `neighbours` node and
+  the `traverse` start go through `canonicalize_key` (`src/memory_identity.py:367`) against
+  the injected registry (`:639`, `:666`): a registered surface form (canonical or alias)
+  resolves to its registered canonical key; an unknown surface form is normalized by the
+  `canonical_key` rule (`:97`) and is never registered, merged or refused — the shipped
+  unknown-key rule; blank or non-string input keeps `canonical_key`'s exact loud refusals.
+  The wrapped port receives only the canonicalized arguments (pinned by the call-recording
+  fake in the tests).
+- **Returned ids canonicalize the same way.** Every `GraphEdge` endpoint (`src_id`/`dst_id`)
+  and every reached `traverse` node id goes through the same rule — string ids resolve or
+  normalize, and non-string ids pass through unchanged (`_canonical_endpoint`,
+  `src/memory_identity.py:614-620`): `GraphEdge` endpoints are `Any`
+  (`src/graph_ports.py:131`) and `canonical_key` requires a string, so coercion or refusal
+  would lose data or break integer-id graphs.
+- **Edge shape travels exactly.** `kind` and `weight` are untouched; replacement edges are new
+  objects built with `dataclasses.replace` from the wrapped port's own edge objects
+  (`src/memory_identity.py:641-647`), which are never mutated. The registry is resolve-only —
+  never registered, merged or changed — and no write verb is ever called on the wrapped port;
+  a refused query calls nothing and mutates nothing.
+- **Structural conformance, no runtime import of `graph_ports`.** The decorator satisfies
+  `GraphPort` (`src/graph_ports.py:144-145`, `@runtime_checkable`) by having `name`,
+  `neighbours` and `traverse` — no base class, and the module never imports `graph_ports` at
+  runtime (`src/memory_identity.py:61-67`, `:592-597`). The protocol's `DEFAULT_MIN_WEIGHT`
+  (0.5, `src/graph_ports.py:109`) is duplicated locally on purpose
+  (`src/memory_identity.py:553-557`) — the same standalone discipline `graph_ports` applies to
+  its local `RELATION_KINDS` — so stdlib-only and `dependencies = []` stay.
+- **Inert by default.** Constructing the decorator is the opt-in: importing the module
+  registers nothing in either registry (`memory_stack.ADAPTERS` and
+  `graph_ports.GRAPH_ADAPTERS`), performs no I/O and never calls a write verb
+  (`src/memory_identity.py:65-67`, `:599-602`); the decorator joins a caller's graph path only
+  when the caller injects it explicitly, and nothing registers it by default.
+
+Evidence: `tests/test_memory_identity.py` — 10 `IdentityGraphPort` tests observed passing at
+`8a92bf5` (full suite `2627 passed, 197 subtests passed`): name delegation and canonical query
+arguments, endpoint canonicalization with `kind`/`weight` preserved and the wrapped port's edge
+object untouched, `traverse` id canonicalization, the unknown-key rule (normalized, never
+registered), loud blank/non-string refusals that call nothing, non-string passthrough,
+resolve-only registry and no write verb, idempotence, structural `GraphPort` conformance, and
+import inertness in both registries. No open question below is resolved or reopened by this
+decorator.
 
 ## DNA/RNA layered memory model (source of truth vs derived expression)
 
