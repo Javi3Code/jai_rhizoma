@@ -49,7 +49,7 @@ That is what the shipped example already holds: a fresh install starts with embe
 
 Three rules the schema enforces, because a mistake here would cost a silent fallback instead of an error:
 
-- **No credential lives in the settings file.** A credential-shaped *name* is refused: `apikey` squashed of case and separators anywhere in the name, `token` / `secret` / `password` / `passwd` as a whole snake or kebab segment, or a camelCase name whose trailing word is one of those. Keys come from the environment: the shared key, or a per-capability key for the half that needs a different one.
+- **No credential lives in the settings file.** A credential-shaped *name* is refused: `apikey` squashed of case and separators anywhere in the name, `token` / `secret` / `password` / `passwd` as a whole snake or kebab segment, or a camelCase name whose trailing word is one of those. Keys come from the environment — the bridge exports them into every Python subprocess: the shared key `NAN_API_KEY`, or a per-capability key (`NAN_EMBED_API_KEY` / `NAN_RERANK_API_KEY`) for the half that needs a different one.
 - **A URL must be `http` or `https` with a host**, and must not carry user info — `http://user:key@127.0.0.1:8000/v1` is a credential, so it is refused. Anything else stops the extension from loading with a message naming the setting.
 - **Moving `embedBaseUrl` or `embedModel` starts a fresh set of cached embeddings**, while moving the rerank endpoint invalidates nothing, because rerank produces no vectors.
 

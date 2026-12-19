@@ -57,7 +57,7 @@ A full run fires several hundred HTTP calls at one shared endpoint that answers 
 | `--dry-run` | — | print the plan and exit without sending anything |
 | `--continue-on-throttle` | — | keep going after a `429` instead of aborting (the run stays non-evidence) |
 
-The default is a sixth of the documented 60 req/min cap because the account is shared with a human: a run that takes the whole budget is a benchmark that stops the owner from working.
+The default was lowered from 20 after a real run still throttled at 20 rpm, and now sits at a sixth of the documented 60 req/min cap because the account is shared with a human: a run that takes the whole budget is a benchmark that stops the owner from working.
 
 **The first `429` ends the run.** The refused request is counted per arm and per capability, every later request raises `RequestThrottled` before it is built, and the run writes `results/scratch.*` (throttle report + `aborted` details) and exits with code **3**, never `0`. A throttled run never overwrites the committed `latest.*` evidence, and `bench/aggregate_runs.py` refuses to fold one into a distribution. Loopback endpoints (`localhost`, `127.0.0.0/8`, `::1`) are never paced — a local server has no shared budget.
 

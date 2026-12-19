@@ -230,6 +230,14 @@ install.sh            the Pi / Gentle Shell installer
 
 Legacy import paths (`smart_retrieval`, `jai_context_retrieval`, `jai_cli`) and the CLI alias `jai-ctx` stay as compatibility shims; the tool names never moved.
 
+## Fuente única de verdad
+
+El repositorio es la fuente única de verdad: `pi/rhizoma/` es el código fuente versionado y las copias instaladas en los hosts son artefactos generados. Para refrescar la copia instalada desde el repositorio:
+
+```bash
+python3 tools/settings/sync_installed_extension.py
+```
+
 ## License
 
 This project is licensed under [MITNC-1.0](LICENSE), a permissive MIT-style license that excludes Anthropic, PBC and its affiliates from any rights (see [the license repository](https://github.com/the-shop/mitnc)). It is source-available, not OSI open source.
