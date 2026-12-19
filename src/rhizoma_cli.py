@@ -11,7 +11,15 @@ surfaces the repository already ships, so adoption needs no new code:
   ``candidate_store.keyword_score`` the SQL adapters reproduce; the facade
   ranks them semantically when the environment configures a provider, and the
   keyword fallback ranks them with no API key and no network. A zero-overlap
-  query abstains (``[]``), exactly as ``smart_search`` does.
+  query abstains (``[]``), exactly as ``smart_search`` does. ``search`` also
+  takes ``--expand`` (product-evolution E3b, S13/S15): it enables the opt-in
+  semantic candidate expansion for that invocation only -- the
+  ``candidate_expansion`` capability still governs the default (off, and the
+  output is then byte-identical to HEAD) -- reading a bounded corpus slice
+  from the Engram store (``NAN_ENGRAM_DB`` or the shipped default) and handing
+  it, with the expansion limit, to the retriever when a semantic provider is
+  configured; without a semantic provider or without an available store the
+  output is byte-identical, and no stored rule is ever edited.
 * ``export-view`` maps records/relations into the ``rhizoma-view/1``
   document through ``memory_view_export.write_graph`` (validated, atomic), or
   emits the tiny documented demo graph with ``--demo``. With ``--html PATH``
@@ -321,9 +329,44 @@ def _cmd_search(args: argparse.Namespace) -> int:
     scope = _parse_scope(args.scope)
     top_k = _positive_int(args.top_k, "top-k")
     facade, rows = _keyword_candidates(args.query)
-    results = facade.search(
-        args.query, keyword_results=rows, top_k=top_k, scope=scope
+    # Opt-in semantic candidate expansion (product-evolution E3b, S13/S15):
+    # the capability switch governs the default (off: the call below is exactly
+    # what it was, byte-identical); ``--expand`` enables the same expansion for
+    # this invocation only and never edits any stored rule. The corpus is the
+    # shipped read-only Engram store's bounded slice; a store that is not
+    # available costs the expansion, never the query.
+    expand = bool(args.expand) or capabilities.is_candidate_expansion_enabled(
+        env=os.environ
     )
+    expansion_corpus = None
+    expansion_limit = None
+    if expand:
+        from sources import (
+            EngramSource,
+            resolve_expansion_limit,
+            resolve_expansion_pool,
+        )
+
+        source = EngramSource(db_path=os.environ.get("NAN_ENGRAM_DB") or None)
+        if source.is_available():
+            expansion_corpus = source.corpus(resolve_expansion_pool(os.environ))
+            expansion_limit = resolve_expansion_limit(os.environ)
+    if expansion_corpus is None:
+        results = facade.search(
+            args.query, keyword_results=rows, top_k=top_k, scope=scope
+        )
+    else:
+        # The expansion arguments travel to the shipped retriever directly:
+        # the facade's ``search`` seam does not carry them, and it delegates
+        # ``smart_search`` verbatim anyway.
+        results = facade.retrieval.smart_search(
+            args.query,
+            keyword_results=rows,
+            top_k=top_k,
+            scope=scope,
+            expansion_corpus=expansion_corpus,
+            expansion_limit=expansion_limit,
+        )
     _emit(results)
     return EXIT_OK
 
@@ -645,6 +688,10 @@ _CAPABILITIES_LIMITS = (
     "loudly, naming the path",
     "settings files are re-read on every resolution: they are small and "
     "read-only, and nothing is cached across processes",
+    "candidate_expansion is a capability switch, not a published tool: its "
+    "documented default is off -- the catalogue's first off-by-default "
+    "capability switch whose enabling changes retrieval -- so a host that "
+    "never configures it keeps today's retrieval byte for byte",
 )
 
 
@@ -721,6 +768,17 @@ def _build_parser() -> argparse.ArgumentParser:
     search.add_argument("--query", required=True, help="the query text")
     search.add_argument("--top-k", type=int, default=None, help="maximum results (default: the facade's)")
     search.add_argument("--scope", default=None, help="a JSON scope filter object")
+    search.add_argument(
+        "--expand",
+        action="store_true",
+        help=(
+            "enable the opt-in semantic candidate expansion for this invocation "
+            "only (the candidate_expansion capability still governs the "
+            "default): a bounded corpus slice from the Engram store merges "
+            "through the retriever when a semantic provider is configured; "
+            "byte-identical output otherwise"
+        ),
+    )
 
     context = sub.add_parser(
         "context",

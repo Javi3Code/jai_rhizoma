@@ -1184,6 +1184,11 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         "enableProspectiveDue": None,
         "enableTransactiveWhoKnows": None,
         "enableSchemaDerive": None,
+        # The candidate-expansion capability switch added by product-evolution
+        # E3b (S13/S15), null for the same reason: an untouched install keeps
+        # the documented default (off) and emits no line, so the golden stdout
+        # below cannot move.
+        "candidateExpansion": None,
     }
 
     EXPECTED_STDOUT = (

@@ -706,6 +706,18 @@ def run_smart_search(
     ``scope`` (audit S3 / T2) is the optional agent-contextual filter, validated
     before any read and forwarded to the retriever, which applies it to the
     keyword results and to the candidate pool this function resolved.
+
+    The opt-in semantic candidate expansion (product-evolution E3b,
+    S13/S14/S15) travels here too: when the ``candidate_expansion``
+    capability resolves ON for this workspace AND a semantic provider is
+    available, the bounded corpus slice (``EngramSource.corpus``) and the
+    expansion limit are passed to the retriever, which runs the shipped scope
+    filter on the corpus rows first and merges the top rows by cosine before
+    the unchanged ranking stages. With the capability off -- the default -- the
+    call is exactly what it was: no corpus read, no extra arguments, and
+    byte-identical output and provider call count. A corpus read or expansion
+    failure degrades through the shipped path and never raises; no endpoint
+    other than the configured provider is ever contacted.
     """
     scope = _validate_scope(scope)
     # Routing is a per-query decision, so when it is on the retriever is built
@@ -721,6 +733,9 @@ def run_smart_search(
     source = "candidates" if keyword_results is not None else None
     use_engram_candidates = os.environ.get("NAN_USE_ENGRAM_CANDIDATES", "true").lower() == "true"
     degraded_reason: Optional[str] = None
+    # The Engram source the pool fetch may open: the expansion corpus read
+    # below reuses it when there is one, and opens its own when not.
+    source_obj: Optional[Any] = None
 
     if keyword_results is None and use_engram_candidates:
         source_obj = None
@@ -771,14 +786,52 @@ def run_smart_search(
         keyword_results = []
         source = "none"
 
+    # Opt-in semantic candidate expansion (product-evolution E3b, S13/S14/S15).
+    # The capability switch decides: off (the default) the retriever is called
+    # exactly as today -- no corpus read, no extra arguments, byte-identical
+    # output and provider call count. On, with a semantic provider available,
+    # the bounded corpus slice and the expansion limit travel to the retriever,
+    # which runs the shipped scope filter on the corpus rows first and merges
+    # the top rows by cosine before the unchanged ranking stages. The corpus
+    # read reuses the source the pool fetch already opened when there is one;
+    # a read that fails costs the expansion, never the query.
+    expansion_corpus: Optional[List[Dict[str, Any]]] = None
+    expansion_limit: Optional[int] = None
+    if capabilities.is_candidate_expansion_enabled(env=os.environ) and \
+            semantic_provider_available(os.environ):
+        corpus_source = source_obj if source_obj is not None else get_engram_source()
+        try:
+            if corpus_source is not None and corpus_source.is_available():
+                import sources
+
+                expansion_corpus = corpus_source.corpus(
+                    sources.resolve_expansion_pool(os.environ)
+                )
+                expansion_limit = sources.resolve_expansion_limit(os.environ)
+        except Exception:
+            expansion_corpus = None
+            expansion_limit = None
+
     if retriever is None:
         retriever = get_smart_retrieval(
             plan=query_plan(query, keyword_results=keyword_results, top_k=top_k)
         )
 
     started = time.monotonic()
+    # With the capability off the retriever is called exactly as today -- the
+    # expansion arguments are not even passed -- so a recording stand-in and
+    # the call log see the pre-E3b shape; with it on, the corpus and the limit
+    # travel to the shipped retriever.
+    search_kwargs: Dict[str, Any] = {}
+    if expansion_corpus is not None:
+        search_kwargs["expansion_corpus"] = expansion_corpus
+        search_kwargs["expansion_limit"] = expansion_limit
     results = retriever.smart_search(
-        query, keyword_results=keyword_results, top_k=top_k, scope=scope
+        query,
+        keyword_results=keyword_results,
+        top_k=top_k,
+        scope=scope,
+        **search_kwargs,
     )
     latency_ms = (time.monotonic() - started) * 1000.0
     # The retriever already trims to top_k on its ranked paths, but its

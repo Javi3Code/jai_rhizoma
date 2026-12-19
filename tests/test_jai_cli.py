@@ -26,6 +26,7 @@ unless the test names it.
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -43,7 +44,8 @@ from rhizoma import content_hash, save_wiki  # noqa: E402
 from memory_envelope import export_envelope  # noqa: E402
 from memory_view_export import SCHEMA_ID, export_graph  # noqa: E402
 from provider_config import is_local_endpoint, local_only_rejection  # noqa: E402
-from stores import EmbeddingStore  # noqa: E402
+from rhizoma_core import SmartRetrieval  # noqa: E402
+from stores import EmbeddingStore, RerankStore  # noqa: E402
 
 # The frozen search result contract (tests/test_context_retrieval.py pins the
 # same set); the degraded keyword path may add ``degraded_reason``.
@@ -84,6 +86,10 @@ CLEAN_ENV_KEYS = (
     "JAI_CTX_ENABLE_SMART_SEARCH", "JAI_CTX_ENABLE_FIND_RELATED",
     "JAI_CTX_ENABLE_BUILD_CONTEXT", "JAI_CTX_ENABLE_PROSPECTIVE_DUE",
     "JAI_CTX_ENABLE_TRANSACTIVE_WHO_KNOWS", "JAI_CTX_ENABLE_SCHEMA_DERIVE",
+    # The candidate-expansion surface (product-evolution E3b): every test
+    # starts with the capability off and no corpus/expansion knob set.
+    "RHIZOMA_CANDIDATE_EXPANSION", "RHIZOMA_EXPANSION_POOL",
+    "RHIZOMA_EXPANSION_LIMIT", "NAN_ENGRAM_DB",
 )
 
 NOTE_ROWS = [
@@ -938,8 +944,9 @@ def test_capabilities_envelope_with_no_configuration(isolated_env, tmp_path, mon
     assert all(f["existed"] is False for f in globals_)
     names = [entry["name"] for entry in envelope["capabilities"]]
     assert names == sorted(names)
-    assert len(names) == 7  # the six tools plus the local-only switch
+    assert len(names) == 8  # the six tools plus the two capability switches
     assert "local_only" in names
+    assert "candidate_expansion" in names
     for entry in envelope["capabilities"]:
         assert list(entry) == ["name", "kind", "enabled", "source", "source_path"]
         assert entry["source"] in {"global", "workspace", "env", "session", "default"}
@@ -1081,3 +1088,143 @@ def test_module_transport_capabilities(isolated_env):
     assert envelope["kind"] == "rhizoma.capabilities"
     assert envelope["tools_published"] == CAPABILITY_TOOL_ORDER
     assert proc.stderr == ""
+
+
+# --- search --expand: the opt-in candidate expansion (product-evolution E3b) ---
+
+
+def _expansion_corpus_db(tmp_path):
+    """A fixture Engram stand-in for the CLI seam: one lexically-invisible
+    corpus row (id 10, never colliding with the wiki rows' ids) and one
+    soft-deleted trap (id 11)."""
+    db = tmp_path / "expansion.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, "
+        "content TEXT, created_at TEXT, deleted_at TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO observations VALUES (?, ?, ?, ?, ?)",
+        [
+            (10, "Zebra", "the zebra migration memoir", "2026-01-01", None),
+            (11, "Deleted", "the zebra migration memoir deleted", "2026-01-02", "2026-01-03"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return db
+
+
+class _ZebraStubProvider:
+    """Deterministic semantic stub: dim0 fires on ``deployment`` or ``zebra``,
+    dim1 on ``scaling``. The query "deployment" and the corpus row "the zebra
+    migration memoir" are cosine 1.0 while sharing no lexical term."""
+
+    def name(self):
+        return "zebra-stub"
+
+    def embed(self, texts, *, role="document"):
+        return [
+            [
+                1.0 if ("deployment" in t or "zebra" in t) else 0.0,
+                1.0 if "scaling" in t else 0.0,
+            ]
+            for t in texts
+        ]
+
+    def rerank(self, query, docs):
+        return []
+
+    def is_available(self):
+        return True
+
+
+def _install_expansion_facade(monkeypatch):
+    """Swap the CLI's ``ContextRetrieval`` for a facade over a stub semantic
+    retriever; the wiki rows stay the seeded ones, so only the expansion path
+    can move the answer."""
+    wiki = os.environ["JAI_CTX_WIKI_PATH"]
+    retrieval = SmartRetrieval(
+        provider=_ZebraStubProvider(),
+        store=EmbeddingStore(cache_path=None),
+        rerank_store=RerankStore(cache_path=None),
+    )
+
+    class _Facade:
+        def __init__(self):
+            self.retrieval = retrieval
+            self.wiki_path = wiki
+
+        def search(self, query, keyword_results=None, top_k=None, scope=None):
+            return retrieval.smart_search(
+                query, keyword_results=keyword_results, top_k=top_k, scope=scope
+            )
+
+    monkeypatch.setattr(rhizoma_cli, "ContextRetrieval", _Facade)
+
+
+def test_search_help_documents_the_expand_flag(isolated_env):
+    code, out, err = _run(["search", "--help"])
+    assert code == 0
+    assert "--expand" in out
+
+
+def test_search_expand_merges_a_lexically_invisible_corpus_row(isolated_env, tmp_path, monkeypatch):
+    """The flag enables the expansion for this invocation only: a corpus
+    memory the wiki pool never surfaces merges into the results, and the
+    soft-deleted trap stays out."""
+    _install_expansion_facade(monkeypatch)
+    db = _expansion_corpus_db(tmp_path)
+    monkeypatch.setenv("NAN_ENGRAM_DB", str(db))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    # Baseline: without the flag and with the capability off, the corpus is
+    # never read and the answer is the plain ranking.
+    plain_code, plain_out, _ = _run(["search", "--query", "deployment"])
+    assert plain_code == 0
+    assert 10 not in [r["id"] for r in json.loads(plain_out)]
+    # With the flag: the invisible corpus memory merges.
+    code, out, err = _run(["search", "--query", "deployment", "--expand"])
+    assert code == 0
+    ids = [r["id"] for r in json.loads(out)]
+    assert 10 in ids
+    assert 11 not in ids
+
+
+def test_search_expand_capability_governs_the_default(isolated_env, tmp_path, monkeypatch):
+    """The capability switch governs the default: with it on, a plain search
+    expands without the flag; the flag still enables it for one invocation
+    when the capability is off."""
+    _install_expansion_facade(monkeypatch)
+    db = _expansion_corpus_db(tmp_path)
+    monkeypatch.setenv("NAN_ENGRAM_DB", str(db))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("RHIZOMA_CANDIDATE_EXPANSION", "true")
+    code, out, err = _run(["search", "--query", "deployment"])
+    assert code == 0
+    assert 10 in [r["id"] for r in json.loads(out)]
+
+
+def test_search_expand_without_a_semantic_provider_is_byte_identical(isolated_env, tmp_path, monkeypatch):
+    """With the real facade and no API key the keyword provider ranks: the
+    corpus is read but ignored, and the output is byte-identical with or
+    without the flag."""
+    db = _expansion_corpus_db(tmp_path)
+    monkeypatch.setenv("NAN_ENGRAM_DB", str(db))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    plain = _run(["search", "--query", "deployment"])
+    expanded = _run(["search", "--query", "deployment", "--expand"])
+    assert plain[0] == 0 and expanded[0] == 0
+    assert plain[1] == expanded[1]
+    assert plain[2] == "" and expanded[2] == ""
+
+
+def test_search_expand_degrades_without_an_engram_store(isolated_env, tmp_path, monkeypatch):
+    """An absent Engram store costs the expansion, never the query: the output
+    is byte-identical to the plain run."""
+    _install_expansion_facade(monkeypatch)
+    monkeypatch.setenv("NAN_ENGRAM_DB", str(tmp_path / "absent.db"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    plain = _run(["search", "--query", "deployment"])
+    expanded = _run(["search", "--query", "deployment", "--expand"])
+    assert expanded[0] == 0
+    assert expanded[1] == plain[1]

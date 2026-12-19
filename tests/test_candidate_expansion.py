@@ -39,6 +39,7 @@ touches ``~/.engram``.
 
 import json
 import os
+import sqlite3
 import sys
 
 import pytest
@@ -51,6 +52,13 @@ from rhizoma_core import (  # noqa: E402
     SCORE_PARTS_FIELDS,
     SCORE_PARTS_KEY,
     SmartRetrieval,
+)
+from sources import (  # noqa: E402
+    DEFAULT_EXPANSION_LIMIT,
+    DEFAULT_EXPANSION_POOL,
+    EngramSource,
+    resolve_expansion_limit,
+    resolve_expansion_pool,
 )
 from stores import EmbeddingStore, RerankStore  # noqa: E402
 
@@ -374,3 +382,169 @@ def test_expansion_contacts_no_new_endpoint_and_reuses_the_query_vector():
     # Every embed went through the one provider the retriever holds.
     assert isinstance(retrieval.store, EmbeddingStore)
     assert retrieval.provider is provider
+
+
+# --------------------------------------------------------------------------
+# 7. The bounded corpus read on ``EngramSource`` (product-evolution E3b).
+# --------------------------------------------------------------------------
+
+
+def _corpus_store(tmp_path, rows):
+    """A fixture Engram stand-in inside tmp_path only: never the real store."""
+    db = tmp_path / "engram.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, "
+        "content TEXT, created_at TEXT, deleted_at TEXT)"
+    )
+    conn.executemany("INSERT INTO observations VALUES (?, ?, ?, ?, ?)", rows)
+    conn.commit()
+    conn.close()
+    return db
+
+
+FIVE_ROWS = [
+    (i, f"t{i}", f"content {i}", "2026-01-%02dT00:00:00+00:00" % i, None)
+    for i in range(1, 6)
+]
+
+
+def test_corpus_is_bounded_by_the_sql_limit(tmp_path):
+    """The read is bounded, never the whole store: a fixture with more rows
+    than the limit returns exactly the limit, in id order."""
+    db = _corpus_store(tmp_path, FIVE_ROWS)
+    source = EngramSource(db_path=str(db))
+    rows = source.corpus(limit=2)
+    assert len(rows) == 2
+    assert [r["id"] for r in rows] == [1, 2]
+    # A limit above the row count returns every row, still bounded.
+    assert len(source.corpus(limit=100)) == 5
+    # A zero or negative limit is an empty corpus: no expansion, no raise.
+    assert source.corpus(limit=0) == []
+    assert source.corpus(limit=-3) == []
+    # Every row is candidate-shaped: exactly id, title, content.
+    for row in rows:
+        assert set(row) == {"id", "title", "content"}
+
+
+def test_corpus_default_bound_is_the_documented_constant(tmp_path):
+    """``corpus()`` without a limit reads at most ``DEFAULT_EXPANSION_POOL``
+    rows -- the documented constant, not the store's size."""
+    assert DEFAULT_EXPANSION_POOL == 200
+    many = [
+        (i, f"t{i}", f"content {i}", "2026-01-01T00:00:00+00:00", None)
+        for i in range(1, DEFAULT_EXPANSION_POOL + 6)
+    ]
+    db = _corpus_store(tmp_path, many)
+    rows = EngramSource(db_path=str(db)).corpus()
+    assert len(rows) == DEFAULT_EXPANSION_POOL
+    assert [r["id"] for r in rows] == list(range(1, DEFAULT_EXPANSION_POOL + 1))
+
+
+def test_corpus_order_is_deterministic_id_ascending(tmp_path):
+    """Deterministic: two reads of the same store are byte-identical, and the
+    order is the store's own primary-key order, id ascending."""
+    db = _corpus_store(tmp_path, list(reversed(FIVE_ROWS)))
+    source = EngramSource(db_path=str(db))
+    first = source.corpus(limit=5)
+    second = source.corpus(limit=5)
+    assert json.dumps(first) == json.dumps(second)
+    assert [r["id"] for r in first] == [1, 2, 3, 4, 5]
+
+
+def test_corpus_env_override_bounds_the_read(tmp_path):
+    """``RHIZOMA_EXPANSION_POOL`` overrides the documented default bound; a
+    malformed, blank or non-positive value falls back to the default (the
+    chain convention: never raises, never shrinks a read into failure)."""
+    assert resolve_expansion_pool({}) == DEFAULT_EXPANSION_POOL
+    assert resolve_expansion_pool({"RHIZOMA_EXPANSION_POOL": "17"}) == 17
+    for bad in ("banana", "0", "-3", "", "   "):
+        assert resolve_expansion_pool({"RHIZOMA_EXPANSION_POOL": bad}) == DEFAULT_EXPANSION_POOL
+
+
+def test_expansion_limit_default_and_env_override():
+    """The expansion limit: documented default, env override, same convention
+    as the pool knob."""
+    assert DEFAULT_EXPANSION_LIMIT == 40
+    assert resolve_expansion_limit({}) == DEFAULT_EXPANSION_LIMIT
+    assert resolve_expansion_limit({"RHIZOMA_EXPANSION_LIMIT": "12"}) == 12
+    for bad in ("banana", "0", "-1", ""):
+        assert resolve_expansion_limit({"RHIZOMA_EXPANSION_LIMIT": bad}) == DEFAULT_EXPANSION_LIMIT
+
+
+def test_corpus_never_raises_and_skips_deleted_rows(tmp_path):
+    """The shipped read discipline: soft-deleted rows stay out, a failed read
+    records ``last_error`` and returns [] -- never a raise."""
+    rows = FIVE_ROWS + [(99, "deleted", "content 99", "2026-01-06", "2026-01-07")]
+    db = _corpus_store(tmp_path, rows)
+    rows_out = EngramSource(db_path=str(db)).corpus(limit=50)
+    assert 99 not in [r["id"] for r in rows_out]
+    # An absent store: [] with the cause recorded, no exception.
+    missing = EngramSource(db_path=str(tmp_path / "absent.db"))
+    assert missing.corpus(limit=10) == []
+    assert missing.last_error is not None
+    assert missing.last_error.startswith("engram_unavailable")
+
+
+class ZebraStubProvider(Provider):
+    """Deterministic stub: dim0 fires on ``isolation`` or ``zebra``, dim1 on
+    ``worktree``. The query "isolation" and the corpus row "a zebra memoir"
+    are cosine 1.0 while sharing no lexical term -- the lexically-invisible
+    fixture memory the wiring tests need."""
+
+    def __init__(self):
+        self.embedded = []
+
+    def embed(self, texts, *, role="document"):
+        self.embedded.extend(texts)
+        return [
+            [
+                1.0 if ("isolation" in t or "zebra" in t) else 0.0,
+                1.0 if "worktree" in t else 0.0,
+            ]
+            for t in texts
+        ]
+
+    def rerank(self, query, docs):
+        return []
+
+    def is_available(self):
+        return True
+
+    def name(self):
+        return "zebra-stub"
+
+
+def test_corpus_rows_merge_through_smart_search(tmp_path):
+    """The wiring seam at the library level: a corpus read off the fixture
+    store feeds ``smart_search``, and a lexically-invisible corpus memory gets
+    found -- while the off condition (no corpus) stays byte-identical."""
+    rows = [
+        (1, "isolation", "isolation notes", "2026-01-01", None),
+        (10, "zebra", "a zebra memoir", "2026-01-02", None),
+    ]
+    db = _corpus_store(tmp_path, rows)
+    corpus = EngramSource(db_path=str(db)).corpus()
+    provider = ZebraStubProvider()
+    retrieval = make_retrieval(provider=provider)
+    pool = [candidate(1, "isolation notes")]
+
+    baseline = retrieval.smart_search("isolation", keyword_results=pool, top_k=5)
+    assert 10 not in ids_of(baseline), "fixture must be lexically invisible"
+
+    expanded = retrieval.smart_search(
+        "isolation",
+        keyword_results=pool,
+        expansion_corpus=corpus,
+        expansion_limit=5,
+        top_k=5,
+    )
+    assert 10 in ids_of(expanded), "the corpus memory must merge"
+    merged = next(r for r in expanded if r["id"] == 10)
+    assert merged["keyword_score"] == 0.0
+    assert list(merged.keys()) == CONTRACT_KEYS
+    # The off condition is byte-identical on the same fixture.
+    off = retrieval.smart_search(
+        "isolation", keyword_results=pool, expansion_corpus=None, top_k=5
+    )
+    assert json.dumps(off) == json.dumps(baseline)

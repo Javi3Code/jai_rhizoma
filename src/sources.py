@@ -1,7 +1,7 @@
 import sqlite3
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Union
 
 
 # The one prefix that owns recency metadata on a candidate. The view is projected
@@ -37,6 +37,59 @@ class TemporalFields:
         if self.updated_at is not None:
             return self.updated_at
         return self.created_at
+
+
+# The bounded-corpus knobs of the opt-in semantic candidate expansion
+# (product-evolution E3b, S13/S14/S15). Both are documented constants with one
+# new-head environment variable each: a new knob invents no legacy spelling
+# (the E7 rule), blank is absent, and a malformed or non-positive value falls
+# back to the documented default -- it never raises and never shrinks a read
+# into failure (the ``resolve_pool_width`` convention in the MCP transport).
+DEFAULT_EXPANSION_POOL = 200
+DEFAULT_EXPANSION_LIMIT = 40
+EXPANSION_POOL_ENV = "RHIZOMA_EXPANSION_POOL"
+EXPANSION_LIMIT_ENV = "RHIZOMA_EXPANSION_LIMIT"
+
+
+def _resolve_positive_knob(source: Mapping[str, str], variable: str, default: int) -> int:
+    """The positive-integer reading of one expansion knob, or the default.
+
+    Unset, blank, malformed or non-positive falls back to *default*: a bad
+    value must not fail or shrink a read, it just stops overriding.
+    """
+    raw = source.get(variable)
+    if raw is None:
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+def resolve_expansion_pool(env=None) -> int:
+    """How many corpus rows ``EngramSource.corpus`` may read by default.
+
+    ``RHIZOMA_EXPANSION_POOL`` (the only spelling: a new knob invents no
+    legacy entry) overrides ``DEFAULT_EXPANSION_POOL`` with a positive
+    integer; blank, absent, malformed or non-positive falls back to the
+    documented default, never raising.
+    """
+    source = os.environ if env is None else env
+    return _resolve_positive_knob(source, EXPANSION_POOL_ENV, DEFAULT_EXPANSION_POOL)
+
+
+def resolve_expansion_limit(env=None) -> int:
+    """How many corpus rows the expansion may merge -- the wiring's
+    ``expansion_limit``.
+
+    Same convention as ``resolve_expansion_pool``, with
+    ``RHIZOMA_EXPANSION_LIMIT`` and ``DEFAULT_EXPANSION_LIMIT`` (40: the
+    measured limit at which the E3 paired evaluation reached the semantic
+    arm's pool ceiling).
+    """
+    source = os.environ if env is None else env
+    return _resolve_positive_knob(source, EXPANSION_LIMIT_ENV, DEFAULT_EXPANSION_LIMIT)
 
 
 class EngramSource:
@@ -238,6 +291,55 @@ class EngramSource:
                     r["keyword_score"] = 0.0
                 self._attach_temporal_view(r, has_updated_at)
             return rows
+        except Exception as e:
+            self._fail("engram_read_failed", f"{type(e).__name__}: {e}")
+            return []
+
+    def corpus(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """The bounded, deterministic corpus read behind the opt-in semantic
+        candidate expansion (product-evolution E3b, S13).
+
+        Candidate-shaped rows -- exactly ``id``, ``title`` and ``content`` --
+        from the non-deleted observations, ordered by ``id`` ascending (the
+        store's own primary-key order: deterministic and stable across runs,
+        so two reads of one store are byte-identical). The rows carry no
+        temporal view: the expansion merge reads ``id``/``title``/``content``
+        only, and a merged row must not gain a key the result contract does
+        not carry.
+
+        Cost bound: at most ``limit`` rows, enforced by SQL ``LIMIT`` -- the
+        read never loads the whole store unbounded. ``limit`` ``None`` (the
+        default) resolves ``DEFAULT_EXPANSION_POOL`` (200, the documented
+        constant); callers that want the ``RHIZOMA_EXPANSION_POOL`` override
+        pass ``resolve_expansion_pool()`` explicitly. A ``limit`` of 0 or
+        below is an empty corpus: no expansion, no raise.
+
+        Never raises: a failed read records ``last_error`` and returns ``[]``,
+        exactly like ``candidates`` and ``get``.
+        """
+        self.last_error = None
+        conn = self._get_connection()
+        if conn is None:
+            self._fail("engram_unavailable", "could not open the database read-only")
+            return []
+        if limit is None:
+            limit = DEFAULT_EXPANSION_POOL
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = DEFAULT_EXPANSION_POOL
+        if limit <= 0:
+            return []
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, title, content FROM observations "
+                "WHERE deleted_at IS NULL "
+                "ORDER BY id ASC "
+                "LIMIT ?",
+                (limit,),
+            )
+            return cursor.fetchall()
         except Exception as e:
             self._fail("engram_read_failed", f"{type(e).__name__}: {e}")
             return []

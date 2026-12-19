@@ -17,6 +17,7 @@ live call must opt in explicitly with ``run_suite(harness_env(extra={...}))``.
 
 import subprocess
 import json
+import sqlite3
 import sys
 import os
 import tempfile
@@ -1339,6 +1340,275 @@ def test_handle_call_refuses_a_workspace_disabled_tool_naming_the_file():
             assert rule in message
         else:
             raise AssertionError("a workspace-disabled tool must be refused")
+
+
+# ---------------------------------------------------------------------------
+# Opt-in semantic candidate expansion over the tool path (product-evolution
+# E3b, S13/S14/S15): the ``candidate_expansion`` capability switch decides --
+# off (the default) the call is exactly what it was, byte-identical and with
+# the same provider call count; on, with a semantic provider available, the
+# bounded corpus slice and the expansion limit travel to the retriever and a
+# lexically-invisible corpus memory merges. Every test below runs against an
+# isolated HOME/workspace and a fixture SQLite store; the only endpoint is the
+# loopback recorder, so no test contacts anything else.
+# ---------------------------------------------------------------------------
+
+
+def _expansion_fixture_db(tmp):
+    """A fixture Engram stand-in: one row the query's LIKE matches, one
+    lexically-invisible row only the corpus read can surface."""
+    db = os.path.join(tmp, "engram.db")
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, "
+        "content TEXT, created_at TEXT, deleted_at TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO observations VALUES (?, ?, ?, ?, ?)",
+        [
+            (1, "isolation", "worktree isolation notes", "2026-01-01", None),
+            (2, "zebra", "a zebra memoir about distant galaxies", "2026-01-02", None),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return db
+
+
+def _expansion_env(home, workspace, db, endpoint, **extra):
+    """The env for the expansion wiring tests: an isolated HOME/workspace, the
+    fixture store, and a semantic provider pointed only at the loopback
+    recorder (embed and rerank both resolve through ``NAN_BASE_URL``)."""
+    env = {
+        "HOME": home,
+        "RHIZOMA_WORKSPACE": workspace,
+        "NAN_ENGRAM_DB": db,
+        "NAN_EMBED_API_KEY": "test-key",
+        "NAN_CACHE_PATH": "-",
+        "NAN_RERANK_CACHE_PATH": "-",
+        "NAN_USE_ENGRAM_CANDIDATES": "true",
+    }
+    if endpoint is not None:
+        env["NAN_BASE_URL"] = endpoint.base_url
+    env.update(extra)
+    return env
+
+
+def _embed_inputs(endpoint):
+    """Every text that reached the recorder's embeddings endpoint."""
+    inputs = []
+    for record in endpoint.requests:
+        if record["path"].endswith("/embeddings"):
+            inputs.extend(record["body"].get("input", []))
+    return inputs
+
+
+def test_candidate_expansion_off_is_byte_identical_and_pool_only():
+    """PRESERVE: with the capability off (the default) the tool path is exactly
+    what it was -- the keyword pool ranks, the corpus is never read and never
+    embedded, and the provider call count is the pre-E3b one."""
+    import rhizoma_mcp as mcp
+
+    with tempfile.TemporaryDirectory() as work:
+        home = os.path.join(work, "home")
+        workspace = os.path.join(work, "workspace")
+        os.makedirs(workspace)
+        db = _expansion_fixture_db(work)
+        with _RecordingEndpoint() as endpoint:
+            env = _expansion_env(home, workspace, db, endpoint)
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                results, error = mcp.run_smart_search("worktree isolation", top_k=10)
+    assert error is None
+    assert [r["id"] for r in results] == [1]
+    # The invisible corpus memory was never embedded: the pool-only call count.
+    assert "a zebra memoir about distant galaxies" not in _embed_inputs(endpoint)
+    assert len(endpoint.requests) == 2  # query + pool document, nothing more
+
+
+def test_candidate_expansion_on_merges_the_corpus_slice():
+    """The capability ON with a semantic provider: the bounded corpus slice
+    and the expansion limit travel to the retriever, the lexically-invisible
+    corpus memory merges into the results, and every embed goes to the one
+    configured endpoint."""
+    import rhizoma_mcp as mcp
+
+    with tempfile.TemporaryDirectory() as work:
+        home = os.path.join(work, "home")
+        workspace = os.path.join(work, "workspace")
+        os.makedirs(workspace)
+        db = _expansion_fixture_db(work)
+        with _RecordingEndpoint() as endpoint:
+            env = _expansion_env(
+                home, workspace, db, endpoint, RHIZOMA_CANDIDATE_EXPANSION="true"
+            )
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                results, error = mcp.run_smart_search("worktree isolation", top_k=10)
+    assert error is None
+    ids = [r["id"] for r in results]
+    assert 2 in ids, "the corpus memory must merge through the expansion"
+    assert 1 in ids
+    # The corpus content was embedded, and only through the configured endpoint.
+    assert "a zebra memoir about distant galaxies" in _embed_inputs(endpoint)
+    # One more embed batch than the off path (the corpus slice); the query is
+    # a cache hit on the shipped store, so the count is exact.
+    assert len(endpoint.requests) == 3
+
+
+def test_candidate_expansion_resolves_from_the_workspace_file():
+    """The settings-file path of the same decision: a workspace
+    ``.rhizoma.json`` with ``candidateExpansion: true`` turns the wiring on
+    without any environment variable."""
+    import rhizoma_mcp as mcp
+
+    with tempfile.TemporaryDirectory() as work:
+        home, workspace, rule = _isolated_setup(
+            work, ".rhizoma.json", {"candidateExpansion": True}
+        )
+        db = _expansion_fixture_db(work)
+        with _RecordingEndpoint() as endpoint:
+            env = _expansion_env(home, workspace, db, endpoint)
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                results, error = mcp.run_smart_search("worktree isolation", top_k=10)
+    assert error is None
+    assert 2 in [r["id"] for r in results]
+
+
+def test_candidate_expansion_on_without_a_semantic_provider_is_unchanged():
+    """The capability alone is never enough: with a keyword provider there is
+    no corpus read and no expansion, and the output is byte-identical to the
+    capability-off run."""
+    import rhizoma_mcp as mcp
+
+    with tempfile.TemporaryDirectory() as work:
+        home = os.path.join(work, "home")
+        workspace = os.path.join(work, "workspace")
+        os.makedirs(workspace)
+        db = _expansion_fixture_db(work)
+        base_env = _expansion_env(home, workspace, db, None, NAN_PROVIDER="keyword")
+        with unittest.mock.patch.dict(os.environ, base_env, clear=True):
+            off, _ = mcp.run_smart_search("worktree isolation", top_k=10)
+        # The ON run needs the capability set; the env above is immutable per
+        # patch scope, so re-enter with the variable set.
+        on_env = dict(base_env)
+        on_env["RHIZOMA_CANDIDATE_EXPANSION"] = "true"
+        with unittest.mock.patch.dict(os.environ, on_env, clear=True):
+            on, _ = mcp.run_smart_search("worktree isolation", top_k=10)
+    assert json.dumps(on) == json.dumps(off)
+    assert [r["id"] for r in on] == [1]
+
+
+class _FailingStubProvider:
+    """A semantic provider whose every embed fails: the expansion must degrade
+    through the shipped path, never raise."""
+
+    def embed(self, texts, *, role="document"):
+        raise ConnectionError("stub provider failure")
+
+    def rerank(self, query, docs):
+        raise ConnectionError("stub provider failure")
+
+    def is_available(self):
+        return True
+
+    def name(self):
+        return "failing-stub"
+
+
+def test_candidate_expansion_provider_failure_degrades_identically():
+    """A provider failure during expansion costs the expansion, never the
+    query: the shipped degraded path answers, and the output is byte-identical
+    to the capability-off run on the same failing provider."""
+    import rhizoma_mcp as mcp
+    from rhizoma_core import SmartRetrieval
+    from stores import EmbeddingStore, RerankStore
+
+    def failing_retriever(plan=None):
+        retriever = SmartRetrieval(
+            provider=_FailingStubProvider(),
+            store=EmbeddingStore(cache_path=None),
+            rerank_store=RerankStore(cache_path=None),
+        )
+        retriever.plan = plan
+        return retriever
+
+    with tempfile.TemporaryDirectory() as work:
+        home = os.path.join(work, "home")
+        workspace = os.path.join(work, "workspace")
+        os.makedirs(workspace)
+        db = _expansion_fixture_db(work)
+        base_env = _expansion_env(home, workspace, db, None)
+        with unittest.mock.patch.object(mcp, "get_smart_retrieval", failing_retriever):
+            with unittest.mock.patch.dict(os.environ, base_env, clear=True):
+                off, _ = mcp.run_smart_search("worktree isolation", top_k=10)
+            on_env = dict(base_env)
+            on_env["RHIZOMA_CANDIDATE_EXPANSION"] = "true"
+            with unittest.mock.patch.dict(os.environ, on_env, clear=True):
+                on, _ = mcp.run_smart_search("worktree isolation", top_k=10)
+    assert json.dumps(on) == json.dumps(off)
+    for row in on:
+        assert row.get("degraded_reason") == "ConnectionError"
+
+
+def test_candidate_expansion_typo_warns_and_stays_off_over_the_transport():
+    """The typo rule over the transport: an unrecognised value is named on
+    stderr, the capability resolves to its documented default (off), the tool
+    stays published and the answer is byte-identical to the clean run."""
+    with tempfile.TemporaryDirectory() as work:
+        home, workspace, _ = _isolated_setup(work)
+        db = _expansion_fixture_db(work)
+        env = harness_env(
+            extra={
+                "HOME": home,
+                "RHIZOMA_WORKSPACE": workspace,
+                "NAN_ENGRAM_DB": db,
+                "RHIZOMA_CANDIDATE_EXPANSION": "banana",
+            }
+        )
+        arguments = {
+            "query": "worktree isolation",
+            "top_k": 5,
+            "keyword_results": [
+                {"id": 1, "content": "worktree isolation notes", "keyword_score": 0.5}
+            ],
+        }
+        with StdioServer(env) as server:
+            server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            listing = server.send(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+            typo_run = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "smart_search", "arguments": arguments},
+                }
+            )
+            server.stop()
+            stderr = server.process.stderr.read()
+        clean_env = harness_env(
+            extra={
+                "HOME": home,
+                "RHIZOMA_WORKSPACE": workspace,
+                "NAN_ENGRAM_DB": db,
+            }
+        )
+        with StdioServer(clean_env) as server:
+            server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            clean_run = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "smart_search", "arguments": arguments},
+                }
+            )
+    assert len(listing["result"]["tools"]) == 6
+    assert typo_run["result"]["content"][0]["text"] == \
+        clean_run["result"]["content"][0]["text"]
+    assert "RHIZOMA_CANDIDATE_EXPANSION" in stderr
+    assert "banana" in stderr
+    assert "Keeping candidate_expansion off" in stderr
 
 
 if __name__ == "__main__":

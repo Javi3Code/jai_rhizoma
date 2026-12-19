@@ -32,7 +32,14 @@ spelling kept for the two tools that shipped with one and never invented for
 the rest) and one settings key (``enable<CamelCase>``, the same key in the
 workspace and global files), plus the ``local_only`` capability switch the
 shipped provider guard already reads (``RHIZOMA_LOCAL_ONLY`` >
-``JAI_CTX_LOCAL_ONLY``, settings key ``localOnly``). The opt-in keyword index
+``JAI_CTX_LOCAL_ONLY``, settings key ``localOnly``), plus the
+``candidate_expansion`` capability switch (product-evolution E3b, S13/S15):
+the opt-in semantic candidate expansion the MCP ``smart_search`` tool and
+``rhiz search`` read, on the environment head ``RHIZOMA_CANDIDATE_EXPANSION``
+and the settings key ``candidateExpansion``. It is a capability switch, not a
+published tool, and its default is OFF -- the catalogue's first
+off-by-default capability whose enabling changes retrieval output (``local_only``'s off is the shipped guard status quo, not a feature default).
+The opt-in keyword index
 has no shipped switch (a constructor flag only) and is deliberately absent.
 Every
 tool defaults to enabled; ``local_only`` defaults to off, exactly as shipped.
@@ -44,6 +51,10 @@ The shipped rules are kept rule for rule:
   a typo never hides a tool;
 * ``local_only`` keeps its shipped asymmetry: only truthy values turn it on,
   every other value is off, and nothing ever warns about it;
+* ``candidate_expansion`` states the third rule (E3b): a typo on any layer --
+  an unrecognised environment value or a non-boolean settings value -- is
+  reported on stderr naming the variable/key and the accepted spellings, and
+  the capability resolves to its documented default, which for it is off;
 * ``null`` and an absent key are absence, not a decision.
 
 Per-session narrowing: ``RHIZOMA_TOOL_DENY`` (comma-separated tool names)
@@ -71,6 +82,12 @@ Public API (signatures pinned by ``tests/test_capabilities.py``)
         source_path)`` — the per-session narrowing is not part of it.
     is_tool_enabled(name, workspace=None, env=None) -> bool
         The stored-rule decision as a boolean.
+    resolve_candidate_expansion(workspace=None, env=None) -> Tuple[bool, str, Optional[str]]
+        The stored-rule decision for the ``candidate_expansion`` capability
+        switch (product-evolution E3b): ``(enabled, source, source_path)``,
+        the same shape as ``resolve_tool``.
+    is_candidate_expansion_enabled(workspace=None, env=None) -> bool
+        The ``candidate_expansion`` stored-rule decision as a boolean.
     resolve_workspace(env=None) -> str
         The workspace this process serves: ``RHIZOMA_WORKSPACE`` (expanded,
         absolute) when set, else the process working directory.
@@ -183,6 +200,19 @@ LOCAL_ONLY_CAPABILITY = "local_only"
 LOCAL_ONLY_ENV_CHAIN: Tuple[str, ...] = ("RHIZOMA_LOCAL_ONLY", "JAI_CTX_LOCAL_ONLY")
 LOCAL_ONLY_SETTINGS_KEY = "localOnly"
 LOCAL_ONLY_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+# The candidate-expansion capability switch (product-evolution E3b, S13/S15):
+# the opt-in semantic candidate expansion the MCP ``smart_search`` tool and
+# ``rhiz search`` read. It is a capability switch, not a published tool, and
+# the first capability whose documented default is off in the sense that
+# enabling it changes retrieval output (``local_only`` also resolves off by
+# default, but its off state is the shipped guard status quo, not a feature
+# default). A new knob invents no legacy spelling (the E7 rule): the chain is
+# the new head alone.
+CANDIDATE_EXPANSION_CAPABILITY = "candidate_expansion"
+CANDIDATE_EXPANSION_ENV_CHAIN: Tuple[str, ...] = ("RHIZOMA_CANDIDATE_EXPANSION",)
+CANDIDATE_EXPANSION_SETTINGS_KEY = "candidateExpansion"
+CANDIDATE_EXPANSION_DEFAULT = False
 
 
 class CapabilitiesError(ValueError):
@@ -418,6 +448,60 @@ def _resolve_local_only(
     return False, "default", None
 
 
+def _resolve_candidate_expansion(
+    source: Mapping[str, str],
+    workspace_data: Optional[Dict[str, Any]],
+    workspace_path: Optional[str],
+    global_data: Optional[Dict[str, Any]],
+    global_path: Optional[str],
+) -> Tuple[bool, str, Optional[str]]:
+    """The stored-rule decision for the ``candidate_expansion`` switch.
+
+    The third rule, stated here once (E3b): a typo on any layer -- an
+    unrecognised environment value or a non-boolean settings value -- is
+    reported on stderr naming the variable/key and the accepted spellings,
+    and the capability resolves to its documented default, which for this
+    switch is OFF. Tools keep the shipped rule (a typo never hides a tool);
+    ``local_only`` keeps its shipped asymmetry (never warns). ``null`` and an
+    absent key are absence, not a decision, like every switch here.
+    """
+    default_state = "on" if CANDIDATE_EXPANSION_DEFAULT else "off"
+    for variable in CANDIDATE_EXPANSION_ENV_CHAIN:
+        raw = source.get(variable)
+        if raw is None or not str(raw).strip():
+            continue
+        value = str(raw).strip().lower()
+        if value in SWITCH_ON:
+            return True, "env", variable
+        if value in SWITCH_OFF:
+            return False, "env", variable
+        _warn(
+            f"{variable}={raw!r} is not a switch; expected one of "
+            f"{', '.join(sorted(SWITCH_ON | SWITCH_OFF))}. "
+            f"Keeping {CANDIDATE_EXPANSION_CAPABILITY} {default_state} "
+            "(its documented default)."
+        )
+        return CANDIDATE_EXPANSION_DEFAULT, "env", variable
+
+    key = CANDIDATE_EXPANSION_SETTINGS_KEY
+    for data, path, label in (
+        (workspace_data, workspace_path, "workspace"),
+        (global_data, global_path, "global"),
+    ):
+        if data is None or key not in data or data[key] is None:
+            continue
+        value = data[key]
+        if isinstance(value, bool):
+            return value, label, path
+        _warn(
+            f"{key} in {path} is not a boolean; expected true or false "
+            f"(JSON). Keeping {CANDIDATE_EXPANSION_CAPABILITY} {default_state} "
+            "(its documented default)."
+        )
+        return CANDIDATE_EXPANSION_DEFAULT, label, path
+    return CANDIDATE_EXPANSION_DEFAULT, "default", None
+
+
 # --- the public resolution ------------------------------------------------------
 
 
@@ -451,6 +535,35 @@ def resolve_tool(name, workspace=None, env=None):
 def is_tool_enabled(name, workspace=None, env=None):
     """The stored-rule decision for one tool as a boolean."""
     return resolve_tool(name, workspace=workspace, env=env)[0]
+
+
+def resolve_candidate_expansion(workspace=None, env=None):
+    """The stored-rule decision for the ``candidate_expansion`` capability
+    switch (product-evolution E3b): ``(enabled, source, source_path)``.
+
+    The same shape as ``resolve_tool``: ``source`` is one of
+    ``global``/``workspace``/``env``/``default``, and ``source_path`` is the
+    deciding file's path, the deciding environment variable's name, or
+    ``None``. The documented default is off: a host that never configures the
+    switch keeps today's retrieval.
+    """
+    source = os.environ if env is None else env
+    (
+        _workspace_dir_,
+        global_data,
+        global_path,
+        workspace_data,
+        workspace_path,
+        _considered,
+    ) = _load_layers(workspace, source)
+    return _resolve_candidate_expansion(
+        source, workspace_data, workspace_path, global_data, global_path
+    )
+
+
+def is_candidate_expansion_enabled(workspace=None, env=None):
+    """The ``candidate_expansion`` stored-rule decision as a boolean."""
+    return resolve_candidate_expansion(workspace=workspace, env=env)[0]
 
 
 def denied_tool_names(env=None):
@@ -498,7 +611,9 @@ def resolve_report(workspace=None, env=None):
       ``source="session"`` when the narrowing is what decided it, and keeps
       its stored decision's source when the stored rule already disabled it.
       The ``local_only`` entry reports the resolved switch state (``enabled``
-      is true when the guard is on; the default is off).
+      is true when the guard is on; the default is off). The
+      ``candidate_expansion`` entry reports the resolved capability-switch
+      state (the default is off, and the entry sorts before ``local_only``).
     * ``denied`` — the recognized session-denied tool names.
     * ``tools_published`` — the enabled tool names in declaration order,
       after the narrowing.
@@ -548,6 +663,18 @@ def resolve_report(workspace=None, env=None):
             "enabled": local_enabled,
             "source": local_src,
             "source_path": local_path,
+        }
+    )
+    expansion_enabled, expansion_src, expansion_path = _resolve_candidate_expansion(
+        source, workspace_data, workspace_path, global_data, global_path
+    )
+    entries.append(
+        {
+            "name": CANDIDATE_EXPANSION_CAPABILITY,
+            "kind": "capability",
+            "enabled": expansion_enabled,
+            "source": expansion_src,
+            "source_path": expansion_path,
         }
     )
     entries.sort(key=lambda entry: entry["name"])
@@ -610,7 +737,14 @@ def canonical_catalog_description() -> Dict[str, Any]:
                 "env_chain": list(LOCAL_ONLY_ENV_CHAIN),
                 "settings_key": LOCAL_ONLY_SETTINGS_KEY,
                 "default": False,
-            }
+            },
+            {
+                "name": CANDIDATE_EXPANSION_CAPABILITY,
+                "kind": "capability",
+                "env_chain": list(CANDIDATE_EXPANSION_ENV_CHAIN),
+                "settings_key": CANDIDATE_EXPANSION_SETTINGS_KEY,
+                "default": CANDIDATE_EXPANSION_DEFAULT,
+            },
         ],
         "switch_spellings": {
             "on": sorted(SWITCH_ON),

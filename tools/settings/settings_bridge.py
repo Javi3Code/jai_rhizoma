@@ -82,6 +82,15 @@ MAPPING = {
     "enableProspectiveDue": "RHIZOMA_ENABLE_PROSPECTIVE_DUE",
     "enableTransactiveWhoKnows": "RHIZOMA_ENABLE_TRANSACTIVE_WHO_KNOWS",
     "enableSchemaDerive": "RHIZOMA_ENABLE_SCHEMA_DERIVE",
+    # The candidate-expansion capability switch (product-evolution E3b,
+    # S13/S15): not a tool switch -- it governs whether smart_search may merge
+    # a bounded semantic corpus into the candidate pool. Same placement rule
+    # as the four tool switches above: mapped beside the family it belongs to,
+    # after `enableSchemaDerive` and before `rhizomaMode`, so the position-
+    # pinned tail of older installs cannot move; `null` and an absent key both
+    # mean the documented default (off), so a settings file that never mentions
+    # it emits no line.
+    "candidateExpansion": "RHIZOMA_CANDIDATE_EXPANSION",
     # The rebrand key (rhizoma-rebrand T2): the new head name for the retrieval
     # mode, mapped to the same variable as the legacy `jaiContextMode` below.
     # Inserted immediately BEFORE the legacy key so the position-pinned
@@ -177,6 +186,11 @@ SCHEMA = {
     "enableProspectiveDue": {"type": "boolean", "nullable": True},
     "enableTransactiveWhoKnows": {"type": "boolean", "nullable": True},
     "enableSchemaDerive": {"type": "boolean", "nullable": True},
+    # The candidate-expansion capability switch (product-evolution E3b): the
+    # same nullable boolean as the tool switches; `null` and an absent key both
+    # mean the documented default (off), and the printed `true`/`false` are
+    # exactly the spellings the resolver accepts.
+    "candidateExpansion": {"type": "boolean", "nullable": True},
     # The retrieval mode (T3). Two names and no third: an unknown value makes
     # `src/rhizoma.resolve_mode` raise, so the settings file must
     # refuse it at load time instead of handing the module a value it would

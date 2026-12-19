@@ -83,6 +83,10 @@ def test_public_api_signatures_are_pinned():
     assert str(inspect.signature(capabilities.resolve_workspace)) == "(env=None)"
     assert str(inspect.signature(capabilities.denied_tool_names)) == "(env=None)"
     assert str(inspect.signature(capabilities.contract_fingerprint)) == "()"
+    # The candidate-expansion pair (product-evolution E3b, S13/S15): the same
+    # shape as the tool pair, for the capability switch.
+    assert str(inspect.signature(capabilities.resolve_candidate_expansion)) == "(workspace=None, env=None)"
+    assert str(inspect.signature(capabilities.is_candidate_expansion_enabled)) == "(workspace=None, env=None)"
     assert issubclass(capabilities.CapabilitiesError, ValueError)
     # The docstring documents the two caller questions the task names.
     doc = capabilities.__doc__ or ""
@@ -621,6 +625,168 @@ def test_local_only_never_warns_and_a_typo_resolves_off(tmp_path, capsys):
 
 
 # ---------------------------------------------------------------------------
+# The candidate-expansion capability switch (product-evolution E3b, S13/S15).
+# ---------------------------------------------------------------------------
+
+
+def test_the_catalogue_declares_candidate_expansion_as_an_off_by_default_capability():
+    """The declaration: one new-head variable (no legacy spelling is invented
+    for a new knob, the E7 rule), one settings key, and a documented default
+    of OFF -- the first capability whose default is off in the sense that
+    enabling it changes retrieval (``local_only``'s off is the shipped guard
+    status quo, not a feature default). It is a capability switch, not a
+    published tool: it never appears in ``tools_published``."""
+    assert capabilities.CANDIDATE_EXPANSION_CAPABILITY == "candidate_expansion"
+    assert capabilities.CANDIDATE_EXPANSION_ENV_CHAIN == ("RHIZOMA_CANDIDATE_EXPANSION",)
+    assert capabilities.CANDIDATE_EXPANSION_SETTINGS_KEY == "candidateExpansion"
+    assert capabilities.CANDIDATE_EXPANSION_DEFAULT is False
+    # Not a tool: no entry in any tool table.
+    assert "candidate_expansion" not in capabilities.TOOL_SWITCHES
+    assert "candidate_expansion" not in capabilities.TOOL_ORDER
+
+
+def test_candidate_expansion_defaults_off_and_resolves_across_the_chain(tmp_path):
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _env(home)
+
+    # No configuration anywhere: off, by the documented default.
+    enabled, source, source_path = capabilities.resolve_candidate_expansion(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is False
+    assert source == "default"
+    assert source_path is None
+    assert capabilities.is_candidate_expansion_enabled(
+        workspace=str(workspace), env=env
+    ) is False
+
+    # The environment turns it on, head first.
+    enabled, source, source_path = capabilities.resolve_candidate_expansion(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_CANDIDATE_EXPANSION="true"),
+    )
+    assert enabled is True
+    assert source == "env"
+    assert source_path == "RHIZOMA_CANDIDATE_EXPANSION"
+    # ...and off again on an explicit off spelling.
+    enabled, source, _ = capabilities.resolve_candidate_expansion(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_CANDIDATE_EXPANSION="off"),
+    )
+    assert enabled is False
+    assert source == "env"
+
+    # The workspace file decides (JSON boolean), and the environment beats it.
+    _write_json(workspace / ".rhizoma.json", {"candidateExpansion": True})
+    enabled, source, source_path = capabilities.resolve_candidate_expansion(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is True
+    assert source == "workspace"
+    assert source_path == str(workspace / ".rhizoma.json")
+    enabled, source, _ = capabilities.resolve_candidate_expansion(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_CANDIDATE_EXPANSION="false"),
+    )
+    assert enabled is False
+    assert source == "env"
+
+    # The global file decides too, and the workspace beats it.
+    _write_json(workspace / ".rhizoma.json", {"candidateExpansion": False})
+    _write_json(
+        home / ".pi" / "agent" / "rhizoma.json", {"candidateExpansion": True}
+    )
+    enabled, source, _ = capabilities.resolve_candidate_expansion(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is False
+    assert source == "workspace"
+
+
+def test_candidate_expansion_null_is_absence_not_a_decision(tmp_path):
+    """``null`` and an absent key fall through to the documented default, like
+    every other switch (the shipped rule)."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _write_json(
+        home / ".pi" / "agent" / "rhizoma.json", {"candidateExpansion": None}
+    )
+    enabled, source, source_path = capabilities.resolve_candidate_expansion(
+        workspace=str(workspace), env=_env(home)
+    )
+    assert enabled is False
+    assert source == "default"
+    assert source_path is None
+
+
+def test_candidate_expansion_typo_warns_and_falls_back_to_the_documented_default(tmp_path, capsys):
+    """The rule E3b states and this test pins: a typo on any layer is reported
+    on stderr naming the variable/key and the accepted spellings, and the
+    capability resolves to its documented default -- for ``candidate_expansion``
+    that is OFF. Tools keep the shipped rule (a typo never hides a tool);
+    ``local_only`` keeps its shipped asymmetry (never warns)."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    report = capabilities.resolve_report(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_CANDIDATE_EXPANSION="banana"),
+    )
+    entry = [
+        e for e in report["capabilities"] if e["name"] == "candidate_expansion"
+    ][0]
+    assert entry["enabled"] is False  # the documented default, not on
+    assert entry["source"] == "env"
+    assert entry["source_path"] == "RHIZOMA_CANDIDATE_EXPANSION"
+    err = capsys.readouterr().err
+    assert "RHIZOMA_CANDIDATE_EXPANSION" in err
+    assert "banana" in err
+    assert "Keeping candidate_expansion off" in err
+    for spelling in sorted(capabilities.SWITCH_ON | capabilities.SWITCH_OFF):
+        assert spelling in err
+
+    # A non-boolean in a settings file is the same typo rule.
+    _write_json(workspace / ".rhizoma.json", {"candidateExpansion": "flase"})
+    report = capabilities.resolve_report(workspace=str(workspace), env=_env(home))
+    entry = [
+        e for e in report["capabilities"] if e["name"] == "candidate_expansion"
+    ][0]
+    assert entry["enabled"] is False
+    assert entry["source"] == "workspace"
+    err = capsys.readouterr().err
+    assert "candidateExpansion" in err
+    assert "Keeping candidate_expansion off" in err
+
+
+def test_candidate_expansion_appears_in_the_report_sorted_by_name(tmp_path):
+    """The report's ``capabilities`` list carries both capability switches and
+    stays sorted by name: ``candidate_expansion`` precedes ``local_only``, and
+    neither is ever a published tool."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    report = capabilities.resolve_report(workspace=str(workspace), env=_env(home))
+    names = [entry["name"] for entry in report["capabilities"]]
+    assert names == sorted(names)
+    capabilities_ = [
+        entry for entry in report["capabilities"] if entry["kind"] == "capability"
+    ]
+    assert [entry["name"] for entry in capabilities_] == [
+        "candidate_expansion",
+        "local_only",
+    ]
+    expansion = capabilities_[0]
+    assert list(expansion) == ["name", "kind", "enabled", "source", "source_path"]
+    assert expansion["enabled"] is False
+    assert expansion["source"] == "default"
+    assert "candidate_expansion" not in report["tools_published"]
+
+
+# ---------------------------------------------------------------------------
 # The workspace override and the contract fingerprint.
 # ---------------------------------------------------------------------------
 
@@ -665,6 +831,18 @@ def test_the_contract_fingerprint_is_stable_and_over_the_documented_input():
         assert tool["settings_key"] == capabilities.TOOL_SETTINGS_KEYS[tool["name"]]
     assert description["capabilities"][0]["name"] == "local_only"
     assert description["capabilities"][0]["env_chain"] == list(capabilities.LOCAL_ONLY_ENV_CHAIN)
+    # The candidate-expansion capability switch is part of the canonical input
+    # (product-evolution E3b): its chain, settings key and off default are all
+    # declared, so a change to the declaration changes the fingerprint.
+    assert [c["name"] for c in description["capabilities"]] == [
+        "local_only",
+        "candidate_expansion",
+    ]
+    expansion = description["capabilities"][1]
+    assert expansion["kind"] == "capability"
+    assert expansion["env_chain"] == ["RHIZOMA_CANDIDATE_EXPANSION"]
+    assert expansion["settings_key"] == "candidateExpansion"
+    assert expansion["default"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -688,7 +866,11 @@ def test_the_bridge_maps_the_four_new_keys_beside_the_switch_family():
     # the position-pinned tail of older installs cannot move.
     anchor = mapping.index("enableFindRelated")
     assert mapping[anchor + 1 : anchor + 5] == new_keys
-    assert mapping[anchor + 5] == "rhizomaMode"
+    # The candidate-expansion capability switch (E3b) sits beside the family
+    # too -- after the four tool switches, before `rhizomaMode` -- so the
+    # position-pinned tail of older installs still cannot move.
+    assert mapping[anchor + 5] == "candidateExpansion"
+    assert mapping[anchor + 6] == "rhizomaMode"
     # The pinned tail is intact: mode, legacy mode, then the two write paths.
     assert mapping[-4:] == [
         "rhizomaMode", "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",
@@ -697,6 +879,47 @@ def test_the_bridge_maps_the_four_new_keys_beside_the_switch_family():
         assert settings_bridge.MAPPING[key] == capabilities.TOOL_SWITCHES[tool]
         assert settings_bridge.SCHEMA[key] == {"type": "boolean", "nullable": True}
         assert not settings_bridge.is_forbidden_key(key)
+    # The capability switch: one variable, the same nullable-boolean shape, and
+    # the resolver's declared key.
+    assert (
+        settings_bridge.MAPPING["candidateExpansion"]
+        == "RHIZOMA_CANDIDATE_EXPANSION"
+    )
+    assert settings_bridge.SCHEMA["candidateExpansion"] == {
+        "type": "boolean",
+        "nullable": True,
+    }
+    assert not settings_bridge.is_forbidden_key("candidateExpansion")
+
+
+def test_the_bridge_converts_candidate_expansion_and_null_emits_nothing(tmp_path):
+    """E3b: the settings key maps to the resolver's variable; `true`/`false`
+    print as the spellings the resolver accepts; null and absent emit nothing,
+    so the documented default (off) holds."""
+    bridge = REPO / "tools" / "settings" / "settings_bridge.py"
+
+    def run(document):
+        path = tmp_path / "settings.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(bridge), str(path)],
+            capture_output=True,
+            text=True,
+            cwd=str(REPO),
+        )
+
+    result = run({"candidateExpansion": True})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["RHIZOMA_CANDIDATE_EXPANSION=true"]
+    result = run({"candidateExpansion": False})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["RHIZOMA_CANDIDATE_EXPANSION=false"]
+    result = run({"candidateExpansion": None})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ""
+    result = run({"candidateExpansion": "yes"})
+    assert result.returncode == 1
+    assert "must be a boolean" in result.stderr
 
 
 def test_the_bridge_converts_the_new_keys_and_null_emits_nothing(tmp_path):
