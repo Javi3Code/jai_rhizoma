@@ -193,7 +193,7 @@ default 10 rpm the arithmetic is: a two-arm A/B `semantic,semantic-b` (~226 pace
 states its intent with `--allow-long-run` — which is what a one-hour run should require.
 
 The policy — why a benchmark must not be a denial of service, and what makes a run publishable — is
-written up in the local (untracked) `docs/benchmark.md`.
+written up in the local lab record.
 
 ## Two embedding endpoints in one run
 
@@ -312,7 +312,7 @@ sorted, so the same command on the same artifact produces the same bytes; the re
 into `--out`, and `latest.*` is never written.
 
 **What a replay proves.** That one fusion orders the *recorded* candidates better than another, by a
-delta you can compare with the run-to-run spread of §8.7 in the local (untracked) `docs/benchmark.md`.
+delta you can compare with the run-to-run spread recorded in the local lab record.
 
 **What it cannot prove.** Nothing about candidate generation (the pool is whatever the run already
 retrieved, so no recall change can be attributed to a candidate-stage change), nothing about live
@@ -360,9 +360,9 @@ clock, and the `smart_search` scope filter. The JSON carries `current_fact_hit@k
 documented stdlib whitespace-split estimate, imported from `run_benchmark`), p50/p95 latency and
 the corpus/session counts. The scenario is seeded (`--seed`, default 42): the same seed rebuilds
 the same documents, queries and expected verdicts; only the latency is a machine measurement. The
-measured numbers of the 2026-12-16 run live in §12 of the local (untracked) `docs/benchmark.md`,
-and the measured before/after of the T22 obsolete-recovery ordering fix (§12's
-`obsolete_recovered@1 = 1.0` failure) in §14.
+measured numbers of the 2026-12-16 run live in the local lab record,
+and the measured before/after of the T22 obsolete-recovery ordering fix (its
+`obsolete_recovered@1 = 1.0` failure) in the same record.
 
 **Ability slices and abstention (T27/T30).** The JSON also carries `ability_slices`, a
 LongMemEval-shaped reporting view of the same structures (Wu et al., ICLR 2025, `arXiv:2410.10813`
@@ -372,7 +372,7 @@ LongMemEval, no dataset, no comparative percentage claim (S18) — and nothing i
 The abstention slice measures T30's keyword-path rule: the keyword branch returns an empty ranking
 when no candidate shares a query token with the question (scored-candidates-only; unscored pools
 unchanged), so `strict_empty_ranking_rate` went 0.0 → 1.0 over 6 abstention queries while the
-pinned metrics stayed put. Measured numbers live in §18 of the local record.
+pinned metrics stayed put. Measured numbers live in the local record.
 
 **Brain-memory wave slices (T31–T39).** The JSON also carries top-level slice keys —
 `calibration`, `prospective`, `procedural`, `retention`, `activation`, `schema`, `transactive`
@@ -382,7 +382,7 @@ and `executive` — each an own-deterministic-scenario metric of the shipped bra
 `src/memory_transactive.py`, and the executive working-memory ops + source-monitoring
 provenance query), never a quality claim and never a cross-benchmark comparison (S18); the
 pinned `metrics` keys and values are unchanged. The affective salience/valence slice (T31)
-lives in `bench/reflection_eval.py`. Measured numbers live in §20–§21 of the local record.
+lives in `bench/reflection_eval.py`. Measured numbers live in the local record.
 
 ## Dreaming/reflection pass evaluation
 
@@ -413,15 +413,15 @@ promotions/merges/supersessions; already-recorded episodes are skipped as `alrea
 (`--seed`, default 42): the same seed rebuilds the same episodes and expected outcomes — the
 lexical patterns the contradiction rules read are name-independent, so a seed changes names and
 values, never verdicts; only the latency is a machine measurement. The measured numbers of the
-2026-12-16 run live in §13 of the local (untracked) `docs/benchmark.md`. The 2026-12-17 wave added
+2026-12-16 run live in the local lab record. The 2026-12-17 wave added
 an affective slice (T31): seeded nonzero salience/valence metadata carried through the lifecycle,
 13/13 checks, accuracy 1.0, with the prior reflection metrics identical
-(§20 of the local record).
+(the local record).
 
 ## Self-improvement instruments
 
 Four offline, stdlib-only, seeded instruments (self-improvement wave, audit S19/S20) — measured
-numbers in §15–§19 of the local (untracked) `docs/benchmark.md`:
+numbers in the local lab record:
 
 ### Metamorphic relation suite
 
@@ -437,7 +437,7 @@ env -u NAN_API_KEY python3 bench/metamorphic_eval.py            # JSON on stdout
 ```
 
 Pass/fail on the healthy path only: it proves the relations hold, not that the checks fire on
-faults (§19) and not that tests kill mutants (§16).
+faults and not that tests kill mutants.
 
 ### Seeded AST mutation check
 
@@ -455,7 +455,7 @@ env -u NAN_API_KEY python3 bench/mutation_check.py \
 A mutation score is not a real-fault rate (Just et al., FSE 2014; Papadakis et al., ISSTA 2018 —
 `documented`); the survivor backlog is the recorded improvement input, never noise to hide.
 
-**Harness invariant (fixed in `212dd24`, local record §28.2).** `cmp_flip` /
+**Harness invariant (fixed in `212dd24`).** `cmp_flip` /
 `membership_flip` index only flippable ops, and `generate_candidates` skips any
 mutant whose unparse equals the original (defensive invariant) — before the fix,
 no-op candidates (4/22 generated for `context_builder`, 17/88 for
@@ -499,8 +499,7 @@ space coverage — the mutation instrument above is the complementary measure.
 
 ## Product-scale scale benches: the scaling curve and the exact keyword index (P3/P3b)
 
-Two offline, seeded instruments back the product-scale wave's scale verdict
-(`docs/benchmark.md` §27, `design/audit-integration.md` §5.10):
+Two offline, seeded instruments back the product-scale wave's scale verdict:
 
 - `bench/scaling_bench.py` measures the shipped exhaustive keyword scan
   (full-corpus candidate build + ranking, exactly as the harness scores it).
@@ -538,10 +537,10 @@ latency is a machine measurement. Index build time is reported separately
   the index arm times `KeywordIndex.search` only — the eliminated candidate
   build is the index's win.
 - Speedup on the synthetic dense vocabulary, after the top-k partial-selection
-  optimization (`5009b81`, local record §28.1): p50 speedup 60.5x at 500 docs,
+  optimization (`5009b81`): p50 speedup 60.5x at 500 docs,
   up to 81.6x at 8 000 and 65.8x at 64 000; the p95 speedup still shrinks at
   64 000 (5.2x) because of the residual GC pause below.
-- **16 000-doc p95 anomaly — eliminated (`5009b81`, local record §28.1):** the
+- **16 000-doc p95 anomaly — eliminated (`5009b81`):** the
   full hit-set sort that produced it is replaced by a top-k partial selection
   (threshold min-heap + `heapq.nsmallest`, position tie-break reproducing
   stable-sort order exactly; full-sort path kept for `top_k=None` or
@@ -558,7 +557,7 @@ latency is a machine measurement. Index build time is reported separately
   derived RNA, rebuildable from the corpus. It is now **wired behind the
   explicit opt-in flag** (`de8b26a`): `SmartRetrieval(keyword_index=True)` /
   `ContextRetrieval(keyword_index=True)`; default off leaves the shipped path
-  byte-for-byte unchanged (local record §29).
+  byte-for-byte unchanged (local record).
 
 **Retrieval-level arm (P7 integration, `de8b26a`).** With the flag wired, the
 bench also measures the retrieval itself — the index flag off vs on through the
@@ -573,7 +572,7 @@ seed 42, 20 queries, top_k 10):
 - The one-time pool index build is reported as **`warmup_ms`** (27.2 / 102.5 /
   224.1 ms at 2 000 / 8 000 / 16 000) and never mixed into per-query latency.
 - The timed loop **disables cyclic GC** (`gc.disable()` around the measurement,
-  re-enabled in `finally`) — documented, consistent with the §28.1 GC-pause
+  re-enabled in `finally`) — documented, consistent with the GC-pause
   caveat.
 - Recorded figures: ranking speedup 2.20x/1.97x, 2.36x/2.10x, 2.29x/2.58x
   (p50/p95) at 2 000 / 8 000 / 16 000 docs; retrieval arm 13.95/16.45 →
@@ -582,7 +581,7 @@ seed 42, 20 queries, top_k 10):
 - **Limits:** the end-to-end speedup is diluted (~1.1x) by the shared candidate
   build the index does not replace inside `smart_search`; the 16 000 retrieval
   p95 (0.90x) is run-to-run noise on the shared-build arm; ranking p95 is
-  consistently 2.1–2.6x (local record §29).
+  consistently 2.1–2.6x (local record).
 
 ## Structure
 
@@ -609,13 +608,12 @@ seed 42, 20 queries, top_k 10):
 - `engram_engine.py`: A standalone SQLite FTS5 replica of Engram's engine.
 - `scaling_bench.py`: The linear-scan scaling measurement — exhaustive keyword
   scan p50/p95 per corpus size; the reopen-condition evidence for the vector
-  index seam (P3 record: `docs/benchmark.md` §27.3).
+  index seam (P3 record: the local lab record).
 - `keyword_index_bench.py`: The exact keyword index bench (P3b) — exhaustive
   scan vs `src/keyword_index.py` per size: p50/p95 both arms, build time,
   speedup, and exact top-k correctness against the exhaustive reference
-  (record: `docs/benchmark.md` §27.4, top-k optimization §28.1, opt-in
-  integration §29; caveats incl. the eliminated 16 000-doc p95 anomaly, the
-  64 000 GC-pause residual and the retrieval-level arm above).
+  (record: the local lab record; caveats incl. the eliminated 16 000-doc p95
+  anomaly, the 64 000 GC-pause residual and the retrieval-level arm above).
 - `corpus.jsonl`: The benchmark corpus.
 - `queries.jsonl`: The benchmark queries with ground truth.
 - `results/`: Directory containing the latest benchmark reports in JSON and Markdown.

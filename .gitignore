@@ -34,6 +34,10 @@ docs/architecture-evolution/
 # local documentation: design notes and the benchmark record stay local, never committed
 docs/
 
+# local design and promo material: kept out of the published repository history
+design/
+promo/
+
 # local install / build artifacts (the installer writes outside the repo)
 node_modules/
 install.log
