@@ -89,6 +89,7 @@ py-modules = [
   "local_store",
   "memory_placement",
   "memory_placement_model",
+  "mcp_guardrail",
 ]
 
 [tool.pytest.ini_options]

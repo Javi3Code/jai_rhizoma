@@ -1303,6 +1303,38 @@ def run_schema_derive(
     return {"schemas": records, "count": len(records)}, None
 
 
+def _tool_content(
+    payload: Any, env: Optional[Mapping[str, str]] = None
+) -> Dict[str, Any]:
+    """Build the MCP text content for *payload*, guarded when the capability is on.
+
+    When the ``output_guardrail`` capability (product-evolution E13, S23(f))
+    resolves ON for this workspace, every string field of *payload* is fenced in
+    the documented delimiters and the findings are recorded in a ``guardrail``
+    metadata key added to the result. When it is off -- the default -- the result
+    is exactly what it was: no ``guardrail`` key and the plain serialization of
+    *payload*, byte-identical to the pre-E13 server.
+
+    A scan never raises into the tool path: any internal error falls back to the
+    unguarded payload and records nothing loud. That cannot hide a real finding,
+    because the unguarded text still carries it -- the worst case is the
+    guardrail simply does not annotate it, and the capability is off by default
+    so this path is opt-in.
+    """
+    if not capabilities.is_output_guardrail_enabled(env=env):
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+    try:
+        from mcp_guardrail import guard_result
+
+        guarded, metadata = guard_result(payload, mode="wrap")
+        return {
+            "content": [{"type": "text", "text": json.dumps(guarded)}],
+            "guardrail": metadata,
+        }
+    except Exception:
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+
 def handle_call(
     name: str,
     arguments: Dict[str, Any],
@@ -1335,7 +1367,7 @@ def handle_call(
         )
         if error is not None:
             return {"error": error}
-        return {"content": [{"type": "text", "text": json.dumps(results)}]}
+        return _tool_content(results, env)
 
     elif name == "find_related":
         obs_id = arguments.get("obs_id")
@@ -1351,7 +1383,7 @@ def handle_call(
         )
         if error is not None:
             return {"error": error}
-        return {"content": [{"type": "text", "text": json.dumps(results)}]}
+        return _tool_content(results, env)
 
     elif name == "build_context":
         query = arguments.get("query")
@@ -1366,25 +1398,25 @@ def handle_call(
         )
         if error is not None:
             return {"error": error}
-        return {"content": [{"type": "text", "text": json.dumps(bundle)}]}
+        return _tool_content(bundle, env)
 
     elif name == "prospective_due":
         payload, error = run_prospective_due(arguments)
         if error is not None:
             return {"error": error}
-        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        return _tool_content(payload, env)
 
     elif name == "transactive_who_knows":
         payload, error = run_transactive_who_knows(arguments)
         if error is not None:
             return {"error": error}
-        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        return _tool_content(payload, env)
 
     elif name == "schema_derive":
         payload, error = run_schema_derive(arguments)
         if error is not None:
             return {"error": error}
-        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+        return _tool_content(payload, env)
 
     else:
         raise ValueError(f"Tool '{name}' not found")

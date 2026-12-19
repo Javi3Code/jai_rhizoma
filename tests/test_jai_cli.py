@@ -944,10 +944,11 @@ def test_capabilities_envelope_with_no_configuration(isolated_env, tmp_path, mon
     assert all(f["existed"] is False for f in globals_)
     names = [entry["name"] for entry in envelope["capabilities"]]
     assert names == sorted(names)
-    assert len(names) == 9  # the six tools plus the three capability switches
+    assert len(names) == 10  # the six tools plus the four capability switches
     assert "local_only" in names
     assert "candidate_expansion" in names
     assert "model_placement" in names
+    assert "output_guardrail" in names
     for entry in envelope["capabilities"]:
         assert list(entry) == [
             "name", "kind", "enabled", "source", "source_path", "subsumes",

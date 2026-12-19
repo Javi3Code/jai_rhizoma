@@ -91,6 +91,10 @@ def test_public_api_signatures_are_pinned():
     # the tool pair, for the capability switch.
     assert str(inspect.signature(capabilities.resolve_model_placement)) == "(workspace=None, env=None)"
     assert str(inspect.signature(capabilities.is_model_placement_enabled)) == "(workspace=None, env=None)"
+    # The output-guardrail pair (product-evolution E13, S23(f)): the same shape
+    # as the tool pair, for the capability switch.
+    assert str(inspect.signature(capabilities.resolve_output_guardrail)) == "(workspace=None, env=None)"
+    assert str(inspect.signature(capabilities.is_output_guardrail_enabled)) == "(workspace=None, env=None)"
     assert issubclass(capabilities.CapabilitiesError, ValueError)
     # The docstring documents the two caller questions the task names.
     doc = capabilities.__doc__ or ""
@@ -783,6 +787,7 @@ def test_candidate_expansion_appears_in_the_report_sorted_by_name(tmp_path):
         "candidate_expansion",
         "local_only",
         "model_placement",
+        "output_guardrail",
     ]
     expansion = capabilities_[0]
     assert list(expansion) == [
@@ -943,6 +948,156 @@ def test_model_placement_typo_warns_and_falls_back_to_the_documented_default(tmp
     assert "Keeping model_placement off" in err
 
 
+# ---------------------------------------------------------------------------
+# The output-guardrail capability switch (product-evolution E13, S23(f)).
+# ---------------------------------------------------------------------------
+
+
+def test_the_catalogue_declares_output_guardrail_as_an_off_by_default_capability():
+    """The declaration: one new-head variable (no legacy spelling is invented
+    for a new knob, the E7 rule), one settings key, and a documented default
+    of OFF -- the third capability whose default is off (after
+    ``candidate_expansion`` and ``model_placement``). It is a capability
+    switch, not a published tool, and it subsumes nothing."""
+    assert capabilities.OUTPUT_GUARDRAIL_CAPABILITY == "output_guardrail"
+    assert capabilities.OUTPUT_GUARDRAIL_ENV_CHAIN == ("RHIZOMA_OUTPUT_GUARDRAIL",)
+    assert capabilities.OUTPUT_GUARDRAIL_SETTINGS_KEY == "outputGuardrail"
+    assert capabilities.OUTPUT_GUARDRAIL_DEFAULT is False
+    # Not a tool: no entry in any tool table.
+    assert "output_guardrail" not in capabilities.TOOL_SWITCHES
+    assert "output_guardrail" not in capabilities.TOOL_ORDER
+    # Subsumes nothing: the guardrail is additive hygiene, never a replacement.
+    assert capabilities.CAPABILITY_SUBSUMES.get("output_guardrail", ()) == ()
+
+
+def test_output_guardrail_defaults_off_and_resolves_across_the_chain(tmp_path):
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _env(home)
+
+    enabled, source, source_path = capabilities.resolve_output_guardrail(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is False
+    assert source == "default"
+    assert source_path is None
+    assert capabilities.is_output_guardrail_enabled(
+        workspace=str(workspace), env=env
+    ) is False
+
+    enabled, source, source_path = capabilities.resolve_output_guardrail(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_OUTPUT_GUARDRAIL="true"),
+    )
+    assert enabled is True
+    assert source == "env"
+    assert source_path == "RHIZOMA_OUTPUT_GUARDRAIL"
+    enabled, source, _ = capabilities.resolve_output_guardrail(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_OUTPUT_GUARDRAIL="off"),
+    )
+    assert enabled is False
+    assert source == "env"
+
+    _write_json(workspace / ".rhizoma.json", {"outputGuardrail": True})
+    enabled, source, source_path = capabilities.resolve_output_guardrail(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is True
+    assert source == "workspace"
+    assert source_path == str(workspace / ".rhizoma.json")
+    enabled, source, _ = capabilities.resolve_output_guardrail(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_OUTPUT_GUARDRAIL="false"),
+    )
+    assert enabled is False
+    assert source == "env"
+
+    _write_json(workspace / ".rhizoma.json", {"outputGuardrail": False})
+    _write_json(
+        home / ".pi" / "agent" / "rhizoma.json", {"outputGuardrail": True}
+    )
+    enabled, source, _ = capabilities.resolve_output_guardrail(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is False
+    assert source == "workspace"
+
+
+def test_output_guardrail_null_is_absence_not_a_decision(tmp_path):
+    """``null`` and an absent key fall through to the documented default, like
+    every other switch (the shipped rule)."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _write_json(
+        home / ".pi" / "agent" / "rhizoma.json", {"outputGuardrail": None}
+    )
+    enabled, source, source_path = capabilities.resolve_output_guardrail(
+        workspace=str(workspace), env=_env(home)
+    )
+    assert enabled is False
+    assert source == "default"
+    assert source_path is None
+
+
+def test_output_guardrail_typo_warns_and_falls_back_to_the_documented_default(tmp_path, capsys):
+    """The rule this switch states: a typo on any layer is reported on stderr
+    naming the variable/key and the accepted spellings, and the capability
+    resolves to its documented default -- for ``output_guardrail`` that is OFF."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    report = capabilities.resolve_report(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_OUTPUT_GUARDRAIL="banana"),
+    )
+    entry = [e for e in report["capabilities"] if e["name"] == "output_guardrail"][0]
+    assert entry["enabled"] is False  # the documented default, not on
+    assert entry["source"] == "env"
+    assert entry["source_path"] == "RHIZOMA_OUTPUT_GUARDRAIL"
+    err = capsys.readouterr().err
+    assert "RHIZOMA_OUTPUT_GUARDRAIL" in err
+    assert "banana" in err
+    assert "Keeping output_guardrail off" in err
+    for spelling in sorted(capabilities.SWITCH_ON | capabilities.SWITCH_OFF):
+        assert spelling in err
+
+    _write_json(workspace / ".rhizoma.json", {"outputGuardrail": "flase"})
+    report = capabilities.resolve_report(workspace=str(workspace), env=_env(home))
+    entry = [e for e in report["capabilities"] if e["name"] == "output_guardrail"][0]
+    assert entry["enabled"] is False
+    assert entry["source"] == "workspace"
+    err = capsys.readouterr().err
+    assert "outputGuardrail" in err
+    assert "Keeping output_guardrail off" in err
+
+
+def test_output_guardrail_is_never_a_published_tool_and_subsumes_nothing(tmp_path):
+    """The guardrail is a capability switch, not a published tool, and it
+    subsumes nothing: turning it on changes no published tool and no other
+    capability's declaration."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _env(home)
+    report = capabilities.resolve_report(workspace=str(workspace), env=env)
+    assert report["tools_published"] == list(TOOL_ORDER)
+    entry = [e for e in report["capabilities"] if e["name"] == "output_guardrail"][0]
+    assert entry["kind"] == "capability"
+    assert entry["enabled"] is False
+    assert entry["subsumes"] == []
+    report_on = capabilities.resolve_report(
+        workspace=str(workspace), env=_env(home, RHIZOMA_OUTPUT_GUARDRAIL="true")
+    )
+    assert report_on["tools_published"] == list(TOOL_ORDER)
+    entry_on = [e for e in report_on["capabilities"] if e["name"] == "output_guardrail"][0]
+    assert entry_on["enabled"] is True
+    assert entry_on["subsumes"] == []
+
+
 def test_subsumes_is_additive_and_never_a_permission_grant(tmp_path):
     """S21: the manifest declares what an active planner subsumes, resolved by
     the same resolution as S15 -- but the router still only reports what is
@@ -1027,6 +1182,7 @@ def test_the_contract_fingerprint_is_stable_and_over_the_documented_input():
         "local_only",
         "candidate_expansion",
         "model_placement",
+        "output_guardrail",
     ]
     expansion = description["capabilities"][1]
     assert expansion["kind"] == "capability"
@@ -1042,6 +1198,15 @@ def test_the_contract_fingerprint_is_stable_and_over_the_documented_input():
     assert model_placement["settings_key"] == "modelPlacement"
     assert model_placement["default"] is False
     assert model_placement["subsumes"] == list(capabilities.MODEL_PLACEMENT_SUBSUMES)
+    # The output-guardrail capability switch (E13, S23(f)) is part of the
+    # canonical input: its chain, settings key and off default are all declared,
+    # so a change to the declaration changes the fingerprint.
+    output_guardrail = description["capabilities"][3]
+    assert output_guardrail["kind"] == "capability"
+    assert output_guardrail["env_chain"] == ["RHIZOMA_OUTPUT_GUARDRAIL"]
+    assert output_guardrail["settings_key"] == "outputGuardrail"
+    assert output_guardrail["default"] is False
+    assert output_guardrail["subsumes"] == []
 
 
 # ---------------------------------------------------------------------------

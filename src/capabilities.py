@@ -44,7 +44,14 @@ the optional model-backed placement planner the deterministic placement
 planner falls back to, on the environment head ``RHIZOMA_MODEL_PLACEMENT``
 and the settings key ``modelPlacement``. It is a capability switch, not a
 published tool, and its default is OFF -- the second capability whose default
-is off (after ``candidate_expansion``). A capability entry may declare
+is off (after ``candidate_expansion``). plus the ``output_guardrail``
+capability switch (product-evolution E13, S23(f)): the stdlib output guardrail
+the MCP server runs over a tool result's untrusted text when it is on, on the
+environment head ``RHIZOMA_OUTPUT_GUARDRAIL`` and the settings key
+``outputGuardrail``. It is a capability switch, not a published tool, and its
+default is OFF -- the third capability whose default is off (after
+``candidate_expansion`` and ``model_placement``): a host that never configures
+it keeps today's MCP output byte for byte. A capability entry may declare
 ``subsumes`` (S21): the pieces an active planner replaces; the model planner
 declares it subsumes the deterministic placement rules it replaces, and every
 entry in the report carries the additive ``subsumes`` list (empty when none).
@@ -103,6 +110,12 @@ Public API (signatures pinned by ``tests/test_capabilities.py``)
         shape as ``resolve_tool``.
     is_model_placement_enabled(workspace=None, env=None) -> bool
         The ``model_placement`` stored-rule decision as a boolean.
+    resolve_output_guardrail(workspace=None, env=None) -> Tuple[bool, str, Optional[str]]
+        The stored-rule decision for the ``output_guardrail`` capability switch
+        (product-evolution E13): ``(enabled, source, source_path)``, the same
+        shape as ``resolve_tool``.
+    is_output_guardrail_enabled(workspace=None, env=None) -> bool
+        The ``output_guardrail`` stored-rule decision as a boolean.
     resolve_workspace(env=None) -> str
         The workspace this process serves: ``RHIZOMA_WORKSPACE`` (expanded,
         absolute) when set, else the process working directory.
@@ -240,6 +253,18 @@ MODEL_PLACEMENT_CAPABILITY = "model_placement"
 MODEL_PLACEMENT_ENV_CHAIN: Tuple[str, ...] = ("RHIZOMA_MODEL_PLACEMENT",)
 MODEL_PLACEMENT_SETTINGS_KEY = "modelPlacement"
 MODEL_PLACEMENT_DEFAULT = False
+
+# The output-guardrail capability switch (product-evolution E13, S23(f)): the
+# stdlib output guardrail the MCP server runs over a tool result's untrusted
+# text when it is on. It is a capability switch, not a published tool, and the
+# third capability whose documented default is off (after ``candidate_expansion``
+# and ``model_placement``): a host that never configures it keeps today's output
+# byte for byte. A new knob invents no legacy spelling (the E7 rule): the chain
+# is the new head alone.
+OUTPUT_GUARDRAIL_CAPABILITY = "output_guardrail"
+OUTPUT_GUARDRAIL_ENV_CHAIN: Tuple[str, ...] = ("RHIZOMA_OUTPUT_GUARDRAIL",)
+OUTPUT_GUARDRAIL_SETTINGS_KEY = "outputGuardrail"
+OUTPUT_GUARDRAIL_DEFAULT = False
 
 # The manifest-declared subsumption (S21/E12): a capability entry may declare
 # the pieces it replaces when active. The model planner declares it subsumes
@@ -601,6 +626,62 @@ def _resolve_model_placement(
     return MODEL_PLACEMENT_DEFAULT, "default", None
 
 
+def _resolve_output_guardrail(
+    source: Mapping[str, str],
+    workspace_data: Optional[Dict[str, Any]],
+    workspace_path: Optional[str],
+    global_data: Optional[Dict[str, Any]],
+    global_path: Optional[str],
+) -> Tuple[bool, str, Optional[str]]:
+    """The stored-rule decision for the ``output_guardrail`` switch.
+
+    The same rule ``candidate_expansion`` and ``model_placement`` state (E3b /
+    E12), applied to the third off-by-default capability switch (E13, S23(f)):
+    a typo on any layer -- an unrecognised environment value or a non-boolean
+    settings value -- is reported on stderr naming the variable/key and the
+    accepted spellings, and the capability resolves to its documented default,
+    which for this switch is OFF. Tools keep the shipped rule (a typo never
+    hides a tool); ``local_only`` keeps its shipped asymmetry (never warns).
+    ``null`` and an absent key are absence, not a decision, like every switch
+    here.
+    """
+    default_state = "on" if OUTPUT_GUARDRAIL_DEFAULT else "off"
+    for variable in OUTPUT_GUARDRAIL_ENV_CHAIN:
+        raw = source.get(variable)
+        if raw is None or not str(raw).strip():
+            continue
+        value = str(raw).strip().lower()
+        if value in SWITCH_ON:
+            return True, "env", variable
+        if value in SWITCH_OFF:
+            return False, "env", variable
+        _warn(
+            f"{variable}={raw!r} is not a switch; expected one of "
+            f"{', '.join(sorted(SWITCH_ON | SWITCH_OFF))}. "
+            f"Keeping {OUTPUT_GUARDRAIL_CAPABILITY} {default_state} "
+            "(its documented default)."
+        )
+        return OUTPUT_GUARDRAIL_DEFAULT, "env", variable
+
+    key = OUTPUT_GUARDRAIL_SETTINGS_KEY
+    for data, path, label in (
+        (workspace_data, workspace_path, "workspace"),
+        (global_data, global_path, "global"),
+    ):
+        if data is None or key not in data or data[key] is None:
+            continue
+        value = data[key]
+        if isinstance(value, bool):
+            return value, label, path
+        _warn(
+            f"{key} in {path} is not a boolean; expected true or false "
+            f"(JSON). Keeping {OUTPUT_GUARDRAIL_CAPABILITY} {default_state} "
+            "(its documented default)."
+        )
+        return OUTPUT_GUARDRAIL_DEFAULT, label, path
+    return OUTPUT_GUARDRAIL_DEFAULT, "default", None
+
+
 # --- the public resolution ------------------------------------------------------
 
 
@@ -692,6 +773,35 @@ def resolve_model_placement(workspace=None, env=None):
 def is_model_placement_enabled(workspace=None, env=None):
     """The ``model_placement`` stored-rule decision as a boolean."""
     return resolve_model_placement(workspace=workspace, env=env)[0]
+
+
+def resolve_output_guardrail(workspace=None, env=None):
+    """The stored-rule decision for the ``output_guardrail`` capability switch
+    (product-evolution E13): ``(enabled, source, source_path)``.
+
+    The same shape as ``resolve_tool``: ``source`` is one of
+    ``global``/``workspace``/``env``/``default``, and ``source_path`` is the
+    deciding file's path, the deciding environment variable's name, or
+    ``None``. The documented default is off: a host that never configures the
+    switch keeps today's MCP output byte for byte.
+    """
+    source = os.environ if env is None else env
+    (
+        _workspace_dir_,
+        global_data,
+        global_path,
+        workspace_data,
+        workspace_path,
+        _considered,
+    ) = _load_layers(workspace, source)
+    return _resolve_output_guardrail(
+        source, workspace_data, workspace_path, global_data, global_path
+    )
+
+
+def is_output_guardrail_enabled(workspace=None, env=None):
+    """The ``output_guardrail`` stored-rule decision as a boolean."""
+    return resolve_output_guardrail(workspace=workspace, env=env)[0]
 
 
 def denied_tool_names(env=None):
@@ -821,6 +931,19 @@ def resolve_report(workspace=None, env=None):
             "subsumes": list(CAPABILITY_SUBSUMES.get(MODEL_PLACEMENT_CAPABILITY, ())),
         }
     )
+    guardrail_enabled, guardrail_src, guardrail_path = _resolve_output_guardrail(
+        source, workspace_data, workspace_path, global_data, global_path
+    )
+    entries.append(
+        {
+            "name": OUTPUT_GUARDRAIL_CAPABILITY,
+            "kind": "capability",
+            "enabled": guardrail_enabled,
+            "source": guardrail_src,
+            "source_path": guardrail_path,
+            "subsumes": list(CAPABILITY_SUBSUMES.get(OUTPUT_GUARDRAIL_CAPABILITY, ())),
+        }
+    )
     entries.sort(key=lambda entry: entry["name"])
     tools_published = [
         name for name in TOOL_ORDER if stored[name][0] and name not in denied
@@ -898,6 +1021,14 @@ def canonical_catalog_description() -> Dict[str, Any]:
                 "settings_key": MODEL_PLACEMENT_SETTINGS_KEY,
                 "default": MODEL_PLACEMENT_DEFAULT,
                 "subsumes": list(CAPABILITY_SUBSUMES.get(MODEL_PLACEMENT_CAPABILITY, ())),
+            },
+            {
+                "name": OUTPUT_GUARDRAIL_CAPABILITY,
+                "kind": "capability",
+                "env_chain": list(OUTPUT_GUARDRAIL_ENV_CHAIN),
+                "settings_key": OUTPUT_GUARDRAIL_SETTINGS_KEY,
+                "default": OUTPUT_GUARDRAIL_DEFAULT,
+                "subsumes": list(CAPABILITY_SUBSUMES.get(OUTPUT_GUARDRAIL_CAPABILITY, ())),
             },
         ],
         "switch_spellings": {
