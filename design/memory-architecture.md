@@ -872,6 +872,55 @@ default registry is empty on import (a subprocess test asserts `memory_stack.ADA
 after importing each module). Neither module adds an env knob, a settings-bridge key, a tool name
 or a persistence path.
 
+### Wiring — opt-in composition through `memory_stack` (identity-ontology-wiring, W4)
+
+The two layers are opt-in and composed caller-side; the wiring wave ships no new
+production code, only this composition recipe (every fact below **verified**, read in this
+repository at `aa13fcc` plus the W4 working tree):
+
+- **Explicit registration.** Both adapters join the stack only through
+  `memory_stack.register_adapter(name, adapter)` (`src/memory_stack.py:966`, duplicate-name
+  refusal before any mutation) and come back through `resolve_adapter(name)`
+  (`src/memory_stack.py:982`). `MemoryStack` (`src/memory_stack.py:1032`) still composes
+  `LAYER_ORDER` names only, so these layers travel through the registry and the port
+  protocol, never through stack composition.
+- **Relation records travel two ways.** Either as `Observation`-shaped relation links —
+  the exact shape `RelationalMemoryAdapter._relation_observation` writes
+  (`src/memory_stack.py:909`: `id` `"subject|predicate|object"`, `title` the predicate,
+  `content` `"subject predicate object"`, `source` the subject) — or as typed
+  `RelationRecord`s (`src/memory_ontology.py:209`) built with `build_relation_record`
+  (`src/memory_ontology.py:401`) and extracted with `read_relation_record`. The typed
+  record carries the `Observation` contract by value; the ontology module never imports
+  `memory_stack`, not even lazily.
+- **Identity canonicalization is resolve-only.** `canonicalize_relation_record`
+  (`src/memory_identity.py:363`) returns a *new* record with canonical entity keys for
+  the relation-link shape, leaving the input untouched; `canonicalize_key`
+  (`src/memory_identity.py:343`) resolves a registered surface form to its registered
+  canonical key and passes an unknown one through canonicalized, never registering it.
+  `IdentityLayerAdapter(registry=...)` (`src/memory_identity.py:421`) canonicalizes on
+  `write` only when a registry is injected explicitly. Canonicalization never mutates
+  the registry — it only resolves, so it can never silently rebind; the registry's
+  `IdentityConflictError` on explicit `register`/`merge` remains the only conflict
+  enforcement.
+- **Ontology validation is validate-before-mutate and batch-atomic.**
+  `OntologyLayerAdapter.write` (`src/memory_ontology.py:1183`) validates every
+  `RelationRecord` through `OntologySchema.validate_relation`
+  (`src/memory_ontology.py:812`) over the whole batch before the first store: an
+  invalid triple raises `OntologyValidationError` with the exact schema message and the
+  refused batch stores nothing; any other record passes through untouched after the
+  non-blank `id` check. Invalid records are never stored.
+- **Caller-owned glue.** The composition is caller-side code over the shipped public
+  interfaces; there is no coupling between `memory_identity` and `memory_ontology`
+  (neither imports the other, nor `memory_stack` at runtime), and a host that does not
+  opt in sees zero behavior change: the default registry stays empty on import.
+
+Evidence: `tests/test_identity_ontology_wiring.py` — 7 integration tests, observed
+passing (suite at `2617 passed, 197 subtests passed` on the W4 working tree): explicit
+registration and resolution, the alias-link → canonical key → validated typed relation
+→ read round trip, the range-violation refusal with state unchanged, the silent-rebind
+refusal, the rejected-canonicalization-stores-nothing path, determinism/idempotence, and
+import inertness.
+
 The wave adds no new open question: the existing ones below (scheduling, the `l1` runtime
 adapter, wiki sync direction, the research-card store, the source gap) are unchanged — none is
 resolved or reopened by these layers.
