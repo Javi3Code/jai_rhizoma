@@ -90,7 +90,7 @@ Non-goals:
 All three modules (`src/memory_stack.py`, `src/wiki_form.py`,
 `src/graph_ports.py`) ship and are listed in `pyproject.toml` `py-modules`. The
 Protocol style is the shipped one: `@runtime_checkable`, structural, data
-members checked per instance (`src/candidate_store.py:134`).
+members checked per instance (`src/candidate_store.py:136`).
 
 ### `src/memory_stack.py`
 
@@ -169,7 +169,7 @@ outright ("refusing to shadow it", `src/memory_stack.py:975-978`). Every
 refusal happens before any mutation, so a rejected registration leaves
 `ADAPTERS` and every adapter exactly as they were. This is a deliberate
 divergence from the candidate-store registry (`register_candidate_source`,
-`src/candidate_store.py:473`: factories under `Dict[str, Callable]`,
+`src/candidate_store.py:474`: factories under `Dict[str, Callable]`,
 `replace=True` the explicit override): memory adapters are registered as
 finished objects and shadowing is never possible. `resolve_adapter(name)`
 requires the explicit name — no `environ`, no `**kwargs` — and raises a loud
@@ -246,22 +246,52 @@ differently.
 ### `src/graph_ports.py`
 
 ```python
-@runtime_checkable
-class GraphPort(Protocol):
-    name: str
-    def neighbours(self, fact_id: Any, *,
-                   min_weight: float = 0.5) -> Sequence[Relation]: ...
-    def traverse(self, facts: Iterable[Any], *,
-                 hops: int = 1, per_fact: int = 3,
-                 total_factor: int = 2) -> Sequence[Relation]: ...
+# Shipped contract — every line below is src/graph_ports.py as shipped.
 
-def register_graph_adapter(name: str, factory: Callable[..., GraphPort],
-                           *, replace: bool = False) -> None: ...
-def resolve_graph_adapter(name: Optional[str] = None, *,
-                          environ: Optional[Mapping[str, str]] = None,
-                          **kwargs: Any) -> Optional[GraphPort]: ...
+DEFAULT_WEIGHT = 0.5                               # src/graph_ports.py:108
+DEFAULT_MIN_WEIGHT = 0.5                           # src/graph_ports.py:109
+
+@dataclass(frozen=True)
+class GraphEdge:                                   # src/graph_ports.py:131
+    src_id: Any
+    dst_id: Any
+    kind: str
+    weight: float = DEFAULT_WEIGHT
+
+@runtime_checkable
+class GraphPort(Protocol):                          # src/graph_ports.py:145
+    """Structural on purpose: an adapter satisfies it by having these
+    members, never by importing a base class."""
+    @property
+    def name(self) -> str: ...
+    def neighbours(self, node: Any, *,
+                   min_weight: float = DEFAULT_MIN_WEIGHT) -> Tuple[GraphEdge, ...]: ...
+    def traverse(self, start: Any, *, depth: int, budget: int,
+                 min_weight: float = DEFAULT_MIN_WEIGHT) -> Tuple[Any, ...]: ...
+    # cycle-safe bounded breadth-first walk; never returns the start node
+
+GRAPH_ADAPTERS: Dict[str, GraphPort] = {            # src/graph_ports.py:776
+    "memory": InMemoryGraphAdapter(),               # empty in-memory graph
+    "sqlite": SqliteCTEAdapter(),                   # empty in-memory adjacency
+}
+# ready instances, not factories; both shipped adapters start empty and inert
+
+def register_graph_adapter(name: str, adapter: Any) -> None: ...
+# src/graph_ports.py:782 — an instance, never a factory and never a class;
+# structural checks (non-empty name, callable neighbours/traverse), then a
+# duplicate name raises outright (:787-791): no replace, no shadowing
+
+def resolve_graph_adapter(name: str) -> GraphPort: ...
+# src/graph_ports.py:809 — explicit name only, no env, no **kwargs; a miss
+# raises a loud ValueError listing the known adapters (:814-818)
+
 def configured_graph_adapter(env: Optional[Mapping[str, str]] = None) -> Optional[GraphPort]: ...
-def adapt_relations(fn: Callable[[Any], Iterable[Relation]]) -> GraphPort: ...
+# src/graph_ports.py:822 — reads RHIZOMA_GRAPH_ADAPTER (:111), then the legacy
+# JAI_CTX_GRAPH_ADAPTER; unset/blank/off/- → None; unknown name raises
+
+def adapt_relations(relations_source: Any) -> RelationsGraphAdapter: ...
+# src/graph_ports.py:756 — wraps a duck-typed relations(fact_id, ...) source
+# into RelationsGraphAdapter (:672), a GraphPort
 ```
 
 Shipped adapters:
@@ -269,16 +299,24 @@ Shipped adapters:
 - `InMemoryGraphAdapter` — dict-backed, for tests and caller pools; mirrors
   `InMemoryCandidateStore`'s role (`src/candidate_store.py`).
 - `SqliteCTEAdapter` — stdlib `sqlite3` with a recursive CTE
-  (`https://sqlite.org/lang_with.html`) for multi-hop traversal, budgeted by
-  the same constants as `select_expansion` (`src/memory_graph.py:285`:
-  `EXPANSION_PER_FACT = 3`, `EXPANSION_TOTAL_FACTOR = 2`,
-  `EXPANSION_MIN_WEIGHT = 0.5`). Reads the existing `relations` table shape
-  (`src/memory_graph.py:_SCHEMA`), never creates a second store.
-- `adapt_relations(fn)` — wraps any callable returning relations into a
-  `GraphPort`, so `MemoryGraph.neighbours` (`src/memory_graph.py`) or any
-  external adjacency source plugs in without a class.
+  (`https://sqlite.org/lang_with.html`) for cycle-safe multi-hop traversal,
+  budgeted by explicit `depth`/`budget` parameters and a `min_weight`
+  threshold (`DEFAULT_MIN_WEIGHT = 0.5`, `src/graph_ports.py:109`). Its
+  adjacency table is its own `graph_edges(src_id, dst_id, kind, weight)`
+  (`src/graph_ports.py:361`): in-memory by default, and `read_only=True` never
+  creates the file; `src/memory_graph.py`'s `relations` table is neither read
+  nor written by this module.
+- `adapt_relations(relations_source)` (`src/graph_ports.py:756`) — wraps any
+  duck-typed source exposing a callable `relations(fact_id, ...)` (or the
+  callable itself) into a `RelationsGraphAdapter` (`src/graph_ports.py:672`),
+  a `GraphPort`: rows are oriented outward, filtered by `min_weight`,
+  deduplicated and ordered; traversal reuses the shared bounded breadth-first
+  walk. No class is imported or assumed.
 
-`Relation` is imported from `memory_graph` (same package, stdlib only). An
+`graph_ports.py` imports stdlib only (`inspect`, `os`, `sqlite3`,
+`dataclasses`, `pathlib`, `typing` — `src/graph_ports.py:62-69`); no
+`Relation` type is imported from `memory_graph`, and edges are the local
+`GraphEdge` (`src/graph_ports.py:131`). An
 opt-in Neo4j adapter ships in `src/neo4j_port.py`: it imports the `neo4j`
 driver lazily (only inside its connect helper, never at module import), is
 never imported or registered by default, and registers itself only through the
@@ -292,7 +330,13 @@ graph).
 
 Mirror of the L1 cache / L2 cache / RAM / GPU / disk hierarchy. The brain
 column is an explicit `[inferred]` metaphor for orientation, not a biological
-claim, and every `LayerSpec.brain_analogy` string carries that suffix.
+claim. The shipped `LayerSpec.brain_analogy` strings carry that labelling as a
+**prefix**, not a suffix: every one starts with `"METAPHOR ONLY:"` and ends
+with "not a biological claim" (`src/memory_stack.py:197-251`, e.g. `:204`,
+`:214`, `:224`, `:235`, `:245`). The shipped specs' own descriptors and
+analogies differ from this table in places (`l2` = working memory, `ram` =
+hippocampal consolidation, `gpu` = fast parallel activation): this table stays
+the design mapping, the shipped `LAYERS` specs are the operational contract.
 
 | Layer | Residence | Volatility | Cost | Allowed knowledge | Brain analogy `[inferred]` |
 | --- | --- | --- | --- | --- | --- |
@@ -310,17 +354,32 @@ and `AdaptiveRouter` (`src/gating.py:475`) are the `ram` layer; `Provider`
 
 ### promote / evict / consolidate
 
-- **`promote(item, to)`** moves an observation to a more durable layer only
-  when the target write is confirmed first. The ordering is the safety
-  argument, copied from `_compact` (`src/stores.py:340-369`): snapshot replaced
-  atomically while the journal is still whole; a crash between the two leaves a
-  replayable state, never a loss.
-- **`evict(item)`** drops an observation from a volatile layer without writing.
-  `l1` is always evicted at query end. Eviction from `l2` folds journal lines
-  via the shipped `maybe_compact` threshold (`src/stores.py:328-347`).
-- **`consolidate()`** is the sleep-like digest: it reads volatile layers and
-  emits `ContextDelta`s (append-only, see *Digest / capture*). It never
-  rewrites an existing record and never runs inside a query.
+Shipped (`verified`, `src/memory_stack.py`): `MemoryStack.promote(src, dst,
+items) -> int` (`:1090`) moves items from *src* into *dst* preserving input
+order — an `Observation` item is written as-is, any other item is read from
+*src* as a key — both layers validated before the first read, and the
+destination's own write count is returned (the source is never emptied by the
+call). `evict(layer, keys) -> int` (`:1114`) asks the adapter at *layer* to
+drop *keys* and returns its count; an adapter without a callable `evict(keys)`
+raises `MemoryStackError` (`:254`). `consolidate(dst, key, sources=None) ->
+int` (`:1125`) reads *key* from the source layers (every composed layer except
+*dst* in composition order, or the explicit *sources* validated in full before
+the first read), merges deduplicating by `id` with the first occurrence
+winning, and returns *dst*'s write count; with no source layers it returns `0`
+without touching an adapter.
+
+Intended design beyond the shipped methods (kept as design, not shipped in
+`MemoryStack`): `promote`'s crash-safety ordering — the target write confirmed
+first, the `_compact` argument (`src/stores.py:340-369`): snapshot replaced
+atomically while the journal is still whole; a crash between the two leaves a
+replayable state, never a loss. `l1` being always evicted at query end, and
+`l2` eviction folding journal lines via the shipped `maybe_compact` threshold
+(`src/stores.py:328-347`), are host-side policies the shipped `evict`
+delegates to the adapter; no shipped stack method enforces them.
+`consolidate` emitting `ContextDelta`s (append-only, see *Digest / capture*)
+is the digest design; the shipped method merges `Observation`s, never
+`ContextDelta`s. Consolidation never rewrites an existing record and never
+runs inside a query.
 
 ### What each layer is allowed to know
 
@@ -475,12 +534,38 @@ query a graph DB would add (`https://sqlite.org/lang_with.html` `[documented]`).
 
 1. Ports are `typing.Protocol`s, `@runtime_checkable`, structural. No base
    class is ever imported by an adapter (`src/candidate_store.py:136-141`).
-2. Adapters are plain objects. Registries are `Dict[str, Callable]` +
-   `register_*`/`resolve_*` (`src/candidate_store.py:465,472,544`;
-   `src/provider_config.py:118,312`). Unknown names raise; `replace=True` is
-   explicit.
-3. Every resolver takes an injectable `env: Mapping` (the
-   `resolve_memory_graph_path(env, ...)` pattern, `src/memory_graph.py:261`).
+2. Adapters are plain objects registered by name through `register_*`/
+   `resolve_*` registries; the four shipped registries differ in what they
+   hold, and every refusal happens before any mutation. The candidate-source
+   registry is a factory registry: `CANDIDATE_SOURCES: Dict[str, Callable[..., CandidateStore]]`
+   (`src/candidate_store.py:467`) with `register_candidate_source(name,
+   factory, *, replace=False)` (`:474`) — `replace=True` the explicit
+   override, never the default (`:493-496`). The provider registry is
+   factory-based too: `PROVIDER_REGISTRY: Dict[str, Callable[..., Any]]`
+   (`src/provider_config.py:176`) with `register_provider(name, factory,
+   replace=False)` (`:377`, positional `replace`, a duplicate refused without
+   it, `:394-397`). The memory and graph adapter registries hold **ready
+   instances**, not factories: `ADAPTERS: Dict[str, MemoryPort]`
+   (`src/memory_stack.py:933`) and `GRAPH_ADAPTERS: Dict[str, GraphPort]`
+   (`src/graph_ports.py:776`); `register_adapter` (`src/memory_stack.py:966`)
+   and `register_graph_adapter` (`src/graph_ports.py:782`) take a built
+   instance, have no factory argument and no `replace` parameter, and refuse a
+   duplicate name outright — shadowing is never possible. Unknown names raise
+   a loud `ValueError` in every registry.
+3. Env resolution is explicit and injectable where it exists: the env-reading
+   entry points take an injectable mapping — `configured_adapters(env)` and
+   `stack_from_env(env)` (`src/memory_stack.py:993,1164`),
+   `configured_graph_adapter(env)` (`src/graph_ports.py:822`),
+   `resolve_candidate_name`/`resolve_candidate_source` with `environ`
+   (`src/candidate_store.py:521,546`), `resolve_provider_name` and
+   `resolve_provider_config` with `environ` (`src/provider_config.py:407,307`),
+   and the `resolve_memory_graph_path(env, ...)` pattern
+   (`src/memory_graph.py:261`). The name-typed resolvers take **no** env:
+   `resolve_adapter(name)` (`src/memory_stack.py:982`) and
+   `resolve_graph_adapter(name)` (`src/graph_ports.py:809`) resolve an
+   explicit name against the registry and raise a loud `ValueError` listing
+   the known adapters on a miss — a typo must not look like a working
+   configuration.
 4. New feature inert by default: unset env → no adapter, no file, no write
    (`NAN_MEMORY_GRAPH_PATH` unset changes nothing; `relationships=None`).
 5. `dependencies = []` (`pyproject.toml:20`) unchanged; the three new modules
