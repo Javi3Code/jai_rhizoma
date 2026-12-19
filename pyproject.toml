@@ -60,6 +60,7 @@ py-modules = [
   "parallel",
   "jai_context_retrieval",
   "memory_stack",
+  "memory_identity",
   "memory_manager",
   "memory_reflection",
   "memory_prospective",

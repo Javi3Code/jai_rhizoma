@@ -1,0 +1,441 @@
+"""Focused contract tests for the canonical entity identity layer.
+
+Spec: ``odd/tasks/identity-ontology.md`` T2 (S2).
+
+Rules pinned here, through the public interface only:
+
+* ``canonical_key`` applies the exact documented rule (NFKC normalization,
+  ``str.casefold``, whitespace trim and internal-whitespace collapse), is
+  idempotent and deterministic across runs, and refuses blank/non-str input
+  loudly with the exact messages;
+* ``EntityIdentity`` is a frozen value: canonical key normalized, aliases
+  canonicalized, sorted, deduplicated and never holding the canonical itself;
+* ``IdentityRegistry`` resolves any surface form to its canonical key (or
+  ``None`` -- the documented not-found result -- when unknown), refuses
+  silently-rebinding alias/canonical bindings with ``IdentityConflictError``
+  before touching anything, folds a loser into a winner deterministically
+  through ``merge`` (unknown targets loud), and rejects bad input loudly;
+* ``IdentityLayerAdapter`` satisfies ``MemoryPort`` structurally (no import
+  of ``memory_stack`` needed), is in-memory only (no file, no env var, no
+  network), and importing the module registers nothing: the default
+  ``memory_stack`` registry stays empty;
+* explicit registration through ``memory_stack.register_adapter`` lets
+  identity records travel as ``Observation`` records through the layer stack.
+"""
+
+import os
+import subprocess
+import sys
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(REPO, "src")
+if SRC not in sys.path:
+    sys.path.insert(0, SRC)
+
+import memory_stack  # noqa: E402
+from memory_stack import (  # noqa: E402
+    MemoryPort,
+    MemoryStack,
+    Observation,
+    register_adapter,
+    resolve_adapter,
+)
+
+import memory_identity  # noqa: E402
+from memory_identity import (  # noqa: E402
+    EntityIdentity,
+    IdentityConflictError,
+    IdentityLayerAdapter,
+    IdentityRegistry,
+    canonical_key,
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_registry(monkeypatch):
+    """Every test starts from an empty adapter registry."""
+    monkeypatch.setattr(memory_stack, "ADAPTERS", {})
+
+
+def _run(script: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-c", script, SRC],
+        cwd=REPO,
+        env={"PYTHONPATH": SRC, "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+# --- canonical_key ----------------------------------------------------------
+
+
+def test_canonical_key_applies_the_documented_normalization_rule():
+    # trimming + casefold
+    assert canonical_key("  Alice Smith  ") == "alice smith"
+    # NFKC: ligature, fullwidth forms, roman numeral
+    assert canonical_key("ﬁle") == "file"
+    assert canonical_key("ＡＢＣ") == "abc"
+    assert canonical_key("Ⅻ") == "xii"
+    # casefold: ß folds to ss, so both spellings share one key
+    assert canonical_key("ß") == "ss"
+    assert canonical_key("SS") == "ss"
+    assert canonical_key("ß") == canonical_key("SS")
+    # accents fold with casefold
+    assert canonical_key("ÉCOLE Polytechnique") == "école polytechnique"
+    # whitespace: tabs/newlines collapse, NBSP becomes a plain space (NFKC),
+    # and internal runs collapse to a single separator
+    assert canonical_key("a\tb\n\nc") == "a b c"
+    assert canonical_key("A\u00a0B") == "a b"
+    assert canonical_key("  a   b \t c  ") == "a b c"
+    # separators inside a token survive: the rule collapses whitespace only
+    assert canonical_key("alice-smith") == "alice-smith"
+    assert canonical_key("alice_smith") == "alice_smith"
+
+
+def test_canonical_key_is_idempotent():
+    samples = [
+        "  Alice Smith  ",
+        "ÉCOLE Polytechnique",
+        "ﬁle",
+        "ß",
+        "ＡＢＣ",
+        "Ⅻ",
+        "a\tb\n\nc",
+        "A\u00a0B",
+        "alice-smith",
+    ]
+    for sample in samples:
+        once = canonical_key(sample)
+        assert canonical_key(once) == once, sample
+        assert canonical_key(canonical_key(once)) == once, sample
+    # a canonical key is already canonical
+    assert canonical_key("alice smith") == "alice smith"
+
+
+def test_canonical_key_is_deterministic_across_runs():
+    script = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import memory_identity\n"
+        "print(memory_identity.canonical_key('  ÉCOLE  ﬁleß '))\n"
+    )
+    first = _run(script)
+    second = _run(script)
+    assert first.returncode == 0, first.stderr
+    assert second.returncode == 0, second.stderr
+    assert first.stdout == second.stdout
+    assert first.stdout.strip() == "école filess"
+
+
+def test_canonical_key_rejects_blank_and_non_string_input_loudly():
+    for blank in ("", "   ", "\t\n "):
+        with pytest.raises(ValueError) as excinfo:
+            canonical_key(blank)
+        assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    for value, type_name in ((None, "NoneType"), (42, "int"), (b"x", "bytes"), (["a"], "list")):
+        with pytest.raises(ValueError) as excinfo:
+            canonical_key(value)
+        assert str(excinfo.value) == f"canonical_key needs a string, got {type_name}"
+
+
+# --- EntityIdentity ---------------------------------------------------------
+
+
+def test_entity_identity_is_a_frozen_normalized_value():
+    identity = EntityIdentity("  Alice Smith ")
+    assert identity.canonical == "alice smith"
+    assert identity.aliases == ()
+    identity = EntityIdentity("bob", ["Zeta", "alpha", "ALPHA", "bob", " bob "])
+    # aliases canonicalized, sorted, deduplicated, canonical never an alias
+    assert identity.canonical == "bob"
+    assert identity.aliases == ("alpha", "zeta")
+    with pytest.raises(FrozenInstanceError):
+        identity.canonical = "x"
+    with pytest.raises(FrozenInstanceError):
+        identity.aliases = ()
+
+
+def test_entity_identity_rejects_blank_and_non_string_aliases():
+    with pytest.raises(ValueError) as excinfo:
+        EntityIdentity("bob", ["  "])
+    assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    with pytest.raises(ValueError) as excinfo:
+        EntityIdentity("bob", [42])
+    assert str(excinfo.value) == "EntityIdentity aliases need strings, got int"
+    with pytest.raises(ValueError) as excinfo:
+        EntityIdentity(42)
+    assert str(excinfo.value) == "canonical_key needs a string, got int"
+    with pytest.raises(ValueError) as excinfo:
+        EntityIdentity("  ")
+    assert str(excinfo.value) == "canonical_key needs a non-blank string"
+
+
+# --- IdentityRegistry: register and resolve --------------------------------
+
+
+def test_register_binds_canonical_and_aliases_and_resolve_finds_them():
+    registry = IdentityRegistry()
+    identity = registry.register("  Alice Smith ", ["ALI", "alice-smith", "ALI"])
+    assert identity == EntityIdentity("alice smith", ("ali", "alice-smith"))
+    assert registry.canonicals == ("alice smith",)
+    assert registry.resolve("Alice Smith") == "alice smith"
+    assert registry.resolve("  ALI  ") == "alice smith"
+    assert registry.resolve("alice-smith") == "alice smith"
+    assert registry.aliases_of("alice smith") == ("ali", "alice-smith")
+    assert registry.aliases_of("ALICE SMITH") == ("ali", "alice-smith")
+
+
+def test_register_is_additive_for_an_existing_canonical():
+    registry = IdentityRegistry()
+    registry.register("alice", ["a"])
+    identity = registry.register("ALICE", ["b", "A"])
+    assert identity == EntityIdentity("alice", ("a", "b"))
+    assert registry.resolve("b") == "alice"
+    assert registry.resolve("a") == "alice"
+    assert registry.canonicals == ("alice",)
+    assert registry.aliases_of("alice") == ("a", "b")
+
+
+def test_register_refuses_an_alias_bound_to_another_canonical_and_touches_nothing():
+    registry = IdentityRegistry()
+    registry.register("alice", ["ali"])
+    before = (registry.resolve("ali"), registry.canonicals, registry.aliases_of("alice"))
+    with pytest.raises(IdentityConflictError) as excinfo:
+        registry.register("bob", ["ali"])
+    assert str(excinfo.value) == (
+        "identity registry: alias 'ali' is bound to canonical 'alice'; "
+        "refusing to rebind it to 'bob'"
+    )
+    assert (registry.resolve("ali"), registry.canonicals, registry.aliases_of("alice")) == before
+    assert registry.resolve("bob") is None
+
+
+def test_register_refuses_rebinding_a_canonical_and_touches_nothing():
+    # promoting an alias to a canonical would rebind it
+    registry = IdentityRegistry()
+    registry.register("alice", ["bob"])
+    with pytest.raises(IdentityConflictError) as excinfo:
+        registry.register("bob")
+    assert str(excinfo.value) == (
+        "identity registry: canonical 'bob' is bound as an alias of 'alice'; "
+        "refusing to rebind it"
+    )
+    assert registry.resolve("bob") == "alice"
+    assert registry.canonicals == ("alice",)
+    # aliasing an existing canonical to another canonical is the same rebind
+    registry.register("carol")
+    with pytest.raises(IdentityConflictError) as excinfo:
+        registry.register("dave", ["carol"])
+    assert str(excinfo.value) == (
+        "identity registry: alias 'carol' is bound to canonical 'carol'; "
+        "refusing to rebind it to 'dave'"
+    )
+    assert registry.resolve("carol") == "carol"
+    assert registry.canonicals == ("alice", "carol")
+    assert registry.resolve("dave") is None
+
+
+def test_register_rejects_bad_input_and_touches_nothing():
+    registry = IdentityRegistry()
+    with pytest.raises(ValueError) as excinfo:
+        registry.register("  ")
+    assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    with pytest.raises(ValueError) as excinfo:
+        registry.register(None)
+    assert str(excinfo.value) == "canonical_key needs a string, got NoneType"
+    with pytest.raises(ValueError) as excinfo:
+        registry.register("alice", "abc")
+    assert str(excinfo.value) == (
+        "identity registry register: aliases must be an iterable of strings, "
+        "not a single string 'abc'"
+    )
+    with pytest.raises(ValueError) as excinfo:
+        registry.register("alice", 42)
+    assert str(excinfo.value) == (
+        "identity registry register: aliases must be an iterable of strings"
+    )
+    with pytest.raises(ValueError) as excinfo:
+        registry.register("alice", ["  "])
+    assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    with pytest.raises(ValueError) as excinfo:
+        registry.register("alice", [None])
+    assert str(excinfo.value) == (
+        "identity registry register: aliases need strings, got NoneType"
+    )
+    assert registry.canonicals == ()
+    assert registry.resolve("alice") is None
+
+
+def test_resolve_returns_none_for_unknown_names_and_rejects_blank_input():
+    registry = IdentityRegistry()
+    registry.register("alice", ["ali"])
+    assert registry.resolve("nobody") is None
+    assert registry.resolve("ALIASES") is None
+    # blank input is a loud ValueError, never a silent None
+    with pytest.raises(ValueError) as excinfo:
+        registry.resolve("   ")
+    assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    with pytest.raises(ValueError) as excinfo:
+        registry.resolve(None)
+    assert str(excinfo.value) == "canonical_key needs a string, got NoneType"
+
+
+def test_aliases_of_returns_sorted_aliases_and_rejects_unknown_canonicals():
+    registry = IdentityRegistry()
+    registry.register("alice", ["zeta", "alpha"])
+    registry.register("bob")
+    assert registry.aliases_of("bob") == ()
+    assert registry.aliases_of("ALICE") == ("alpha", "zeta")
+    with pytest.raises(ValueError) as excinfo:
+        registry.aliases_of("nobody")
+    assert str(excinfo.value) == "identity registry aliases_of: unknown canonical 'nobody'"
+    with pytest.raises(ValueError) as excinfo:
+        registry.aliases_of("  ")
+    assert str(excinfo.value) == "canonical_key needs a non-blank string"
+
+
+# --- IdentityRegistry: merge ------------------------------------------------
+
+
+def test_merge_folds_the_loser_into_the_winner_deterministically():
+    registry = IdentityRegistry()
+    registry.register("alpha", ["a1"])
+    registry.register("beta", ["b1", "b2"])
+    merged = registry.merge("  ALPHA ", "BETA")
+    assert merged == EntityIdentity("alpha", ("a1", "b1", "b2", "beta"))
+    assert registry.canonicals == ("alpha",)
+    # later resolution: every loser surface form now resolves to the winner
+    assert registry.resolve("beta") == "alpha"
+    assert registry.resolve("b1") == "alpha"
+    assert registry.resolve("B2") == "alpha"
+    assert registry.aliases_of("alpha") == ("a1", "b1", "b2", "beta")
+    with pytest.raises(ValueError) as excinfo:
+        registry.aliases_of("beta")
+    assert str(excinfo.value) == "identity registry aliases_of: unknown canonical 'beta'"
+    # the folded canonical cannot re-enter as a canonical: loud, never silent
+    with pytest.raises(IdentityConflictError) as excinfo:
+        registry.register("beta")
+    assert str(excinfo.value) == (
+        "identity registry: canonical 'beta' is bound as an alias of 'alpha'; "
+        "refusing to rebind it"
+    )
+    # merge(winner, winner) is a documented no-op
+    assert registry.merge("alpha", "alpha") == EntityIdentity("alpha", ("a1", "b1", "b2", "beta"))
+    assert registry.canonicals == ("alpha",)
+    # determinism: the same scenario on a second registry yields the same identity
+    twin = IdentityRegistry()
+    twin.register("alpha", ["a1"])
+    twin.register("beta", ["b1", "b2"])
+    assert twin.merge("alpha", "beta") == merged
+
+
+def test_merge_rejects_unknown_targets_and_touches_nothing():
+    registry = IdentityRegistry()
+    registry.register("alpha")
+    before = (registry.canonicals, registry.aliases_of("alpha"))
+    with pytest.raises(ValueError) as excinfo:
+        registry.merge("alpha", "ghost")
+    assert str(excinfo.value) == "identity registry merge: unknown canonical 'ghost'"
+    with pytest.raises(ValueError) as excinfo:
+        registry.merge("ghost", "alpha")
+    assert str(excinfo.value) == "identity registry merge: unknown canonical 'ghost'"
+    with pytest.raises(ValueError) as excinfo:
+        registry.merge("  ", "alpha")
+    assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    assert (registry.canonicals, registry.aliases_of("alpha")) == before
+
+
+# --- IdentityLayerAdapter: structural port conformance ----------------------
+
+
+def test_adapter_satisfies_the_memory_port_protocol_structurally():
+    adapter = IdentityLayerAdapter()
+    assert isinstance(adapter, MemoryPort)
+    assert adapter.name == "identity"
+    assert callable(adapter.read) and callable(adapter.write)
+    # each adapter owns a fresh registry; an injected one is used as-is
+    assert isinstance(adapter.registry, IdentityRegistry)
+    custom = IdentityRegistry()
+    assert IdentityLayerAdapter(registry=custom).registry is custom
+    for bad_name in ("", "   ", None, 42):
+        with pytest.raises(ValueError) as excinfo:
+            IdentityLayerAdapter(bad_name)
+        assert str(excinfo.value) == "identity layer adapter needs a non-empty string name"
+
+
+def test_adapter_round_trips_records_in_memory_and_validates_loudly():
+    adapter = IdentityLayerAdapter()
+    record = Observation(id="alice", title="Alice", content="entity record", source="identity")
+    assert adapter.write([record]) == 1
+    assert adapter.read("alice") == (record,)
+    assert adapter.read("nobody") == ()
+    assert adapter.write([]) == 0
+    # last write wins per id; the record travels untouched
+    replacement = Observation(id="alice", title="Alice", content="updated", source="identity")
+    assert adapter.write([replacement]) == 1
+    assert adapter.read("alice") == (replacement,)
+    # loud refusals, all before any mutation
+    with pytest.raises(ValueError) as excinfo:
+        adapter.read(42)
+    assert str(excinfo.value) == "identity layer read needs a string key"
+
+    class NoId:
+        pass
+
+    with pytest.raises(ValueError) as excinfo:
+        adapter.write([NoId()])
+    assert str(excinfo.value) == (
+        "identity layer write needs items with a non-empty string id, got None"
+    )
+    with pytest.raises(ValueError) as excinfo:
+        adapter.write([Observation(id="  ", title="t", content="c")])
+    assert str(excinfo.value) == (
+        "identity layer write needs items with a non-empty string id, got '  '"
+    )
+    # the rejected batch stored nothing: the previous record is untouched
+    assert adapter.read("alice") == (replacement,)
+    assert adapter.read("  ") == ()
+
+
+# --- inertness and the wire-through proof -----------------------------------
+
+
+def test_importing_the_module_registers_nothing_in_the_default_registry():
+    script = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import memory_identity\n"
+        "import memory_stack as m\n"
+        "assert m.ADAPTERS == {}, m.ADAPTERS\n"
+        "try:\n"
+        "    m.resolve_adapter('identity')\n"
+        "except ValueError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('identity must not resolve before registration')\n"
+        "print('ok')\n"
+    )
+    completed = _run(script)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "ok"
+
+
+def test_explicit_registration_lets_identity_records_travel_through_the_stack():
+    adapter = IdentityLayerAdapter()
+    register_adapter("identity", adapter)
+    resolved = resolve_adapter("identity")
+    assert resolved is adapter
+    assert resolve_adapter("IDENTITY") is adapter
+    record = Observation(id="alice", title="Alice", content="entity", source="identity")
+    assert resolved.write([record]) == 1
+    assert resolved.read("alice") == (record,)
+    # MemoryStack composes LAYER_ORDER names only (pinned in test_memory_layers),
+    # so the identity layer travels through the registry and the port protocol,
+    # never through stack composition.
+    with pytest.raises(ValueError, match=r"identity"):
+        MemoryStack({"identity": IdentityLayerAdapter()})
