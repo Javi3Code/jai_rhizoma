@@ -20,7 +20,23 @@ Rules pinned here, through the public interface only:
   network), and importing the module registers nothing: the default
   ``memory_stack`` registry stays empty;
 * explicit registration through ``memory_stack.register_adapter`` lets
-  identity records travel as ``Observation`` records through the layer stack.
+  identity records travel as ``Observation`` records through the layer stack;
+* ``canonicalize_key`` resolves a registered surface form to its registered
+  canonical key through ``IdentityRegistry.resolve``, passes an unknown
+  surface form through canonicalized (never registered, never refused), and
+  refuses blank/non-str input with ``canonical_key``'s exact messages;
+* ``canonicalize_relation_record`` returns a new record with canonical
+  entity keys for the relation-record shape ``RelationalMemoryAdapter``
+  writes (an ``id`` of ``subject|predicate|object``), leaving the input
+  record untouched, copying every non-entity field, passing the predicate
+  verbatim, rejecting malformed ids and blank entity keys loudly, and
+  recording no resolution provenance on the record;
+* ``IdentityLayerAdapter`` canonicalizes relation records on ``write`` only
+  when a registry is injected explicitly: with no injected registry it stores
+  whatever it gets (the unchanged contract), relation-shaped records are
+  stored under their canonical ids, every other record travels by its exact
+  id, and a rejected canonicalization stores nothing and mutates no registry
+  state.
 """
 
 import os
@@ -51,6 +67,8 @@ from memory_identity import (  # noqa: E402
     IdentityLayerAdapter,
     IdentityRegistry,
     canonical_key,
+    canonicalize_key,
+    canonicalize_relation_record,
 )
 
 
@@ -439,3 +457,272 @@ def test_explicit_registration_lets_identity_records_travel_through_the_stack():
     # never through stack composition.
     with pytest.raises(ValueError, match=r"identity"):
         MemoryStack({"identity": IdentityLayerAdapter()})
+
+
+# --- canonicalize_key: registry-aware entity-key canonicalization -----------
+
+
+def test_canonicalize_key_resolves_registered_surface_forms_to_their_canonical():
+    registry = IdentityRegistry()
+    registry.register("  Alice Smith ", ["ALI", "alice-smith"])
+    before = (registry.canonicals, registry.aliases_of("alice smith"))
+    # a registered alias resolves to the registered canonical
+    assert canonicalize_key("  ALI ", registry) == "alice smith"
+    assert canonicalize_key("alice-smith", registry) == "alice smith"
+    # a registered canonical resolves to itself
+    assert canonicalize_key("ALICE SMITH", registry) == "alice smith"
+    # canonicalization never mutates the registry: it only resolves
+    assert (registry.canonicals, registry.aliases_of("alice smith")) == before
+
+
+def test_canonicalize_key_passes_unknown_keys_through_canonicalized_and_never_registers():
+    registry = IdentityRegistry()
+    # an unknown surface form is normalized by the canonical_key rule and
+    # returned: not refused, not bound, not registered
+    assert canonicalize_key("  BOB ", registry) == "bob"
+    assert registry.canonicals == ()
+    assert registry.resolve("bob") is None
+    # the same holds next to existing bindings: nothing is invented
+    registry.register("alice", ["ali"])
+    assert canonicalize_key("zed", registry) == "zed"
+    assert canonicalize_key("  ZED ", registry) == "zed"
+    assert registry.canonicals == ("alice",)
+    assert registry.resolve("zed") is None
+    assert registry.resolve("  ZED ") is None
+
+
+def test_canonicalize_key_rejects_blank_and_non_string_input_exactly_like_canonical_key():
+    registry = IdentityRegistry()
+    registry.register("alice", ["ali"])
+    for blank in ("", "   ", "\t\n "):
+        with pytest.raises(ValueError) as excinfo:
+            canonicalize_key(blank, registry)
+        assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    for value, type_name in ((None, "NoneType"), (42, "int"), (b"x", "bytes")):
+        with pytest.raises(ValueError) as excinfo:
+            canonicalize_key(value, registry)
+        assert str(excinfo.value) == f"canonical_key needs a string, got {type_name}"
+    # a rejected call leaves the registry exactly as it was
+    assert registry.canonicals == ("alice",)
+    assert registry.resolve("alice") == "alice"
+
+
+def test_canonicalize_key_is_idempotent_and_deterministic():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    once = canonicalize_key("  ALI ", registry)
+    assert once == "alice smith"
+    assert canonicalize_key(once, registry) == once
+    assert canonicalize_key("  ALI ", registry) == once
+    # an unknown key: the canonical form is stable and repeatable
+    unknown = canonicalize_key("  Nobody  ", registry)
+    assert unknown == "nobody"
+    assert canonicalize_key(unknown, registry) == unknown
+
+
+# --- canonicalize_relation_record --------------------------------------------
+
+
+def _relation_record(source="ali", relation="knows", target="bob", **extra):
+    """A record in the exact shape ``RelationalMemoryAdapter`` writes."""
+    return Observation(
+        id=f"{source}|{relation}|{target}",
+        title=relation,
+        content=f"{source} {relation} {target}",
+        source=source,
+        **extra,
+    )
+
+
+def test_canonicalize_relation_record_returns_a_new_record_with_canonical_entity_keys():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    registry.register("bob")
+    record = _relation_record(
+        tags=("x", "y"), valid_from="2026-01-01T00:00:00+00:00", salience=0.5, valence=-0.5
+    )
+    result = canonicalize_relation_record(record, registry)
+    # a new record, never the input object
+    assert result is not record
+    # the entity keys are canonicalized through the registry
+    assert result.id == "alice smith|knows|bob"
+    assert result.source == "alice smith"
+    assert result.content == "alice smith knows bob"
+    # the predicate travels verbatim (never canonicalized), whatever its spelling
+    odd = _relation_record(relation="KNOWS  IT")
+    odd_result = canonicalize_relation_record(odd, registry)
+    assert odd_result.title == "KNOWS  IT"
+    assert odd_result.id == "alice smith|KNOWS  IT|bob"
+    # every non-entity field is copied verbatim
+    assert result.title == "knows"
+    assert result.tags == ("x", "y")
+    assert result.valid_from == "2026-01-01T00:00:00+00:00"
+    assert result.salience == 0.5
+    assert result.valence == -0.5
+    # the input record is untouched: canonicalization never mutates it
+    assert record.id == "ali|knows|bob"
+    assert record.source == "ali"
+    assert record.content == "ali knows bob"
+    # the registry is untouched: canonicalization only resolves
+    assert registry.canonicals == ("alice smith", "bob")
+    assert registry.aliases_of("alice smith") == ("ali",)
+
+
+def test_canonicalize_relation_record_passes_unknown_entity_keys_through_canonicalized():
+    registry = IdentityRegistry()
+    record = _relation_record(source="  ALI  ", target="BOB")
+    result = canonicalize_relation_record(record, registry)
+    # unknown keys are normalized by the canonical_key rule, never bound
+    assert result.id == "ali|knows|bob"
+    assert result.source == "ali"
+    assert result.content == "ali knows bob"
+    assert registry.canonicals == ()
+    assert registry.resolve("ali") is None
+    # the input is untouched
+    assert record.id == "  ALI  |knows|BOB"
+
+
+def test_canonicalize_relation_record_is_idempotent_and_deterministic():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    record = _relation_record()
+    once = canonicalize_relation_record(record, registry)
+    twice = canonicalize_relation_record(once, registry)
+    assert twice == once
+    assert twice.id == once.id == "alice smith|knows|bob"
+    # repeatable: the same input always yields the same record
+    assert canonicalize_relation_record(record, registry) == once
+    # idempotent even on an already-canonical record with unknown keys
+    plain = canonicalize_relation_record(_relation_record(source="zed"), IdentityRegistry())
+    assert plain.id == "zed|knows|bob"
+    assert canonicalize_relation_record(plain, IdentityRegistry()) == plain
+
+
+def test_canonicalize_relation_record_rejects_malformed_ids_loudly():
+    registry = IdentityRegistry()
+    registry.register("alice", ["ali"])
+    # the supported shape is exactly "subject|predicate|object": one, two or
+    # four-plus segments are not a relation record in the shipped shape
+    for bad_id in ("alice", "a|knows", "a|knows|bob|extra"):
+        record = Observation(id=bad_id, title="knows", content="x", source="a")
+        with pytest.raises(ValueError) as excinfo:
+            canonicalize_relation_record(record, registry)
+        assert str(excinfo.value) == (
+            "identity relation canonicalization: record id must have the shape "
+            f"'subject|predicate|object', got {bad_id!r}"
+        )
+    # a refused record leaves the registry untouched
+    assert registry.canonicals == ("alice",)
+
+
+def test_canonicalize_relation_record_rejects_a_non_string_id_loudly():
+    record = Observation(id=42, title="knows", content="x", source="a")
+    with pytest.raises(ValueError) as excinfo:
+        canonicalize_relation_record(record, IdentityRegistry())
+    assert str(excinfo.value) == (
+        "identity relation canonicalization: record id must be a string, got int"
+    )
+
+
+def test_canonicalize_relation_record_rejects_blank_entity_keys_with_canonical_key_messages():
+    registry = IdentityRegistry()
+    registry.register("alice", ["ali"])
+    # a blank subject or object is a blank entity key: canonical_key's exact message
+    for blank_id in ("|knows|bob", "ali|knows|", "  |knows|bob"):
+        record = Observation(id=blank_id, title="knows", content="x", source="ali")
+        with pytest.raises(ValueError) as excinfo:
+            canonicalize_relation_record(record, registry)
+        assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    # the refusal happens before any mutation, registry included
+    assert registry.canonicals == ("alice",)
+    assert registry.resolve("ali") == "alice"
+
+
+# --- IdentityLayerAdapter: opt-in canonicalization on write ------------------
+
+
+def test_adapter_without_an_explicit_registry_stores_relation_records_unchanged():
+    adapter = IdentityLayerAdapter()
+    record = _relation_record()
+    assert adapter.write([record]) == 1
+    # stored addressed by the exact id, untouched: no registry was injected
+    assert adapter.read("ali|knows|bob") == (record,)
+    assert adapter.read("alice|knows|bob") == ()
+    assert adapter.registry.canonicals == ()
+    # the input record is untouched
+    assert record.id == "ali|knows|bob"
+
+
+def test_adapter_with_an_explicit_registry_canonicalizes_relation_records_on_write():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    adapter = IdentityLayerAdapter(registry=registry)
+    record = _relation_record()
+    assert adapter.write([record]) == 1
+    # the stored record carries canonical entity keys and is addressed by them
+    stored = adapter.read("alice smith|knows|bob")
+    assert len(stored) == 1
+    canonical = stored[0]
+    assert canonical.id == "alice smith|knows|bob"
+    assert canonical.source == "alice smith"
+    assert canonical.content == "alice smith knows bob"
+    assert canonical.title == "knows"
+    # the raw surface form no longer addresses the record
+    assert adapter.read("ali|knows|bob") == ()
+    # the input record is untouched, and canonicalization never mutates the registry
+    assert record.id == "ali|knows|bob"
+    assert record.source == "ali"
+    assert registry.canonicals == ("alice smith",)
+    assert registry.aliases_of("alice smith") == ("ali",)
+    # idempotent through the port: writing the canonical record again stores it as-is
+    assert adapter.write([canonical]) == 1
+    assert adapter.read("alice smith|knows|bob") == (canonical,)
+
+
+def test_adapter_with_an_explicit_registry_stores_non_relation_records_unchanged():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    adapter = IdentityLayerAdapter(registry=registry)
+    # an identity record (not relation-shaped) travels by its exact id
+    record = Observation(id="  ALI ", title="Alice", content="entity record", source="identity")
+    assert adapter.write([record]) == 1
+    assert adapter.read("  ALI ") == (record,)
+    assert adapter.read("alice smith") == ()
+    # and a two-segment id is not canonicalized either: the supported shape is
+    # exactly "subject|predicate|object"
+    pair = Observation(id="ali|knows", title="knows", content="ali knows", source="ali")
+    assert adapter.write([pair]) == 1
+    assert adapter.read("ali|knows") == (pair,)
+
+
+def test_adapter_canonicalization_rejects_a_bad_batch_loudly_and_stores_nothing():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    adapter = IdentityLayerAdapter(registry=registry)
+    keeper = Observation(id="keep", title="t", content="c", source="identity")
+    assert adapter.write([keeper]) == 1
+    good = _relation_record()
+    blank_subject = Observation(id="|knows|bob", title="knows", content="x", source="")
+    with pytest.raises(ValueError) as excinfo:
+        adapter.write([good, blank_subject])
+    assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    # the rejected batch stored nothing and canonicalized nothing
+    assert adapter.read("keep") == (keeper,)
+    assert adapter.read("alice smith|knows|bob") == ()
+    assert adapter.read("ali|knows|bob") == ()
+    assert registry.canonicals == ("alice smith",)
+
+
+def test_adapter_canonicalization_collision_is_last_write_wins():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    adapter = IdentityLayerAdapter(registry=registry)
+    first = _relation_record(source="ali", target="bob")
+    second = _relation_record(source="ALI", target="bob")  # canonicalizes to the same id
+    assert adapter.write([first]) == 1
+    assert adapter.write([second]) == 1
+    # both canonicalize to "alice smith|knows|bob": the documented
+    # last-write-wins rule applies to canonical ids too
+    stored = adapter.read("alice smith|knows|bob")
+    assert len(stored) == 1
+    assert stored[0].content == "alice smith knows bob"

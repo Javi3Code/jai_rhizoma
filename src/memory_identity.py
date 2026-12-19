@@ -1,6 +1,7 @@
 """Canonical entity identity for the memory stack: keys, aliases, resolution.
 
-Spec: ``odd/tasks/identity-ontology.md`` T2 (S2).
+Spec: ``odd/tasks/identity-ontology.md`` T2 (S2); canonicalization wiring:
+``odd/tasks/identity-ontology-wiring.md`` W3 (S3).
 
 This module is the identity layer of the layered memory stack. Its job is
 narrow and deterministic: turn any entity surface form into one canonical
@@ -15,6 +16,33 @@ or the network, and leaves the default ``memory_stack`` registry empty. The
 layer joins the stack only when a caller registers it explicitly through
 ``memory_stack.register_adapter``.
 
+Identity canonicalization of entity fields (W3) builds on the registry
+without weakening any invariant above:
+
+* ``canonicalize_key(entity_key, registry)`` resolves a registered surface
+  form to its registered canonical key; an unknown surface form is returned
+  canonicalized and is never registered -- the registry is never mutated and
+  no identity is invented;
+* ``canonicalize_relation_record(record, registry)`` returns a new record
+  with canonical entity keys for the relation-record shape ``memory_stack``'s
+  ``RelationalMemoryAdapter`` writes -- an ``id`` of
+  ``subject|predicate|object`` -- leaving the input record untouched;
+* ``IdentityLayerAdapter`` canonicalizes relation records on ``write`` only
+  when a registry is injected explicitly; with no injected registry it
+  stores whatever it gets, unchanged.
+
+Canonicalization is read-only: it never registers, merges or mutates a
+registry, so it can never silently rebind a surface form --
+``IdentityConflictError`` on ``register``/``merge``, raised before any
+mutation, remains the only conflict enforcement. The shipped ``Observation``
+carries no metadata mapping and its exact field set is a shape invariant of
+the stack, so canonicalization records no resolution provenance on a record:
+the canonicalized record is indistinguishable from one written with canonical
+keys from the start, and alias provenance lives in the registry
+(``resolve``/``aliases_of``). Loud refusals are documented per function:
+``canonical_key``'s exact messages for blank or non-string keys, and shape
+messages naming the offending id for relation records.
+
 Structural ``MemoryPort`` conformance: ``IdentityLayerAdapter`` satisfies
 the ``memory_stack`` port protocol -- a ``name``, ``read(key) -> tuple of
 observations`` and ``write(items) -> int`` -- by having those members: no
@@ -27,7 +55,7 @@ The standard library is the entire dependency list -- ``unicodedata``,
 """
 
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from typing import (
     TYPE_CHECKING,
     Dict,
@@ -312,6 +340,84 @@ class IdentityRegistry:
         return identity
 
 
+def canonicalize_key(entity_key: str, registry: IdentityRegistry) -> str:
+    """The canonical key *entity_key* belongs to in *registry*, canonicalized when unknown.
+
+    Resolution goes through ``registry.resolve``: a registered surface form
+    -- a canonical key or an alias, in any spelling ``canonical_key``
+    normalizes the same way -- returns its registered canonical key. An
+    unknown surface form is never registered and never refused: it is
+    normalized by the ``canonical_key`` rule and returned as-is, so the
+    registry is never mutated and no identity is invented. Canonicalizing
+    the same unknown key always yields the same canonical-form key.
+
+    Loud refusals are ``canonical_key``'s, exactly: a non-string raises
+    ``ValueError("canonical_key needs a string, got <type>")`` and a blank
+    string raises ``ValueError("canonical_key needs a non-blank string")``.
+    """
+    key = canonical_key(entity_key)
+    resolved = registry.resolve(key)
+    return key if resolved is None else resolved
+
+
+def canonicalize_relation_record(
+    record: "Observation", registry: IdentityRegistry
+) -> "Observation":
+    """A new relation record with every entity key canonicalized through *registry*.
+
+    The supported record shape is exactly the one ``memory_stack``'s
+    ``RelationalMemoryAdapter`` writes: an ``id`` of
+    ``"subject|predicate|object"`` (its ``(source, relation, target)``
+    triple), ``title`` the predicate, ``content`` ``"subject predicate
+    object"`` and ``source`` the subject. The shipped shape has no
+    ``subject``/``object`` fields and no list fields, and ``Observation``
+    carries no metadata mapping, so canonicalization supports exactly that
+    triple and records no resolution provenance on the record: the
+    canonicalized record is indistinguishable from one written with canonical
+    keys from the start. Alias provenance lives in the registry
+    (``resolve``/``aliases_of``), which canonicalization never mutates.
+
+    The input record is never mutated. The returned record carries canonical
+    entity keys in ``id``, ``content`` and ``source``; the predicate (``title``
+    and the middle ``id`` segment) travels verbatim -- predicates are not
+    entity keys -- and every other field (``tags``, ``valid_from``,
+    ``salience``, ``valence``) is copied as-is. Canonicalization is
+    deterministic and idempotent: canonicalizing an already-canonical record
+    returns an equal record.
+
+    Entity keys are canonicalized with ``canonicalize_key``: a registered
+    surface form resolves to its registered canonical, an unknown one is
+    normalized and passes through without being registered. Loud refusals:
+    a non-string ``id``, or an ``id`` that is not exactly
+    ``"subject|predicate|object"``, raises ``ValueError`` naming the
+    offending id; a blank entity key raises ``canonical_key``'s exact blank
+    message. A refusal happens before any mutation, and the registry is never
+    mutated by canonicalization -- it only resolves, so it can never silently
+    rebind a surface form.
+    """
+    record_id = record.id
+    if not isinstance(record_id, str):
+        raise ValueError(
+            f"identity relation canonicalization: record id must be a string, "
+            f"got {type(record_id).__name__}"
+        )
+    parts = record_id.split("|")
+    if len(parts) != 3:
+        raise ValueError(
+            "identity relation canonicalization: record id must have the shape "
+            f"'subject|predicate|object', got {record_id!r}"
+        )
+    subject = canonicalize_key(parts[0], registry)
+    predicate = parts[1]
+    object_key = canonicalize_key(parts[2], registry)
+    return dataclass_replace(
+        record,
+        id=f"{subject}|{predicate}|{object_key}",
+        content=f"{subject} {predicate} {object_key}",
+        source=subject,
+    )
+
+
 class IdentityLayerAdapter:
     """In-memory ``MemoryPort`` carrying identity records; inert until registered.
 
@@ -332,6 +438,25 @@ class IdentityLayerAdapter:
     store untouched. The adapter owns a fresh ``IdentityRegistry`` unless one
     is injected, and exposes it via ``registry`` so callers can register and
     resolve identities alongside the records that travel through the port.
+
+    Canonicalization on write is opt-in and explicit: when an
+    ``IdentityRegistry`` is injected, ``write`` canonicalizes the entity keys
+    of every relation-shaped record (an ``id`` of exactly
+    ``subject|predicate|object``) through ``canonicalize_relation_record``
+    and stores the result under its canonical ``id``; every other record is
+    stored unchanged, addressed by its exact ``id``. With no injected
+    registry the adapter owns a fresh one and ``write`` stores whatever it
+    gets, unchanged -- the contract every caller without canonicalization
+    needs.
+
+    Canonicalization only resolves: it never registers, merges or mutates the
+    registry, so it can never silently rebind a surface form, and a refused
+    canonicalization (a blank entity key) stores nothing and leaves both the
+    store and the registry exactly as they were. The registry's loud
+    ``IdentityConflictError`` on explicit ``register``/``merge`` -- which runs
+    before any mutation -- remains the only conflict enforcement; this adapter
+    adds no path that bypasses it. Two records canonicalizing to the same id
+    collide under the documented last-write-wins rule.
     """
 
     def __init__(
@@ -346,6 +471,10 @@ class IdentityLayerAdapter:
             )
         self._name = name
         self._registry = IdentityRegistry() if registry is None else registry
+        # Canonicalization on write is opt-in and explicit: it engages only
+        # when a registry is injected. An adapter that owns a fresh registry
+        # stores whatever it gets, unchanged.
+        self._canonicalizes_on_write = registry is not None
         self._records: Dict[str, "Observation"] = {}
 
     @property
@@ -368,7 +497,14 @@ class IdentityLayerAdapter:
         """Store every item under its ``id`` (last write wins); return the count.
 
         Validation runs over the whole batch before the first store, so a
-        rejected batch leaves the store exactly as it was.
+        rejected batch leaves the store exactly as it was. When an
+        ``IdentityRegistry`` was injected explicitly, every relation-shaped
+        record (an ``id`` of exactly ``subject|predicate|object``) is
+        canonicalized through ``canonicalize_relation_record`` before storing
+        and stored under its canonical ``id``; every other record is stored
+        unchanged, addressed by its exact ``id``. Canonicalization only
+        resolves -- it never mutates the registry -- and a refused
+        canonicalization (a blank entity key) stores nothing.
         """
         batch = tuple(items)
         for item in batch:
@@ -378,6 +514,13 @@ class IdentityLayerAdapter:
                     "identity layer write needs items with a non-empty string "
                     f"id, got {item_id!r}"
                 )
+        if self._canonicalizes_on_write:
+            batch = tuple(
+                canonicalize_relation_record(item, self._registry)
+                if len(item.id.split("|")) == 3
+                else item
+                for item in batch
+            )
         for item in batch:
             self._records[item.id] = item
         return len(batch)
