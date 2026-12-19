@@ -19,6 +19,20 @@ pointed at temp directories, so the real user home is never touched:
   the installer owns, keeping the settings file and unrelated skills;
 - unknown options exit 2, `--help` exits 0 and describes the new behavior.
 
+The suite profile (odd/tasks/product-evolution.md, E8, S16) adds, pinned below:
+
+- the CLI launchers `~/.local/bin/rhiz` and the legacy alias `~/.local/bin/jai-ctx`,
+  POSIX sh shims carrying the ownership marker `# rhizoma-launcher: <name>`,
+  created/updated/unchanged and never clobbering a foreign file (conflict, exit 1);
+- the local-first bootstrap: the settings path resolved from the shipped chain
+  (RHIZOMA_SETTINGS > SMART_RETRIEVAL_SETTINGS > rhizoma.json > legacy files) is
+  kept byte-identical when it exists, written by the shipped `rhiz init` when it
+  does not, refused loudly (exit 1) when malformed, and `rhiz doctor --no-probe`
+  always reports into the installer output;
+- idempotency: a second run reports everything unchanged with byte-identical files;
+- `--uninstall` removes the launchers the installer owns (marker-detected) and
+  keeps foreign ones; `--dry-run` leaves the whole fake home tree byte-identical.
+
 The repository skills are local-only material (`.agents/` is git-ignored), so
 a published clone has none: the zero-skills clean-clone case is pinned
 explicitly by the fresh-install test — the installer exits 0, installs no skill
@@ -28,6 +42,7 @@ source skip there instead of failing.
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -62,7 +77,9 @@ def repo_skill_names() -> list[str]:
     )
 
 
-def run_install(home: Path, pi_home: Path, *args: str) -> subprocess.CompletedProcess:
+def run_install(
+    home: Path, pi_home: Path, *args: str, extra_env: dict | None = None
+) -> subprocess.CompletedProcess:
     """Run install.sh against a fake home; never the real one.
 
     cwd is the fake home, not the repository: kept there for isolation. The
@@ -70,6 +87,10 @@ def run_install(home: Path, pi_home: Path, *args: str) -> subprocess.CompletedPr
     resolve_cache_path expands a leading `~` now (pinned by
     tests/test_cache_path_expansion.py), so a cwd inside the repository no
     longer risks a literal `~/.engram/` directory in the worktree either way.
+
+    `extra_env` layers additional variables (e.g. RHIZOMA_SETTINGS for the
+    suite-profile bootstrap pins) over the scrubbed environment; the credential
+    scrub still applies to the base environment only.
     """
     env = dict(os.environ)
     env["HOME"] = str(home)
@@ -79,6 +100,8 @@ def run_install(home: Path, pi_home: Path, *args: str) -> subprocess.CompletedPr
     for key in list(env):
         if "API_KEY" in key.upper():
             env.pop(key)
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         ["bash", str(INSTALL_SH), *args],
         cwd=str(home),
@@ -106,6 +129,228 @@ def ext_dir(pi_home: Path) -> Path:
 
 def skills_dir(home: Path) -> Path:
     return home / ".agents" / "skills"
+
+
+def launcher_path(home: Path, name: str) -> Path:
+    return home / ".local" / "bin" / name
+
+
+def home_snapshot(root: Path):
+    """Every file's relative path and bytes, plus every directory, under `root`."""
+    files = {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+    dirs = sorted(
+        str(path.relative_to(root)) for path in root.rglob("*") if path.is_dir()
+    )
+    return files, dirs
+
+
+# --- suite profile (product-evolution E8, S16): launchers -------------------
+
+
+def test_full_run_creates_launchers_skills_extension_and_settings(home, pi_home):
+    result = run_install(home, pi_home)
+    assert result.returncode == 0, result.stderr
+
+    for name in ("rhiz", "jai-ctx"):
+        launch = launcher_path(home, name)
+        assert launch.is_file(), f"the {name} launcher was not created"
+        assert os.access(launch, os.X_OK), f"the {name} launcher is not executable"
+        text = launch.read_text(encoding="utf-8")
+        # The ownership marker and the resolution rules the shim carries.
+        assert f"# rhizoma-launcher: {name}" in text, (
+            f"the {name} launcher does not carry its ownership marker"
+        )
+        assert f'PYTHONPATH="{REPO_ROOT}/src"' in text, (
+            f"the {name} launcher does not point PYTHONPATH at the repo src"
+        )
+        assert '"${RHIZOMA_PYTHON:-python3}" -m rhizoma_cli' in text, (
+            f"the {name} launcher does not resolve RHIZOMA_PYTHON before python3"
+        )
+
+    # The existing surfaces are still installed beside the launchers.
+    for name in EXT_MANIFEST:
+        assert (ext_dir(pi_home) / name).is_file(), f"missing {name}"
+    assert (pi_home / "rhizoma.json").is_file(), "rhizoma.json was not written"
+    # The bootstrap ran the shipped doctor into the report.
+    assert "doctor:" in result.stdout, "the doctor report is missing"
+
+
+def test_launcher_runs_and_answers_help(home, pi_home):
+    """The installed shim works through PATH with RHIZOMA_PYTHON set."""
+    result = run_install(home, pi_home)
+    assert result.returncode == 0, result.stderr
+
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    env["RHIZOMA_PYTHON"] = sys.executable
+    env["PATH"] = f"{home / '.local' / 'bin'}:{env['PATH']}"
+    for key in list(env):
+        if "API_KEY" in key.upper():
+            env.pop(key)
+    for name in ("rhiz", "jai-ctx"):
+        proc = subprocess.run(
+            [name, "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=str(home),
+        )
+        assert proc.returncode == 0, f"{name} --help failed: {proc.stderr}"
+        assert "rhiz" in proc.stdout, f"{name} --help does not answer: {proc.stdout}"
+        assert "search" in proc.stdout, (
+            f"{name} --help does not list the subcommands: {proc.stdout}"
+        )
+
+
+def test_foreign_launcher_is_a_conflict_and_left_untouched(home, pi_home):
+    """A foreign file at a launcher path is never overwritten: conflict, exit 1."""
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    foreign = bin_dir / "rhiz"
+    blob = b"#!/bin/sh\necho foreign rhiz of someone else\n"
+    foreign.write_bytes(blob)
+
+    result = run_install(home, pi_home)
+    assert result.returncode != 0, "a foreign launcher did not fail the install"
+    assert "conflict" in result.stdout, "the conflict was not reported"
+    assert foreign.read_bytes() == blob, "a foreign launcher was overwritten"
+    # The other launcher is still installed: one conflict never blocks the rest.
+    assert launcher_path(home, "jai-ctx").is_file(), (
+        "the alias launcher was not installed beside the conflict"
+    )
+
+
+def test_second_run_reports_all_unchanged_with_byte_identical_files(home, pi_home):
+    first = run_install(home, pi_home)
+    assert first.returncode == 0, first.stderr
+
+    launchers = {
+        name: launcher_path(home, name).read_bytes()
+        for name in ("rhiz", "jai-ctx")
+    }
+    settings_before = (pi_home / "rhizoma.json").read_bytes()
+    skills_before = (
+        {
+            str(p.relative_to(skills_dir(home))): p.read_bytes()
+            for p in sorted(skills_dir(home).rglob("*"))
+            if p.is_file()
+        }
+        if skills_dir(home).is_dir()
+        else {}
+    )
+
+    second = run_install(home, pi_home)
+    assert second.returncode == 0, second.stderr
+    # Every item is unchanged/kept: nothing was created, updated or conflicted.
+    assert "summary:" in second.stdout, "the summary line is missing"
+    assert not re.search(r"created=[1-9]", second.stdout), second.stdout
+    assert not re.search(r"updated=[1-9]", second.stdout), second.stdout
+    assert not re.search(r"conflicts=[1-9]", second.stdout), second.stdout
+    assert "unchanged" in second.stdout, "the second run did not report unchanged"
+    # Byte-identical files across the two runs.
+    for name, blob in launchers.items():
+        assert launcher_path(home, name).read_bytes() == blob, (
+            f"the {name} launcher changed between runs"
+        )
+    assert (pi_home / "rhizoma.json").read_bytes() == settings_before, (
+        "rhizoma.json changed between runs"
+    )
+    skills_after = (
+        {
+            str(p.relative_to(skills_dir(home))): p.read_bytes()
+            for p in sorted(skills_dir(home).rglob("*"))
+            if p.is_file()
+        }
+        if skills_dir(home).is_dir()
+        else {}
+    )
+    assert skills_before == skills_after, "the installed skills changed between runs"
+
+
+# --- suite profile (product-evolution E8, S16): local-first bootstrap -------
+
+
+def test_dry_run_touches_nothing_anywhere_in_the_fake_home(home, pi_home):
+    """--dry-run leaves the whole fake home tree byte-identical: no skills copy,
+    no extension copy, no launcher, no settings, not even a new directory."""
+    before = home_snapshot(home)
+    result = run_install(home, pi_home, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert "would" in result.stdout, "dry run did not describe its actions"
+    after = home_snapshot(home)
+    assert before == after, "dry run changed the fake home tree"
+    assert not (home / ".local").exists(), "dry run created the launcher dir"
+    assert not skills_dir(home).exists(), "dry run created the skills dir"
+
+
+def test_existing_settings_is_kept_and_reported(home, pi_home):
+    pi_home.mkdir(parents=True)
+    sentinel = _valid_settings(topK=7, repoRoot="/somewhere/else")
+    (pi_home / "rhizoma.json").write_bytes(sentinel)
+
+    result = run_install(home, pi_home)
+    assert result.returncode == 0, result.stderr
+    assert f"settings: kept {pi_home / 'rhizoma.json'}" in result.stdout, (
+        "the kept-settings report is missing"
+    )
+    assert (pi_home / "rhizoma.json").read_bytes() == sentinel, (
+        "the existing settings file was touched"
+    )
+
+
+def test_missing_settings_file_is_bootstrapped_by_rhiz_init(home, pi_home):
+    """The resolved chain path is missing -> the shipped `rhiz init` writes the
+    local-first settings file there; nothing existing is touched."""
+    custom = home / "custom-settings.json"
+    result = run_install(home, pi_home, extra_env={"RHIZOMA_SETTINGS": str(custom)})
+    assert result.returncode == 0, result.stderr
+    assert custom.is_file(), "rhiz init did not write the resolved settings path"
+    data = json.loads(custom.read_text(encoding="utf-8"))
+    # Local-first: both endpoints on loopback, as the shipped init writes them.
+    assert str(data["embedBaseUrl"]).startswith("http://127.0.0.1"), data
+    assert str(data["rerankBaseUrl"]).startswith("http://127.0.0.1"), data
+    assert f"settings: created {custom}" in result.stdout, result.stdout
+
+
+def test_malformed_settings_is_reported_loudly_and_left_untouched(home, pi_home):
+    custom = home / "custom-settings.json"
+    blob = b"{ this is not valid json\n"
+    custom.write_bytes(blob)
+
+    result = run_install(home, pi_home, extra_env={"RHIZOMA_SETTINGS": str(custom)})
+    assert result.returncode == 1, "a malformed settings file did not fail the install"
+    assert "malformed" in (result.stdout + result.stderr).lower(), (
+        "the malformed settings file was not reported loudly"
+    )
+    assert custom.read_bytes() == blob, "the malformed settings file was modified"
+
+
+# --- suite profile (product-evolution E8, S16): uninstall owns the launchers
+
+
+def test_uninstall_removes_owned_launchers_and_keeps_foreign_ones(home, pi_home):
+    first = run_install(home, pi_home)
+    assert first.returncode == 0, first.stderr
+    assert launcher_path(home, "jai-ctx").is_file(), (
+        "the alias launcher was not installed by the full run"
+    )
+
+    # Replace the owned rhiz launcher with a foreign file (the marker is gone).
+    foreign = b"#!/bin/sh\necho foreign rhiz of someone else\n"
+    launcher_path(home, "rhiz").write_bytes(foreign)
+
+    result = run_install(home, pi_home, "--uninstall")
+    assert result.returncode == 0, result.stderr
+    assert launcher_path(home, "rhiz").read_bytes() == foreign, (
+        "uninstall deleted a foreign launcher file"
+    )
+    assert not launcher_path(home, "jai-ctx").exists(), (
+        "uninstall kept the launcher it owns"
+    )
 
 
 # --- fresh install ---------------------------------------------------------
