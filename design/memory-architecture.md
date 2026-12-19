@@ -36,20 +36,27 @@ Build the named ideas behind pluggable ports instead:
 
 Composition over inheritance, zero coupling, pluggable: ports are
 `typing.Protocol`s, adapters are plain objects registered by name via
-`register_*`/`resolve_*` registries following `src/candidate_store.py:134,465,472`.
+`register_*`/`resolve_*` registries following `src/candidate_store.py:136,467,474`.
 The shipped default modules and the default graph registry stay stdlib-only:
 no default-path code imports, references, or assumes gentle-engram, Neo4j,
 Letta, or any other memory system. An opt-in adapter may reference such a
 system (`src/neo4j_port.py` references Neo4j) but imports its driver lazily,
-is never registered by default, and `dependencies = []` stays. Every resolver
-takes an injectable
-`env: Mapping`. New feature is inert by default. `dependencies = []` unchanged.
+is never registered by default, and `dependencies = []` stays. Only the
+env-reading entry points take an injectable
+`env: Mapping` (`configured_adapters`/`stack_from_env`
+`src/memory_stack.py:993,1164`, `configured_graph_adapter`
+`src/graph_ports.py:822`, `resolve_candidate_name`/`resolve_candidate_source`
+`src/candidate_store.py:521,546`, `resolve_provider_name`/
+`resolve_provider_config` `src/provider_config.py:407,307`,
+`resolve_memory_graph_path(env, ...)` `src/memory_graph.py:261`); the
+name-typed resolvers take **no** env (see *Composition rules* item 3).
+New feature is inert by default. `dependencies = []` unchanged.
 Keyword fallback still works with no API key.
 
 **Parent finding (L7, `odd/tasks/graph-mem-wiki-layers.md`): the decoupling
-mechanism already exists.** `candidate_store.py:134,465,472` (structural
-`CandidateStore` Protocol + registry), `rhizoma_core.py:95-115` (injection
-slots), `rhizoma.py:640-650` (facade injection with `env`), and
+mechanism already exists.** `candidate_store.py:136,467,474` (structural
+`CandidateStore` Protocol + registry), `rhizoma_core.py:181-199` (injection
+slots), `rhizoma.py:681-690` (facade injection with `env`), and
 `pyproject.toml:20` already decouple the system. The `candidate_store.py:136-141`
 docstring says an external adapter satisfies the port "by having these members,
 not by importing a base class". Therefore the new ports below add **canonical
@@ -71,7 +78,7 @@ Constraints (inherited, non-negotiable):
 5. A search never writes state; writes belong to the explicit curation step
    (`MemoryGraph.add` docstring, `src/memory_graph.py:427`).
 6. New features are inert by default: unset env changes nothing
-   (`SmartRetrieval(relationships=None)` pattern, `src/rhizoma_core.py:105-106`).
+   (`SmartRetrieval(relationships=None)` pattern, `src/rhizoma_core.py:192`).
 7. No quality claim without a measured number; no third-party benchmark is ever
    our measurement.
 
@@ -239,8 +246,8 @@ def log_md(entries: Iterable[str]) -> str: ...
 
 `extract_wikilinks` reuses the shipped link regex shape
 (`_LINK_RE = re.compile(r"\[\[([^\[\]]{1,200})\]\]")`,
-`src/rhizoma.py:199`) and the deterministic tokeniser rules of
-`derive_links` (`src/rhizoma.py:500`); it does not re-derive them
+`src/rhizoma.py:217`) and the deterministic tokeniser rules of
+`derive_links` (`src/rhizoma.py:529`); it does not re-derive them
 differently.
 
 ### `src/graph_ports.py`
@@ -341,16 +348,16 @@ the design mapping, the shipped `LAYERS` specs are the operational contract.
 | Layer | Residence | Volatility | Cost | Allowed knowledge | Brain analogy `[inferred]` |
 | --- | --- | --- | --- | --- | --- |
 | `l1` working set | in-process, per query | per query, discarded at end | free | query text, direct candidates, expansion budget; nothing about paths, providers or disk | sensory / working memory |
-| `l2` candidate cache | JSON snapshot + JSONL journal (`src/stores.py:115`, journal/compaction `:238-369`; `src/candidate_store.py`) | durable, content-addressed | one atomic write per miss | provider-fingerprint keys and answers only; no query semantics | short-term buffer awaiting consolidation |
+| `l2` candidate cache | JSON snapshot + JSONL journal (`src/stores.py:115`, journal/compaction `:238-371`; `src/candidate_store.py`) | durable, content-addressed | one atomic write per miss | provider-fingerprint keys and answers only; no query semantics | short-term buffer awaiting consolidation |
 | `ram` fusion / gating | in-process (`src/fusion.py:14`, `src/gating.py:475`) | per query | free | scores, plans, router features only | attention / decision |
-| `gpu` optional provider | external provider process (`src/providers.py:126`, `src/provider_config.py:126,312`) | per call | metered | text and vectors only | optional dedicated compute |
-| `disk` durable | `src/memory_graph.py` sqlite sidecar, `src/stores.py:407,599` caches, Markdown wiki under `RHIZOMA_WIKI_DIR` | durable | file writes | durable records, relations, provenance, deltas | neocortical long-term store |
+| `gpu` optional provider | external provider process (`src/providers.py:138`, `src/provider_config.py:176,377`) | per call | metered | text and vectors only | optional dedicated compute |
+| `disk` durable | `src/memory_graph.py` sqlite sidecar, `src/stores.py:411,603` caches, Markdown wiki under `RHIZOMA_WIKI_DIR` | durable | file writes | durable records, relations, provenance, deltas | neocortical long-term store |
 
 Existing modules already occupy these layers; the stack names them, it does not
-replace them. `EmbeddingStore`/`RerankStore` (`src/stores.py:407,599`) are the
+replace them. `EmbeddingStore`/`RerankStore` (`src/stores.py:411,603`) are the
 shipped `l2`/`disk` adapters; `WeightedFusion`/`RRFFusion` (`src/fusion.py`)
 and `AdaptiveRouter` (`src/gating.py:475`) are the `ram` layer; `Provider`
-(`src/providers.py:126`) is the `gpu` slot.
+(`src/providers.py:138`) is the `gpu` slot.
 
 ### promote / evict / consolidate
 
@@ -370,7 +377,7 @@ without touching an adapter.
 
 Intended design beyond the shipped methods (kept as design, not shipped in
 `MemoryStack`): `promote`'s crash-safety ordering — the target write confirmed
-first, the `_compact` argument (`src/stores.py:340-369`): snapshot replaced
+first, the `_compact` argument (`src/stores.py:353-369`): snapshot replaced
 atomically while the journal is still whole; a crash between the two leaves a
 replayable state, never a loss. `l1` being always evicted at query end, and
 `l2` eviction folding journal lines via the shipped `maybe_compact` threshold
@@ -393,8 +400,8 @@ enforcement is structural (no imports between layer modules) plus the test in
 
 Sleep-like consolidation, inspired by Letta `enable_sleeptime`/`sleeptime_agent`
 `[verified]` (parent web evidence, L5), MemGPT paging (`arxiv.org/abs/2310.08560`
-`[documented]`), LCM hierarchical summaries (registry `lcm-lossless-context:69`,
-LINK not duplicate) and ACE grow-and-refine (registry `deterministic-context-deltas:169`,
+`[documented]`), LCM hierarchical summaries (registry `lcm-lossless-context:56`,
+LINK not duplicate) and ACE grow-and-refine (registry `deterministic-context-deltas:160`,
 LINK not duplicate). The port surface is the pure-function set in
 `src/wiki_form.py`: `capture` → `digest` → `apply_deltas`.
 
@@ -411,7 +418,7 @@ Observable invariants (each one testable):
    `(slug, reason)`.
 3. **Idempotent.** Re-running `digest` + `apply_deltas` on unchanged input
    writes **zero bytes**, exactly like `ingest_note`'s `(title, content_hash)`
-   idempotence (`src/rhizoma.py:808` docstring) and the
+   idempotence (`src/rhizoma.py:917` docstring) and the
    content-hash links sidecar (`src/rhizoma.py:1-60`).
 4. **Linted.** `lint` reports three classes, as data in `LintReport`:
    - *contradictions*: pairs whose `contradiction.decide` verdict is
@@ -443,17 +450,17 @@ append-only, one line per delta.
 memory system can coexist by emitting or consuming Markdown with wikilinks,
 with no import of, or coupling to, this module. Backlink derivation is the
 deterministic scan already shipped in `derive_links`
-(`src/rhizoma.py:500`); the wiki sidecars (provenance ledger,
-links, invalidations) live at `src/rhizoma.py:613,640-650` and
+(`src/rhizoma.py:529`); the wiki sidecars (provenance ledger,
+links, invalidations) live at `src/rhizoma.py:289-311` and
 are **not changed** — `src/wiki_form.py` reads the same note rows and writes
 beside them under the resolved wiki directory.
 
-The wiki directory is `resolve_wiki_dir(env)` (`src/wiki_form.py:507`):
-`WIKI_DIR_ENV = "RHIZOMA_WIKI_DIR"` (`src/wiki_form.py:123`), and unset or blank
-falls back to `~/.jai-context/wiki` (`DEFAULT_WIKI_DIR`, `src/wiki_form.py:124`)
+The wiki directory is `resolve_wiki_dir(env)` (`src/wiki_form.py:510`):
+`WIKI_DIR_ENV = "RHIZOMA_WIKI_DIR"` (`src/wiki_form.py:125`), and unset or blank
+falls back to `~/.jai-context/wiki` (`DEFAULT_WIKI_DIR`, `src/wiki_form.py:127`)
 `[verified]`. Writes happen only through the explicit helpers
-`write_index(wiki_dir: Path, notes)` (`src/wiki_form.py:522`) and
-`append_log(wiki_dir: Path, entry)` (`src/wiki_form.py:532`); read-only and lint
+`write_index(wiki_dir: Path, notes)` (`src/wiki_form.py:529`) and
+`append_log(wiki_dir: Path, entry)` (`src/wiki_form.py:539`); read-only and lint
 calls never write `[verified]`.
 
 File layout under the resolved wiki directory:
@@ -467,7 +474,7 @@ File layout under the resolved wiki directory:
 
 Interop with the shipped facade: a `WikiNote` maps to a wiki row by slug ↔
 `(title, content_hash)`; conversion is a pure function in `wiki_form.py`, and
-the existing `ContextRetrieval` pipeline (`src/rhizoma.py:613`)
+the existing `ContextRetrieval` pipeline (`src/rhizoma.py:642`)
 is untouched.
 
 ## Research in memory
@@ -482,7 +489,7 @@ carry the evidence and whose front-matter carries the evidence-rule fields:
 | `forbidden_*` | judged-scenario fields | a card is rejected if it violates these |
 
 The `required_*`/`forbidden_*` judged-scenario schema comes from registry
-`judged-scenario-schema:167` (LINK not duplicate; origin `memorygraph-xbrxr03`
+`judged-scenario-schema:158` (LINK not duplicate; origin `memorygraph-xbrxr03`
 and `memoryagentbench`). Hard rules, inherited from the workspace evidence
 rule:
 
@@ -522,13 +529,18 @@ re-litigated from memory:
 
 | Element | Content |
 | --- | --- |
-| Check | paired benchmark on this repo's bench corpus (`pyproject.toml:57` `testpaths` includes `bench`): `SqliteCTEAdapter.traverse` vs a graph-DB adapter, recall and latency, pre-registered thresholds written before the run |
+| Check | paired benchmark on this repo's bench corpus (`pyproject.toml:88` `testpaths` includes `bench`): `SqliteCTEAdapter.traverse` vs a graph-DB adapter, recall and latency, pre-registered thresholds written before the run |
 | Owner | parent coordinator, under a research case charter in `ai_suite/research/<case>/` (Spanish record, English code) |
 | Condition | (a) measured advantage over the pre-registered threshold, (b) explicit human waiver of the zero-dependency / no-service gate, (c) license review of `https://neo4j.com/legal-terms/` completed |
 
-Until then, multi-hop traversal is the recursive-CTE adapter, budgeted by the
-shipped expansion constants. Recursive CTEs are the stdlib's answer to the one
-query a graph DB would add (`https://sqlite.org/lang_with.html` `[documented]`).
+Until then, multi-hop traversal is the recursive-CTE adapter:
+`SqliteCTEAdapter.traverse` (`src/graph_ports.py:570`) budgets by its explicit
+`depth`/`budget` parameters and a `min_weight` threshold
+(`DEFAULT_MIN_WEIGHT = 0.5`, `src/graph_ports.py:109`) — the
+`select_expansion` constants of the one-hop `MemoryGraph.expand` path
+(`src/memory_graph.py:285`) are not involved. Recursive CTEs are the stdlib's
+answer to the one query a graph DB would add
+(`https://sqlite.org/lang_with.html` `[documented]`).
 
 ## Composition rules and invariants
 
@@ -571,7 +583,7 @@ query a graph DB would add (`https://sqlite.org/lang_with.html` `[documented]`).
 5. `dependencies = []` (`pyproject.toml:20`) unchanged; the three new modules
    import stdlib and sibling modules only.
 6. Keyword fallback works with no API key: `SmartRetrieval` falls back to
-   `KeywordProvider` automatically (`src/rhizoma_core.py:85-125` docstring);
+   `KeywordProvider` automatically (`src/rhizoma_core.py:174-179` docstring);
    no new module may become a prerequisite of a search.
 7. No layer raises into a query; a damaged adapter costs a feature, never a
    search (`src/memory_graph.py:_rows_for` sqlite-error path).
@@ -583,7 +595,7 @@ query a graph DB would add (`https://sqlite.org/lang_with.html` `[documented]`).
    never registered by default, and no driver is imported on the default path.
    `dependencies = []` stays.
 10. Writes are append-only and idempotent; a crash leaves a replayable state
-    (the `_compact` ordering argument, `src/stores.py:340-369`).
+    (the `_compact` ordering argument, `src/stores.py:353-369`).
 
 ## Configuration
 
@@ -593,8 +605,8 @@ Existing knobs (verified, unchanged):
 | --- | --- | --- |
 | `NAN_MEMORY_GRAPH_PATH` | `src/memory_graph.py:261` | beside embedding cache; `-`/`off` = none |
 | `NAN_CANDIDATE_SOURCE` | `src/candidate_store.py` | `engram` |
-| `RHIZOMA_MODE` | `src/rhizoma.py:134` | `read` |
-| `RHIZOMA_WIKI_PATH` / `RHIZOMA_SIDECAR_PATH` | `src/rhizoma.py:143-144` | `~/.engram/smart-retrieval/jai-context/` |
+| `RHIZOMA_MODE` | `src/rhizoma.py:149` | `read` |
+| `RHIZOMA_WIKI_PATH` / `RHIZOMA_SIDECAR_PATH` | `src/rhizoma.py:159,161` | `~/.engram/smart-retrieval/jai-context/` |
 | `NAN_INVALIDATIONS_PATH` | `src/contradiction.py:143` | beside provenance ledger |
 
 New knobs (shipped, all env-only; the first two are inert when unset):
@@ -603,7 +615,7 @@ New knobs (shipped, all env-only; the first two are inert when unset):
 | --- | --- | --- | --- |
 | `RHIZOMA_MEMORY_LAYERS` | `src/memory_stack.py` | comma-separated adapter names | unset = empty stack |
 | `RHIZOMA_GRAPH_ADAPTER` | `src/graph_ports.py` | registered graph adapter name | unset = no graph port |
-| `RHIZOMA_WIKI_DIR` | `src/wiki_form.py:123,507` | directory path | unset/blank → `~/.jai-context/wiki` `[verified]`; writes only via `write_index`/`append_log`, read-only/lint never write |
+| `RHIZOMA_WIKI_DIR` | `src/wiki_form.py:125,510` | directory path | unset/blank → `~/.jai-context/wiki` `[verified]`; writes only via `write_index`/`append_log`, read-only/lint never write |
 
 **Settings-bridge risk (recorded, L7):** `tools/settings/settings_bridge.py:46-77`
 is a shared surface (consumed by the plugin settings, `install.sh`, and
@@ -630,7 +642,7 @@ Observability, all as data:
   budget consumed is logged, not inferred (`src/memory_graph.py:235`).
 - Cache `hits`/`misses` counters (`src/stores.py:_JsonFileCache.__init__`).
 - `last_error` on stores: a failed read says why; an empty result leaves it
-  `None` (`src/candidate_store.py:134` protocol).
+  `None` (`src/candidate_store.py:136` protocol).
 - New: `LintReport` counts, `ContextDelta` counts, and `apply_deltas` return
   value (rows landed) — the same "how much work did this do, as data" shape.
 
@@ -661,9 +673,11 @@ Acceptance criteria (each a test):
       orphan page.
 - [ ] Wiki round-trip: `WikiNote` → Markdown → `WikiNote` preserves slug,
       title, content and wikilinks; `index.md` order is deterministic.
-- [ ] Graph budget: `SqliteCTEAdapter.traverse` respects `per_fact` and
-      `total_factor` exactly as `select_expansion` does
-      (`src/memory_graph.py:285`); a cycle terminates.
+- [ ] Graph budget: `SqliteCTEAdapter.traverse` (`src/graph_ports.py:570`)
+      returns reached ids within `depth` hops, capped at `budget`, cycle-safe
+      and deterministic, and matches the in-memory adapter across the
+      `depth`/`budget` matrix (`tests/test_graph_ports.py:291,315,340`);
+      `depth <= 0` or `budget <= 0` returns empty.
 - [ ] Keyword fallback: a search with no API key and no network returns results
       from the keyword path.
 - [ ] Settings bridge untouched: `tools/settings/settings_bridge.py` diff is
@@ -1055,7 +1069,7 @@ Common-sense invariants:
    kind registry covers every durable sidecar; RNA is optional and
    reconstructible, so losing a cache costs latency, never truth.
 3. Every RNA artifact carries the DNA/model fingerprint that produced it: the
-   cache key includes the provider fingerprint (`src/stores.py:199,479`), so an
+   cache key includes the provider fingerprint (`src/stores.py:199,609`), so an
    endpoint/model change invalidates rather than mislabels.
 4. The past is never edited: supersession/archival close validity windows and
    append history (`contradiction`, `memory_retention`, reflection supersede);
@@ -1111,7 +1125,7 @@ stay in *Out-of-scope boundaries and reopen conditions* above.
 6. **Resolved.** `ExpandPortAdapter` in `src/graph_ports.py` is the opt-in
    bridge from `GraphPort.traverse` (multi-hop) to the existing
    `SmartRetrieval(relationships=None)` slot that calls `.expand(facts)`
-   (`src/rhizoma_core.py:772-777`): a plain object returning the local
+   (`src/rhizoma_core.py:1179-1184`): a plain object returning the local
    `PortExpansion` twin (`facts`, `candidates`, `added`), never wired by
    default, with `depth=1` reproducing the one-hop semantics and `depth>1` an
    explicit caller choice. The §5.5 one-hop contract of `src/memory_graph.py`
@@ -1140,22 +1154,21 @@ Local evidence (`path:line`, all read for this document):
   never writes, damaged sidecar never fails a search.
 - `src/contradiction.py`: bi-temporal verdicts `:1-70`, `decide:412`,
   `save_invalidations:599`, `_in_force:621`.
-- `src/candidate_store.py`: `CandidateStore` Protocol `:134`,
-  `CANDIDATE_SOURCES:465`, `register_candidate_source:472`,
-  `resolve_candidate_name:519`, `resolve_candidate_source:544`.
-- `src/stores.py`: `_JsonFileCache:115`, journal/compaction `:238-369`,
-  `EmbeddingStore:407`, `RerankStore:599`.
-- `src/rhizoma.py`: `_LINK_RE:199`, `derive_links:500`,
-  facade `ContextRetrieval:613`, injection slots `:640-650`,
-  `ingest_note:808` (idempotence).
-- `src/rhizoma_core.py:95-115` injection slots; `src/fusion.py:14` weights;
-  `src/gating.py:475` `AdaptiveRouter` Protocol; `src/providers.py:126`
-  `Provider` ABC; `src/provider_config.py:118,312` registry + `register_provider`.
-- `tools/mcp/rhizoma_mcp.py:354` `get_memory_graph` (read-only,
+- `src/candidate_store.py`: `CandidateStore` Protocol `:136`,
+  `CANDIDATE_SOURCES:467`, `register_candidate_source:474`,
+  `resolve_candidate_name:521`, `resolve_candidate_source:546`.
+- `src/stores.py`: `_JsonFileCache:115`, journal/compaction `:238-371`,
+  `EmbeddingStore:411`, `RerankStore:603`.
+- `src/rhizoma.py`: `_LINK_RE:217`, `derive_links:529`,
+  facade `ContextRetrieval:642`, injection slots `:681-690`,
+  `ingest_note:917` (idempotence).
+- `src/rhizoma_core.py:181-199` injection slots; `src/fusion.py:10-12` weights;
+  `src/gating.py:475` `AdaptiveRouter` Protocol; `src/providers.py:138`
+  `Provider` ABC; `src/provider_config.py:176,377` registry + `register_provider`.
+- `tools/mcp/rhizoma_mcp.py:468` `get_memory_graph` (read-only,
   never created); `tools/settings/settings_bridge.py:46-77` shared settings→env
   map (risk recorded).
-- `pyproject.toml:20` `dependencies = []`; `:53` `testpaths` (parent spot-check
-  corrects the `:57` in the original brief).
+- `pyproject.toml:20` `dependencies = []`; `:88` `testpaths`.
 - `.gitignore`: `docs/` and `odd/` ignored — this design lives at the tracked
   path `design/`.
 - `src/memory_identity.py`, `src/memory_ontology.py` (identity-ontology wave): canonical-key
@@ -1170,11 +1183,11 @@ Registry overlaps — LINK, do not duplicate
 
 | Registry row | Line | Linked concept |
 | --- | --- | --- |
-| `agent-memory-retrieval` | `:135` | memory + retrieval layer |
-| `engram-memory-layer` | `:136` | persistent memory across sessions |
-| `agent-platform-layering` | `:137` | layered agent architecture |
-| `lcm-lossless-context` | `:69` | hierarchical summaries → digest |
-| `arche` | `:68` | KB/vaults reference architecture |
-| `deterministic-context-deltas` | `:169` | append-only deltas, no monolithic rewrite |
-| `sqlite-vec-optional-adapter` | `:171` | optional adapter after `register_candidate_source` |
-| `judged-scenario-schema` | `:167` | `required_*`/`forbidden_*` card fields |
+| `agent-memory-retrieval` | `:126` | memory + retrieval layer |
+| `engram-memory-layer` | `:127` | persistent memory across sessions |
+| `agent-platform-layering` | `:128` | layered agent architecture |
+| `lcm-lossless-context` | `:56` | hierarchical summaries → digest |
+| `arche` | `:55` | KB/vaults reference architecture |
+| `deterministic-context-deltas` | `:160` | append-only deltas, no monolithic rewrite |
+| `sqlite-vec-optional-adapter` | `:162` | optional adapter after `register_candidate_source` |
+| `judged-scenario-schema` | `:158` | `required_*`/`forbidden_*` card fields |
