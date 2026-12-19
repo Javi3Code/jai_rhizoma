@@ -78,7 +78,7 @@ Everything else is opt-in and selectable (files in [Design](#design), measured e
 
 The Rhizoma rebrand renamed every address; the tools did not move. The renamed surfaces: distribution `rhizoma`, modules `rhizoma_core` / `rhizoma` (facade) / `rhizoma_cli` — with the legacy re-export shims `smart_retrieval`, `jai_context_retrieval` and `jai_cli` still importable beside them — CLI `rhiz` (legacy alias `jai-ctx`), MCP server `tools/mcp/rhizoma_mcp.py` (the legacy path `tools/mcp/jai_context_retrieval_mcp.py` stays as a compatibility shim for direct callers), MCP registration key `rhizoma` with its prefix `mcp__rhizoma__`, Pi extension `pi/rhizoma/`, skill `.agents/skills/rhizoma-master/`, settings file `~/.pi/agent/rhizoma.json` with the env override `RHIZOMA_SETTINGS` (legacy `SMART_RETRIEVAL_SETTINGS`) and the legacy file chain `~/.pi/agent/jai-context-retrieval.json` → `~/.pi/agent/smart-retrieval.json` when the new one does not exist yet, settings key `rhizomaMode` (legacy `jaiContextMode` still read), env family `RHIZOMA_*` with the legacy chain `JAI_CTX_*` → `NAN_*` → default, GPUI crate `rhizoma-view` (lib `rhizoma_view`, schema `rhizoma-view/1` with the reader still accepting the legacy `jai-memory-view/1`), demo binary `memory-view-demo`, and the repository directory `jai_org_tools/jai_rizhoma/` (renamed from `rhizoma`). What does **not** move: the six tool names `smart_search`, `find_related`, `build_context`, `prospective_due`, `transactive_who_knows` and `schema_derive`, the tool-side settings keys `enableSmartSearch` / `enableFindRelated`, the ten-key result contract, and the derived state directory `~/.engram/smart-retrieval/`, which stays on purpose (out of scope).
 
-**Una sola fuente de verdad.** Todo vive en este repositorio: el código, las pruebas, el diseño y los documentos locales. Las copias instaladas de la extensión (`~/.gentle-shell/agent/extensions/rhizoma` y `~/.pi/agent/extensions/rhizoma`) son artefactos generados: sincronízalas con `python3 tools/settings/sync_installed_extension.py` y nunca las edites a mano. La familia de configuración es `RHIZOMA_*` (cadena legacy `JAI_CTX_*` > `NAN_*` > defecto) y el modo por defecto es `read`: sin configuración explícita no se escribe nada; `full` es opt-in. La guía corta en español — las tres capacidades, los dos modos y el contrato congelado de `smart_search` y `find_related` — vive en `docs/rhizoma.md` (material local no versionado).
+**Una sola fuente de verdad.** Todo vive en este repositorio: el código, las pruebas, el diseño y los documentos locales. Las copias instaladas de la extensión (`~/.gentle-shell/agent/extensions/rhizoma` y `~/.pi/agent/extensions/rhizoma`) y las copias instaladas de los skills (`~/.agents/skills/<name>/`) son artefactos generados: sincronízalas con `python3 tools/settings/sync_installed_extension.py` y nunca las edites a mano. La familia de configuración es `RHIZOMA_*` (cadena legacy `JAI_CTX_*` > `NAN_*` > defecto) y el modo por defecto es `read`: sin configuración explícita no se escribe nada; `full` es opt-in. La guía corta en español — las tres capacidades, los dos modos y el contrato congelado de `smart_search` y `find_related` — vive en `docs/rhizoma.md` (material local no versionado).
 
 ## Install
 
@@ -92,12 +92,31 @@ pip install -e ".[late-interaction]"   # declares MaxSim; the extra is empty on 
 
 No mandatory dependencies (`dependencies = []`); the fallback path is pure standard library.
 
-The plugin install (`./install.sh`, or copying `pi/rhizoma/settings.example.json` to
-`~/.pi/agent/rhizoma.json` — the legacy `jai-context-retrieval.json` / `smart-retrieval.json` are still read
-when the new one is absent) ships the embedding preset pointed at the local omlx embeddings
-server — `http://127.0.0.1:8082/v1`, model `Qwen3-Embedding-8B-4bit-DWQ` — with rerank left on the shared
-fallback. That preset lives in the settings file, not in the code: with no settings file and no env,
-the code default endpoint is still the legacy one documented in [Settings](#settings).
+### Plugin and skills install
+
+`./install.sh` is the installer for the Pi / Gentle Shell hosts — idempotent, safe to re-run over a previous install:
+
+```bash
+./install.sh               # install / clean reinstall
+./install.sh --dry-run     # show what would change, touch nothing
+./install.sh --uninstall   # remove the installed extension copy and the installed skill copies
+```
+
+A (re)install does five things:
+
+1. **Installs the agent skills.** The repository skills in `.agents/skills/*/` — local, git-ignored material, never committed — are copied into `~/.agents/skills/<name>/`, the user-level Agent Skills directory Pi and Gentle Shell load. Each installed copy is replaced cleanly: the previous installed copy of that skill is removed first, so files it kept that the repository version no longer has cannot survive.
+2. **Installs the extension.** `index.ts`, `settings.example.json`, `README.md` and the `scripts/nan_api_key.sh` helper are copied into `$PI_HOME/extensions/rhizoma` (`$PI_HOME` defaults to `~/.pi/agent`), cleaning over a previous copy: stale files outside the current manifest are removed, while the live `settings.json` and the local material under `scripts/` are never touched.
+3. **Reports legacy directories.** Pre-rename extension dirs (`extensions/jai-context-retrieval`, `extensions/smart-retrieval`) are reported and left intact — user material from before the rename, never deleted by the installer.
+4. **Writes settings, never overwrites.** `$PI_HOME/rhizoma.json` is written only when absent; a pre-rename settings file (`jai-context-retrieval.json` → `smart-retrieval.json`) is migrated first with its own config preserved.
+5. **Validates and smokes.** The settings file is validated through `tools/settings/settings_bridge.py` against the real schema, then one offline `smart_search` call runs as the end-to-end smoke.
+
+`--uninstall` removes the installed extension dir and only the installed skill copies whose names match the repository's skills: it keeps `rhizoma.json` (your settings file), the repository skills (source material) and any unrelated skill under `~/.agents/skills/`; legacy pre-rename dirs are reported and left intact. Nothing needs root, nothing outside your home agent dirs (`$PI_HOME` and `~/.agents/skills`) is touched, and no credential is read or printed.
+
+To refresh the installed copies without a full reinstall, `python3 tools/settings/sync_installed_extension.py` covers both surfaces — the extension files in the two host dirs (`~/.gentle-shell/agent/extensions/rhizoma`, `~/.pi/agent/extensions/rhizoma`) and the skills in `~/.agents/skills/`; `--check` compares without writing.
+
+The plugin install (or copying `pi/rhizoma/settings.example.json` to `~/.pi/agent/rhizoma.json` — the legacy `jai-context-retrieval.json` / `smart-retrieval.json` are still read when the new one is absent) ships the embedding preset pointed at the local omlx embeddings server — `http://127.0.0.1:8082/v1`, model `Qwen3-Embedding-8B-4bit-DWQ` — with rerank left on the shared fallback. That preset lives in the settings file, not in the code: with no settings file and no env, the code default endpoint is still the legacy one documented in [Settings](#settings).
+
+**Tilde paths.** Cache paths (`NAN_CACHE_PATH`, `NAN_RERANK_CACHE_PATH`) and the memory-graph path (`NAN_MEMORY_GRAPH_PATH`) with a leading `~` are expanded at resolution (`cfead41`, `183f982`): a `~/…` value writes under `$HOME` instead of creating a `./~/` tree under the cwd. Everything else keeps its documented meaning — blank/unset, `-`/`off`, precedence and relative paths are unchanged.
 
 ## Quick start
 
@@ -305,7 +324,7 @@ python3 tools/telemetry/telemetry_tool.py purge --yes               # remove eve
 
 ### Reviewing it
 
-`telemetry-review` is an agent skill (LLM-first) encoding the evidence-driven loop: read `report`/`queries`, classify misses (corpus gap vs candidate generation vs ranking), then accept, maintain, or propose a change validated against the bench. Ask any session in this repo to "revisar telemetría" or "telemetry review" to run it. The skill is committed at `.agents/skills/telemetry-review/` beside `.agents/skills/rhizoma-master/`; there is no install step, so a worktree can never drift from the skill it runs.
+`telemetry-review` is an agent skill (LLM-first) encoding the evidence-driven loop: read `report`/`queries`, classify misses (corpus gap vs candidate generation vs ranking), then accept, maintain, or propose a change validated against the bench. Ask any session in this repo to "revisar telemetría" or "telemetry review" to run it. The skill lives at `.agents/skills/telemetry-review/` beside `.agents/skills/rhizoma-master/` — local, git-ignored material (`.agents/*` is never committed): `./install.sh` installs the repository skills into `~/.agents/skills/`, where Pi and Gentle Shell load them, and `python3 tools/settings/sync_installed_extension.py` keeps those installed copies in sync.
 
 ## Benchmarks
 
@@ -446,7 +465,7 @@ The layer names' brain analogy is a metaphor for orientation, never a biological
 .venv/bin/python -m pytest
 ```
 
-**2627 passed, 197 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered. Packaging is pinned by test: `tests/test_packaging.py` asserts every `src/` module is registered in `py-modules` (no stale entries), `provider_config` ships, and `dependencies = []`. The offline integration scenario runs workspace-local with no network: `python3 tools/e2e/e2e_agentic.py --offline` → **PASS (13/13 checks)** — scoped multi-agent isolation, episode → manager/reflection → durable store, and budgeted `build_context`.
+**2658 passed, 197 subtests passed.** That is the full suite: `pyproject.toml` `testpaths` includes `tests`, `tools` and `bench`. The suite runs with **no** `NAN_API_KEY` set — the KeywordProvider path is fully covered. Packaging is pinned by test: `tests/test_packaging.py` asserts every `src/` module is registered in `py-modules` (no stale entries), `provider_config` ships, and `dependencies = []`. The offline integration scenario runs workspace-local with no network: `python3 tools/e2e/e2e_agentic.py --offline` → **PASS (13/13 checks)** — scoped multi-agent isolation, episode → manager/reflection → durable store, and budgeted `build_context`.
 
 ## License
 

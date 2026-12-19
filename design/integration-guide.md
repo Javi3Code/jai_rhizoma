@@ -36,9 +36,11 @@ A stated non-loopback embed/rerank endpoint then raises `ValueError` naming the 
 **Install preset with local omlx embeddings** — shipped by `pi/rhizoma/settings.example.json` (a settings artifact, not code):
 
 ```bash
-./install.sh    # or copy settings.example.json to ~/.pi/agent/rhizoma.json
+./install.sh               # or copy settings.example.json to ~/.pi/agent/rhizoma.json
 # embeddings: http://127.0.0.1:8082/v1, Qwen3-Embedding-8B-4bit-DWQ; rerank stays on the shared fallback
 ```
+
+`install.sh` is an idempotent installer, safe to re-run over a previous install: it copies the extension files into `$PI_HOME/extensions/rhizoma` (clean over a previous copy — stale manifest-external files removed, the live `settings.json` and local `scripts/` untouched), installs the repository skills from `.agents/skills/*/` (local, git-ignored material) into `~/.agents/skills/<name>/` — the user-level Agent Skills dir Pi and Gentle Shell load — replacing each installed skill copy cleanly, migrates a pre-rename settings file but never overwrites an existing `rhizoma.json`, validates the settings and runs one offline smoke call; legacy pre-rename extension dirs are reported and left intact. `--dry-run` touches nothing; `--uninstall` removes the installed extension dir and the installed skill copies it owns, keeping `rhizoma.json`, the repository skills and unrelated skills. `python3 tools/settings/sync_installed_extension.py` (`--check` to compare only) refreshes both installed surfaces without a full reinstall.
 
 The plugin converts settings to env via `tools/settings/settings_bridge.py` (mapping table in [tools/README.md](../tools/README.md)); invalid endpoints/types are refused at load, and no credential belongs in the file.
 
@@ -166,14 +168,14 @@ Before shipping a change to any surface above:
 2. **Inertness pin**: any new opt-in module gets a test proving default inertness (nothing resolved/written/imported at load).
 3. **RED-first contract tests**: behavior changes land test-first (RED observed failure → GREEN); the result contract and CLI exit codes are asserted through the public interface, never internal storage.
 4. **Bench slice** when behavior changes measurably: add/extend a `bench/` instrument, record figures, keep S18.
-5. **Sync check**: `python3 tools/settings/sync_installed_extension.py --check` (expect 6 OK; `tests/test_installed_extension_sync.py` pins the contract) after any extension-source change.
-6. **Full suite**: `.venv/bin/python -m pytest` — current record **2546 passed, 197 subtests**, zero failures; offline integration `python3 tools/e2e/e2e_agentic.py --offline` → PASS (13/13).
+5. **Sync check**: `python3 tools/settings/sync_installed_extension.py --check` (expect 9 OK — the three extension files in each of the two host dirs plus the three installed skill files; `tests/test_installed_extension_sync.py` pins the contract) after any extension-source or skill change.
+6. **Full suite**: `.venv/bin/python -m pytest` — current record **2658 passed, 197 subtests**, zero failures; offline integration `python3 tools/e2e/e2e_agentic.py --offline` → PASS (13/13).
 
 ## Appendix — verification commands
 
 ```bash
 .venv/bin/python -m pytest                                  # full suite (testpaths: tests, tools, bench)
-python3 tools/settings/sync_installed_extension.py --check  # installed-extension sync, expect 6 OK
+python3 tools/settings/sync_installed_extension.py --check  # installed-extension + skills sync, expect 9 OK
 python3 tools/e2e/e2e_agentic.py --offline                  # offline integration scenario, 13/13 checks
 python3 bench/run_benchmark.py                              # regenerate the published measurement record
 python3 bench/scaling_bench.py                              # linear-scan scaling curve (reopen-condition evidence)
