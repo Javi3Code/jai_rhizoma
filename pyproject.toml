@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "Rhizoma: the root network that remembers — provider-agnostic context retrieval for memories and wikis — embeddings + rerank over any candidate list, with a stdlib fallback."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 keywords = ["engram", "memory", "embeddings", "rerank", "retrieval", "nan"]
 classifiers = [
   "Programming Language :: Python :: 3",
@@ -87,6 +88,7 @@ py-modules = [
   "capabilities",
   "local_store",
   "memory_placement",
+  "memory_placement_model",
 ]
 
 [tool.pytest.ini_options]

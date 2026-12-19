@@ -87,6 +87,10 @@ def test_public_api_signatures_are_pinned():
     # shape as the tool pair, for the capability switch.
     assert str(inspect.signature(capabilities.resolve_candidate_expansion)) == "(workspace=None, env=None)"
     assert str(inspect.signature(capabilities.is_candidate_expansion_enabled)) == "(workspace=None, env=None)"
+    # The model-placement pair (product-evolution E12, S21): the same shape as
+    # the tool pair, for the capability switch.
+    assert str(inspect.signature(capabilities.resolve_model_placement)) == "(workspace=None, env=None)"
+    assert str(inspect.signature(capabilities.is_model_placement_enabled)) == "(workspace=None, env=None)"
     assert issubclass(capabilities.CapabilitiesError, ValueError)
     # The docstring documents the two caller questions the task names.
     doc = capabilities.__doc__ or ""
@@ -778,12 +782,197 @@ def test_candidate_expansion_appears_in_the_report_sorted_by_name(tmp_path):
     assert [entry["name"] for entry in capabilities_] == [
         "candidate_expansion",
         "local_only",
+        "model_placement",
     ]
     expansion = capabilities_[0]
-    assert list(expansion) == ["name", "kind", "enabled", "source", "source_path"]
+    assert list(expansion) == [
+        "name", "kind", "enabled", "source", "source_path", "subsumes",
+    ]
     assert expansion["enabled"] is False
     assert expansion["source"] == "default"
+    assert expansion["subsumes"] == []
     assert "candidate_expansion" not in report["tools_published"]
+    # The model-placement entry (E12) carries the manifest-declared
+    # subsumption; every other entry -- tool or capability -- carries an empty
+    # list (additive: the existing key order is untouched).
+    model_placement = capabilities_[2]
+    assert model_placement["subsumes"] == list(
+        capabilities.CAPABILITY_SUBSUMES[capabilities.MODEL_PLACEMENT_CAPABILITY]
+    )
+    for entry in report["capabilities"]:
+        if entry["name"] != "model_placement":
+            assert entry["subsumes"] == []
+
+
+# ---------------------------------------------------------------------------
+# The model-placement capability switch (product-evolution E12, S21).
+# ---------------------------------------------------------------------------
+
+
+def test_the_catalogue_declares_model_placement_as_an_off_by_default_capability():
+    """The declaration: one new-head variable (no legacy spelling is invented
+    for a new knob, the E7 rule), one settings key, and a documented default
+    of OFF -- the second capability whose default is off (after
+    ``candidate_expansion``). It is a capability switch, not a published tool,
+    and it declares the manifest subsumption (S21): the deterministic
+    placement decision procedures the model planner replaces when active --
+    the exact shipped rule tokens its provenance carries, never an invented
+    name."""
+    assert capabilities.MODEL_PLACEMENT_CAPABILITY == "model_placement"
+    assert capabilities.MODEL_PLACEMENT_ENV_CHAIN == ("RHIZOMA_MODEL_PLACEMENT",)
+    assert capabilities.MODEL_PLACEMENT_SETTINGS_KEY == "modelPlacement"
+    assert capabilities.MODEL_PLACEMENT_DEFAULT is False
+    # Not a tool: no entry in any tool table.
+    assert "model_placement" not in capabilities.TOOL_SWITCHES
+    assert "model_placement" not in capabilities.TOOL_ORDER
+    # The subsumption names only real, shipped rule tokens.
+    assert capabilities.MODEL_PLACEMENT_SUBSUMES == (
+        "memory_reflection.reflect",
+        "memory_schema.derive_schemas",
+        "memory_retention.classify_retention",
+    )
+    assert capabilities.CAPABILITY_SUBSUMES == {
+        "model_placement": capabilities.MODEL_PLACEMENT_SUBSUMES,
+    }
+
+
+def test_model_placement_defaults_off_and_resolves_across_the_chain(tmp_path):
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _env(home)
+
+    enabled, source, source_path = capabilities.resolve_model_placement(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is False
+    assert source == "default"
+    assert source_path is None
+    assert capabilities.is_model_placement_enabled(
+        workspace=str(workspace), env=env
+    ) is False
+
+    enabled, source, source_path = capabilities.resolve_model_placement(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_MODEL_PLACEMENT="true"),
+    )
+    assert enabled is True
+    assert source == "env"
+    assert source_path == "RHIZOMA_MODEL_PLACEMENT"
+    enabled, source, _ = capabilities.resolve_model_placement(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_MODEL_PLACEMENT="off"),
+    )
+    assert enabled is False
+    assert source == "env"
+
+    _write_json(workspace / ".rhizoma.json", {"modelPlacement": True})
+    enabled, source, source_path = capabilities.resolve_model_placement(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is True
+    assert source == "workspace"
+    assert source_path == str(workspace / ".rhizoma.json")
+    enabled, source, _ = capabilities.resolve_model_placement(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_MODEL_PLACEMENT="false"),
+    )
+    assert enabled is False
+    assert source == "env"
+
+    _write_json(workspace / ".rhizoma.json", {"modelPlacement": False})
+    _write_json(
+        home / ".pi" / "agent" / "rhizoma.json", {"modelPlacement": True}
+    )
+    enabled, source, _ = capabilities.resolve_model_placement(
+        workspace=str(workspace), env=env
+    )
+    assert enabled is False
+    assert source == "workspace"
+
+
+def test_model_placement_null_is_absence_not_a_decision(tmp_path):
+    """``null`` and an absent key fall through to the documented default, like
+    every other switch (the shipped rule)."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _write_json(
+        home / ".pi" / "agent" / "rhizoma.json", {"modelPlacement": None}
+    )
+    enabled, source, source_path = capabilities.resolve_model_placement(
+        workspace=str(workspace), env=_env(home)
+    )
+    assert enabled is False
+    assert source == "default"
+    assert source_path is None
+
+
+def test_model_placement_typo_warns_and_falls_back_to_the_documented_default(tmp_path, capsys):
+    """The rule this switch states: a typo on any layer is reported on stderr
+    naming the variable/key and the accepted spellings, and the capability
+    resolves to its documented default -- for ``model_placement`` that is OFF.
+    Tools keep the shipped rule (a typo never hides a tool); ``local_only``
+    keeps its shipped asymmetry (never warns)."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    report = capabilities.resolve_report(
+        workspace=str(workspace),
+        env=_env(home, RHIZOMA_MODEL_PLACEMENT="banana"),
+    )
+    entry = [e for e in report["capabilities"] if e["name"] == "model_placement"][0]
+    assert entry["enabled"] is False  # the documented default, not on
+    assert entry["source"] == "env"
+    assert entry["source_path"] == "RHIZOMA_MODEL_PLACEMENT"
+    err = capsys.readouterr().err
+    assert "RHIZOMA_MODEL_PLACEMENT" in err
+    assert "banana" in err
+    assert "Keeping model_placement off" in err
+    for spelling in sorted(capabilities.SWITCH_ON | capabilities.SWITCH_OFF):
+        assert spelling in err
+
+    _write_json(workspace / ".rhizoma.json", {"modelPlacement": "flase"})
+    report = capabilities.resolve_report(workspace=str(workspace), env=_env(home))
+    entry = [e for e in report["capabilities"] if e["name"] == "model_placement"][0]
+    assert entry["enabled"] is False
+    assert entry["source"] == "workspace"
+    err = capsys.readouterr().err
+    assert "modelPlacement" in err
+    assert "Keeping model_placement off" in err
+
+
+def test_subsumes_is_additive_and_never_a_permission_grant(tmp_path):
+    """S21: the manifest declares what an active planner subsumes, resolved by
+    the same resolution as S15 -- but the router still only reports what is
+    offered. Subsumption never removes or disables a published tool, and it is
+    declared whether the switch is on or off."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env = _env(home)
+    report = capabilities.resolve_report(workspace=str(workspace), env=env)
+    assert report["tools_published"] == list(TOOL_ORDER)
+    model_placement = [
+        e for e in report["capabilities"] if e["name"] == "model_placement"
+    ][0]
+    assert model_placement["enabled"] is False  # the documented default
+    assert model_placement["subsumes"] == list(capabilities.MODEL_PLACEMENT_SUBSUMES)
+    # Turning it on changes nothing about what is published.
+    report_on = capabilities.resolve_report(
+        workspace=str(workspace), env=_env(home, RHIZOMA_MODEL_PLACEMENT="true")
+    )
+    assert report_on["tools_published"] == list(TOOL_ORDER)
+    model_on = [
+        e for e in report_on["capabilities"] if e["name"] == "model_placement"
+    ][0]
+    assert model_on["enabled"] is True
+    assert model_on["subsumes"] == list(capabilities.MODEL_PLACEMENT_SUBSUMES)
+    # Every other entry carries an empty subsumes list.
+    for entry in report["capabilities"]:
+        if entry["name"] != "model_placement":
+            assert entry["subsumes"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -837,12 +1026,22 @@ def test_the_contract_fingerprint_is_stable_and_over_the_documented_input():
     assert [c["name"] for c in description["capabilities"]] == [
         "local_only",
         "candidate_expansion",
+        "model_placement",
     ]
     expansion = description["capabilities"][1]
     assert expansion["kind"] == "capability"
     assert expansion["env_chain"] == ["RHIZOMA_CANDIDATE_EXPANSION"]
     assert expansion["settings_key"] == "candidateExpansion"
     assert expansion["default"] is False
+    # The model-placement capability switch (E12, S21) is part of the canonical
+    # input: its chain, settings key, off default and declared subsumption are
+    # all declared, so a change to the declaration changes the fingerprint.
+    model_placement = description["capabilities"][2]
+    assert model_placement["kind"] == "capability"
+    assert model_placement["env_chain"] == ["RHIZOMA_MODEL_PLACEMENT"]
+    assert model_placement["settings_key"] == "modelPlacement"
+    assert model_placement["default"] is False
+    assert model_placement["subsumes"] == list(capabilities.MODEL_PLACEMENT_SUBSUMES)
 
 
 # ---------------------------------------------------------------------------

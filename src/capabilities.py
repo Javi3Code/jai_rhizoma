@@ -39,6 +39,15 @@ the opt-in semantic candidate expansion the MCP ``smart_search`` tool and
 and the settings key ``candidateExpansion``. It is a capability switch, not a
 published tool, and its default is OFF -- the catalogue's first
 off-by-default capability whose enabling changes retrieval output (``local_only``'s off is the shipped guard status quo, not a feature default).
+plus the ``model_placement`` capability switch (product-evolution E12, S21):
+the optional model-backed placement planner the deterministic placement
+planner falls back to, on the environment head ``RHIZOMA_MODEL_PLACEMENT``
+and the settings key ``modelPlacement``. It is a capability switch, not a
+published tool, and its default is OFF -- the second capability whose default
+is off (after ``candidate_expansion``). A capability entry may declare
+``subsumes`` (S21): the pieces an active planner replaces; the model planner
+declares it subsumes the deterministic placement rules it replaces, and every
+entry in the report carries the additive ``subsumes`` list (empty when none).
 The opt-in keyword index
 has no shipped switch (a constructor flag only) and is deliberately absent.
 Every
@@ -88,6 +97,12 @@ Public API (signatures pinned by ``tests/test_capabilities.py``)
         the same shape as ``resolve_tool``.
     is_candidate_expansion_enabled(workspace=None, env=None) -> bool
         The ``candidate_expansion`` stored-rule decision as a boolean.
+    resolve_model_placement(workspace=None, env=None) -> Tuple[bool, str, Optional[str]]
+        The stored-rule decision for the ``model_placement`` capability switch
+        (product-evolution E12): ``(enabled, source, source_path)``, the same
+        shape as ``resolve_tool``.
+    is_model_placement_enabled(workspace=None, env=None) -> bool
+        The ``model_placement`` stored-rule decision as a boolean.
     resolve_workspace(env=None) -> str
         The workspace this process serves: ``RHIZOMA_WORKSPACE`` (expanded,
         absolute) when set, else the process working directory.
@@ -213,6 +228,35 @@ CANDIDATE_EXPANSION_CAPABILITY = "candidate_expansion"
 CANDIDATE_EXPANSION_ENV_CHAIN: Tuple[str, ...] = ("RHIZOMA_CANDIDATE_EXPANSION",)
 CANDIDATE_EXPANSION_SETTINGS_KEY = "candidateExpansion"
 CANDIDATE_EXPANSION_DEFAULT = False
+
+# The model-placement capability switch (product-evolution E12, S21): the
+# optional model-backed placement planner ``memory_placement_model`` runs when
+# it is on and a completion callable was supplied. It is a capability switch,
+# not a published tool, and the second capability whose documented default is
+# off (after ``candidate_expansion``): a host that never configures it keeps
+# the deterministic planner byte for byte. A new knob invents no legacy
+# spelling (the E7 rule): the chain is the new head alone.
+MODEL_PLACEMENT_CAPABILITY = "model_placement"
+MODEL_PLACEMENT_ENV_CHAIN: Tuple[str, ...] = ("RHIZOMA_MODEL_PLACEMENT",)
+MODEL_PLACEMENT_SETTINGS_KEY = "modelPlacement"
+MODEL_PLACEMENT_DEFAULT = False
+
+# The manifest-declared subsumption (S21/E12): a capability entry may declare
+# the pieces it replaces when active. The model planner declares it subsumes
+# the deterministic placement decision procedures it replaces -- the exact
+# shipped rule tokens the deterministic planner's provenance carries
+# (``src/memory_placement.py``): the reflection pass, the schema gist
+# derivation and the retention classification. Only real, shipped tokens; no
+# invented name. Never a permission grant: the router still only reports what
+# is offered, and subsumption changes nothing about what is published.
+MODEL_PLACEMENT_SUBSUMES: Tuple[str, ...] = (
+    "memory_reflection.reflect",
+    "memory_schema.derive_schemas",
+    "memory_retention.classify_retention",
+)
+CAPABILITY_SUBSUMES: Dict[str, Tuple[str, ...]] = {
+    MODEL_PLACEMENT_CAPABILITY: MODEL_PLACEMENT_SUBSUMES,
+}
 
 
 class CapabilitiesError(ValueError):
@@ -502,6 +546,61 @@ def _resolve_candidate_expansion(
     return CANDIDATE_EXPANSION_DEFAULT, "default", None
 
 
+def _resolve_model_placement(
+    source: Mapping[str, str],
+    workspace_data: Optional[Dict[str, Any]],
+    workspace_path: Optional[str],
+    global_data: Optional[Dict[str, Any]],
+    global_path: Optional[str],
+) -> Tuple[bool, str, Optional[str]]:
+    """The stored-rule decision for the ``model_placement`` switch.
+
+    The same rule ``candidate_expansion`` states (E3b), applied to the second
+    off-by-default capability switch (E12, S21): a typo on any layer -- an
+    unrecognised environment value or a non-boolean settings value -- is
+    reported on stderr naming the variable/key and the accepted spellings,
+    and the capability resolves to its documented default, which for this
+    switch is OFF. Tools keep the shipped rule (a typo never hides a tool);
+    ``local_only`` keeps its shipped asymmetry (never warns). ``null`` and an
+    absent key are absence, not a decision, like every switch here.
+    """
+    default_state = "on" if MODEL_PLACEMENT_DEFAULT else "off"
+    for variable in MODEL_PLACEMENT_ENV_CHAIN:
+        raw = source.get(variable)
+        if raw is None or not str(raw).strip():
+            continue
+        value = str(raw).strip().lower()
+        if value in SWITCH_ON:
+            return True, "env", variable
+        if value in SWITCH_OFF:
+            return False, "env", variable
+        _warn(
+            f"{variable}={raw!r} is not a switch; expected one of "
+            f"{', '.join(sorted(SWITCH_ON | SWITCH_OFF))}. "
+            f"Keeping {MODEL_PLACEMENT_CAPABILITY} {default_state} "
+            "(its documented default)."
+        )
+        return MODEL_PLACEMENT_DEFAULT, "env", variable
+
+    key = MODEL_PLACEMENT_SETTINGS_KEY
+    for data, path, label in (
+        (workspace_data, workspace_path, "workspace"),
+        (global_data, global_path, "global"),
+    ):
+        if data is None or key not in data or data[key] is None:
+            continue
+        value = data[key]
+        if isinstance(value, bool):
+            return value, label, path
+        _warn(
+            f"{key} in {path} is not a boolean; expected true or false "
+            f"(JSON). Keeping {MODEL_PLACEMENT_CAPABILITY} {default_state} "
+            "(its documented default)."
+        )
+        return MODEL_PLACEMENT_DEFAULT, label, path
+    return MODEL_PLACEMENT_DEFAULT, "default", None
+
+
 # --- the public resolution ------------------------------------------------------
 
 
@@ -564,6 +663,35 @@ def resolve_candidate_expansion(workspace=None, env=None):
 def is_candidate_expansion_enabled(workspace=None, env=None):
     """The ``candidate_expansion`` stored-rule decision as a boolean."""
     return resolve_candidate_expansion(workspace=workspace, env=env)[0]
+
+
+def resolve_model_placement(workspace=None, env=None):
+    """The stored-rule decision for the ``model_placement`` capability switch
+    (product-evolution E12): ``(enabled, source, source_path)``.
+
+    The same shape as ``resolve_tool``: ``source`` is one of
+    ``global``/``workspace``/``env``/``default``, and ``source_path`` is the
+    deciding file's path, the deciding environment variable's name, or
+    ``None``. The documented default is off: a host that never configures the
+    switch keeps the deterministic placement planner byte for byte.
+    """
+    source = os.environ if env is None else env
+    (
+        _workspace_dir_,
+        global_data,
+        global_path,
+        workspace_data,
+        workspace_path,
+        _considered,
+    ) = _load_layers(workspace, source)
+    return _resolve_model_placement(
+        source, workspace_data, workspace_path, global_data, global_path
+    )
+
+
+def is_model_placement_enabled(workspace=None, env=None):
+    """The ``model_placement`` stored-rule decision as a boolean."""
+    return resolve_model_placement(workspace=workspace, env=env)[0]
 
 
 def denied_tool_names(env=None):
@@ -651,6 +779,7 @@ def resolve_report(workspace=None, env=None):
                 "enabled": enabled,
                 "source": src,
                 "source_path": src_path,
+                "subsumes": list(CAPABILITY_SUBSUMES.get(name, ())),
             }
         )
     local_enabled, local_src, local_path = _resolve_local_only(
@@ -663,6 +792,7 @@ def resolve_report(workspace=None, env=None):
             "enabled": local_enabled,
             "source": local_src,
             "source_path": local_path,
+            "subsumes": list(CAPABILITY_SUBSUMES.get(LOCAL_ONLY_CAPABILITY, ())),
         }
     )
     expansion_enabled, expansion_src, expansion_path = _resolve_candidate_expansion(
@@ -675,6 +805,20 @@ def resolve_report(workspace=None, env=None):
             "enabled": expansion_enabled,
             "source": expansion_src,
             "source_path": expansion_path,
+            "subsumes": list(CAPABILITY_SUBSUMES.get(CANDIDATE_EXPANSION_CAPABILITY, ())),
+        }
+    )
+    model_enabled, model_src, model_path = _resolve_model_placement(
+        source, workspace_data, workspace_path, global_data, global_path
+    )
+    entries.append(
+        {
+            "name": MODEL_PLACEMENT_CAPABILITY,
+            "kind": "capability",
+            "enabled": model_enabled,
+            "source": model_src,
+            "source_path": model_path,
+            "subsumes": list(CAPABILITY_SUBSUMES.get(MODEL_PLACEMENT_CAPABILITY, ())),
         }
     )
     entries.sort(key=lambda entry: entry["name"])
@@ -737,6 +881,7 @@ def canonical_catalog_description() -> Dict[str, Any]:
                 "env_chain": list(LOCAL_ONLY_ENV_CHAIN),
                 "settings_key": LOCAL_ONLY_SETTINGS_KEY,
                 "default": False,
+                "subsumes": list(CAPABILITY_SUBSUMES.get(LOCAL_ONLY_CAPABILITY, ())),
             },
             {
                 "name": CANDIDATE_EXPANSION_CAPABILITY,
@@ -744,6 +889,15 @@ def canonical_catalog_description() -> Dict[str, Any]:
                 "env_chain": list(CANDIDATE_EXPANSION_ENV_CHAIN),
                 "settings_key": CANDIDATE_EXPANSION_SETTINGS_KEY,
                 "default": CANDIDATE_EXPANSION_DEFAULT,
+                "subsumes": list(CAPABILITY_SUBSUMES.get(CANDIDATE_EXPANSION_CAPABILITY, ())),
+            },
+            {
+                "name": MODEL_PLACEMENT_CAPABILITY,
+                "kind": "capability",
+                "env_chain": list(MODEL_PLACEMENT_ENV_CHAIN),
+                "settings_key": MODEL_PLACEMENT_SETTINGS_KEY,
+                "default": MODEL_PLACEMENT_DEFAULT,
+                "subsumes": list(CAPABILITY_SUBSUMES.get(MODEL_PLACEMENT_CAPABILITY, ())),
             },
         ],
         "switch_spellings": {

@@ -944,11 +944,14 @@ def test_capabilities_envelope_with_no_configuration(isolated_env, tmp_path, mon
     assert all(f["existed"] is False for f in globals_)
     names = [entry["name"] for entry in envelope["capabilities"]]
     assert names == sorted(names)
-    assert len(names) == 8  # the six tools plus the two capability switches
+    assert len(names) == 9  # the six tools plus the three capability switches
     assert "local_only" in names
     assert "candidate_expansion" in names
+    assert "model_placement" in names
     for entry in envelope["capabilities"]:
-        assert list(entry) == ["name", "kind", "enabled", "source", "source_path"]
+        assert list(entry) == [
+            "name", "kind", "enabled", "source", "source_path", "subsumes",
+        ]
         assert entry["source"] in {"global", "workspace", "env", "session", "default"}
     tools = [e for e in envelope["capabilities"] if e["kind"] == "tool"]
     assert [e["name"] for e in tools] == sorted(CAPABILITY_TOOL_ORDER)
@@ -965,6 +968,33 @@ def test_capabilities_envelope_with_no_configuration(isolated_env, tmp_path, mon
     assert envelope["limits"]
     assert all(isinstance(limit, str) and limit for limit in envelope["limits"])
     assert envelope["offline"] is False
+
+
+def test_capabilities_envelope_declares_subsumption_for_model_placement(isolated_env, tmp_path, monkeypatch):
+    """E12/S21: the envelope carries the manifest-declared subsumption for
+    ``model_placement`` -- the deterministic placement rule tokens it replaces
+    when active -- and an empty list for every other entry. Subsumption is a
+    declaration, never a permission grant: it changes nothing about what is
+    published."""
+    import capabilities
+
+    home = _isolated_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    code, out, err = _run(["capabilities"])
+    assert code == 0
+    envelope = json.loads(out)
+    model_placement = [
+        e for e in envelope["capabilities"] if e["name"] == "model_placement"
+    ][0]
+    assert model_placement["kind"] == "capability"
+    assert model_placement["enabled"] is False  # the documented default
+    assert model_placement["subsumes"] == list(capabilities.MODEL_PLACEMENT_SUBSUMES)
+    for entry in envelope["capabilities"]:
+        if entry["name"] != "model_placement":
+            assert entry["subsumes"] == []
+    # The readout still only reports what is offered: all six tools published.
+    assert envelope["tools_published"] == CAPABILITY_TOOL_ORDER
 
 
 def test_capabilities_is_read_only_and_writes_nothing(isolated_env, tmp_path, monkeypatch):
