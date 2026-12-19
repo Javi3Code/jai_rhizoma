@@ -724,6 +724,102 @@ own-scenario measurement (S18). The task/commit/evidence map is `design/audit-in
 
 Suite state at the wave's HEAD `8d2c86c`: 2351 passed, 186 subtests, zero failures.
 
+## Identity and ontology layers (identity-ontology wave, 2026-12-18)
+
+The identity-ontology wave (`odd/tasks/identity-ontology.md`, T2–T4, spec S2) ships two
+stdlib-only layers on the same port seam as the audit-wave modules: canonical entity identity
+(`src/memory_identity.py`, T2 `a0adea9`) and a typed ontology (`src/memory_ontology.py`, T3
+`473bbfc`). Both are in-memory, inert by default, and `dependencies = []` is unchanged. Every
+fact below is **verified** (read in this repository); every behavior is pinned by the focused
+contract tests `tests/test_memory_identity.py` (19 tests) and `tests/test_memory_ontology.py`
+(19 tests). No comparative percentage claim (S18).
+
+### Identity layer — `src/memory_identity.py`
+
+- **Canonical keys.** `canonical_key(text)` applies the documented deterministic rule, in order:
+  Unicode NFKC normalization, `str.casefold` (so `"SS"` and `"ß"` fold to one key), then
+  whitespace trimming and collapse (every internal whitespace run becomes a single space; NFKC
+  already maps NBSP to a plain space). The result is idempotent and deterministic across runs —
+  no clock, locale or network involved. Blank or non-string input is a loud `ValueError` with the
+  exact documented messages.
+- **Aliases.** `EntityIdentity` is a frozen value: its canonical key is normalized, its aliases
+  are canonicalized the same way, sorted, deduplicated, and an alias that canonicalizes to the
+  canonical key itself is dropped — an entity is never its own alias.
+- **Deterministic resolution and merge.** `IdentityRegistry.register(canonical, aliases)` binds
+  additively for a known canonical; `resolve(name)` returns the canonical key a surface form
+  belongs to, or the documented `None` for any unknown name (blank/non-str input is a loud
+  `ValueError`, never a silent `None`); `aliases_of(canonical)` returns the sorted aliases;
+  `merge(winner, loser)` folds the loser's canonical key and aliases into the winner
+  deterministically (`merge(w, w)` is a documented no-op). Any binding that would silently rebind
+  an alias or a canonical onto a different key raises `IdentityConflictError` — raised before any
+  mutation, so a rejected `register` or `merge` leaves the registry exactly as it was.
+- **Port adapter.** `IdentityLayerAdapter` satisfies the `MemoryPort` protocol structurally — a
+  `name` property (`"identity"` by default), `read(key) -> tuple of observations` and
+  `write(items) -> int` — by having those members: no import of `memory_stack`, nothing inherited.
+  In-memory only (no file, no env var, no network); records travel as `Observation` instances and
+  `write` validates the whole batch before storing any. It owns a fresh `IdentityRegistry` unless
+  one is injected, exposed via `registry`.
+- **Vocabulary untouched.** `FUNCTIONAL_LEVELS` (L0–L5: `working`, `short_term`, `long_term`,
+  `knowledge`, `episodic`, `relational`) stays the closed functional vocabulary of
+  `src/memory_stack.py`, pinned by its tests; the identity layer does not extend it. The layer
+  joins the stack only through an explicit `memory_stack.register_adapter("identity", adapter)`
+  call: importing the module registers nothing and leaves the default registry empty (pinned by a
+  subprocess test), and `MemoryStack` still composes `LAYER_ORDER` names only, so identity records
+  travel through the registry and the port protocol, never through stack composition.
+
+### Ontology layer — `src/memory_ontology.py`
+
+- **Concept types with multiple inheritance.** `OntologySchema.register_type(name, parents)`
+  normalizes every name (trimmed + casefolded — the same deterministic rule the stack uses for
+  layer names, with `casefold` for stronger Unicode folding, consistent with `canonical_key`),
+  accepts any number of parents, and refuses unknown parents, self-parents and cycles loudly with
+  `OntologyValidationError`, before any mutation. An identical redefinition is a documented
+  no-op; a redefinition with different parents updates them only after full validation.
+- **Reflexive/transitive `is_subtype`.** `is_subtype(child, parent)` is `True` for a type against
+  itself and walks the full parent closure (transitive); anything outside the closure is `False`,
+  never silently `True`. Unknown types on either side raise `OntologyValidationError`.
+- **Deterministic `types_in_order`.** Parents always before children, and at every step the
+  lexicographically smallest ready type — the same order in every run, on every platform
+  (pinned across two interpreter runs).
+- **Predicates.** `register_predicate(name, *, domain, range, symmetric, inverse, transitive)`:
+  domain/range are sorted, deduplicated subject/object type keys (empty places no constraint) and
+  every referenced type must already be known; `symmetric` and `transitive` are declared schema
+  metadata (must be booleans, never inferred); `inverse` must name a known, different predicate
+  and is declarative — never enforced bidirectionally. Identical redefinitions are no-ops;
+  conflicting ones are refused before any mutation.
+- **`validate_relation`.** Returns `True` when the triple satisfies the schema and raises
+  `OntologyValidationError` for every violation — unknown predicate, unknown subject/object type,
+  domain or range mismatch — with a message naming the offending parts. There is no `False`
+  return: an invalid relation is never a quiet "no". Domain/range compatibility is
+  subtype-aware, and the checks run in a fixed order: predicate, subject type, object type,
+  domain, range.
+- **JSON-safe deterministic snapshot.** `to_dict()` exports the schema as a deterministic
+  payload (types in `types_in_order()` order, predicates sorted by key, byte-identical under
+  `json.dumps(..., sort_keys=True)`); `from_dict(payload)` rebuilds an equal schema, order-free
+  (forward references and mutual inverse pairs round-trip), loud on every malformed payload, and
+  validates the fresh schema in full before returning it — a rejected payload leaves every
+  existing schema untouched.
+- **Port adapter.** `OntologyLayerAdapter` — the same structural `MemoryPort` shape (`"ontology"`
+  by default, `read`, `write`), in-memory only, owning/exposing an `OntologySchema` via `schema`
+  and exporting it deterministically via `snapshot()`; same validate-before-mutate batch rules as
+  the identity adapter.
+
+### Composition rules
+
+Both layers obey the shipped composition rules (*Composition rules and invariants* above): every
+operation validates fully before mutating anything, so a rejected call leaves the registry or
+schema exactly as it was; there is no import coupling — the adapters satisfy `MemoryPort`
+structurally, no base class is imported and `memory_stack` is referenced only under
+`TYPE_CHECKING` for annotations; the modules are stdlib-only (`unicodedata`, `dataclasses`,
+`typing` / `collections.abc`, `dataclasses`, `typing`), `dependencies = []` is unchanged, and the
+default registry is empty on import (a subprocess test asserts `memory_stack.ADAPTERS == {}`
+after importing each module). Neither module adds an env knob, a settings-bridge key, a tool name
+or a persistence path.
+
+The wave adds no new open question: the existing ones below (scheduling, the `l1` runtime
+adapter, wiki sync direction, the research-card store, the source gap) are unchanged — none is
+resolved or reopened by these layers.
+
 ## DNA/RNA layered memory model (source of truth vs derived expression)
 
 The model names the division of labour the shipped storage/memory modules already
@@ -755,6 +851,7 @@ numbers are **verified** (read/measured in this repository).
 | RNA | activation / priming map | `src/memory_activation.py` (`91404d7`) | spreading activation computed per query over `MemoryGraph` | activation slice (chain + hub) |
 | RNA | metamemory confidence | `src/metamemory.py` (`7daff62`, `13b6146`) | confidence from ranking results | ECE 4/7 (≈0.571) on the calibration slice |
 | RNA | transactive index | `src/memory_transactive.py` (`d881f74`) | read-only who-knows-what index over DNA/scopes | transactive slice |
+| RNA | identity registry / ontology schema | `src/memory_identity.py` (`a0adea9`), `src/memory_ontology.py` (`473bbfc`) | in-process state behind structural `MemoryPort` adapters; rebuildable by the caller; no persistence claimed (in-memory only) | 38 focused contract tests (19 identity + 19 ontology) |
 | RNA | exact keyword index | `src/keyword_index.py` (`6a18247`, top-k optimization `5009b81`, opt-in wiring `de8b26a`) | token→posting inverted index; scores exactly the shipped `keyword_score`; partial-selection top-k search; opt-in, no persistence — rebuildable from the corpus; wired into the keyword branch behind `keyword_index=True` (`SmartRetrieval` / facade), default off, recomputed per search (no stale cache) | exact top-k equality at 500–64 000 docs; after the top-k optimization p50 speedup 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000; the 16 000 p95 anomaly eliminated (local record §28.1); opt-in integration (local record §29): byte-identical parity proven by 15 differential tests, ranking speedup 2.0–2.6x (p50/p95, 2 000–16 000 docs), end-to-end ~1.1x diluted by the shared candidate build, per-search index build 27–224 ms (`warmup_ms`) |
 | Translation | SmartRetrieval ranking/fusion, gating/tiering | `src/rhizoma_core.py`, `src/fusion.py`, `src/gating.py` | per-query output handed to the caller; never stored | measured ranking evidence (§5.5) |
 | Translation | context builder bundle | `src/context_builder.py` | token-budgeted assembly; not stored | tokens/packing metrics |
@@ -871,6 +968,10 @@ Local evidence (`path:line`, all read for this document):
   corrects the `:57` in the original brief).
 - `.gitignore`: `docs/` and `odd/` ignored — this design lives at the tracked
   path `design/`.
+- `src/memory_identity.py`, `src/memory_ontology.py` (identity-ontology wave): canonical-key
+  rule, registry/merge conflict refusals, structural port adapters, subtype closure, predicate
+  schema, relation validation and snapshot round-trip; pinned by
+  `tests/test_memory_identity.py` (19 tests) and `tests/test_memory_ontology.py` (19 tests).
 - `tests/test_memory_graph.py:150-583`: the test style this design mirrors.
 - `tests/test_tools_layout.py`: tracked-layout contract (tools/ contexts).
 
