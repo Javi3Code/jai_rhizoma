@@ -1,0 +1,89 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rhizoma"
+version = "0.1.0"
+description = "Rhizoma: the root network that remembers — provider-agnostic context retrieval for memories and wikis — embeddings + rerank over any candidate list, with a stdlib fallback."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+keywords = ["engram", "memory", "embeddings", "rerank", "retrieval", "nan"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Intended Audience :: Developers",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.scripts]
+rhiz = "rhizoma_cli:main"
+# Legacy alias: an install that already knows ``jai-ctx`` keeps its muscle
+# memory; both scripts point at the same renamed CLI module (S4).
+jai-ctx = "rhizoma_cli:main"
+
+[project.optional-dependencies]
+nan = ["openai>=1.0"]
+dev = ["pytest>=8.0"]
+# P2-14: the late-interaction reranker is an extra that installs nothing. ColBERT
+# needs colbert-ai, torch and faiss; this repository needs neither, so the extra
+# exists to name the capability and to keep it out of the required set.
+late-interaction = []
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = [
+  "rhizoma_core",
+  "rhizoma",
+  "rhizoma_cli",
+  "smart_retrieval",
+  "jai_context_retrieval",
+  "jai_cli",
+  "providers",
+  "stores",
+  "fusion",
+  "dedup",
+  "gating",
+  "tiering",
+  "memory",
+  "memory_graph",
+  "sources",
+  "telemetry",
+  "contradiction",
+  "query_features",
+  "provider_config",
+  "late_interaction",
+  "candidate_store",
+  "parallel",
+  "jai_context_retrieval",
+  "memory_stack",
+  "memory_identity",
+  "memory_ontology",
+  "memory_manager",
+  "memory_reflection",
+  "memory_prospective",
+  "memory_procedural",
+  "memory_retention",
+  "memory_activation",
+  "memory_schema",
+  "memory_transactive",
+  "memory_view_export",
+  "memory_scope_guard",
+  "memory_envelope",
+  "memory_backup",
+  "cache_maintenance",
+  "metamemory",
+  "wiki_form",
+  "graph_ports",
+  "neo4j_port",
+  "context_builder",
+  "keyword_index",
+  "jai_cli",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "tools", "bench"]
+addopts = "-q"

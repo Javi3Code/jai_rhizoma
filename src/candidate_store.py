@@ -1,0 +1,808 @@
+"""Interchangeable candidate stores: one ``Candidate``, one protocol, three adapters.
+
+Spec: ``odd/tasks/advanced-retrieval.md`` T16 and
+``docs/architecture-evolution/IMPROVEMENT_PROPOSALS.md`` card P2-16.
+
+The problem the card names is narrow and real: ``EngramSource`` was the only
+implementation, and the MCP server built it with an ``import`` inside a
+function, so a vector index, a caller's own pool, or a synthetic corpus for a
+test could only be reached by editing the transport. This module makes the
+candidate *source* a seam instead: ``CandidateStore`` is the contract,
+``CANDIDATE_SOURCES`` is the registry, and ``NAN_CANDIDATE_SOURCE`` selects one
+with ``engram`` still the default.
+
+What it is not: a second read. ``EngramCandidateStore.search`` **delegates** to
+``EngramSource.candidates`` -- the same OR-joined term query, the same
+``deleted_at`` filter, the same ``keyword_score DESC, created_at DESC`` order,
+the same ``last_error`` diagnosis -- so the shipped path returns exactly the
+rows it returned before this module existed. Duplicating that read would have
+been worse than having no protocol at all, which the card says outright.
+
+No dependency, required or optional, and nothing loaded at import time:
+
+* the standard library and the sibling ``sources`` module, nothing else;
+* ``OPTIONAL_VECTOR_MODULES`` names the packages this module must never import
+  (FAISS, HNSWlib, pgvector, Qdrant, Chroma). An adapter over any of them is a
+  factory registered at runtime by the code that already depends on it, so the
+  import lives in that factory and this module loads with nothing extra. There
+  is deliberately no mandatory vector database;
+* ``dependencies = []`` in ``pyproject.toml`` stays empty.
+
+Contract, in one paragraph. ``search`` returns candidates best first: score
+descending, and a tie keeps the store's own deterministic order (insertion
+order for ``memory``, the SQL's ``created_at`` tie-break for ``engram``).
+Scores are local signals, not comparable across stores -- ``engram``'s is a
+term-match count over the memory's own text, and ``memory`` applies the same
+term policy so a swap keeps the same numbers on the same rows. Empty is empty:
+an empty query, a query with no term of three characters, ``top_k <= 0`` and an
+unreadable store all return ``[]`` and never raise. ``last_error`` is how a
+failure is reported -- a read that failed says why, a legitimately empty result
+leaves it ``None`` -- exactly the distinction ``EngramSource`` already makes.
+
+The write half is part of the protocol and honest per adapter: ``memory``
+supports ``add``/``upsert``/``delete``; ``engram`` and ``caller`` are read-only
+and refuse writes with ``ReadOnlyCandidateStoreError`` instead of accepting one
+and dropping it. A store that would silently swallow a write is worse than one
+that says no.
+"""
+
+import os
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
+
+from sources import TEMPORAL_METADATA_PREFIX, EngramSource
+
+
+# The knob the card names, and the value it defaults to: unset, blank or
+# ``engram`` leaves the shipped read in place.
+CANDIDATE_SOURCE_ENV: str = "NAN_CANDIDATE_SOURCE"
+DEFAULT_CANDIDATE_SOURCE: str = "engram"
+
+# What this module must never import. Naming them here makes the rule testable
+# instead of a promise in a docstring: an adapter for any of these is a factory
+# registered at runtime, and its import lives there.
+OPTIONAL_VECTOR_MODULES: Tuple[str, ...] = (
+    "faiss",
+    "faiss_cpu",
+    "hnswlib",
+    "pgvector",
+    "psycopg",
+    "psycopg2",
+    "qdrant_client",
+    "chromadb",
+)
+
+# The term policy is the one ``EngramSource.candidates`` applies inline, kept
+# here because the in-memory and caller adapters score the same rows without a
+# SQL query. ``tests/test_candidate_store.py`` pins the two equal on the same
+# fixture: if either policy drifts, that test fails rather than a swapped store
+# quietly returning different numbers.
+STOP_TERMS: frozenset = frozenset(
+    {"the", "a", "an", "of", "and", "or", "to", "in", "for", "on",
+     "with", "is", "are", "how", "what", "de", "la", "el", "y", "en", "para"}
+)
+MIN_TERM_LENGTH: int = 3
+MAX_TERMS: int = 8
+
+# An id is whatever the store can express: Engram's rowid is an integer and
+# wrapping it as a string would be a lie about the store's own identity.
+CandidateId = Union[int, str]
+
+
+class CandidateStoreError(Exception):
+    """Base of the errors a store raises. Reads never raise; writes may."""
+
+
+class ReadOnlyCandidateStoreError(CandidateStoreError):
+    """A write was attempted on a store that cannot accept one."""
+
+
+class DuplicateCandidateError(CandidateStoreError):
+    """``add`` was given an id that already exists. ``upsert`` is the other verb."""
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """One candidate as a store sees it: identity, text, its own score, extras.
+
+    ``score`` is the store's own signal -- a term-match count for the two
+    keyword stores -- and is not comparable across stores or queries; ranking
+    is done again upstream. ``metadata`` carries anything the store knows that
+    is not text: the Engram adapter puts its recency view under
+    ``TEMPORAL_METADATA_PREFIX`` so the pipeline's ``MemoryFactors`` keeps
+    working across the swap. The dataclass is frozen; the mapping it holds is
+    read-only by convention, never by enforcement, so a caller cannot be
+    surprised by a store rewriting its metadata behind its back.
+
+    ``title``/``content`` default to the empty string and are ``None`` only
+    when the store itself returned ``NULL`` for that column. The Engram adapter
+    passes the column through unchanged, so a transport that turns a candidate
+    back into the row dict it came from (``candidate_row``) reproduces the
+    source's own output byte for byte instead of quietly rewriting a ``NULL``
+    into an empty string.
+    """
+
+    id: CandidateId
+    title: Optional[str] = ""
+    content: Optional[str] = ""
+    score: float = 0.0
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class CandidateStore(Protocol):
+    """What the transport needs from a candidate source, and nothing more.
+
+    Structural on purpose: an adapter living outside this repository satisfies
+    it by having these members, not by importing a base class -- which is the
+    whole point of the card. ``isinstance`` works on data members;
+    ``issubclass`` does not, so conformance is checked per instance.
+    """
+
+    name: str
+    last_error: Optional[str]
+
+    def is_available(self) -> bool:
+        """A facts-of-the-filesystem (or facts-of-the-object) answer. Never raises."""
+
+    def search(self, query: str, top_k: int = 10) -> List[Candidate]:
+        """Candidates matching *query*, best first. Never raises."""
+
+    def add(self, candidates: Iterable[Candidate]) -> int:
+        """Insert new candidates; refuse an existing id. Returns how many landed."""
+
+    def upsert(self, candidates: Iterable[Candidate]) -> int:
+        """Replace existing ids in place, append new ones. Returns how many were written."""
+
+    def delete(self, ids: Iterable[CandidateId]) -> int:
+        """Remove candidates by id. Returns how many were removed."""
+
+
+def query_terms(query: str) -> Tuple[str, ...]:
+    """The searchable terms of *query*, in the order they appear.
+
+    Lowercased, alphanumeric core only, stop terms and one- and two-character
+    words dropped, duplicates collapsed, capped at ``MAX_TERMS`` so a pasted
+    paragraph cannot explode a query. The same policy as
+    ``EngramSource.candidates``; a query with no surviving term yields ``()``,
+    which every adapter answers with an empty result.
+    """
+    terms: List[str] = []
+    seen: set = set()
+    for raw in str(query or "").lower().split():
+        term = "".join(ch for ch in raw if ch.isalnum())
+        if not term or term in STOP_TERMS or term in seen or len(term) < MIN_TERM_LENGTH:
+            continue
+        seen.add(term)
+        terms.append(term)
+    return tuple(terms[:MAX_TERMS])
+
+
+def keyword_score(terms: Sequence[str], title: str, content: str) -> float:
+    """One point per (term, column) match, exactly the SQL's ``keyword_score``.
+
+    ``EngramSource.candidates`` adds ``1`` for a ``title LIKE`` hit and ``1``
+    for a ``content LIKE`` hit per term, so the maximum for one term is two.
+    Reproduced here -- not re-derived -- for the adapters that have no SQL.
+    """
+    title_text = str(title or "").lower()
+    content_text = str(content or "").lower()
+    score = 0
+    for term in terms:
+        if term in title_text:
+            score += 1
+        if term in content_text:
+            score += 1
+    return float(score)
+
+
+def _as_candidate(item: Union[Candidate, Mapping[str, Any]]) -> Candidate:
+    """Accept a ``Candidate`` or a row dict, which is what callers already have.
+
+    A mapping keeps every key this type does not own in ``metadata``, so a
+    caller handing over the ``keyword_results`` rows it already holds does not
+    lose the fields the pipeline reads.
+    """
+    if isinstance(item, Candidate):
+        return item
+    if not isinstance(item, Mapping):
+        raise TypeError(
+            f"expected a Candidate or a mapping, got {type(item).__name__}"
+        )
+    if "id" not in item:
+        raise ValueError("a candidate mapping must carry an 'id'")
+    owned = {"id", "title", "content", "score", "keyword_score"}
+    raw_score = item.get("score", item.get("keyword_score", 0.0))
+    try:
+        score = float(raw_score)
+    except (TypeError, ValueError):
+        score = 0.0
+    return Candidate(
+        id=item["id"],
+        title=str(item.get("title") or ""),
+        content=str(item.get("content") or ""),
+        score=score,
+        metadata={k: v for k, v in item.items() if k not in owned},
+    )
+
+
+def _rank(rows: Iterable[Tuple[Candidate, int]]) -> List[Candidate]:
+    """Best score first; a tie keeps *position*, the store's own order."""
+    ordered = sorted(rows, key=lambda pair: (-pair[0].score, pair[1]))
+    return [candidate for candidate, _position in ordered]
+
+
+class _ScoredMixin:
+    """The scoring half the two list-backed adapters share.
+
+    Kept as a mixin rather than a base class so neither adapter inherits a
+    constructor, a registry entry or a write policy it did not ask for.
+    """
+
+    def _scored_rows(self) -> Tuple[Candidate, ...]:
+        """The rows to score, in the store's own tie-break order."""
+        raise NotImplementedError
+
+    def _search_list(self, query: str, top_k: int) -> List[Candidate]:
+        terms = query_terms(query)
+        if not terms or top_k is None or top_k <= 0:
+            return []
+        scored: List[Tuple[Candidate, int]] = []
+        for position, item in enumerate(self._scored_rows()):
+            candidate = _as_candidate(item)
+            score = keyword_score(terms, candidate.title, candidate.content)
+            if score <= 0.0:
+                continue
+            scored.append((replace(candidate, score=score), position))
+        return _rank(scored)[:top_k]
+
+
+class EngramCandidateStore:
+    """``EngramSource`` behind the protocol: the same read, wrapped, read-only.
+
+    ``search`` delegates to ``EngramSource.candidates`` -- one read, today's
+    order, today's scores -- and mirrors the read's ``last_error`` so a caller
+    that has swapped the store keeps the diagnosis the source already made.
+    Writes raise ``ReadOnlyCandidateStoreError``: Engram is the system of record
+    and this module has no business writing to it.
+    """
+
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        *,
+        source: Optional[EngramSource] = None,
+    ) -> None:
+        self.source = source if source is not None else EngramSource(db_path=db_path)
+        self._last_error: Optional[str] = None
+
+    @property
+    def name(self) -> str:
+        return "engram"
+
+    @property
+    def db_path(self) -> str:
+        return self.source.db_path
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self._last_error
+
+    def is_available(self) -> bool:
+        """The source's own offline check, and never a probe of any kind."""
+        try:
+            return bool(self.source.is_available())
+        except Exception:  # a store asking "can I read?" must not raise
+            return False
+
+    def search(self, query: str, top_k: int = 10) -> List[Candidate]:
+        # Only the protocol's own rule is decided here: a non-positive ``top_k``
+        # asks for nothing (``LIMIT -1`` would mean "no limit" to sqlite). The
+        # query's degenerate cases stay the source's: a query with no usable
+        # term returns [] there without an SQL read, so re-deciding it here
+        # would be the second read this module exists to avoid.
+        if top_k is None or top_k <= 0:
+            return []
+        rows = self.source.candidates(query, top_k)
+        try:
+            candidates = [
+                Candidate(
+                    id=row["id"],
+                    # Passed through, not normalised: a NULL title is what the
+                    # store said, and ``candidate_row`` has to be able to give
+                    # it back.
+                    title=row.get("title"),
+                    content=row.get("content"),
+                    score=float(row.get("keyword_score") or 0.0),
+                    metadata=(
+                        {TEMPORAL_METADATA_PREFIX: row[TEMPORAL_METADATA_PREFIX]}
+                        if TEMPORAL_METADATA_PREFIX in row
+                        else {}
+                    ),
+                )
+                for row in rows
+            ]
+        except Exception as exc:  # pragma: no cover - a row shape we did not expect
+            self._last_error = f"candidate_decode_failed: {type(exc).__name__}: {exc}"
+            return []
+        # Mirror, not hide: the source recorded why a read returned nothing,
+        # and that reason is the only way to tell "no matches" from "broken".
+        self._last_error = self.source.last_error
+        return candidates
+
+    def _refuse(self, operation: str) -> None:
+        self._last_error = f"read_only: {operation} refused on the engram store"
+        raise ReadOnlyCandidateStoreError(
+            f"engram candidate stores are read-only; {operation} was refused"
+        )
+
+    def add(self, candidates: Iterable[Candidate]) -> int:
+        self._refuse("add")
+
+    def upsert(self, candidates: Iterable[Candidate]) -> int:
+        self._refuse("upsert")
+
+    def delete(self, ids: Iterable[CandidateId]) -> int:
+        self._refuse("delete")
+
+
+class InMemoryCandidateStore(_ScoredMixin):
+    """A dict of candidates: zero dependencies, deterministic, writable.
+
+    This is the adapter a test, a benchmark or a caller-supplied pool wants:
+    no sqlite file, no environment, no socket. Insertion order defines the
+    tie-break, so the same sequence of writes always produces the same result
+    order.
+    """
+
+    name: str = "memory"
+
+    def __init__(self, candidates: Iterable[Union[Candidate, Mapping[str, Any]]] = ()) -> None:
+        self.last_error: Optional[str] = None
+        self._items: Dict[CandidateId, Candidate] = {}
+        if candidates:
+            self.add(candidates)
+
+    def is_available(self) -> bool:
+        return True
+
+    def _scored_rows(self) -> Tuple[Candidate, ...]:
+        return tuple(self._items.values())
+
+    @property
+    def candidates(self) -> Tuple[Candidate, ...]:
+        """The stored candidates in insertion order. A copy: mutating it does nothing."""
+        return tuple(self._items.values())
+
+    def search(self, query: str, top_k: int = 10) -> List[Candidate]:
+        return self._search_list(query, top_k)
+
+    def add(self, candidates: Iterable[Candidate]) -> int:
+        batch: List[Candidate] = []
+        seen: set = set()
+        for item in candidates:
+            candidate = _as_candidate(item)
+            if candidate.id in self._items or candidate.id in seen:
+                raise DuplicateCandidateError(
+                    f"candidate id {candidate.id!r} already exists; use upsert to replace it"
+                )
+            seen.add(candidate.id)
+            batch.append(candidate)
+        # Validated before applied: a batch that collides on its last id must
+        # not leave its first ids behind.
+        for candidate in batch:
+            self._items[candidate.id] = candidate
+        return len(batch)
+
+    def upsert(self, candidates: Iterable[Candidate]) -> int:
+        batch = [_as_candidate(item) for item in candidates]
+        for candidate in batch:
+            # A dict keeps the original position on re-assignment, so an
+            # updated candidate keeps its place in the tie-break.
+            self._items[candidate.id] = candidate
+        return len(batch)
+
+    def delete(self, ids: Iterable[CandidateId]) -> int:
+        removed = 0
+        for candidate_id in ids:
+            if self._items.pop(candidate_id, None) is not None:
+                removed += 1
+        return removed
+
+
+class CallerCandidateStore(_ScoredMixin):
+    """A caller's own pool, scored but never mutated.
+
+    ``find_related`` already accepts a ``corpus``; this is the adapter that
+    makes it a first-class source. The list is held by reference so a caller
+    that appends between calls is seen, and it is only ever read -- no
+    ``append``, no reorder, no in-place edit of a row.
+    """
+
+    name: str = "caller"
+
+    def __init__(self, candidates: Iterable[Union[Candidate, Mapping[str, Any]]] = ()) -> None:
+        self.last_error: Optional[str] = None
+        self._candidates = (
+            candidates
+            if isinstance(candidates, Sequence) and not isinstance(candidates, (str, bytes))
+            else tuple(candidates)
+        )
+
+    def is_available(self) -> bool:
+        return True
+
+    def _scored_rows(self) -> Tuple[Candidate, ...]:
+        # Read the caller's pool at search time, so a candidate the caller
+        # appended between two searches is seen without a rebuild.
+        return tuple(_as_candidate(item) for item in tuple(self._candidates))
+
+    def search(self, query: str, top_k: int = 10) -> List[Candidate]:
+        return self._search_list(query, top_k)
+
+    def _refuse(self, operation: str) -> None:
+        self.last_error = f"read_only: {operation} refused on the caller store"
+        raise ReadOnlyCandidateStoreError(
+            f"caller candidate stores are read-only; {operation} was refused"
+        )
+
+    def add(self, candidates: Iterable[Candidate]) -> int:
+        self._refuse("add")
+
+    def upsert(self, candidates: Iterable[Candidate]) -> int:
+        self._refuse("upsert")
+
+    def delete(self, ids: Iterable[CandidateId]) -> int:
+        self._refuse("delete")
+
+
+# The registry. ``engram`` is the default and the only adapter that reads the
+# system of record; ``memory`` and ``caller`` exist so a test, a benchmark or a
+# caller-supplied pool needs no sqlite file. A vector-index adapter is not here
+# on purpose: it would be a factory registered by the code that already depends
+# on that client, keeping this module's import graph at the standard library.
+CANDIDATE_SOURCES: Dict[str, Callable[..., CandidateStore]] = {
+    "engram": EngramCandidateStore,
+    "memory": InMemoryCandidateStore,
+    "caller": CallerCandidateStore,
+}
+
+
+def register_candidate_source(
+    name: str,
+    factory: Callable[..., CandidateStore],
+    *,
+    replace: bool = False,
+) -> None:
+    """Add a source to the registry. Refuses to take over a shipped name.
+
+    The seam for an optional adapter -- FAISS, HNSW, pgvector, Qdrant, a
+    service the caller already runs. The factory owns that import, so the
+    module load here stays free of it. ``replace=True`` is the explicit
+    override, never the default: a plugin silently shadowing ``engram`` would
+    be indistinguishable from a correct default.
+    """
+    key = str(name or "").strip().lower()
+    if not key:
+        raise ValueError("a candidate source needs a non-empty name")
+    if not callable(factory):
+        raise ValueError(f"the factory for {key!r} is not callable")
+    if key in CANDIDATE_SOURCES and not replace:
+        raise ValueError(
+            f"candidate source {key!r} already exists; pass replace=True to override it"
+        )
+    CANDIDATE_SOURCES[key] = factory
+
+
+def candidate_row(candidate: Candidate) -> Dict[str, Any]:
+    """The row dict the ranking pipeline consumes, from one ``Candidate``.
+
+    The transport reads candidates as objects and ranks rows, so this is the
+    one conversion between the two, and its shape is ``EngramSource.candidates``
+    own: ``id``, ``title``, ``content``, ``keyword_score``, then the store's
+    metadata (the Engram adapter's ``_temporal`` view). Key order is part of the
+    contract -- the pipeline copies a row's keys into the result dict, so the
+    order here is the order a caller sees -- which is why a default-path run
+    through the store is byte-identical to the same run without it.
+    """
+    row: Dict[str, Any] = {
+        "id": candidate.id,
+        "title": candidate.title,
+        "content": candidate.content,
+        "keyword_score": float(candidate.score),
+    }
+    row.update(candidate.metadata)
+    return row
+
+
+def resolve_candidate_name(
+    name: Optional[str] = None,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+) -> str:
+    """The normalized registry name of the store to use, or a loud ``ValueError``.
+
+    The explicit argument wins over the environment, an unset or blank value
+    falls back to ``engram``, and an unknown value raises instead of quietly
+    reading Engram -- a typo must not look like a working configuration. Split
+    from ``resolve_candidate_source`` so a transport can ask *which* store it
+    will use before it opens anything, and so a configuration error is reported
+    as one rather than as a failed read.
+    """
+    environment = os.environ if environ is None else environ
+    requested = name if name is not None else environment.get(CANDIDATE_SOURCE_ENV)
+    key = str(requested or "").strip().lower() or DEFAULT_CANDIDATE_SOURCE
+    if key not in CANDIDATE_SOURCES:
+        known = ", ".join(sorted(CANDIDATE_SOURCES))
+        raise ValueError(
+            f"unknown candidate source {key!r} in {CANDIDATE_SOURCE_ENV}; expected one of {known}"
+        )
+    return key
+
+
+def resolve_candidate_source(
+    name: Optional[str] = None,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+    **kwargs: Any,
+) -> CandidateStore:
+    """Build the named store, or the one ``NAN_CANDIDATE_SOURCE`` names.
+
+    Extra keyword arguments go to the factory (``db_path`` for ``engram``,
+    ``candidates`` for the list-backed adapters); the default path is
+    ``engram``, and an unknown name raises through ``resolve_candidate_name``.
+    """
+    return CANDIDATE_SOURCES[resolve_candidate_name(name, environ=environ)](**kwargs)
+
+
+# --- source taxonomy and scope (audit S2) ---------------------------------
+
+# The seven kinds the audit names for separating memory from knowledge: a
+# source is one of these, and each needs its own retrieval rules, permissions
+# and expiry. ``VISIBILITY_LEVELS`` is the permission axis a scope carries.
+SOURCE_KINDS: Tuple[str, ...] = (
+    "personal",
+    "project",
+    "technical",
+    "documentation",
+    "conversation",
+    "agent",
+    "external",
+)
+VISIBILITY_LEVELS: Tuple[str, ...] = ("private", "shared", "public")
+
+# The keys a normalized scope has, in contract order. Kept as one tuple so the
+# extraction below and the result assembly below cannot drift apart.
+_SCOPE_FIELDS: Tuple[str, ...] = (
+    "kind",
+    "project",
+    "user",
+    "agent",
+    "visibility",
+    "trust",
+    "created_at",
+    "expires_at",
+)
+
+
+def _normalize_identity(value: Any) -> Optional[str]:
+    """A scope identity: stripped, empty or blank becomes ``None``."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _normalize_timestamp(value: Any) -> Optional[float]:
+    """An epoch number or an ISO-8601 instant, as float epoch seconds.
+
+    A naive ISO string is read as UTC -- the store's timestamps are UTC by
+    contract -- and an unparseable value stays ``None`` rather than becoming a
+    made-up instant: a scope must never invent a date the source did not give.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _extract_scope_mapping(value: Any) -> Mapping[str, Any]:
+    """The scope mapping inside *value*: a scope itself, or an item's nested one.
+
+    Accepts a ``Candidate`` (its ``metadata``), a scope mapping (recognized by
+    its own keys), an item mapping carrying ``scope``, and an item mapping
+    whose ``metadata`` carries ``scope`` or the scope keys themselves.
+    """
+    if isinstance(value, Candidate):
+        value = value.metadata
+    if not isinstance(value, Mapping):
+        raise TypeError(
+            f"expected a scope/item mapping, got {type(value).__name__}"
+        )
+    if any(key in value for key in _SCOPE_FIELDS):
+        return value
+    scope = value.get("scope")
+    if isinstance(scope, Mapping):
+        return scope
+    meta = value.get("metadata")
+    if isinstance(meta, Mapping):
+        scope = meta.get("scope")
+        if isinstance(scope, Mapping):
+            return scope
+        if any(key in meta for key in _SCOPE_FIELDS):
+            return meta
+    return {}
+
+
+def normalize_scope(value: Any) -> Dict[str, Any]:
+    """The normalized scope of *value*, with exactly the eight contract keys.
+
+    *value* is a scope mapping, a ``Candidate``, or a candidate/item mapping
+    carrying a nested ``scope`` and/or ``metadata`` (the scope may sit directly
+    under ``metadata``). String identities are stripped and empty becomes
+    ``None``; ``trust`` is a float clamped to ``[0.0, 1.0]``; ``created_at`` and
+    ``expires_at`` accept epoch numbers or ISO-8601 strings (UTC) and normalize
+    to float epoch seconds. An unknown ``kind`` or ``visibility`` raises
+    ``ValueError`` naming the allowed values: a typo must not look like a
+    working scope.
+    """
+    source = _extract_scope_mapping(value)
+    kind = _normalize_identity(source.get("kind"))
+    if kind is not None and kind not in SOURCE_KINDS:
+        raise ValueError(
+            f"unknown scope kind {kind!r}; expected one of "
+            + ", ".join(repr(k) for k in SOURCE_KINDS)
+        )
+    visibility = _normalize_identity(source.get("visibility"))
+    if visibility is not None and visibility not in VISIBILITY_LEVELS:
+        raise ValueError(
+            f"unknown scope visibility {visibility!r}; expected one of "
+            + ", ".join(repr(v) for v in VISIBILITY_LEVELS)
+        )
+    raw_trust = source.get("trust")
+    trust: Optional[float] = None
+    if raw_trust is not None and not isinstance(raw_trust, bool):
+        try:
+            trust = float(raw_trust)
+        except (TypeError, ValueError):
+            trust = None
+        if trust is not None:
+            trust = min(1.0, max(0.0, trust))
+    return {
+        "kind": kind,
+        "project": _normalize_identity(source.get("project")),
+        "user": _normalize_identity(source.get("user")),
+        "agent": _normalize_identity(source.get("agent")),
+        "visibility": visibility,
+        "trust": trust,
+        "created_at": _normalize_timestamp(source.get("created_at")),
+        "expires_at": _normalize_timestamp(source.get("expires_at")),
+    }
+
+
+def scope_matches(
+    item: Any,
+    scope_filter: Optional[Mapping[str, Any]] = None,
+    *,
+    now: Optional[float] = None,
+) -> bool:
+    """Whether *item* passes *scope_filter*, every provided field, wildcard else.
+
+    *item* is a ``Candidate``, a row mapping or a scope mapping (the same shapes
+    ``normalize_scope`` accepts). Filter fields: ``kind``, ``project``, ``user``,
+    ``agent`` and ``visibility`` match exactly; ``min_trust`` requires the item's
+    trust to be at least the value (an item without trust fails it); ``since``
+    and ``until`` are inclusive on ``created_at`` and apply only when the item
+    carries one; ``include_private`` and ``include_expired`` are booleans.
+    ``None`` or an empty filter matches plain items.
+
+    Expiry: an item whose ``expires_at`` is at or before *now* is excluded
+    unless ``include_expired`` is true. ``now`` defaults to ``time.time()``.
+
+    Permission: a ``private`` item matches only when the filter carries the same
+    ``agent`` as the item's declared agent or the same ``user`` as the item's
+    declared user; an item declaring neither identity matches only when
+    ``include_private`` is true. ``shared``, ``public`` and no visibility are
+    visible to any matching filter.
+    """
+    reference = time.time() if now is None else float(now)
+    item_scope = normalize_scope(item)
+    if scope_filter is None:
+        scope_filter = {}
+    if not isinstance(scope_filter, Mapping):
+        raise TypeError(
+            f"expected a scope filter mapping, got {type(scope_filter).__name__}"
+        )
+
+    # Exact fields: a provided value must equal the item's; absent is wildcard.
+    for field in ("kind", "project", "user", "agent", "visibility"):
+        wanted = scope_filter.get(field)
+        if wanted is not None and item_scope[field] != wanted:
+            return False
+
+    min_trust = scope_filter.get("min_trust")
+    if min_trust is not None:
+        if item_scope["trust"] is None or item_scope["trust"] < float(min_trust):
+            return False
+
+    # Date window: inclusive, and only against an item that carries created_at.
+    created = item_scope["created_at"]
+    if created is not None:
+        for bound, inclusive in (("since", "ge"), ("until", "le")):
+            raw = scope_filter.get(bound)
+            if raw is None:
+                continue
+            instant = _normalize_timestamp(raw)
+            if instant is None:
+                # A filter the code cannot read must not silently match all.
+                return False
+            if inclusive == "ge" and created < instant:
+                return False
+            if inclusive == "le" and created > instant:
+                return False
+
+    # Expiry: expires_at <= now is expired, unless the filter says otherwise.
+    expires = item_scope["expires_at"]
+    if expires is not None and expires <= reference:
+        if not scope_filter.get("include_expired", False):
+            return False
+
+    # The private rule.
+    if item_scope["visibility"] == "private":
+        item_agent = item_scope["agent"]
+        item_user = item_scope["user"]
+        if item_agent is not None and scope_filter.get("agent") == item_agent:
+            pass
+        elif item_user is not None and scope_filter.get("user") == item_user:
+            pass
+        elif (
+            item_agent is None
+            and item_user is None
+            and scope_filter.get("include_private", False)
+        ):
+            pass
+        else:
+            return False
+    return True
+
+
+__all__ = [
+    "SOURCE_KINDS",
+    "VISIBILITY_LEVELS",
+    "candidate_row",
+    "resolve_candidate_name",
+    "CANDIDATE_SOURCES",
+    "CANDIDATE_SOURCE_ENV",
+    "DEFAULT_CANDIDATE_SOURCE",
+    "OPTIONAL_VECTOR_MODULES",
+    "CallerCandidateStore",
+    "Candidate",
+    "CandidateId",
+    "CandidateStore",
+    "CandidateStoreError",
+    "DuplicateCandidateError",
+    "EngramCandidateStore",
+    "InMemoryCandidateStore",
+    "ReadOnlyCandidateStoreError",
+    "keyword_score",
+    "normalize_scope",
+    "query_terms",
+    "register_candidate_source",
+    "resolve_candidate_source",
+    "scope_matches",
+]

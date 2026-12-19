@@ -1,0 +1,1421 @@
+import sys
+import json
+import os
+import time
+import traceback
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+# Make src/ importable from this module regardless of the caller's cwd.
+_SRC = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src'))
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+import telemetry
+import gating
+from context_builder import build_context
+
+# Embeddings live next to telemetry, in the one state directory this project
+# owns. Without a disk cache every new MCP process re-embeds the whole corpus:
+# measured find_related latencies of 6.6 s / 7.4 s / 16 s / 18.9 s for a
+# 20-document corpus against 1.8-3.2 s for a 10-candidate smart_search.
+DEFAULT_CACHE_PATH = "~/.engram/smart-retrieval/embeddings.json"
+
+# NAN_CACHE_PATH is authoritative when set. These two values (case-insensitive,
+# surrounding whitespace ignored) mean "in-memory only, write no file at all".
+# Use them to get a cold, uncached run on purpose.
+CACHE_DISABLE_VALUES = ("-", "off")
+
+
+def resolve_cache_path(env_value: Optional[str]) -> Optional[str]:
+    """Turn the NAN_CACHE_PATH value into the store's cache_path argument.
+
+    unset or blank  -> the default on-disk cache under ~/.engram/smart-retrieval/
+    a path          -> that path, with a leading ``~``/``~user`` expanded
+    "-" or "off"   -> None: in-memory only, no file is created or read
+
+    The expansion is the I3b fix (installer-skills S3): the shipped default and
+    the settings example's ``cachePath`` carry a literal ``~``, and handed to
+    ``Path(...)``/``open`` unexpanded it is a directory *name* -- every run from
+    any cwd would create a ``./~/`` tree there instead of writing under $HOME.
+    Relative and absolute paths without a leading ``~`` pass through verbatim.
+    """
+    value = (env_value or "").strip()
+    if not value:
+        return os.path.expanduser(DEFAULT_CACHE_PATH)
+    if value.lower() in CACHE_DISABLE_VALUES:
+        return None
+    return os.path.expanduser(value)
+
+
+SMART_SEARCH_DESCRIPTION = "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings."
+FIND_RELATED_DESCRIPTION = "Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists."
+BUILD_CONTEXT_DESCRIPTION = "Assemble the definitive token-budgeted context for one prompt from ranked memories. It runs the same retrieval as smart_search — embeddings, rerank, calibrated fusion, optional scope filter — and packs the results into a strict max_tokens budget, ordered by relevance, trust and recency, deduplicated by id and content. It returns the bundle text, the included items, the dropped ones and the token counts. Use it when a prompt needs one packed context instead of a ranked list."
+PROSPECTIVE_DUE_DESCRIPTION = "Read-only query over prospective intentions, the memory-OS time and event surfaces. Pass intentions as JSON objects in the shipped Intention shape (id, content, trigger_kind 'at' or 'event', due_at for 'at' triggers, event for 'event' triggers, optional status, scope, created_at, completed_at) and now as a timezone-aware ISO-8601 instant: the clock is injected, never read from the system. It returns the ids due at now (inclusive boundary), the ids triggered by event when one is given, and the pending and upcoming sets, in the module's documented total order. Pure and deterministic: no writes, no network, no environment; a validation problem comes back as an error field, never a crash."
+TRANSACTIVE_WHO_KNOWS_DESCRIPTION = "Read-only who-knows-what query over memory records the caller already curated. Pass records in the shipped KnowsRecord shape (id, owner, scope_kind 'agent', 'project' or 'user', topics, tags, title, content, optional salience) and a query; it builds the transactive index and ranks owners by the documented evidence — topic exact match, tag exact match, overlapping keyword tokens — with an optional scope_kind narrow and limit. The index is a function of the data, never of the insertion order: pure, deterministic, stdlib-only. It never authorises anything across scopes — authorisation stays the caller's own scope filter."
+SCHEMA_DERIVE_DESCRIPTION = "Deterministic episode-to-schema gist extraction from the memory-OS schema surface. Pass episodes as JSON objects with id, title, content and optional tags; episodes are grouped by tag slug, groups below min_support (default 2) are skipped, and each surviving group yields one gist record (id, topic, gist, source_ids, tags, token_count, gist_coverage). Pure curation over explicit structured fields — no model, no network, no writes — and the result order is a documented total order, so two runs cannot disagree."
+
+# ---------------------------------------------------------------------------
+# Loadable tools (T2, S1/S2/S5).
+#
+# One repository, two tools, and each one can be loaded or not: the switch decides
+# whether the tool is *published* (``tools/list``, and what the extension
+# registers), so a user who wants only related-memory discovery keeps one tool
+# instead of trusting the model not to call the other. Both default to enabled, so
+# an install that never mentions a switch gets exactly the two tools it got before,
+# with the same names, descriptions and result envelope.
+#
+# Each switch has one spelling per surface and they live together, so the rejection
+# message cannot name a variable the schema does not map:
+# ``enableSmartSearch`` (settings) -> ``RHIZOMA_ENABLE_SMART_SEARCH`` (environment),
+# with the legacy ``JAI_CTX_ENABLE_SMART_SEARCH`` as the chain's second link.
+# ---------------------------------------------------------------------------
+
+# Declaration order, which is also the order a client sees.
+#
+# ``build_context`` (T15 / S6) ships without a switch: it is always loaded,
+# like the server itself. The two retrieval tools above keep their switches,
+# and disabling one of them cannot hide ``build_context``.
+#
+# The three memory-OS curation tools (P2) ship without a switch too: they are
+# pure, read-only and deterministic — no retriever, no store, no environment —
+# so there is nothing a switch could protect, and like ``build_context`` they
+# are always published next to the retrieval tools.
+TOOL_ORDER: Tuple[str, ...] = (
+    "smart_search",
+    "find_related",
+    "build_context",
+    "prospective_due",
+    "transactive_who_knows",
+    "schema_derive",
+)
+
+TOOL_SWITCHES: Dict[str, str] = {
+    "smart_search": "RHIZOMA_ENABLE_SMART_SEARCH",
+    "find_related": "RHIZOMA_ENABLE_FIND_RELATED",
+}
+
+# The legacy spellings of the two switches, consulted when the Rhizoma head is
+# absent or blank (T1, S4): an install that already works keeps its tool list.
+TOOL_SWITCHES_LEGACY: Dict[str, str] = {
+    "smart_search": "JAI_CTX_ENABLE_SMART_SEARCH",
+    "find_related": "JAI_CTX_ENABLE_FIND_RELATED",
+}
+
+# The plugin settings key behind each variable, so one error can name the surface
+# the reader actually has in front of them.
+TOOL_SETTINGS_KEYS: Dict[str, str] = {
+    "smart_search": "enableSmartSearch",
+    "find_related": "enableFindRelated",
+}
+
+# What a switch accepts. `true`/`false` is the text the settings bridge prints for
+# a boolean; the rest are the spellings a shell profile tends to carry.
+SWITCH_ON = frozenset({"1", "true", "yes", "on"})
+SWITCH_OFF = frozenset({"0", "false", "no", "off"})
+
+
+def tool_enabled(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the tool *name* is loadable in *env* (default: this process).
+
+    Unset, blank or unrecognised means **enabled**: both tools loaded is the
+    shipped behaviour, so only an explicit off removes one. An unrecognised value
+    is a typo, not a decision -- it is named on stderr and the tool stays, the way
+    ``NAN_PARALLEL_SOURCES`` reports a bad count. A typo that silently hid a tool
+    would be the one failure the user cannot see in ``tools/list``.
+    """
+    variable = TOOL_SWITCHES.get(name)
+    if variable is None:
+        return True  # not a switchable tool: nothing here can hide it
+
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = source.get(variable)
+    if raw is None or not str(raw).strip():
+        # Blank or absent at the head falls through to the legacy spelling
+        # (S4); a set-but-unrecognised value is a typo and stays the answer.
+        legacy = TOOL_SWITCHES_LEGACY.get(name)
+        if legacy is not None:
+            raw = source.get(legacy)
+            variable = legacy
+    value = str(raw).strip().lower() if raw is not None else ""
+    if not value or value in SWITCH_ON:
+        return True
+    if value in SWITCH_OFF:
+        return False
+    sys.stderr.write(
+        f"WARNING: {variable}={raw!r} is not a switch; expected one of "
+        f"{', '.join(sorted(SWITCH_ON | SWITCH_OFF))}. Keeping {name} enabled.\n"
+    )
+    sys.stderr.flush()
+    return True
+
+
+def enabled_tool_names(env: Optional[Mapping[str, str]] = None) -> List[str]:
+    """The tools this process publishes, in declaration order."""
+    return [name for name in TOOL_ORDER if tool_enabled(name, env)]
+
+
+def disabled_tool_error(name: str) -> str:
+    """The rejection for a tool the configuration switched off.
+
+    It names both surfaces -- the variable and the settings key -- because the
+    caller may have either in hand, and it says what loads the tool again. A
+    refusal that only said "not found" would be a lie: the tool exists and is one
+    setting away.
+    """
+    return (
+        f"Tool '{name}' is disabled. Set {TOOL_SWITCHES[name]}=true in the "
+        f"environment, or \"{TOOL_SETTINGS_KEYS[name]}\": true in the plugin "
+        "settings file, to load it."
+    )
+
+
+# The published descriptors, one per tool, in declaration order. `tools/list`
+# returns only the enabled ones; a disabled tool is absent, and an enabled one is
+# this exact object, so a client cannot tell a filtered server from an unfiltered
+# one when both tools are on.
+TOOLS: Dict[str, Dict[str, Any]] = {
+    "smart_search": {
+        "name": "smart_search",
+        "description": SMART_SEARCH_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "top_k": {"type": "integer", "default": 10},
+                "keyword_results": {"type": "array", "items": {"type": "object"}},
+                "scope": {"type": "object"},
+            },
+            "required": ["query"],
+        },
+    },
+    "find_related": {
+        "name": "find_related",
+        "description": FIND_RELATED_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "obs_id": {"type": "integer"},
+                "content": {"type": "string"},
+                "corpus": {"type": "array", "items": {"type": "object"}},
+                "top_k": {"type": "integer", "default": 5},
+                "scope": {"type": "object"},
+            },
+            "required": ["obs_id"],
+        },
+    },
+    "build_context": {
+        "name": "build_context",
+        "description": BUILD_CONTEXT_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "max_tokens": {"type": "integer"},
+                "top_k": {"type": "integer"},
+                "scope": {"type": "object"},
+            },
+            "required": ["query", "max_tokens"],
+        },
+    },
+    "prospective_due": {
+        "name": "prospective_due",
+        "description": PROSPECTIVE_DUE_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "intentions": {"type": "array", "items": {"type": "object"}},
+                "now": {"type": "string"},
+                "event": {"type": "string"},
+            },
+            "required": ["intentions", "now"],
+        },
+    },
+    "transactive_who_knows": {
+        "name": "transactive_who_knows",
+        "description": TRANSACTIVE_WHO_KNOWS_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "records": {"type": "array", "items": {"type": "object"}},
+                "query": {"type": "string"},
+                "scope_kind": {"type": "string", "enum": ["agent", "project", "user"]},
+                "limit": {"type": "integer"},
+            },
+            "required": ["records", "query"],
+        },
+    },
+    "schema_derive": {
+        "name": "schema_derive",
+        "description": SCHEMA_DERIVE_DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "episodes": {"type": "array", "items": {"type": "object"}},
+                "min_support": {"type": "integer"},
+                "max_gist_tokens": {"type": "integer"},
+            },
+            "required": ["episodes"],
+        },
+    },
+}
+
+
+def log_error(msg: str):
+    sys.stderr.write(f"ERROR: {msg}\n")
+    sys.stderr.flush()
+
+def _fusion_for_plan(plan: "gating.RetrievalPlan"):
+    """Build the fusion the plan names. The plan is the only source of that name.
+
+    A plan carrying a fusion this transport cannot build is a programming error:
+    it fails loudly here instead of leaving the retriever on some other default,
+    because a silent fallback would make the logged plan false.
+    """
+    from fusion import GatedFusion, KeywordOnlyFusion, RRFFusion, WeightedFusion
+
+    builders = {
+        "weighted": WeightedFusion,
+        "rrf": RRFFusion,
+        "keyword": KeywordOnlyFusion,
+        "gated": lambda: GatedFusion(RRFFusion()),
+    }
+    strategy = plan.fusion_strategy
+    if strategy not in builders:
+        raise ValueError(
+            f"unknown plan fusion {strategy!r}; expected "
+            + " | ".join(sorted(builders))
+        )
+    return builders[strategy]()
+
+
+def resolve_rerank_depth(env: Optional[Mapping[str, str]] = None) -> int:
+    """How many candidates the reranker sees (``NAN_RERANK_DEPTH``, default 20).
+
+    Read once per retriever construction and once per routed query, from the same
+    place, so a plan and the retriever it builds cannot disagree about the depth
+    they were decided for.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    return int(source.get("NAN_RERANK_DEPTH", "20"))
+
+
+def semantic_provider_available(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether a semantic provider can rank right now, using the offline check.
+
+    Derived from ``provider_config`` rather than restated here: detection and
+    selection must not drift, because the router treats this answer as a fact and
+    a transport that selects a different provider than the one this predicted
+    makes every logged plan false. The credential precedence is the config's own
+    (``RHIZOMA_EMBED_API_KEY``, then the legacy ``JAI_CTX_EMBED_API_KEY`` / ``NAN_EMBED_API_KEY``, then the
+    shared ``NAN_API_KEY`` for the default provider; ``OPENAI_API_KEY`` for the
+    OpenAI client) and the rule stays the cheap one the providers already expose
+    -- a credential is present, no network probe. With the process environment,
+    which is what production passes, it answers exactly what
+    ``NaNProvider().is_available()`` / ``OpenAIProvider().is_available()`` answer,
+    and a test pins that.
+
+    Under the local-only guard (S9 / T16) the openai branch stays accurate too:
+    the generic client's construction boundary (T12) refuses any non-loopback
+    base URL -- an explicit one, ``OPENAI_BASE_URL``, or the shipped remote
+    default -- so the credential alone would answer ``True`` for a build that
+    can never exist. The probe then classifies the base URL offline and answers
+    ``False`` for a configuration the guard would reject; with the guard off,
+    nothing moves.
+    """
+    import provider_config
+
+    source: Mapping[str, str] = os.environ if env is None else env
+    name = provider_config.resolve_provider_name(source)
+
+    if name == "keyword":
+        return False
+    openai_present = bool((source.get("OPENAI_API_KEY") or "").strip())
+    if name == "openai":
+        # The construction boundary refuses a non-loopback base URL under the
+        # guard, so availability is the credential *and* a base URL the
+        # constructor would accept. Resolved exactly as ``OpenAIProvider``
+        # resolves it -- a constructor argument is not in play here, so the
+        # environment and the shipped default decide -- and classified, never
+        # probed: this answers offline, whatever the guard decides.
+        if provider_config.resolve_local_only(source):
+            import providers
+
+            base_url = source.get(
+                providers.OPENAI_BASE_URL_ENV,
+                providers.OPENAI_DEFAULT_BASE_URL,
+            ).rstrip("/")
+            if not provider_config.is_local_endpoint(base_url):
+                return False
+        return openai_present
+
+    # ``nan`` and ``auto`` are served by the same recipe, so the answer is the
+    # config's own embed credential: both entry points embed before they can rank
+    # anything, so a rerank-only configuration is not a semantic provider.
+    config = provider_config.resolve_provider_config(environ=source)
+    if (config.embed_api_key or "").strip():
+        return True
+    # ``auto`` alone may fall through to the generic client. An explicitly named
+    # provider is a choice, not an availability answer.
+    return name == provider_config.AUTO_PROVIDER and openai_present
+
+
+def _has_timestamp_metadata(items: Optional[List[Dict[str, Any]]]) -> bool:
+    """Whether any candidate carries a real instant under the temporal view.
+
+    ``R2`` is the one rule the text of a query cannot decide: the temporal cue is
+    in the query, the date is in the pool. Reading it here — from the candidates
+    already fetched — is why routing adds no request. A ``None``/``NULL`` value is
+    no metadata, so the rule stays inert exactly as the document describes.
+    """
+    from sources import TEMPORAL_METADATA_PREFIX, TemporalFields
+
+    for item in items or ():
+        if not isinstance(item, Mapping):
+            continue
+        view = item.get(TEMPORAL_METADATA_PREFIX)
+        if isinstance(view, TemporalFields) and view.effective() is not None:
+            return True
+        if isinstance(view, Mapping) and (
+            view.get("updated_at") is not None or view.get("created_at") is not None
+        ):
+            return True
+        if item.get("updated_at") is not None or item.get("created_at") is not None:
+            return True
+    return False
+
+
+def query_plan(
+    query: str,
+    keyword_results: Optional[List[Dict[str, Any]]] = None,
+    top_k: int = 10,
+    env: Optional[Mapping[str, str]] = None,
+) -> "gating.RetrievalPlan":
+    """The retrieval plan for *query*, as the tool path will decide it.
+
+    One function so the transport, a test and an evidence table cannot disagree:
+    ``NAN_STRATEGY`` / ``NAN_FUSION`` win, ``NAN_ROUTER=off`` (the default) keeps
+    today's plan, and ``NAN_ROUTER=on`` lets the query decide. The two facts the
+    query cannot know are supplied here — the offline provider probe and the
+    candidates' own temporal metadata — and no extra read is made for either.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    return gating.plan_for_query(
+        query,
+        top_k=top_k,
+        rerank_depth=resolve_rerank_depth(source),
+        env=source,
+        has_provider=semantic_provider_available(source),
+        has_timestamp=_has_timestamp_metadata(keyword_results),
+    )
+
+
+def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
+    # Add src to path
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+    
+    import provider_config
+    import providers  # noqa: F401 -- importing registers the shipped factories
+    import rhizoma_core
+    from stores import EmbeddingStore
+    from memory import MemoryFactors
+
+    # Load configuration from environment variables. The provider name is resolved
+    # by the config layer, so a typo raises there instead of silently meaning
+    # ``auto``, and the factory comes from the registry: one place decides which
+    # names exist.
+    provider_name = provider_config.resolve_provider_name(os.environ)
+    rerank_depth = resolve_rerank_depth()
+    top_k = int(os.environ.get("NAN_TOP_K", "10"))
+    cache_path = resolve_cache_path(os.environ.get("NAN_CACHE_PATH"))
+    engram_db = os.environ.get("NAN_ENGRAM_DB")
+    
+    # Determine Provider
+    provider = None
+    if provider_name != provider_config.AUTO_PROVIDER:
+        provider = provider_config.PROVIDER_REGISTRY[provider_name]()
+    # "auto" is handled by SmartRetrieval's __init__ if provider is None
+
+    # Determine Fusion from the strategy plan. The strategy is a decision, not a
+    # bare fusion name: the plan validates it loudly (an unknown value must fail
+    # instead of silently falling back, or the setting becomes a lie and the run
+    # unreproducible) and the transport builds the fusion the plan names. A
+    # per-query plan arrives from ``query_plan`` (NAN_ROUTER=on) instead.
+    if plan is None:
+        plan = gating.plan_for_strategy(
+            gating.resolve_strategy(os.environ),
+            top_k=top_k,
+            rerank_depth=rerank_depth,
+        )
+    fusion = _fusion_for_plan(plan)
+
+    # Determine Store
+    store = EmbeddingStore(cache_path=cache_path)
+
+    # Determine MemoryFactors
+    memory_factors = MemoryFactors()
+
+    retriever = rhizoma_core.SmartRetrieval(
+        provider=provider,
+        fusion=fusion,
+        store=store,
+        rerank_depth=rerank_depth,
+        top_k=top_k,
+        memory_factors=memory_factors
+    )
+    # The plan the retriever was built from travels with it. Telemetry reads the
+    # decision from here instead of recomputing it, so a logged strategy can
+    # never disagree with the fusion that actually ranked the results.
+    retriever.plan = plan
+    return retriever
+
+def get_memory_graph(retriever=None):
+    """The opt-in relationship sidecar behind ``find_related``, or ``None``.
+
+    ``NAN_MEMORY_GRAPH_PATH`` names the sidecar; unset, it is looked for beside
+    the embedding cache (``memory_graph.sqlite3``), and ``-``/``off`` or an
+    in-memory cache mean no graph at all. It is opened **read-only and is never
+    created**, so the absence of the file is exactly the shipped behaviour: an
+    expansion nobody configured cannot appear out of an unset variable, and no
+    search ever writes state.
+    """
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+
+    import memory_graph
+
+    store = getattr(retriever, "store", None)
+    path = memory_graph.resolve_memory_graph_path(
+        os.environ, embedding_cache_path=getattr(store, "cache_path", None)
+    )
+    if not path:
+        return None
+    graph = memory_graph.MemoryGraph(path, read_only=True)
+    if not graph.is_available():
+        graph.close()
+        return None
+    return graph
+
+
+def get_engram_source():
+    """The read-only ``EngramSource`` the ``engram`` candidate store wraps.
+
+    Kept as its own function because it is the seam three things already meet
+    at: the ``NAN_ENGRAM_DB`` setting, the observation-by-id lookup
+    ``find_related`` cannot do without (a candidate pool is not a row store),
+    and the tests that replace it with a recording stand-in. One function, one
+    open, one place to patch.
+    """
+    # Add src to path
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+    
+    import sources
+    return sources.EngramSource(db_path=os.environ.get("NAN_ENGRAM_DB") or None)
+
+
+def resolve_candidate_source_name(env: Optional[Mapping[str, str]] = None) -> str:
+    """Which candidate store feeds the pool: ``NAN_CANDIDATE_SOURCE``, else ``engram``.
+
+    Asked once per call and before any read, so a typo in the variable raises
+    as the configuration error it is instead of being reported as a failed
+    Engram read. Unset, blank or ``engram`` leaves the shipped behaviour alone.
+    """
+    import candidate_store
+
+    source: Mapping[str, str] = os.environ if env is None else env
+    return candidate_store.resolve_candidate_name(environ=source)
+
+
+def get_candidate_store(name: Optional[str] = None, engram_source=None):
+    """The candidate store ``name`` names, or the configured one.
+
+    The ``engram`` adapter wraps ``get_engram_source()`` -- or the source the
+    caller already resolved, so a tool that needs both never opens the database
+    twice -- and every other name comes from ``candidate_store``'s registry,
+    where an optional adapter owns its own optional import. The default is
+    ``engram``, and an unknown name raises instead of falling back.
+    """
+    import candidate_store
+
+    key = candidate_store.resolve_candidate_name(name)
+    if key == "engram":
+        return candidate_store.EngramCandidateStore(
+            source=engram_source if engram_source is not None else get_engram_source()
+        )
+    return candidate_store.resolve_candidate_source(key)
+
+
+def get_telemetry() -> telemetry.NullTelemetry:
+    """Telemetry is opt-in: only a NAN_TELEMETRY_PATH setting turns it on."""
+    return telemetry.get_telemetry(os.environ.get("NAN_TELEMETRY_PATH"))
+
+
+def _validate_scope(scope: Optional[Mapping[str, Any]]) -> Any:
+    """Reject an unusable S3 scope filter before any read or ranking.
+
+    ``None`` and an empty mapping pass through as "no filter". Otherwise the
+    filter is validated through ``candidate_store.normalize_scope`` -- the one
+    function that owns the taxonomy -- so an unknown kind or visibility, or a
+    non-mapping, raises here: before the Engram pool is fetched, before a
+    provider is called, and on the same path a missing parameter already
+    travels (``handle_call`` raises, and the stdio loop answers with the usual
+    JSON-RPC error). A typo must never look like a working filter that happens
+    to match nothing.
+    """
+    if scope is None or not scope:
+        return scope
+    import candidate_store
+
+    candidate_store.normalize_scope(scope)
+    return scope
+
+
+def _quality_fields(
+    plan: Optional[Any],
+    results: List[Dict[str, Any]],
+    degraded_reason: Optional[str] = None,
+    retriever: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """The optional T13 fields one call can state without inventing anything.
+
+    Three groups, each with its own rule:
+
+    * ``strategy`` / ``fusion_name`` / ``rule_id`` come from the plan the
+      retriever was built from, so they describe the decision that produced
+      these results rather than the setting someone meant to use. Omitted when
+      no plan is known.
+    * ``outcome`` is derived from what the call itself measured — a degradation
+      it recorded, an empty result, or neither — and is always present.
+    * the counters exist only when something measured them, which today means a
+      retriever exposing ``last_stats``. Nothing is derived from result counts,
+      because an estimate in a counter is worse than an absent counter.
+    """
+    fields: Dict[str, Any] = {}
+    if plan is not None:
+        fields["strategy"] = getattr(plan, "strategy", None)
+        fields["fusion_name"] = getattr(plan, "fusion_name", None)
+        fields["rule_id"] = getattr(plan, "rule_id", None)
+    if degraded_reason:
+        fields["outcome"] = "degraded"
+    elif not results:
+        fields["outcome"] = "empty"
+    else:
+        fields["outcome"] = "ok"
+    fields.update(_reported_counters(retriever))
+    return fields
+
+
+# The counters a retriever may report on ``last_stats``. Only these names are
+# read, so a provider cannot introduce an unqueryable field through the back
+# door, and only a real measurement is kept.
+REPORTED_COUNTERS = ("rerank_calls", "cache_hits", "tokens_in", "tokens_out")
+
+
+def _reported_counters(retriever: Optional[Any]) -> Dict[str, int]:
+    """Counter fields the retriever/provider reported, validated, or nothing."""
+    stats = getattr(retriever, "last_stats", None)
+    if not isinstance(stats, Mapping):
+        return {}
+    reported: Dict[str, int] = {}
+    for name in REPORTED_COUNTERS:
+        value = stats.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            continue
+        reported[name] = value
+    return reported
+
+
+def _provider_name(retriever, results: List[Dict[str, Any]]) -> str:
+    for r in results:
+        name = r.get("provider")
+        if isinstance(name, str) and name:
+            return name
+    try:
+        return retriever.provider.name()
+    except Exception:
+        return ""
+
+
+# Candidate generation is the ceiling of the whole pipeline: asking the lexical
+# first stage for exactly top_k candidates left the semantic, rerank and fusion
+# stages reordering those k memories, so no ordering improvement could ever beat
+# that permutation. The transport over-fetches instead and the retriever keeps
+# trimming to top_k.
+DEFAULT_POOL_MULTIPLIER = 4
+DEFAULT_POOL_FLOOR = 60
+
+
+def resolve_pool_width(top_k: int, env: Optional[Mapping[str, str]] = None) -> int:
+    """How many candidates the first stage is asked for, for *top_k* results.
+
+    default        -> max(4 * top_k, 60)
+    NAN_POOL_WIDTH -> that positive integer, verbatim
+    anything else  -> the default: a malformed setting must not fail or shrink
+                      a query, it just stops overriding
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    try:
+        requested = int(top_k or 0)
+    except (TypeError, ValueError):
+        requested = 0
+    default = max(DEFAULT_POOL_MULTIPLIER * requested, DEFAULT_POOL_FLOOR)
+    raw = source.get("NAN_POOL_WIDTH")
+    if raw is None:
+        return default
+    try:
+        width = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return width if width > 0 else default
+
+
+def run_smart_search(
+    query: str,
+    keyword_results: Optional[List[Dict[str, Any]]] = None,
+    top_k: int = 10,
+    scope: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """The single instrumented execution path for smart_search.
+
+    Both transports (native bridge and MCP server) call this, so telemetry and
+    the Engram-candidate fallback cannot drift between them.
+    Returns (results, error); exactly one is None.
+
+    ``scope`` (audit S3 / T2) is the optional agent-contextual filter, validated
+    before any read and forwarded to the retriever, which applies it to the
+    keyword results and to the candidate pool this function resolved.
+    """
+    scope = _validate_scope(scope)
+    # Routing is a per-query decision, so when it is on the retriever is built
+    # after the pool is known: R2 needs the candidates' own timestamp metadata.
+    # Off (the default) — or with an explicit NAN_STRATEGY/NAN_FUSION — the whole
+    # call is exactly what it was, including when the retriever is constructed.
+    route_per_query = (
+        gating.resolve_router(os.environ) == "on"
+        and gating.explicit_strategy(os.environ) is None
+    )
+    retriever = None if route_per_query else get_smart_retrieval()
+    pool_width = resolve_pool_width(top_k)
+    source = "candidates" if keyword_results is not None else None
+    use_engram_candidates = os.environ.get("NAN_USE_ENGRAM_CANDIDATES", "true").lower() == "true"
+    degraded_reason: Optional[str] = None
+
+    if keyword_results is None and use_engram_candidates:
+        source_obj = None
+        try:
+            from candidate_store import candidate_row
+
+            # Resolved first: an unknown NAN_CANDIDATE_SOURCE is a configuration
+            # error and raises past the read's handlers (see `except ValueError`).
+            candidate_name = resolve_candidate_source_name()
+            if candidate_name == "engram":
+                source_obj = get_engram_source()
+            store = get_candidate_store(candidate_name, source_obj)
+            if not store.is_available():
+                if store.name == "engram":
+                    return [], "Engram DB is unavailable. Please ensure Engram is running and ~/.engram/engram.db is accessible."
+                return [], f"Candidate source '{store.name}' is unavailable."
+            # Wider than top_k: the first stage is a LIKE over at most eight
+            # OR-joined terms, so the requested count is a ceiling on the pool
+            # only after the semantic stages have ranked a real neighbourhood.
+            keyword_results = [
+                candidate_row(candidate) for candidate in store.search(query, top_k=pool_width)
+            ]
+            # The telemetry value names where the pool came from. ``engram_db``
+            # is unchanged for the default; a swapped store says its own name.
+            source = "engram_db" if store.name == "engram" else f"{store.name}_store"
+            if store.last_error:
+                # The read never raises; it records what went wrong instead.
+                # A broken read returns [] exactly like a legitimately empty
+                # pool, so the cause is surfaced here: one stderr line marking
+                # the event degraded. What the tool returns does not change.
+                kind, _, detail = str(store.last_error).partition(": ")
+                if kind == "engram_unavailable":
+                    degraded_reason = "engram_unavailable"
+                    log_error(f"smart_search: Engram store unavailable ({detail})")
+                else:
+                    degraded_reason = "engram_read_failed"
+                    log_error(f"smart_search: Engram read failed ({detail})")
+        except ImportError:
+            return [], "Keyword results were requested but EngramSource (src/sources.py) is missing. Please provide keyword_results or install the module."
+        except ValueError:
+            # A misconfigured NAN_CANDIDATE_SOURCE is not an Engram read failure:
+            # a typo must fail loudly instead of degrading into an empty result.
+            raise
+        except Exception as e:
+            return [], f"Error fetching candidates from Engram: {str(e)}"
+
+    if keyword_results is None:
+        keyword_results = []
+        source = "none"
+
+    if retriever is None:
+        retriever = get_smart_retrieval(
+            plan=query_plan(query, keyword_results=keyword_results, top_k=top_k)
+        )
+
+    started = time.monotonic()
+    results = retriever.smart_search(
+        query, keyword_results=keyword_results, top_k=top_k, scope=scope
+    )
+    latency_ms = (time.monotonic() - started) * 1000.0
+    # The retriever already trims to top_k on its ranked paths, but its
+    # degraded fallback returns the whole pool. The widened pool must not
+    # become a widened answer, so the ceiling is enforced here too. top_k == 0
+    # keeps its old meaning (the retriever's own default), so it is not sliced.
+    if top_k and len(results) > top_k:
+        results = results[:top_k]
+
+    rank_degraded_reason = next(
+        (r["degraded_reason"] for r in results if r.get("degraded_reason")), None
+    )
+    # A failed Engram read outranks a rank-level degradation: the pool was
+    # broken, so whatever the ranking concluded is not the story to tell.
+    degraded_reason = degraded_reason or rank_degraded_reason
+    get_telemetry().log_event(
+        telemetry.event_fields(
+            tool="smart_search",
+            query=query,
+            source=source,
+            n_candidates=len(keyword_results),
+            results=results,
+            provider=_provider_name(retriever, results),
+            degraded=degraded_reason is not None,
+            degraded_reason=degraded_reason,
+            latency_ms=latency_ms,
+            extra=_quality_fields(
+                getattr(retriever, "plan", None), results, degraded_reason, retriever
+            ),
+        )
+    )
+    return results, None
+
+
+def run_find_related(
+    obs_id: int,
+    content: Optional[str] = None,
+    corpus: Optional[List[Dict[str, Any]]] = None,
+    top_k: int = 5,
+    scope: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """The single instrumented execution path for find_related.
+
+    Resolution contract: what the caller supplies wins as-is; what is missing
+    is read here from Engram — the observation row by id, and, when no corpus
+    was given, a candidate pool built by the same read-only candidate source
+    run_smart_search uses when the caller supplies none. This function stays
+    the only place that fetches, so both transports cannot drift apart.
+
+    ``scope`` (audit S3 / T2) is the optional agent-contextual filter, validated
+    before any read and forwarded to the retriever, which applies it to the
+    corpus — the caller's rows and the pool resolved below alike — before any
+    embedding or similarity runs.
+    """
+    scope = _validate_scope(scope)
+    retriever = get_smart_retrieval()
+    # T17 / P2-15: the relationship sidecar is read here and nowhere else, and
+    # only when one exists. With no sidecar (or NAN_MEMORY_GRAPH_PATH=-) the
+    # retriever keeps relationships=None and find_related returns exactly what it
+    # returned before this feature existed.
+    retriever.relationships = get_memory_graph(retriever)
+    source = "candidates" if corpus else "none"
+    degraded_reason: Optional[str] = None
+
+    # find_related is a semantic-only operation: a KeywordProvider can never
+    # rank it, and the spec (S3) says that case returns []. Every Engram read
+    # below exists only when semantic ranking is possible, so skip it there too.
+    from providers import KeywordProvider
+    can_rank = not isinstance(retriever.provider, KeywordProvider)
+
+    if can_rank and (content is None or not corpus):
+        source_obj = None
+        try:
+            source_obj = get_engram_source()
+        except ImportError as e:
+            degraded_reason = "engram_unavailable"
+            log_error(f"find_related: EngramSource is unavailable ({e})")
+        except Exception as e:
+            degraded_reason = "engram_read_failed"
+            log_error(f"find_related: building EngramSource failed ({type(e).__name__}: {e})")
+
+        if source_obj is not None:
+            if not source_obj.is_available():
+                degraded_reason = "engram_unavailable"
+                log_error(f"find_related: Engram DB unavailable; obs {obs_id} was not resolved")
+            else:
+                try:
+                    from candidate_store import candidate_row
+
+                    # The observation is still resolved from Engram -- it is the
+                    # row store, and a candidate source is not -- while the pool
+                    # comes from whichever store NAN_CANDIDATE_SOURCE names.
+                    candidate_name = resolve_candidate_source_name()
+                    store = get_candidate_store(candidate_name, source_obj)
+                    if content is None:
+                        row = source_obj.get(obs_id)  # None for unknown/deleted ids
+                        if row:
+                            content = row.get("content")
+                    if not corpus and content is not None:
+                        # Wider than top_k so the semantic layer orders a real
+                        # neighbourhood instead of just the requested count.
+                        corpus = [
+                            candidate_row(candidate)
+                            for candidate in store.search(content, top_k=max(top_k, 20))
+                        ]
+                        source = "engram_db" if store.name == "engram" else f"{store.name}_store"
+                except ValueError:
+                    # A misconfigured NAN_CANDIDATE_SOURCE is not a degraded read.
+                    raise
+                except ImportError as e:
+                    degraded_reason = "engram_unavailable"
+                    log_error(f"find_related: Engram read is unavailable ({e})")
+                except Exception as e:
+                    degraded_reason = "engram_read_failed"
+                    log_error(f"find_related: Engram read failed ({type(e).__name__}: {e})")
+                if degraded_reason is None and source_obj.last_error:
+                    # The read never raises; it records what went wrong instead.
+                    kind, _, detail = str(source_obj.last_error).partition(": ")
+                    if kind == "engram_unavailable":
+                        degraded_reason = kind
+                        log_error(f"find_related: Engram store unavailable ({detail})")
+                    else:
+                        degraded_reason = "engram_read_failed"
+                        log_error(f"find_related: Engram read failed ({detail})")
+
+    started = time.monotonic()
+    try:
+        results = retriever.find_related(
+            obs_id, content=content, corpus=corpus, top_k=top_k, scope=scope
+        )
+    except Exception as e:
+        results = []
+        degraded_reason = "provider_error"
+        log_error(f"find_related: provider or ranking failed ({type(e).__name__}: {e})")
+    latency_ms = (time.monotonic() - started) * 1000.0
+    # find_related records why it returned nothing (content_unresolved,
+    # no_candidates, only_self, top_k_zero, provider_error, ...). Without it the
+    # log could not tell an empty pool from a failed read: both showed
+    # n_results 0, n_corpus 0.
+    diagnostics = getattr(retriever, "related_diagnostics", None) or {}
+    empty_reason = diagnostics.get("reason") if not results else None
+
+    # The retriever's own diagnosis decides whether an empty event is degraded;
+    # guessing from "these inputs look rankable" marked a caller-requested
+    # top_k=0 as a provider failure. Only the diagnosis may name a failure, and
+    # an explainable empty is neither degraded nor loud. A degradation already
+    # established by the Engram read outranks this, so it is never overwritten.
+    if not results and degraded_reason is None and empty_reason == "provider_error":
+        degraded_reason = "provider_error"
+        log_error(
+            "find_related: provider or ranking failed "
+            f"({diagnostics.get('error_type', 'unknown')})"
+        )
+    get_telemetry().log_event(
+        telemetry.event_fields(
+            tool="find_related",
+            obs_id=obs_id,
+            source=source,
+            n_candidates=len(corpus) if corpus else 0,
+            n_corpus=len(corpus) if corpus else 0,
+            results=results,
+            provider=_provider_name(retriever, results),
+            latency_ms=latency_ms,
+            degraded=degraded_reason is not None,
+            degraded_reason=degraded_reason,
+            empty_reason=empty_reason,
+        )
+    )
+    return results, None
+
+
+def run_build_context(
+    query: str,
+    max_tokens: Any,
+    top_k: int = 10,
+    scope: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The single instrumented execution path for build_context (T15 / S6).
+
+    Both transports (native bridge and MCP server) call this, so the retrieval
+    and the bundle cannot drift between them. Runs the same retrieval
+    ``smart_search`` runs -- through ``run_smart_search``, telemetry and the
+    Engram-candidate fallback included -- and packs the ranked results into a
+    strict ``max_tokens`` bundle with ``context_builder.build_context``.
+    Returns ``(bundle, error)``; exactly one is None.
+
+    *max_tokens* is validated here, on the one path both transports travel:
+    a non-positive or non-integer budget is a programming error and raises,
+    through the same path a missing parameter already travels. *scope* is
+    validated by ``run_smart_search`` before any read, like everywhere else.
+    """
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise ValueError(
+            f"Parameter max_tokens must be a positive integer, got {max_tokens!r}"
+        )
+    results, error = run_smart_search(query, top_k=top_k, scope=scope)
+    if error is not None:
+        return None, error
+    bundle = build_context(results, max_tokens=max_tokens)
+    return {
+        "text": bundle.text,
+        "items": bundle.items,
+        "dropped": bundle.dropped,
+        "tokens_used": bundle.tokens_used,
+        "max_tokens": bundle.max_tokens,
+    }, None
+
+
+# ---------------------------------------------------------------------------
+# Memory-OS curation tools (P2): prospective_due, transactive_who_knows and
+# schema_derive. Three pure, read-only tools over the shipped memory-OS
+# modules. They share one contract: JSON in, JSON out, deterministic, stdlib
+# only, no writes, no network, no environment reads, and a validation problem
+# is a structured {"error": ...} result -- the same shape the Engram
+# degradation path already uses -- never a traceback on the protocol. The
+# shipped modules do the validating; these paths only translate the JSON input
+# into their record shapes and hand back their documented results.
+# ---------------------------------------------------------------------------
+
+# The fields a JSON intention may carry, exactly the Intention shape.
+_INTENTION_FIELDS = (
+    "id",
+    "content",
+    "trigger_kind",
+    "due_at",
+    "event",
+    "status",
+    "scope",
+    "created_at",
+    "completed_at",
+)
+
+# The fields a JSON knows-record may carry, exactly the KnowsRecord shape.
+# topics/tags arrive as JSON arrays and are converted to the tuples the
+# record demands; anything else reaches the constructor, which refuses it.
+_KNOWS_RECORD_FIELDS = (
+    "id",
+    "owner",
+    "scope_kind",
+    "topics",
+    "tags",
+    "title",
+    "content",
+    "salience",
+)
+_KNOWS_RECORD_TUPLE_FIELDS = ("topics", "tags")
+
+
+def _intention_from_mapping(item: Any, position: int):
+    """One JSON intention as a validated ``memory_prospective.Intention``.
+
+    A foreign element and an unknown field are both refused loudly with the
+    position, so a caller can never smuggle a shape the shipped record does not
+    carry; the module's own validation messages travel with the position.
+    """
+    import memory_prospective
+
+    if not isinstance(item, Mapping):
+        raise ValueError(
+            f"prospective_due: intention at position {position} must be an "
+            f"object, got {type(item).__name__}"
+        )
+    unknown = sorted(set(item) - set(_INTENTION_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"prospective_due: intention at position {position} has unknown "
+            f"field(s): {', '.join(unknown)}"
+        )
+    try:
+        return memory_prospective.Intention(
+            **{key: item[key] for key in _INTENTION_FIELDS if key in item}
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"prospective_due: intention at position {position}: {exc}"
+        ) from None
+
+
+def _knows_record_from_mapping(item: Any, position: int):
+    """One JSON record as a validated ``memory_transactive.KnowsRecord``.
+
+    Same refusal rule as the intention: a foreign element and an unknown field
+    are refused with the position, and topics/tags arrays are converted to the
+    tuples the record demands before the constructor validates them.
+    """
+    import memory_transactive
+
+    if not isinstance(item, Mapping):
+        raise ValueError(
+            f"transactive_who_knows: record at position {position} must be an "
+            f"object, got {type(item).__name__}"
+        )
+    unknown = sorted(set(item) - set(_KNOWS_RECORD_FIELDS))
+    if unknown:
+        raise ValueError(
+            f"transactive_who_knows: record at position {position} has "
+            f"unknown field(s): {', '.join(unknown)}"
+        )
+    kwargs: Dict[str, Any] = {}
+    for key in _KNOWS_RECORD_FIELDS:
+        if key not in item:
+            continue
+        value = item[key]
+        if key in _KNOWS_RECORD_TUPLE_FIELDS:
+            if value is None:
+                value = ()
+            elif isinstance(value, (list, tuple)):
+                value = tuple(value)
+            # Anything else (a string included) reaches the constructor, which
+            # refuses it with the record's own message.
+        kwargs[key] = value
+    try:
+        return memory_transactive.KnowsRecord(**kwargs)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"transactive_who_knows: record at position {position}: {exc}"
+        ) from None
+
+
+def run_prospective_due(
+    arguments: Mapping[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The pure execution path for prospective_due. Returns (payload, error).
+
+    The injected clock is the caller's ``now`` -- validated by the shipped
+    module -- and the result is the documented total order of the module's own
+    query functions: due ids (inclusive boundary), triggered ids when an event
+    is given, every pending id, upcoming ids.
+    """
+    intentions = arguments.get("intentions")
+    now = arguments.get("now")
+    event = arguments.get("event")
+    if intentions is None:
+        return None, "Missing required parameter: intentions"
+    if now is None:
+        return None, "Missing required parameter: now"
+    if not isinstance(intentions, list):
+        return None, (
+            f"prospective_due: intentions must be an array, "
+            f"got {type(intentions).__name__}"
+        )
+    if event is not None and not isinstance(event, str):
+        return None, (
+            f"prospective_due: event must be a string, got {type(event).__name__}"
+        )
+    try:
+        import memory_prospective
+
+        items = tuple(
+            _intention_from_mapping(item, position)
+            for position, item in enumerate(intentions)
+        )
+        due = memory_prospective.due_intentions(items, now=now)
+        payload: Dict[str, Any] = {"due": [item.id for item in due]}
+        if event is not None:
+            triggered = memory_prospective.trigger_event(items, event, now=now)
+            payload["triggered"] = [item.id for item in triggered]
+        pending = memory_prospective.pending_intentions(items)
+        payload["pending"] = [item.id for item in pending]
+        upcoming = memory_prospective.upcoming_intentions(items, now=now)
+        payload["upcoming"] = [item.id for item in upcoming]
+    except (TypeError, ValueError) as exc:
+        return None, str(exc)
+    return payload, None
+
+
+def run_transactive_who_knows(
+    arguments: Mapping[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The pure execution path for transactive_who_knows. Returns (payload, error).
+
+    Builds the read-only index from the caller's records and answers the ranked
+    question the shipped module pins; scope_kind and limit travel through to it
+    unchanged, so its validation is the validation.
+    """
+    records = arguments.get("records")
+    query = arguments.get("query")
+    scope_kind = arguments.get("scope_kind")
+    limit = arguments.get("limit")
+    if records is None:
+        return None, "Missing required parameter: records"
+    if query is None:
+        return None, "Missing required parameter: query"
+    if not isinstance(records, list):
+        return None, (
+            f"transactive_who_knows: records must be an array, "
+            f"got {type(records).__name__}"
+        )
+    if not isinstance(query, str):
+        return None, (
+            f"transactive_who_knows: query must be a string, "
+            f"got {type(query).__name__}"
+        )
+    if scope_kind is not None and not isinstance(scope_kind, str):
+        return None, (
+            f"transactive_who_knows: scope_kind must be a string, "
+            f"got {type(scope_kind).__name__}"
+        )
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int)):
+        return None, (
+            f"transactive_who_knows: limit must be a positive integer, "
+            f"got {limit!r}"
+        )
+    try:
+        import memory_transactive
+
+        items = tuple(
+            _knows_record_from_mapping(item, position)
+            for position, item in enumerate(records)
+        )
+        index = memory_transactive.build_index(items)
+        matches = memory_transactive.who_knows(
+            index, query, scope_kind=scope_kind, limit=limit
+        )
+    except (TypeError, ValueError) as exc:
+        return None, str(exc)
+    return {
+        "matches": [{"owner": owner, "score": score} for owner, score in matches],
+        "count": len(matches),
+    }, None
+
+
+def run_schema_derive(
+    arguments: Mapping[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """The pure execution path for schema_derive. Returns (payload, error).
+
+    Episodes travel as the mappings the shipped module already accepts; the
+    optional knobs are passed through only when present, so the module's own
+    documented priors (min_support 2, max_gist_tokens 6) stay the defaults.
+    Each derived record also carries its gist_coverage, measured over its own
+    sources -- cheap, deterministic, and the measurement S10 exists for.
+    """
+    episodes = arguments.get("episodes")
+    min_support = arguments.get("min_support")
+    max_gist_tokens = arguments.get("max_gist_tokens")
+    if episodes is None:
+        return None, "Missing required parameter: episodes"
+    if not isinstance(episodes, list):
+        return None, (
+            f"schema_derive: episodes must be an array, got {type(episodes).__name__}"
+        )
+    for name, value in (("min_support", min_support), ("max_gist_tokens", max_gist_tokens)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+            return None, f"schema_derive: {name} must be an integer, got {value!r}"
+    try:
+        import memory_schema
+
+        kwargs: Dict[str, Any] = {}
+        if min_support is not None:
+            kwargs["min_support"] = min_support
+        if max_gist_tokens is not None:
+            kwargs["max_gist_tokens"] = max_gist_tokens
+        schemas = memory_schema.derive_schemas(episodes, **kwargs)
+        records = [
+            {
+                "id": schema.id,
+                "topic": schema.topic,
+                "gist": schema.gist,
+                "source_ids": list(schema.source_ids),
+                "tags": list(schema.tags),
+                "token_count": schema.token_count,
+                "gist_coverage": memory_schema.gist_coverage(episodes, schema),
+            }
+            for schema in schemas
+        ]
+    except (TypeError, ValueError) as exc:
+        return None, str(exc)
+    return {"schemas": records, "count": len(records)}, None
+
+
+def handle_call(
+    name: str,
+    arguments: Dict[str, Any],
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Dispatch one call. *env* defaults to this process's environment.
+
+    A disabled tool is refused here, before any read and before a retriever is
+    built, by the same rule that keeps it out of ``tools/list``: one decision, so
+    the list and the dispatch cannot disagree about what is loaded.
+    """
+    if name in TOOL_SWITCHES and not tool_enabled(name, env):
+        raise ValueError(disabled_tool_error(name))
+
+    if name == "smart_search":
+        query = arguments.get("query")
+        if not query:
+            raise ValueError("Missing required parameter: query")
+
+        results, error = run_smart_search(
+            query,
+            keyword_results=arguments.get("keyword_results"),
+            top_k=arguments.get("top_k", 10),
+            scope=arguments.get("scope"),
+        )
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(results)}]}
+
+    elif name == "find_related":
+        obs_id = arguments.get("obs_id")
+        if obs_id is None:
+            raise ValueError("Missing required parameter: obs_id")
+
+        results, error = run_find_related(
+            obs_id,
+            content=arguments.get("content"),
+            corpus=arguments.get("corpus"),
+            top_k=arguments.get("top_k", 5),
+            scope=arguments.get("scope"),
+        )
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(results)}]}
+
+    elif name == "build_context":
+        query = arguments.get("query")
+        if not query:
+            raise ValueError("Missing required parameter: query")
+
+        bundle, error = run_build_context(
+            query,
+            arguments.get("max_tokens"),
+            top_k=arguments.get("top_k", 10),
+            scope=arguments.get("scope"),
+        )
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(bundle)}]}
+
+    elif name == "prospective_due":
+        payload, error = run_prospective_due(arguments)
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+    elif name == "transactive_who_knows":
+        payload, error = run_transactive_who_knows(arguments)
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+    elif name == "schema_derive":
+        payload, error = run_schema_derive(arguments)
+        if error is not None:
+            return {"error": error}
+        return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+    else:
+        raise ValueError(f"Tool '{name}' not found")
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        
+        request_id = None
+        try:
+            request = json.loads(line)
+            request_id = request.get("id")
+            method = request.get("method")
+            params = request.get("params", {})
+
+            if method == "initialize":
+                # Echo the version the client asked for: we implement the common
+                # initialize / tools.list / tools.call subset that every published
+                # version shares. Pinning a stale constant made a current Pi
+                # (which asks for >= 2025-06-18) negotiate down or reject us.
+                negotiated = (params.get("protocolVersion") or "2025-06-18")
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "protocolVersion": negotiated,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "rhizoma-mcp", "version": "1.0.0"}
+                    }
+                }
+            elif method == "tools/list":
+                # Only the tools this configuration loads. A disabled tool is
+                # absent, never listed and rejected later: a client that cannot
+                # see it cannot ask for it.
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "tools": [TOOLS[name] for name in enabled_tool_names()]
+                    }
+                }
+            elif method == "tools/call":
+                tool_name = params.get("name")
+                tool_args = params.get("arguments", {})
+                try:
+                    result_data = handle_call(tool_name, tool_args)
+                    # If result_data is a dict with 'error', we return it inside the result field
+                    # so it's a successful tool call that contains an error message.
+                    if isinstance(result_data, dict) and "error" in result_data:
+                         response = {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": {"content": [{"type": "text", "text": json.dumps(result_data)}] }
+                        }
+                    else:
+                        response = {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "result": result_data
+                        }
+                except Exception as e:
+                    response = {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32603, "message": str(e)}
+                    }
+            elif method == "notifications/initialized":
+                continue # Notifications don't require a response
+            else:
+                if request_id is not None:
+                    response = {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32601, "message": f"Method '{method}' not found"}
+                    }
+                else:
+                    continue # Ignore unknown notification
+
+            sys.stdout.write(json.dumps(response) + "\n")
+            sys.stdout.flush()
+
+        except json.JSONDecodeError:
+            if request_id is not None:
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32700, "message": "Parse error"}
+                }
+                sys.stdout.write(json.dumps(response) + "\n")
+                sys.stdout.flush()
+            else:
+                log_error("Malformed JSON request (no ID found)")
+        except Exception:
+            log_error(traceback.format_exc())
+            if request_id is not None:
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32603, "message": "Internal error"}
+                }
+                sys.stdout.write(json.dumps(response) + "\n")
+                sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()

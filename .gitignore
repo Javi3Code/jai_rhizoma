@@ -1,0 +1,59 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.env
+
+# benchmark artifacts: the cache is large and regenerable, the results are evidence
+bench/.cache/
+
+# embedding cache written only when a caller opts in with cache_path
+embeddings_cache.json
+
+# full per-query report: regenerable, too large to review or commit
+bench/results/latest.json
+
+# subset/offline runs: convenience output, never the published evidence
+bench/results/scratch*
+
+# working notes: local process log, not part of the shipped repo
+odd/
+
+# process material: specs, prompts and working plans stay local
+docs/ai/
+PROMPT_NEXT_SESSION.md
+agents.md
+
+# local architecture analysis: documents that stay out of the repository history
+docs/architecture-evolution/
+
+# local documentation: design notes and the benchmark record stay local, never committed
+docs/
+
+# local design and promo material: kept out of the published repository history
+design/
+promo/
+
+# local install / build artifacts (the installer writes outside the repo)
+node_modules/
+install.log
+.smart-retrieval-install*
+# local config: NaN API key resolved from machine config
+scripts/nan_api_key.key
+
+# local agent state stays untracked: the whole .agents/ tree, including the
+# skills, is git-ignored by owner decision (not versioned).
+.agents/*
+
+# local telemetry tooling, not versioned: tools/ is split by context and only telemetry stays local
+/tools/telemetry/
+
+# local e2e harness: drives live services and local state, never committed
+/tools/e2e/
+
+.DS_Store
+.scratch/

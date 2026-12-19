@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Pin the clean-reinstall contract of install.sh against a fake HOME/PI_HOME.
+
+Spec: odd/tasks/installer-skills.md, I2 (S2, S3).
+
+Every test drives `bash install.sh` in a subprocess with `HOME` and `PI_HOME`
+pointed at temp directories, so the real user home is never touched:
+
+- fresh install copies the extension files, the scripts/ key helper, every repo
+  skill (`.agents/skills/*/` containing `SKILL.md`) into `~/.agents/skills/`,
+  writes `rhizoma.json` with the repo root, validates it and passes the smoke
+  call (the offline keyword path — no network, no API key);
+- reinstall over a previous install removes stale files of the old extension
+  copy while `settings.json`, `scripts/` local material and the existing
+  settings file survive byte-identical;
+- legacy pre-rename extension directories are reported and left intact;
+- `--dry-run` (alone and with `--uninstall`) touches nothing;
+- `--uninstall` removes only the extension dir and the installed skill copies
+  the installer owns, keeping the settings file and unrelated skills;
+- unknown options exit 2, `--help` exits 0 and describes the new behavior.
+
+The repository skills are local-only material (`.agents/` is git-ignored), so
+a published clone has none: the zero-skills clean-clone case is pinned
+explicitly by the fresh-install test — the installer exits 0, installs no skill
+and creates nothing under `~/.agents/skills/` — and the pins that need a skill
+source skip there instead of failing.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+INSTALL_SH = REPO_ROOT / "install.sh"
+
+# Manifest of the installed extension dir (the files the installer owns there).
+EXT_MANIFEST = ("index.ts", "settings.example.json", "README.md")
+KEY_HELPER = "scripts/nan_api_key.sh"
+
+LIVE_SETTINGS = b'{"sentinel": "live settings inside the extension dir"}\n'
+LOCAL_SCRIPT = b"#!/bin/sh\necho local material of the installed copy\n"
+
+
+def repo_skill_names() -> list[str]:
+    """The repo skill dirs the installer must copy (those carrying SKILL.md).
+
+    `.agents/` is git-ignored local material: a published clone carries none,
+    and the zero-skills clean-clone case is then pinned explicitly by the
+    fresh-install test instead of raising here.
+    """
+    base = REPO_ROOT / ".agents" / "skills"
+    if not base.is_dir():
+        return []
+    return sorted(
+        p.name
+        for p in base.iterdir()
+        if p.is_dir() and (p / "SKILL.md").is_file()
+    )
+
+
+def run_install(home: Path, pi_home: Path, *args: str) -> subprocess.CompletedProcess:
+    """Run install.sh against a fake home; never the real one.
+
+    cwd is the fake home, not the repository: kept there for isolation. The
+    smoke call persists the embedding cache under the fake HOME -- rhizoma_mcp's
+    resolve_cache_path expands a leading `~` now (pinned by
+    tests/test_cache_path_expansion.py), so a cwd inside the repository no
+    longer risks a literal `~/.engram/` directory in the worktree either way.
+    """
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    env["PI_HOME"] = str(pi_home)
+    env["PYTHON"] = sys.executable
+    # Deterministic offline run: no credential in the environment, ever.
+    for key in list(env):
+        if "API_KEY" in key.upper():
+            env.pop(key)
+    return subprocess.run(
+        ["bash", str(INSTALL_SH), *args],
+        cwd=str(home),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    h = tmp_path / "home"
+    h.mkdir()
+    return h
+
+
+@pytest.fixture
+def pi_home(home: Path) -> Path:
+    return home / ".pi" / "agent"
+
+
+def ext_dir(pi_home: Path) -> Path:
+    return pi_home / "extensions" / "rhizoma"
+
+
+def skills_dir(home: Path) -> Path:
+    return home / ".agents" / "skills"
+
+
+# --- fresh install ---------------------------------------------------------
+
+
+def test_fresh_install_copies_extension_skills_and_settings(home, pi_home):
+    names = repo_skill_names()
+
+    result = run_install(home, pi_home)
+    assert result.returncode == 0, result.stderr
+
+    ext = ext_dir(pi_home)
+    for name in EXT_MANIFEST:
+        assert (ext / name).is_file(), f"missing installed extension file {name}"
+    assert (ext / KEY_HELPER).is_file(), "missing installed scripts/nan_api_key.sh"
+    assert os.access(ext / KEY_HELPER, os.X_OK), "nan_api_key.sh is not executable"
+
+    if names:
+        # Skills: every repo skill dir lands in ~/.agents/skills/<name>/,
+        # recursively.
+        for name in names:
+            assert (skills_dir(home) / name / "SKILL.md").is_file(), (
+                f"skill {name} was not installed into ~/.agents/skills/"
+            )
+        # Recursive copy proven by the nested material of telemetry-review.
+        ref = REPO_ROOT / ".agents" / "skills" / "telemetry-review" / "references"
+        if ref.is_dir():
+            assert (skills_dir(home) / "telemetry-review" / "references").is_dir(), (
+                "skill references/ material was not copied recursively"
+            )
+        # The installer reports what it installed.
+        for name in names:
+            assert name in result.stdout, f"install output does not mention skill {name}"
+    else:
+        # Zero-skills clean-clone contract: `.agents/skills/` is local-only
+        # material, so a published clone installs no skill and creates nothing
+        # under ~/.agents/skills/ — the installer still exits 0.
+        assert "skills installed: 0" in result.stdout, result.stdout
+        assert not skills_dir(home).exists(), (
+            "a clone without repo skills created ~/.agents/skills/"
+        )
+
+    # Settings written with the repo root, validated, smoke call passed.
+    settings = pi_home / "rhizoma.json"
+    assert settings.is_file(), "rhizoma.json was not written"
+    assert str(REPO_ROOT) in settings.read_text(encoding="utf-8"), (
+        "rhizoma.json does not carry the repository root"
+    )
+    assert "valid" in result.stdout, "validation step did not report"
+    assert "smoke" in result.stdout.lower() or "ok:" in result.stdout, (
+        "smoke test did not report ok"
+    )
+
+
+def _valid_settings(**overrides) -> bytes:
+    """A schema-valid settings payload (the bridge rejects unknown keys)."""
+    data = json.loads(
+        (REPO_ROOT / "pi" / "rhizoma" / "settings.example.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    data.update(overrides)
+    return (json.dumps(data, indent=2) + "\n").encode("utf-8")
+
+
+def test_existing_settings_is_never_overwritten(home, pi_home):
+    pi_home.mkdir(parents=True)
+    sentinel = _valid_settings(topK=7, repoRoot="/somewhere/else")
+    (pi_home / "rhizoma.json").write_bytes(sentinel)
+
+    result = run_install(home, pi_home)
+    assert result.returncode == 0, result.stderr
+    assert (pi_home / "rhizoma.json").read_bytes() == sentinel, (
+        "an existing rhizoma.json was overwritten"
+    )
+
+
+def test_legacy_settings_chain_is_migrated(home, pi_home):
+    pi_home.mkdir(parents=True)
+    legacy = pi_home / "smart-retrieval.json"
+    legacy.write_bytes(_valid_settings(topK=5, repoRoot=None))
+
+    result = run_install(home, pi_home)
+    assert result.returncode == 0, result.stderr
+    settings = pi_home / "rhizoma.json"
+    assert settings.is_file(), "legacy settings were not migrated to rhizoma.json"
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["topK"] == 5, "migration dropped the legacy config"
+    assert data["repoRoot"] == str(REPO_ROOT), "migration did not refresh repoRoot"
+    assert legacy.is_file(), "migration deleted the legacy settings file"
+
+
+# --- clean reinstall over a previous install --------------------------------
+
+
+def test_reinstall_removes_stale_files_but_never_live_material(home, pi_home):
+    first = run_install(home, pi_home)
+    assert first.returncode == 0, first.stderr
+    ext = ext_dir(pi_home)
+
+    # Stale material of a previous extension copy.
+    (ext / "stale_old_file.ts").write_text("// stale\n", encoding="utf-8")
+    stale_dir = ext / "stale_dir"
+    stale_dir.mkdir()
+    (stale_dir / "nested.txt").write_text("stale\n", encoding="utf-8")
+    # Live user material the installer must never touch.
+    (ext / "settings.json").write_bytes(LIVE_SETTINGS)
+    (ext / "scripts" / "local_helper.sh").write_bytes(LOCAL_SCRIPT)
+
+    settings_before = (pi_home / "rhizoma.json").read_bytes()
+
+    second = run_install(home, pi_home)
+    assert second.returncode == 0, second.stderr
+
+    # Stale files of the previous copy are gone.
+    assert not (ext / "stale_old_file.ts").exists(), "stale file survived reinstall"
+    assert not stale_dir.exists(), "stale directory survived reinstall"
+    # Live material survives byte-identical.
+    assert (ext / "settings.json").read_bytes() == LIVE_SETTINGS, (
+        "settings.json inside the extension dir was touched"
+    )
+    assert (ext / "scripts" / "local_helper.sh").read_bytes() == LOCAL_SCRIPT, (
+        "scripts/ local material was touched"
+    )
+    # The manifest is present and current.
+    for name in EXT_MANIFEST:
+        assert (ext / name).is_file(), f"manifest file {name} missing after reinstall"
+    assert (ext / KEY_HELPER).is_file(), "key helper missing after reinstall"
+    # The settings file was left alone.
+    assert (pi_home / "rhizoma.json").read_bytes() == settings_before, (
+        "rhizoma.json changed on reinstall"
+    )
+
+
+def test_reinstall_replaces_a_stale_skill_copy_cleanly(home, pi_home):
+    names = repo_skill_names()
+    if not names:
+        pytest.skip(
+            "no repo skills source (.agents/skills is local-only material and "
+            "absent in a published clone); the stale-skill replace pin needs one"
+        )
+    assert "rhizoma-master" in names
+    first = run_install(home, pi_home)
+    assert first.returncode == 0, first.stderr
+
+    dst = skills_dir(home) / "rhizoma-master"
+    # Stale file inside the installed skill dir that the repo copy no longer has.
+    (dst / "stale_inside_skill.txt").write_text("stale\n", encoding="utf-8")
+
+    second = run_install(home, pi_home)
+    assert second.returncode == 0, second.stderr
+    assert (dst / "SKILL.md").is_file(), "skill was not reinstalled"
+    assert not (dst / "stale_inside_skill.txt").exists(), (
+        "stale file inside the installed skill dir survived the replace"
+    )
+
+
+def test_legacy_pre_rename_extension_dir_is_reported_and_left_intact(home, pi_home):
+    first = run_install(home, pi_home)
+    assert first.returncode == 0, first.stderr
+
+    legacy = pi_home / "extensions" / "jai-context-retrieval"
+    legacy.mkdir(parents=True)
+    (legacy / "index.ts").write_text("// legacy pre-rename copy\n", encoding="utf-8")
+
+    second = run_install(home, pi_home)
+    assert second.returncode == 0, second.stderr
+    assert "jai-context-retrieval" in second.stdout, (
+        "legacy pre-rename directory was not reported"
+    )
+    assert (legacy / "index.ts").is_file(), (
+        "legacy pre-rename directory was deleted instead of left intact"
+    )
+
+
+# --- dry run ----------------------------------------------------------------
+
+
+def test_dry_run_fresh_touches_nothing(home, pi_home):
+    result = run_install(home, pi_home, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert "would" in result.stdout, "dry run did not describe its actions"
+    assert not ext_dir(pi_home).exists(), "dry run created the extension dir"
+    assert not (pi_home / "rhizoma.json").exists(), "dry run wrote settings"
+    for name in repo_skill_names():
+        assert not (skills_dir(home) / name).exists(), (
+            f"dry run installed skill {name}"
+        )
+
+
+def test_dry_run_over_existing_install_touches_nothing(home, pi_home):
+    first = run_install(home, pi_home)
+    assert first.returncode == 0, first.stderr
+    ext = ext_dir(pi_home)
+    (ext / "stale_old_file.ts").write_text("// stale\n", encoding="utf-8")
+    before = {p: p.read_bytes() for p in sorted(pi_home.rglob("*")) if p.is_file()}
+
+    result = run_install(home, pi_home, "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert (ext / "stale_old_file.ts").exists(), "dry run removed a stale file"
+    after = {p: p.read_bytes() for p in sorted(pi_home.rglob("*")) if p.is_file()}
+    assert before == after, "dry run changed files under PI_HOME"
+
+
+def test_dry_run_with_uninstall_touches_nothing(home, pi_home):
+    first = run_install(home, pi_home)
+    assert first.returncode == 0, first.stderr
+    before = {p: p.read_bytes() for p in sorted(pi_home.rglob("*")) if p.is_file()}
+    skills_before = sorted(skills_dir(home).iterdir()) if skills_dir(home).is_dir() else []
+
+    result = run_install(home, pi_home, "--uninstall", "--dry-run")
+    assert result.returncode == 0, result.stderr
+    assert "would" in result.stdout, "dry-run uninstall did not describe its actions"
+    assert ext_dir(pi_home).is_dir(), "dry-run uninstall removed the extension dir"
+    for name in repo_skill_names():
+        assert (skills_dir(home) / name).is_dir(), (
+            f"dry-run uninstall removed skill {name}"
+        )
+    after = {p: p.read_bytes() for p in sorted(pi_home.rglob("*")) if p.is_file()}
+    assert before == after, "dry-run uninstall changed files under PI_HOME"
+    assert skills_before == (sorted(skills_dir(home).iterdir()) if skills_dir(home).is_dir() else []), (
+        "dry-run uninstall changed the skills dir"
+    )
+
+
+# --- uninstall ---------------------------------------------------------------
+
+
+def test_uninstall_removes_owned_copies_and_keeps_the_rest(home, pi_home):
+    names = repo_skill_names()
+    first = run_install(home, pi_home)
+    assert first.returncode == 0, first.stderr
+
+    # An unrelated skill the installer does not own.
+    unrelated = skills_dir(home) / "unrelated-skill"
+    unrelated.mkdir(parents=True)
+    (unrelated / "SKILL.md").write_text("# unrelated\n", encoding="utf-8")
+
+    settings_bytes = (pi_home / "rhizoma.json").read_bytes()
+
+    result = run_install(home, pi_home, "--uninstall")
+    assert result.returncode == 0, result.stderr
+
+    assert not ext_dir(pi_home).exists(), "uninstall kept the extension dir"
+    for name in names:
+        assert not (skills_dir(home) / name).exists(), (
+            f"uninstall kept the installed skill {name}"
+        )
+    assert (unrelated / "SKILL.md").is_file(), (
+        "uninstall deleted an unrelated skill"
+    )
+    assert (pi_home / "rhizoma.json").read_bytes() == settings_bytes, (
+        "uninstall deleted or changed the settings file"
+    )
+    # The repository skill source is never touched.
+    for name in names:
+        assert (REPO_ROOT / ".agents" / "skills" / name / "SKILL.md").is_file(), (
+            f"the repository source of skill {name} is gone"
+        )
+
+
+# --- options and help ----------------------------------------------------------
+
+
+def test_unknown_option_exits_2(home, pi_home):
+    result = run_install(home, pi_home, "--bogus-option")
+    assert result.returncode == 2
+    assert "unknown option" in result.stderr
+
+
+def test_help_describes_the_installer_contract(home, pi_home):
+    result = run_install(home, pi_home, "--help")
+    assert result.returncode == 0, result.stderr
+    for needle in ("--dry-run", "--uninstall", "skill"):
+        assert needle in result.stdout, f"--help does not mention {needle}"

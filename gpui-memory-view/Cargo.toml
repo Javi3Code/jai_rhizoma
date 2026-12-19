@@ -1,0 +1,35 @@
+[package]
+name = "rhizoma-view"
+version = "0.1.0"
+edition = "2024"
+description = "Embeddable GPUI memory-graph visualization: nodes, bitemporal edges, deterministic layouts, native canvas painting."
+license = "MIT"
+publish = false
+rust-version = "1.85"
+
+[lib]
+name = "rhizoma_view"
+path = "src/lib.rs"
+
+# Standalone demo host. Requires the `ui` feature (the GPUI stack); the pure
+# modules (model, layout, theme) build and test without it.
+[[bin]]
+name = "memory-view-demo"
+path = "src/bin/memory-view-demo.rs"
+required-features = ["ui"]
+
+[features]
+default = ["ui"]
+# `ui` pulls the GPUI stack (the embeddable view + the demo binary).
+# Pinned to the offline-cached gpui-kit 0.9.0 family (gpui-pre 0.3.11);
+# default features of the Kit (component + assets) are off — this view
+# paints with native canvas primitives only (S3).
+ui = ["dep:gpui-kit"]
+
+[dependencies]
+gpui-kit = { version = "=0.9.0", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Standalone package: never adopt a parent workspace.
+[workspace]
