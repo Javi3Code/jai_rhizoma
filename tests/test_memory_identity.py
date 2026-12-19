@@ -36,7 +36,17 @@ Rules pinned here, through the public interface only:
   whatever it gets (the unchanged contract), relation-shaped records are
   stored under their canonical ids, every other record travels by its exact
   id, and a rejected canonicalization stores nothing and mutates no registry
-  state.
+  state;
+* ``IdentityGraphPort`` (feature ``odd/tasks/identity-graph-port.md`` T1, S2)
+  is the opt-in structural decorator at the graph boundary: query inputs
+  (``neighbours`` node, ``traverse`` start) canonicalize through the registry
+  with ``canonical_key``'s exact loud refusals, returned edge endpoints and
+  reached node ids canonicalize the same way, unknown surface forms are
+  normalized and never registered, non-string ids pass through unchanged,
+  edge ``kind``/``weight`` travel exactly in new objects, the wrapped port
+  and the registry are never mutated (no write verb is ever called), the
+  decorator satisfies ``GraphPort`` structurally, and importing the module
+  stays inert in both registries.
 """
 
 import os
@@ -64,11 +74,21 @@ import memory_identity  # noqa: E402
 from memory_identity import (  # noqa: E402
     EntityIdentity,
     IdentityConflictError,
+    IdentityGraphPort,
     IdentityLayerAdapter,
     IdentityRegistry,
     canonical_key,
     canonicalize_key,
     canonicalize_relation_record,
+)
+
+# Test-only import: the production module never imports graph_ports at
+# runtime; the tests may, to pin structural GraphPort conformance and the
+# protocol's own edge shape and defaults.
+from graph_ports import (  # noqa: E402
+    DEFAULT_MIN_WEIGHT as GRAPH_DEFAULT_MIN_WEIGHT,
+    GraphEdge,
+    GraphPort,
 )
 
 
@@ -726,3 +746,238 @@ def test_adapter_canonicalization_collision_is_last_write_wins():
     stored = adapter.read("alice smith|knows|bob")
     assert len(stored) == 1
     assert stored[0].content == "alice smith knows bob"
+
+
+# --- IdentityGraphPort: the opt-in graph-boundary decorator ------------------
+
+
+class RecordingGraphPort:
+    """A structural ``GraphPort`` fake that records every call it receives.
+
+    It also carries write verbs (``add``/``write``) that record and then fail
+    loudly, so a test can pin that the decorator never calls them.
+    """
+
+    def __init__(self, *, name="fake", edges=(), reached=()):
+        self._name = name
+        self._edges = tuple(edges)
+        self._reached = tuple(reached)
+        self.calls = []
+
+    @property
+    def name(self):
+        return self._name
+
+    def neighbours(self, node, *, min_weight=GRAPH_DEFAULT_MIN_WEIGHT):
+        self.calls.append(("neighbours", node, min_weight))
+        return self._edges
+
+    def traverse(self, start, *, depth, budget, min_weight=GRAPH_DEFAULT_MIN_WEIGHT):
+        self.calls.append(("traverse", start, depth, budget, min_weight))
+        return self._reached
+
+    def add(self, *args, **kwargs):
+        self.calls.append(("add", args, kwargs))
+        raise AssertionError("the decorator must never call add")
+
+    def write(self, *args, **kwargs):
+        self.calls.append(("write", args, kwargs))
+        raise AssertionError("the decorator must never call write")
+
+
+def test_identity_graph_port_delegates_name_and_forwards_canonical_query_args():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali", "ALICE"])
+    port = RecordingGraphPort(name="memory")
+    decorator = IdentityGraphPort(port, registry)
+    # the name delegates to the wrapped port
+    assert decorator.name == "memory"
+    # the query canonicalizes before the wrapped port sees it
+    decorator.neighbours("  ALI ", min_weight=0.7)
+    assert port.calls == [("neighbours", "alice smith", 0.7)]
+    decorator.traverse("ALI", depth=2, budget=5, min_weight=0.3)
+    assert port.calls[-1] == ("traverse", "alice smith", 2, 5, 0.3)
+    # the default min_weight matches the protocol's own default
+    decorator.neighbours("ali")
+    assert port.calls[-1] == ("neighbours", "alice smith", GRAPH_DEFAULT_MIN_WEIGHT)
+
+
+def test_identity_graph_port_canonicalizes_edge_endpoints_preserving_kind_and_weight():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    registry.register("bob")
+    original = GraphEdge(src_id="ali", dst_id="BOB", kind="mentions", weight=0.9)
+    port = RecordingGraphPort(edges=(original,))
+    decorator = IdentityGraphPort(port, registry)
+    result = decorator.neighbours("ALI")
+    assert len(result) == 1
+    edge = result[0]
+    # a new object: the wrapped port's edge is never mutated
+    assert edge is not original
+    # both endpoints canonicalized through the registry
+    assert edge.src_id == "alice smith"
+    assert edge.dst_id == "bob"
+    # kind and weight travel exactly
+    assert edge.kind == "mentions"
+    assert edge.weight == 0.9
+    assert original.src_id == "ali"
+    assert original.dst_id == "BOB"
+    # the wrapped port received only the canonicalized query
+    assert port.calls == [("neighbours", "alice smith", GRAPH_DEFAULT_MIN_WEIGHT)]
+
+
+def test_identity_graph_port_canonicalizes_traverse_node_ids():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    port = RecordingGraphPort(reached=("ALI", "bob", "  ZED "))
+    decorator = IdentityGraphPort(port, registry)
+    reached = decorator.traverse("  ALI ", depth=2, budget=4, min_weight=0.2)
+    assert reached == ("alice smith", "bob", "zed")
+    assert port.calls == [("traverse", "alice smith", 2, 4, 0.2)]
+
+
+def test_identity_graph_port_unknown_keys_are_normalized_and_never_registered():
+    registry = IdentityRegistry()
+    port = RecordingGraphPort(
+        edges=(GraphEdge(src_id="  ZED ", dst_id="Nobody", kind="about_person", weight=0.5),),
+        reached=("  ZED ",),
+    )
+    decorator = IdentityGraphPort(port, registry)
+    edges = decorator.neighbours("  ZED ")
+    assert edges[0].src_id == "zed"
+    assert edges[0].dst_id == "nobody"
+    assert decorator.traverse("  ZED ", depth=1, budget=3) == ("zed",)
+    # the shipped unknown-key rule: normalized, never registered, never refused
+    assert registry.canonicals == ()
+    assert registry.resolve("zed") is None
+    assert registry.resolve("nobody") is None
+    assert port.calls[0] == ("neighbours", "zed", GRAPH_DEFAULT_MIN_WEIGHT)
+
+
+def test_identity_graph_port_rejects_blank_and_non_string_queries_with_canonical_key_messages():
+    registry = IdentityRegistry()
+    registry.register("alice", ["ali"])
+    port = RecordingGraphPort()
+    decorator = IdentityGraphPort(port, registry)
+    for blank in ("", "   ", "\t\n "):
+        with pytest.raises(ValueError) as excinfo:
+            decorator.neighbours(blank)
+        assert str(excinfo.value) == "canonical_key needs a non-blank string"
+        with pytest.raises(ValueError) as excinfo:
+            decorator.traverse(blank, depth=1, budget=1)
+        assert str(excinfo.value) == "canonical_key needs a non-blank string"
+    for value, type_name in ((None, "NoneType"), (42, "int")):
+        with pytest.raises(ValueError) as excinfo:
+            decorator.neighbours(value)
+        assert str(excinfo.value) == f"canonical_key needs a string, got {type_name}"
+        with pytest.raises(ValueError) as excinfo:
+            decorator.traverse(value, depth=1, budget=1)
+        assert str(excinfo.value) == f"canonical_key needs a string, got {type_name}"
+    # a refused query calls nothing and mutates nothing
+    assert port.calls == []
+    assert registry.canonicals == ("alice",)
+    assert registry.resolve("alice") == "alice"
+
+
+def test_identity_graph_port_passes_non_string_ids_through_unchanged():
+    registry = IdentityRegistry()
+    registry.register("alice", ["ali"])
+    int_edge = GraphEdge(src_id=7, dst_id="ALI", kind="mentions", weight=0.6)
+    none_edge = GraphEdge(src_id=None, dst_id=3, kind="contradicts", weight=0.4)
+    port = RecordingGraphPort(edges=(int_edge, none_edge), reached=(7, "  ALI ", None))
+    decorator = IdentityGraphPort(port, registry)
+    edges = decorator.neighbours("ali")
+    # GraphEdge endpoints are Any: non-str ids pass through, str ids canonicalize
+    assert edges[0].src_id == 7
+    assert edges[0].dst_id == "alice"
+    assert edges[1].src_id is None
+    assert edges[1].dst_id == 3
+    # kind and weight stay exact on passthrough edges
+    assert (edges[0].kind, edges[0].weight) == ("mentions", 0.6)
+    assert (edges[1].kind, edges[1].weight) == ("contradicts", 0.4)
+    assert decorator.traverse("ali", depth=2, budget=4) == (7, "alice", None)
+
+
+def test_identity_graph_port_never_mutates_the_registry_or_the_wrapped_port():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali", "alice-smith"])
+    registry.register("bob")
+    before = (
+        registry.canonicals,
+        registry.aliases_of("alice smith"),
+        registry.resolve("bob"),
+    )
+    original = GraphEdge(src_id="ali", dst_id="bob", kind="mentions", weight=0.8)
+    port = RecordingGraphPort(edges=(original,), reached=("bob",))
+    decorator = IdentityGraphPort(port, registry)
+    decorator.neighbours("ALI")
+    decorator.traverse("alice-smith", depth=3, budget=10, min_weight=0.1)
+    # resolve-only: the registry is exactly as it was
+    assert (
+        registry.canonicals,
+        registry.aliases_of("alice smith"),
+        registry.resolve("bob"),
+    ) == before
+    # no write/add verb was ever called on the wrapped port
+    assert [call[0] for call in port.calls] == ["neighbours", "traverse"]
+    # the edge object the wrapped port returned is untouched
+    assert original.src_id == "ali"
+    assert original.dst_id == "bob"
+    assert original.kind == "mentions"
+    assert original.weight == 0.8
+
+
+def test_identity_graph_port_canonicalization_is_idempotent():
+    registry = IdentityRegistry()
+    registry.register("alice smith", ["ali"])
+    port = RecordingGraphPort(
+        edges=(GraphEdge(src_id="alice smith", dst_id="bob", kind="mentions", weight=0.5),),
+        reached=("alice smith", "bob"),
+    )
+    decorator = IdentityGraphPort(port, registry)
+    edges = decorator.neighbours("  ALI ")
+    # canonicalizing twice equals once: every returned string endpoint is
+    # already canonical
+    for endpoint in (edges[0].src_id, edges[0].dst_id):
+        assert canonicalize_key(endpoint, registry) == endpoint
+    reached = decorator.traverse("  ALI ", depth=1, budget=5)
+    for node in reached:
+        assert canonicalize_key(node, registry) == node
+    # querying with a returned canonical id reaches the same canonical query
+    decorator.neighbours(edges[0].src_id)
+    assert port.calls[-1] == ("neighbours", "alice smith", GRAPH_DEFAULT_MIN_WEIGHT)
+
+
+def test_identity_graph_port_satisfies_the_graph_port_protocol_structurally():
+    registry = IdentityRegistry()
+    port = RecordingGraphPort(name="memory")
+    decorator = IdentityGraphPort(port, registry)
+    # GraphPort is @runtime_checkable: structural conformance by having the
+    # members, with no base class and no runtime import of graph_ports
+    assert isinstance(decorator, GraphPort)
+    assert decorator.name == "memory"
+    assert callable(decorator.neighbours)
+    assert callable(decorator.traverse)
+
+
+def test_importing_memory_identity_stays_inert_in_both_registries():
+    script = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import graph_ports as g\n"
+        "before = set(g.GRAPH_ADAPTERS)\n"
+        "import memory_identity\n"
+        "import memory_stack as m\n"
+        "assert m.ADAPTERS == {}, m.ADAPTERS\n"
+        "assert set(g.GRAPH_ADAPTERS) == before\n"
+        "registry = memory_identity.IdentityRegistry()\n"
+        "port = g.GRAPH_ADAPTERS['memory']\n"
+        "decorator = memory_identity.IdentityGraphPort(port, registry)\n"
+        "assert isinstance(decorator, g.GraphPort)\n"
+        "assert set(g.GRAPH_ADAPTERS) == before\n"
+        "assert m.ADAPTERS == {}\n"
+        "print('ok')\n"
+    )
+    completed = _run(script)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "ok"

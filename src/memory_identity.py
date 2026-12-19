@@ -1,7 +1,8 @@
 """Canonical entity identity for the memory stack: keys, aliases, resolution.
 
 Spec: ``odd/tasks/identity-ontology.md`` T2 (S2); canonicalization wiring:
-``odd/tasks/identity-ontology-wiring.md`` W3 (S3).
+``odd/tasks/identity-ontology-wiring.md`` W3 (S3); graph-boundary decorator:
+``odd/tasks/identity-graph-port.md`` T1 (S2).
 
 This module is the identity layer of the layered memory stack. Its job is
 narrow and deterministic: turn any entity surface form into one canonical
@@ -43,6 +44,28 @@ keys from the start, and alias provenance lives in the registry
 ``canonical_key``'s exact messages for blank or non-string keys, and shape
 messages naming the offending id for relation records.
 
+Identity at the graph boundary (``IdentityGraphPort``, feature
+``odd/tasks/identity-graph-port.md`` T1, S2) is an opt-in structural decorator
+that canonicalizes node ids at any ``GraphPort`` boundary: query inputs (the
+``neighbours`` node and the ``traverse`` start) resolve to their canonical key
+through the injected ``IdentityRegistry``; returned ``GraphEdge`` endpoints and
+reached node ids are canonicalized the same way; edge ``kind`` and ``weight``
+travel exactly, in new edge objects built with ``dataclasses.replace`` so the
+wrapped port's objects are never mutated. Unknown surface forms follow the
+shipped ``canonicalize_key`` rule -- normalized, never registered, never
+refused -- and blank or non-string query inputs keep ``canonical_key``'s exact
+loud refusals. Non-string endpoint ids pass through unchanged: ``GraphEdge``
+endpoints are ``Any`` and ``canonical_key`` requires a string, so coercion or
+refusal would either lose data or break integer-id graphs.
+
+The decorator imports ``graph_ports`` nowhere at runtime -- the wrapped port is
+structural (any object with ``name``, ``neighbours`` and ``traverse``) and the
+``DEFAULT_MIN_WEIGHT`` default is duplicated locally on purpose, the same way
+``graph_ports`` duplicates ``RELATION_KINDS`` locally -- so the stdlib-only
+discipline and ``dependencies = []`` stay. Constructing the decorator is the
+opt-in: importing this module registers nothing, performs no I/O and never
+calls a write verb on the wrapped port; the registry is resolve-only.
+
 Structural ``MemoryPort`` conformance: ``IdentityLayerAdapter`` satisfies
 the ``memory_stack`` port protocol -- a ``name``, ``read(key) -> tuple of
 observations`` and ``write(items) -> int`` -- by having those members: no
@@ -58,6 +81,7 @@ import unicodedata
 from dataclasses import dataclass, replace as dataclass_replace
 from typing import (
     TYPE_CHECKING,
+    Any,
     Dict,
     Iterable,
     List,
@@ -524,3 +548,124 @@ class IdentityLayerAdapter:
         for item in batch:
             self._records[item.id] = item
         return len(batch)
+
+
+# ``graph_ports.DEFAULT_MIN_WEIGHT`` is 0.5; this module never imports
+# ``graph_ports`` at runtime, so the protocol default is duplicated here on
+# purpose -- the same way ``graph_ports`` duplicates ``RELATION_KINDS`` locally
+# to stay standalone. Keep the two in sync when either changes.
+DEFAULT_MIN_WEIGHT: float = 0.5
+
+
+class IdentityGraphPort:
+    """Opt-in structural decorator: canonical node ids at a ``GraphPort`` boundary.
+
+    Spec: ``odd/tasks/identity-graph-port.md`` T1 (S2). The decorator wraps
+    any structural ``GraphPort`` -- an object with a ``name``,
+    ``neighbours(node, *, min_weight=...)`` and
+    ``traverse(start, *, depth, budget, min_weight=...)`` -- plus an
+    ``IdentityRegistry``, and answers the same protocol with canonical entity
+    ids at the boundary:
+
+    * query inputs: the ``neighbours`` node and the ``traverse`` start go
+      through ``canonicalize_key`` against the registry -- a registered
+      surface form (canonical or alias) resolves to its canonical key, an
+      unknown surface form is normalized by the ``canonical_key`` rule and is
+      never registered or refused, and a blank or non-string input keeps
+      ``canonical_key``'s exact loud refusals;
+    * returned data: every ``GraphEdge`` endpoint (``src_id``/``dst_id``) and
+      every reached node id is canonicalized the same way -- string ids resolve
+      or normalize, and non-string ids pass through unchanged because
+      ``GraphEdge.src_id``/``dst_id`` are ``Any`` and ``canonical_key``
+      requires a string, so coercion or refusal would lose data or break
+      integer-id graphs;
+    * edge shape: ``kind`` and ``weight`` travel exactly; replacement edges are
+      new objects built with ``dataclasses.replace`` from the wrapped port's
+      own edge objects (the ``GraphEdge`` dataclass shape the protocol names),
+      which are never mutated -- a non-dataclass edge object is outside the
+      protocol and raises loudly from ``dataclasses.replace``;
+    * no mutation: the registry is resolve-only (never registered, merged or
+      changed), no write verb (``add``/``write``/...) is ever called on the
+      wrapped port, and the wrapped port receives only the canonicalized input
+      arguments.
+
+    Structural conformance: the decorator satisfies ``GraphPort`` by having
+    ``name``, ``neighbours`` and ``traverse`` -- no base class, and
+    ``graph_ports`` is never imported at runtime (the module stays stdlib-only;
+    ``DEFAULT_MIN_WEIGHT`` is duplicated locally on purpose). ``GraphPort`` is
+    ``@runtime_checkable``, so
+    ``isinstance(IdentityGraphPort(port, registry), GraphPort)`` holds.
+
+    Inert by default: constructing the decorator is the opt-in. Importing this
+    module registers nothing, performs no I/O and never calls a write verb; the
+    decorator joins a caller's graph path only when the caller injects it
+    explicitly.
+    """
+
+    def __init__(self, port: Any, registry: IdentityRegistry) -> None:
+        self._port = port
+        self._registry = registry
+
+    @property
+    def name(self) -> str:
+        """The wrapped port's stable name, delegated unchanged."""
+        return self._port.name
+
+    def _canonical_endpoint(self, value: Any) -> Any:
+        """One returned id: strings canonicalize, non-strings pass through.
+
+        The documented non-str rule: ``GraphEdge.src_id``/``dst_id`` and
+        ``traverse`` results are ``Any``, and ``canonical_key`` requires a
+        string, so a non-string endpoint travels unchanged instead of raising
+        or being coerced.
+        """
+        if not isinstance(value, str):
+            return value
+        return canonicalize_key(value, self._registry)
+
+    def neighbours(
+        self, node: Any, *, min_weight: float = DEFAULT_MIN_WEIGHT
+    ) -> Tuple[Any, ...]:
+        """The wrapped port's edges for *node*, with canonical endpoint ids.
+
+        *node* is canonicalized through the registry (loud ``canonical_key``
+        refusals for blank or non-string input); the wrapped port is called
+        with the canonical node and *min_weight*, and every returned edge is a
+        new object with canonical ``src_id``/``dst_id`` -- ``kind`` and
+        ``weight`` exact, the wrapped port's edge objects never mutated.
+        Elements are ``GraphEdge``-shaped; the tuple is returned even when the
+        wrapped port yields any other iterable.
+        """
+        canonical_node = canonicalize_key(node, self._registry)
+        edges = self._port.neighbours(canonical_node, min_weight=min_weight)
+        return tuple(
+            dataclass_replace(
+                edge,
+                src_id=self._canonical_endpoint(edge.src_id),
+                dst_id=self._canonical_endpoint(edge.dst_id),
+            )
+            for edge in edges
+        )
+
+    def traverse(
+        self,
+        start: Any,
+        *,
+        depth: int,
+        budget: int,
+        min_weight: float = DEFAULT_MIN_WEIGHT,
+    ) -> Tuple[Any, ...]:
+        """The wrapped port's reached node ids, with canonical ids.
+
+        *start* is canonicalized through the registry (loud ``canonical_key``
+        refusals for blank or non-string input); the wrapped port is called
+        with the canonical start and the keyword-only ``depth``/``budget``/
+        ``min_weight``, and every returned node id is canonicalized the same
+        way as an edge endpoint: strings resolve or normalize, non-strings
+        pass through unchanged.
+        """
+        canonical_start = canonicalize_key(start, self._registry)
+        reached = self._port.traverse(
+            canonical_start, depth=depth, budget=budget, min_weight=min_weight
+        )
+        return tuple(self._canonical_endpoint(item) for item in reached)
