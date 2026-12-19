@@ -14,7 +14,12 @@ surfaces the repository already ships, so adoption needs no new code:
   query abstains (``[]``), exactly as ``smart_search`` does.
 * ``export-view`` maps records/relations into the ``rhizoma-view/1``
   document through ``memory_view_export.write_graph`` (validated, atomic), or
-  emits the tiny documented demo graph with ``--demo``.
+  emits the tiny documented demo graph with ``--demo``. With ``--html PATH``
+  the same records also render as one self-contained static HTML view written
+  atomically to PATH (product-evolution E4, S11); without the flag the
+  command is unchanged -- the stdout report is byte-identical, and nothing
+  extra is written (a read-only view: nothing is written unless ``--html``
+  names a path).
 * ``backup`` / ``restore`` are ``memory_backup.create_backup`` /
   ``restore_backup``: deterministic bundles, checksum-verified restores,
   refusal before any byte is written.
@@ -359,6 +364,13 @@ def _cmd_export_view(args: argparse.Namespace) -> int:
     # atomically through the module's own writer.
     graph = export_graph(nodes, relations)
     target = write_graph(args.out, nodes, relations)
+    if args.html:
+        # The static view is opt-in (product-evolution E4, S11): the lazy
+        # import keeps the module off the default path, and the report below
+        # stays byte-identical with or without the flag.
+        from memory_view_html import write_html
+
+        write_html(args.html, nodes, relations)
     _emit(
         {
             "out": str(target),
@@ -662,9 +674,21 @@ def _build_parser() -> argparse.ArgumentParser:
 
     export_view = sub.add_parser(
         "export-view",
-        help="write a rhizoma-view/1 graph JSON for the GPUI host",
+        help=(
+            "write a rhizoma-view/1 graph JSON for the GPUI host, optionally "
+            "a self-contained static HTML view with --html"
+        ),
     )
     export_view.add_argument("--out", required=True, help="the target graph JSON path")
+    export_view.add_argument(
+        "--html",
+        default=None,
+        help=(
+            "also write a self-contained static HTML view of the exported "
+            "graph to PATH (read-only: the JSON report on stdout is "
+            "unchanged)"
+        ),
+    )
     export_view.add_argument(
         "--from-file", default=None, help="a JSON array of node records"
     )

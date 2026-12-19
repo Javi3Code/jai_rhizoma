@@ -71,6 +71,7 @@ py-modules = [
   "memory_schema",
   "memory_transactive",
   "memory_view_export",
+  "memory_view_html",
   "memory_scope_guard",
   "memory_envelope",
   "memory_backup",
