@@ -95,57 +95,113 @@ members checked per instance (`src/candidate_store.py:134`).
 ### `src/memory_stack.py`
 
 ```python
+# Shipped contract — every line below is src/memory_stack.py as shipped.
+
 @dataclass(frozen=True)
-class Observation:
-    id: Any
+class Observation:                                    # src/memory_stack.py:100
+    id: str
     title: str
     content: str
     source: str = ""
-    tags: Tuple[str, ...] = ()
+    tags: Tuple[str, ...] = ()                        # normalized to a tuple in __post_init__
     valid_from: Optional[str] = None
+    salience: float = 0.0                             # validated in [0.0, 1.0], loud ValueError
+    valence: float = 0.0                              # validated in [-1.0, 1.0], loud ValueError
 
 @runtime_checkable
-class MemoryPort(Protocol):
-    """One named memory backend. Structural: an external adapter satisfies it
-    by having these members, not by importing a base class
-    (same contract as candidate_store.py:136-141)."""
-    name: str
-    def read(self, key: str) -> Sequence[Observation]: ...   # never raises
-    def write(self, items: Sequence[Observation]) -> int: ... # returns count landed
+class MemoryPort(Protocol):                           # src/memory_stack.py:259
+    """Structural on purpose: an adapter satisfies it by having these
+    members, never by inheriting from anything in this module."""
+    @property
+    def name(self) -> str: ...                        # advisory for diagnostics
+    def read(self, key: str) -> Tuple[Observation, ...]: ...
+    def write(self, items: Iterable[Observation]) -> int: ...
 
-LAYER_ORDER: Tuple[str, ...] = ("l1", "l2", "ram", "gpu", "disk")
+LAYER_ORDER: Tuple[str, ...] = ("l1", "l2", "ram", "gpu", "disk")   # src/memory_stack.py:182
+
+FUNCTIONAL_LEVELS: Tuple[str, ...] = (                # src/memory_stack.py:188
+    "working", "short_term", "long_term", "knowledge", "episodic", "relational",
+)
+# The L0-L5 functional adapters (src/memory_stack.py:280-930): they name the
+# shipped adapters, are never a MemoryStack composition, and stay disjoint
+# from LAYER_ORDER; MemoryStack composes LAYER_ORDER names only.
 
 @dataclass(frozen=True)
-class LayerSpec:
+class LayerSpec:                                      # src/memory_stack.py:172
     name: str                 # one of LAYER_ORDER
     residence: str            # where the data lives
-    volatility: str           # per-query | session | durable
-    brain_analogy: str        # always suffixed " [inferred] metaphor"
-    cost_hint: str            # free | one write | metered
+    volatility: str           # "volatile: ..." | "durable: ..." (descriptive)
+    brain_analogy: str        # always prefixed "METAPHOR ONLY:" — a labelled
+                              # metaphor for orientation, never a biological claim
+    cost_hint: str            # descriptive cost hint per layer
 
-LAYERS: Tuple[LayerSpec, ...]  # exactly one spec per LAYER_ORDER name
+LAYERS: Mapping[str, LayerSpec]                       # src/memory_stack.py:197
+# exactly one spec per LAYER_ORDER name (read-only MappingProxyType)
 
-def register_adapter(name: str, factory: Callable[..., MemoryPort],
-                     *, replace: bool = False) -> None: ...
-def resolve_adapter(name: Optional[str] = None, *,
-                    environ: Optional[Mapping[str, str]] = None,
-                    **kwargs: Any) -> MemoryPort: ...
-def configured_adapters(env: Optional[Mapping[str, str]] = None) -> Tuple[MemoryPort, ...]: ...
+ADAPTERS: Dict[str, MemoryPort] = {}                  # src/memory_stack.py:933 — empty by default
 
-class MemoryStack:
-    def promote(self, item: Observation, to: str) -> bool: ...
-    def evict(self, item: Observation) -> bool: ...
-    def consolidate(self) -> Sequence[ContextDelta]: ...
-    @staticmethod
-    def stack_from_env(env: Optional[Mapping[str, str]] = None) -> "MemoryStack": ...
+def register_adapter(name: str, adapter: MemoryPort) -> None: ...   # src/memory_stack.py:966
+def resolve_adapter(name: str) -> MemoryPort: ...                    # src/memory_stack.py:982
+def configured_adapters(env: Optional[Mapping[str, str]] = None) -> Tuple[str, ...]: ...
+                                                              # src/memory_stack.py:993
+
+class MemoryStack:                                    # src/memory_stack.py:1032
+    def __init__(self, adapters: Optional[Mapping[str, MemoryPort]] = None): ...
+    def read(self, layer: str, key: str) -> Tuple[Observation, ...]: ...
+    def write(self, layer: str, items: Iterable[Observation]) -> int: ...
+    def promote(self, src: str, dst: str,
+                items: Iterable[Union[Observation, str]]) -> int: ...
+    def evict(self, layer: str, keys: Iterable[str]) -> int: ...
+    def consolidate(self, dst: str, key: str,
+                    sources: Optional[Iterable[str]] = None) -> int: ...
+
+def stack_from_env(env: Optional[Mapping[str, str]] = None) -> MemoryStack: ...
+# src/memory_stack.py:1164 — module-level function, not a MemoryStack method
 ```
 
-Registry semantics copy `register_candidate_source` / `resolve_candidate_name`
-(`src/candidate_store.py:472,519,544`): names normalize to lowercase, an unknown
-name raises loudly (a typo must not look like a working configuration), and
-`replace=True` is the explicit override, never the default. `RHIZOMA_MEMORY_LAYERS`
-is a comma-separated list of adapter names; unset or blank yields an empty
-tuple — the stack is inert.
+Registry semantics (`src/memory_stack.py:933-990`): every name normalizes to
+lowercase (trim + lower, `_normalize_name` `src/memory_stack.py:936`; a
+non-string or blank name raises a loud `ValueError`). `register_adapter` takes
+a built adapter **instance**, not a factory, and has no `replace` parameter: it
+structurally validates the adapter (callable `read`/`write`, non-empty `name` —
+`_validate_adapter` `src/memory_stack.py:948`), then refuses a duplicate name
+outright ("refusing to shadow it", `src/memory_stack.py:975-978`). Every
+refusal happens before any mutation, so a rejected registration leaves
+`ADAPTERS` and every adapter exactly as they were. This is a deliberate
+divergence from the candidate-store registry (`register_candidate_source`,
+`src/candidate_store.py:473`: factories under `Dict[str, Callable]`,
+`replace=True` the explicit override): memory adapters are registered as
+finished objects and shadowing is never possible. `resolve_adapter(name)`
+requires the explicit name — no `environ`, no `**kwargs` — and raises a loud
+`ValueError` listing the registered adapters on a miss
+(`src/memory_stack.py:982-990`): a typo must not look like a working
+configuration. `configured_adapters(env)` (`src/memory_stack.py:993-1029`) reads
+`RHIZOMA_MEMORY_LAYERS` (`src/memory_stack.py:95`), then the legacy
+`JAI_CTX_MEMORY_LAYERS` (`src/memory_stack.py:96`); blank, `off`, `-` or
+whitespace-only yields an empty tuple — the stack is inert; otherwise the value
+splits on commas, each token is stripped and lowercased, empty tokens are
+skipped, duplicates keep their first occurrence, and a token outside
+`LAYER_ORDER` raises a loud `ValueError`. It returns layer **names**, not
+adapters.
+
+Composition (`src/memory_stack.py:1032-1055`): `MemoryStack` composes only
+`LAYER_ORDER` names. The constructor normalizes each key, refuses a key outside
+`LAYER_ORDER` and a layer composed twice, and structurally validates each
+adapter, all before the stack holds anything; an empty stack refuses every
+operation before touching anything (`_require`, `src/memory_stack.py:1070-1078`).
+`promote(src, dst, items)` moves items (Observations as-is, other items read as
+keys from `src`) into `dst` in input order and returns its write count;
+`evict(layer, keys)` requires a callable `evict(keys)` on the adapter or raises
+`MemoryStackError` (`src/memory_stack.py:254`); `consolidate(dst, key,
+sources=None)` reads `key` from the source layers (composition order, or the
+explicit order given), merges deduplicating by `id` with the first occurrence
+winning, and returns `dst`'s write count. `stack_from_env(env)`
+(`src/memory_stack.py:1164-1181`) is module-level: with no configured layers it
+resolves no adapter and returns an empty stack; a configured layer with no
+registered adapter raises a loud `ValueError` naming the missing layer, leaving
+every registered adapter untouched. Importing the module registers nothing —
+`ADAPTERS` starts empty — so the stack is inert until a host explicitly calls
+`register_adapter`.
 
 ### `src/wiki_form.py`
 
