@@ -86,12 +86,28 @@ def _accepts_keyword_argument(func: Any, name: str) -> bool:
     return name in parameters
 
 
+def _expand_user(value: str) -> str:
+    """Expand a leading ``~``/``~user`` in a cache path to the user's home.
+
+    The shipped default (``~/.engram/smart-retrieval/embeddings.json``, also
+    what ``pi/rhizoma/settings.example.json`` carries as ``cachePath``) holds a
+    literal tilde: handed to ``Path(...)``/``open`` unexpanded it is a directory
+    *name*, so a run from any cwd creates a ``./~/`` tree there instead of
+    writing under ``$HOME``. The rule is one and applied wherever a cache path
+    becomes a filesystem path: expand a leading ``~`` at resolution, and change
+    nothing else -- blank/unset, ``-``/``off``, precedence and relative paths
+    keep their documented meanings, because ``expanduser`` only rewrites a
+    leading ``~``.
+    """
+    return os.path.expanduser(value)
+
+
 def resolve_rerank_cache_path(
     env_value: Optional[str], embedding_cache_path: Optional[Any] = None
 ) -> Optional[str]:
     """Turn the ``NAN_RERANK_CACHE_PATH`` value into the store's cache_path.
 
-    explicit path  -> that path, verbatim
+    explicit path  -> that path, with a leading ``~`` expanded (see ``_expand_user``)
     "-" or "off"   -> None: in-memory only, no file is created or read
     unset / blank  -> next to the embedding cache, in the same directory
                       (``~/.engram/smart-retrieval/rerank.json`` by default)
@@ -100,16 +116,19 @@ def resolve_rerank_cache_path(
     caches: a warm embedding cache on disk gets a warm rerank cache beside it,
     and the library default -- an in-memory embedding store, because a library
     must not drop a surprise file in the caller's directory -- keeps the rerank
-    cache in memory too.
+    cache in memory too. The sibling derivation expands as well, so a ``~``
+    embedding path still yields an expanded rerank sibling.
     """
     value = (env_value or "").strip()
     if value.lower() in CACHE_DISABLE_VALUES:
         return None
     if value:
-        return value
+        return _expand_user(value)
     if not embedding_cache_path:
         return None
-    return str(Path(embedding_cache_path).with_name(RERANK_CACHE_FILENAME))
+    return str(
+        Path(_expand_user(str(embedding_cache_path))).with_name(RERANK_CACHE_FILENAME)
+    )
 
 
 class _JsonFileCache:
@@ -134,7 +153,13 @@ class _JsonFileCache:
     journal_from_entries = 0
 
     def __init__(self, cache_path: Optional[str] = None):
-        self.cache_path = Path(cache_path) if cache_path else None
+        # A leading ``~`` expands here too, so a ``~`` path handed to either
+        # store programmatically never becomes a literal ``~`` directory under
+        # the cwd (see ``_expand_user``). Nothing else changes: None stays the
+        # in-memory cache.
+        self.cache_path = (
+            Path(_expand_user(cache_path)) if cache_path else None
+        )
 
         self.hits = 0
         self.misses = 0

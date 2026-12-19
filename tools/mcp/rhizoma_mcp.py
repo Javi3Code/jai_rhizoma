@@ -30,15 +30,21 @@ def resolve_cache_path(env_value: Optional[str]) -> Optional[str]:
     """Turn the NAN_CACHE_PATH value into the store's cache_path argument.
 
     unset or blank  -> the default on-disk cache under ~/.engram/smart-retrieval/
-    a path          -> that path, verbatim
+    a path          -> that path, with a leading ``~``/``~user`` expanded
     "-" or "off"   -> None: in-memory only, no file is created or read
+
+    The expansion is the I3b fix (installer-skills S3): the shipped default and
+    the settings example's ``cachePath`` carry a literal ``~``, and handed to
+    ``Path(...)``/``open`` unexpanded it is a directory *name* -- every run from
+    any cwd would create a ``./~/`` tree there instead of writing under $HOME.
+    Relative and absolute paths without a leading ``~`` pass through verbatim.
     """
     value = (env_value or "").strip()
     if not value:
         return os.path.expanduser(DEFAULT_CACHE_PATH)
     if value.lower() in CACHE_DISABLE_VALUES:
         return None
-    return value
+    return os.path.expanduser(value)
 
 
 SMART_SEARCH_DESCRIPTION = "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings."

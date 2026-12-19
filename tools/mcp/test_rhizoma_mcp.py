@@ -365,6 +365,30 @@ def files_under(root):
     ]
 
 
+def test_resolve_cache_path_expands_tilde_and_keeps_disable_semantics():
+    """I3b (installer-skills S3): the shipped default and a ``~`` settings
+    value carry a literal tilde. Handed to ``Path``/``open`` unexpanded it is a
+    directory name, so every run from any cwd created a ``./~/`` tree instead of
+    writing under ``$HOME``. The resolver expands it; ``-``/``off`` still mean
+    in-memory only."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import rhizoma_mcp
+
+    with tempfile.TemporaryDirectory() as home:
+        with unittest.mock.patch.dict(os.environ, {"HOME": home}):
+            assert rhizoma_mcp.resolve_cache_path("~/x/embeddings.json") == os.path.join(
+                home, "x", "embeddings.json"
+            )
+            assert rhizoma_mcp.resolve_cache_path(None) == os.path.join(
+                home, ".engram", "smart-retrieval", "embeddings.json"
+            )
+            assert rhizoma_mcp.resolve_cache_path("-") is None
+            assert rhizoma_mcp.resolve_cache_path("off") is None
+            assert rhizoma_mcp.resolve_cache_path("rel/cache.json") == "rel/cache.json"
+
+
 def test_harness_is_hermetic():
     """The suite makes no request and writes nothing into the state directory.
 
