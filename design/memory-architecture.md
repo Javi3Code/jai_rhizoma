@@ -887,7 +887,7 @@ stdlib-only layers on the same port seam as the audit-wave modules: canonical en
 `473bbfc`). Both are in-memory, inert by default, and `dependencies = []` is unchanged. Every
 fact below is **verified** (read in this repository); every behavior is pinned by the focused
 contract tests `tests/test_memory_identity.py` (19 tests at T2; 44 at `8a92bf5`, including the
-10 graph-boundary decorator tests below) and `tests/test_memory_ontology.py` (19 tests). No
+10 graph-boundary decorator tests below) and `tests/test_memory_ontology.py` (30 tests). No
 comparative percentage claim (S18).
 
 ### Identity layer — `src/memory_identity.py`
@@ -976,7 +976,8 @@ or a persistence path.
 
 The two layers are opt-in and composed caller-side; the wiring wave ships no new
 production code, only this composition recipe (every fact below **verified**, read in this
-repository at `aa13fcc` plus the W4 working tree):
+repository at `aa13fcc` plus the W4 working tree, with line citations
+refreshed at `2ede01e`):
 
 - **Explicit registration.** Both adapters join the stack only through
   `memory_stack.register_adapter(name, adapter)` (`src/memory_stack.py:966`, duplicate-name
@@ -993,11 +994,11 @@ repository at `aa13fcc` plus the W4 working tree):
   record carries the `Observation` contract by value; the ontology module never imports
   `memory_stack`, not even lazily.
 - **Identity canonicalization is resolve-only.** `canonicalize_relation_record`
-  (`src/memory_identity.py:363`) returns a *new* record with canonical entity keys for
+  (`src/memory_identity.py:387`) returns a *new* record with canonical entity keys for
   the relation-link shape, leaving the input untouched; `canonicalize_key`
-  (`src/memory_identity.py:343`) resolves a registered surface form to its registered
+  (`src/memory_identity.py:367`) resolves a registered surface form to its registered
   canonical key and passes an unknown one through canonicalized, never registering it.
-  `IdentityLayerAdapter(registry=...)` (`src/memory_identity.py:421`) canonicalizes on
+  `IdentityLayerAdapter(registry=...)` (`src/memory_identity.py:445`) canonicalizes on
   `write` only when a registry is injected explicitly. Canonicalization never mutates
   the registry — it only resolves, so it can never silently rebind; the registry's
   `IdentityConflictError` on explicit `register`/`merge` remains the only conflict
@@ -1040,7 +1041,7 @@ and `src/memory_stack.py` are untouched.
 
 - **Query inputs canonicalize before the wrapped port sees them.** The `neighbours` node and
   the `traverse` start go through `canonicalize_key` (`src/memory_identity.py:367`) against
-  the injected registry (`:639`, `:666`): a registered surface form (canonical or alias)
+  the injected registry (`:639`, `:667`): a registered surface form (canonical or alias)
   resolves to its registered canonical key; an unknown surface form is normalized by the
   `canonical_key` rule (`:97`) and is never registered, merged or refused — the shipped
   unknown-key rule; blank or non-string input keeps `canonical_key`'s exact loud refusals.
@@ -1110,7 +1111,7 @@ numbers are **verified** (read/measured in this repository).
 | RNA | activation / priming map | `src/memory_activation.py` (`91404d7`) | spreading activation computed per query over `MemoryGraph` | activation slice (chain + hub) |
 | RNA | metamemory confidence | `src/metamemory.py` (`7daff62`, `13b6146`) | confidence from ranking results | ECE 4/7 (≈0.571) on the calibration slice |
 | RNA | transactive index | `src/memory_transactive.py` (`d881f74`) | read-only who-knows-what index over DNA/scopes | transactive slice |
-| RNA | identity registry / ontology schema | `src/memory_identity.py` (`a0adea9`), `src/memory_ontology.py` (`473bbfc`) | in-process state behind structural `MemoryPort` adapters; rebuildable by the caller; no persistence claimed (in-memory only) | 38 focused contract tests (19 identity + 19 ontology) |
+| RNA | identity registry / ontology schema | `src/memory_identity.py` (`a0adea9`), `src/memory_ontology.py` (`473bbfc`) | in-process state behind structural `MemoryPort` adapters; rebuildable by the caller; no persistence claimed (in-memory only) | 74 focused contract tests (44 identity + 30 ontology) |
 | RNA | exact keyword index | `src/keyword_index.py` (`6a18247`, top-k optimization `5009b81`, opt-in wiring `de8b26a`) | token→posting inverted index; scores exactly the shipped `keyword_score`; partial-selection top-k search; opt-in, no persistence — rebuildable from the corpus; wired into the keyword branch behind `keyword_index=True` (`SmartRetrieval` / facade), default off, recomputed per search (no stale cache) | exact top-k equality at 500–64 000 docs; after the top-k optimization p50 speedup 60.5x–81.6x across 500–32 000 docs and 65.8x at 64 000; the 16 000 p95 anomaly eliminated (local record §28.1); opt-in integration (local record §29): byte-identical parity proven by 15 differential tests, ranking speedup 2.0–2.6x (p50/p95, 2 000–16 000 docs), end-to-end ~1.1x diluted by the shared candidate build, per-search index build 27–224 ms (`warmup_ms`) |
 | Translation | SmartRetrieval ranking/fusion, gating/tiering | `src/rhizoma_core.py`, `src/fusion.py`, `src/gating.py` | per-query output handed to the caller; never stored | measured ranking evidence (§5.5) |
 | Translation | context builder bundle | `src/context_builder.py` | token-budgeted assembly; not stored | tokens/packing metrics |
@@ -1229,7 +1230,7 @@ Local evidence (`path:line`, all read for this document):
 - `src/memory_identity.py`, `src/memory_ontology.py` (identity-ontology wave): canonical-key
   rule, registry/merge conflict refusals, structural port adapters, subtype closure, predicate
   schema, relation validation and snapshot round-trip; pinned by
-  `tests/test_memory_identity.py` (19 tests) and `tests/test_memory_ontology.py` (19 tests).
+  `tests/test_memory_identity.py` (44 tests) and `tests/test_memory_ontology.py` (30 tests).
 - `tests/test_memory_graph.py:150-583`: the test style this design mirrors.
 - `tests/test_tools_layout.py`: tracked-layout contract (tools/ contexts).
 
