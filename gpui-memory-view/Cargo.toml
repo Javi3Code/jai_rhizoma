@@ -3,7 +3,7 @@ name = "rhizoma-view"
 version = "0.1.0"
 edition = "2024"
 description = "Embeddable GPUI memory-graph visualization: nodes, bitemporal edges, deterministic layouts, native canvas painting."
-license = "MIT"
+license-file = "../LICENSE"
 publish = false
 rust-version = "1.85"
 
