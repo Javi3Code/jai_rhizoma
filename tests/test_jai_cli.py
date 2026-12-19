@@ -42,6 +42,7 @@ import rhizoma_cli  # noqa: E402
 from rhizoma import content_hash, save_wiki  # noqa: E402
 from memory_envelope import export_envelope  # noqa: E402
 from memory_view_export import SCHEMA_ID, export_graph  # noqa: E402
+from provider_config import is_local_endpoint, local_only_rejection  # noqa: E402
 from stores import EmbeddingStore  # noqa: E402
 
 # The frozen search result contract (tests/test_context_retrieval.py pins the
@@ -61,6 +62,18 @@ CLEAN_ENV_KEYS = (
     "RHIZOMA_PROVIDER", "RHIZOMA_MODE", "RHIZOMA_LOCAL_ONLY",
     "RHIZOMA_STRICT", "RHIZOMA_WIKI_PATH", "RHIZOMA_SIDECAR_PATH",
     "JAI_CTX_EMBEDDING_CACHE_PATH", "NAN_EMBEDDING_CACHE_PATH",
+    # The doctor/init surface reads the full provider chain and the settings
+    # overrides: every test starts with none of them set (E2).
+    "RHIZOMA_SETTINGS", "SMART_RETRIEVAL_SETTINGS",
+    "RHIZOMA_EMBED_BASE_URL", "JAI_CTX_EMBED_BASE_URL", "NAN_EMBED_BASE_URL",
+    "RHIZOMA_EMBED_API_KEY", "JAI_CTX_EMBED_API_KEY", "NAN_EMBED_API_KEY",
+    "RHIZOMA_EMBED_MODEL", "JAI_CTX_EMBED_MODEL", "NAN_EMBED_MODEL",
+    "RHIZOMA_RERANK_BASE_URL", "JAI_CTX_RERANK_BASE_URL", "NAN_RERANK_BASE_URL",
+    "RHIZOMA_RERANK_API_KEY", "JAI_CTX_RERANK_API_KEY", "NAN_RERANK_API_KEY",
+    "RHIZOMA_RERANK_MODEL", "JAI_CTX_RERANK_MODEL", "NAN_RERANK_MODEL",
+    "RHIZOMA_TIMEOUT", "JAI_CTX_TIMEOUT", "NAN_TIMEOUT",
+    "RHIZOMA_MAX_RETRIES", "JAI_CTX_MAX_RETRIES", "NAN_MAX_RETRIES",
+    "RHIZOMA_MAX_RETRY_WAIT", "JAI_CTX_MAX_RETRY_WAIT", "NAN_MAX_RETRY_WAIT",
 )
 
 NOTE_ROWS = [
@@ -134,7 +147,7 @@ def test_help_documents_every_command_and_exit_codes(isolated_env):
     assert err == ""
     for command in (
         "search", "context", "export-view", "backup", "restore",
-        "cache", "envelope",
+        "cache", "envelope", "doctor", "init",
     ):
         assert command in out
     # The documented exit codes appear in the help text itself.
@@ -582,4 +595,284 @@ def test_module_transport_search_offline(isolated_env):
     assert proc.returncode == 0
     results = json.loads(proc.stdout)
     assert results and results[0]["id"] == 1
+    assert proc.stderr == ""
+
+# --- doctor / init: the local-first bootstrap (feature product-evolution, E2) ---
+
+# The loopback server and embeddings model the shipped example preset points
+# at (pi/rhizoma/settings.example.json): ``rhiz init``'s defaults.
+LOOPBACK_PRESET_URL = "http://127.0.0.1:8082/v1"
+LOOPBACK_PRESET_MODEL = "Qwen3-Embedding-8B-4bit-DWQ"
+
+# The shipped example's exact key list and order: a preset edit may move values
+# between loopback and remote, never add, remove or reorder a key.
+EXAMPLE_KEY_ORDER = [
+    "enabled", "transport", "repoRoot", "enableSmartSearch", "enableFindRelated",
+    "provider", "fusion", "rerankDepth", "topK", "cachePath", "rerankCachePath",
+    "engramDb", "useEngramCandidates", "telemetryPath", "telemetryMaxBytes",
+    "timeoutSeconds", "maxRetries", "embedBaseUrl", "embedModel",
+    "embedInstruction", "embedMaxChars", "rerankBaseUrl", "rerankModel",
+    "reviewMode", "rhizomaMode", "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",
+]
+
+
+def test_doctor_no_probe_reports_the_local_first_shape(isolated_env):
+    code, out, err = _run(["doctor", "--no-probe"])
+    assert code == 0
+    assert err == ""
+    report = json.loads(out)
+    assert list(report) == [
+        "provider", "local_only", "settings_source", "embed", "rerank",
+        "ok", "issues",
+    ]
+    assert report["provider"] == "auto"
+    assert report["local_only"] is False
+    # The shipped CLI never reads the settings file chain: the report says so
+    # honestly instead of inventing a source.
+    assert report["settings_source"] == "env"
+    for capability, default_model in (("embed", "qwen3-embedding"), ("rerank", "rerank")):
+        endpoint = report[capability]
+        assert list(endpoint) == ["base_url", "model", "loopback", "reachable", "detail"]
+        assert endpoint["base_url"] == "https://api.nan.builders/v1"
+        assert endpoint["model"] == default_model
+        assert endpoint["loopback"] is False
+        assert endpoint["reachable"] is None
+        assert "no-probe" in endpoint["detail"]
+    assert report["ok"] is True
+    assert any("settings file chain" in issue for issue in report["issues"])
+
+
+def test_doctor_loopback_classification(isolated_env, monkeypatch):
+    monkeypatch.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")
+    monkeypatch.setenv("RHIZOMA_RERANK_BASE_URL", "http://[::1]:9000/v1")
+    code, out, err = _run(["doctor", "--no-probe"])
+    assert code == 0
+    report = json.loads(out)
+    assert report["embed"]["loopback"] is True
+    assert report["rerank"]["loopback"] is True
+    monkeypatch.setenv("RHIZOMA_RERANK_BASE_URL", "http://localhost:9000/v1")
+    code, out, err = _run(["doctor", "--no-probe"])
+    report = json.loads(out)
+    assert report["rerank"]["loopback"] is True
+    monkeypatch.setenv("RHIZOMA_EMBED_BASE_URL", "https://api.nan.builders/v1")
+    code, out, err = _run(["doctor", "--no-probe"])
+    report = json.loads(out)
+    assert report["embed"]["loopback"] is False
+    # Local-only off: a remote endpoint is reported, not a failure.
+    assert report["ok"] is True
+
+
+def test_doctor_local_only_rejection_is_the_shipped_message(isolated_env, monkeypatch):
+    monkeypatch.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    monkeypatch.setenv("RHIZOMA_EMBED_BASE_URL", "https://api.nan.builders/v1")
+    code, out, err = _run(["doctor", "--no-probe"])
+    assert code == 1
+    expected = local_only_rejection(
+        "embed", "embed_base_url", "https://api.nan.builders/v1",
+        "set by RHIZOMA_EMBED_BASE_URL", "RHIZOMA_EMBED_BASE_URL",
+    )
+    # S9: stderr carries the exact ``local_only_rejection`` text, verbatim.
+    assert err == expected + "\n"
+    report = json.loads(out)
+    assert report["ok"] is False
+    assert report["local_only"] is True
+    assert expected in report["issues"]
+
+
+def test_doctor_local_only_refuses_the_unconfigured_default_too(isolated_env, monkeypatch):
+    monkeypatch.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    code, out, err = _run(["doctor", "--no-probe"])
+    assert code == 1
+    # The resolution guard stays silent here (no credential on the remote
+    # default), so the report's own rule fires: both endpoints sit on the
+    # non-loopback default.
+    assert err.startswith("local-only mode (RHIZOMA_LOCAL_ONLY)")
+    assert "requires a loopback endpoint for embed" in err
+    assert "requires a loopback endpoint for rerank" in err
+    report = json.loads(out)
+    assert report["ok"] is False
+
+
+def test_doctor_local_only_with_loopback_endpoints_is_ok(isolated_env, monkeypatch):
+    monkeypatch.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    monkeypatch.setenv("RHIZOMA_EMBED_BASE_URL", LOOPBACK_PRESET_URL)
+    monkeypatch.setenv("RHIZOMA_RERANK_BASE_URL", "http://localhost:9000/v1")
+    code, out, err = _run(["doctor", "--no-probe"])
+    assert code == 0
+    report = json.loads(out)
+    assert report["ok"] is True
+    assert report["local_only"] is True
+
+
+def test_doctor_probe_failure_is_a_report_never_a_crash(isolated_env, monkeypatch):
+    # Closed loopback ports: the probe fails without any external network.
+    monkeypatch.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("RHIZOMA_RERANK_BASE_URL", "http://127.0.0.1:2/v1")
+    sentinel = "SENTINEL-CREDENTIAL-DO-NOT-PRINT"
+    monkeypatch.setenv("NAN_API_KEY", sentinel)
+    code, out, err = _run(["doctor"])
+    # The exit rule is the local-only one; a probe failure is data, not failure.
+    assert code == 0
+    report = json.loads(out)
+    for capability in ("embed", "rerank"):
+        assert report[capability]["reachable"] is False
+        assert report[capability]["detail"].startswith("probe:")
+    assert report["ok"] is True
+    # The configured key never appears in stdout or stderr, even while probing.
+    assert sentinel not in out
+    assert sentinel not in err
+
+
+def test_doctor_no_probe_skips_the_network(isolated_env, monkeypatch):
+    monkeypatch.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:1/v1")
+    code, out, err = _run(["doctor", "--no-probe"])
+    assert code == 0
+    report = json.loads(out)
+    assert report["embed"]["reachable"] is None
+
+
+def test_init_writes_the_local_first_settings_file(isolated_env, tmp_path):
+    target = tmp_path / "rhizoma.json"
+    code, out, err = _run(["init", "--path", str(target)])
+    assert code == 0
+    assert err == ""
+    report = json.loads(out)
+    assert list(report) == ["path", "embed", "rerank", "local_only"]
+    assert report["path"] == str(target)
+    assert report["embed"] == {"base_url": LOOPBACK_PRESET_URL, "model": LOOPBACK_PRESET_MODEL}
+    # No rerank model name ships in the repository: init writes null, never an
+    # invented one, and says so by the null itself.
+    assert report["rerank"] == {"base_url": LOOPBACK_PRESET_URL, "model": None}
+    assert report["local_only"] is False
+    document = json.loads(target.read_text(encoding="utf-8"))
+    assert list(document) == ["embedBaseUrl", "embedModel", "rerankBaseUrl", "rerankModel"]
+    assert document["embedBaseUrl"] == LOOPBACK_PRESET_URL
+    assert document["embedModel"] == LOOPBACK_PRESET_MODEL
+    assert document["rerankBaseUrl"] == LOOPBACK_PRESET_URL
+    assert document["rerankModel"] is None
+    assert is_local_endpoint(document["embedBaseUrl"])
+    assert is_local_endpoint(document["rerankBaseUrl"])
+
+
+def test_init_flags_override_every_default(isolated_env, tmp_path):
+    target = tmp_path / "rhizoma.json"
+    code, out, err = _run(
+        [
+            "init", "--path", str(target),
+            "--embed-url", "http://localhost:9000/v1",
+            "--rerank-url", "http://[::1]:9000/v1",
+            "--embed-model", "embed-model-x",
+            "--rerank-model", "rerank-model-x",
+        ]
+    )
+    assert code == 0
+    document = json.loads(target.read_text(encoding="utf-8"))
+    assert document["embedBaseUrl"] == "http://localhost:9000/v1"
+    assert document["rerankBaseUrl"] == "http://[::1]:9000/v1"
+    assert document["embedModel"] == "embed-model-x"
+    assert document["rerankModel"] == "rerank-model-x"
+
+
+def test_init_refuses_to_overwrite_without_force(isolated_env, tmp_path):
+    target = tmp_path / "rhizoma.json"
+    sentinel = '{"cachePath": "keep-me", "topK": 7}\n'
+    target.write_text(sentinel, encoding="utf-8")
+    code, out, err = _run(["init", "--path", str(target)])
+    assert code == 1
+    assert out == ""
+    # The one message the task pins verbatim: it starts with this text and
+    # names the path.
+    assert err.startswith("settings file already exists:")
+    assert str(target) in err
+    # The refusal leaves the existing file byte-unchanged.
+    assert target.read_text(encoding="utf-8") == sentinel
+
+
+def test_init_force_overwrites_with_only_the_owned_keys(isolated_env, tmp_path):
+    target = tmp_path / "rhizoma.json"
+    target.write_text('{"cachePath": "keep-me", "topK": 7}\n', encoding="utf-8")
+    code, out, err = _run(["init", "--path", str(target), "--force"])
+    assert code == 0
+    document = json.loads(target.read_text(encoding="utf-8"))
+    # The overwrite writes only the keys the command owns: nothing is copied
+    # from the existing file, credential or otherwise.
+    assert list(document) == ["embedBaseUrl", "embedModel", "rerankBaseUrl", "rerankModel"]
+    assert "cachePath" not in document
+
+
+def test_init_refuses_a_remote_endpoint_under_local_only(isolated_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    target = tmp_path / "rhizoma.json"
+    code, out, err = _run(
+        ["init", "--path", str(target), "--embed-url", "https://api.nan.builders/v1"]
+    )
+    assert code == 1
+    assert out == ""
+    assert "local-only mode (RHIZOMA_LOCAL_ONLY) requires a loopback endpoint for embed" in err
+    # Refusal before any byte is written.
+    assert not target.exists()
+
+
+def test_init_under_local_only_writes_loopback(isolated_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    target = tmp_path / "rhizoma.json"
+    code, out, err = _run(["init", "--path", str(target)])
+    assert code == 0
+    report = json.loads(out)
+    assert report["local_only"] is True
+    assert report["embed"]["base_url"] == LOOPBACK_PRESET_URL
+    assert report["rerank"]["base_url"] == LOOPBACK_PRESET_URL
+
+
+def test_init_default_path_follows_the_settings_chain(isolated_env, tmp_path, monkeypatch):
+    # The shipped product reads the RHIZOMA_SETTINGS override first, then the
+    # legacy override, then ~/.pi/agent/rhizoma.json: init without --path
+    # writes the file the product would read first (never the bundled example).
+    override = tmp_path / "rhizoma.json"
+    monkeypatch.setenv("RHIZOMA_SETTINGS", str(override))
+    code, out, err = _run(["init"])
+    assert code == 0
+    assert json.loads(out)["path"] == str(override)
+    assert override.exists()
+
+    legacy = tmp_path / "legacy.json"
+    monkeypatch.setenv("RHIZOMA_SETTINGS", "")
+    monkeypatch.setenv("SMART_RETRIEVAL_SETTINGS", str(legacy))
+    code, out, err = _run(["init"])
+    assert code == 0
+    assert json.loads(out)["path"] == str(legacy)
+    assert legacy.exists()
+
+
+def test_init_atomic_write_leaves_only_the_target_file(isolated_env, tmp_path):
+    holder = tmp_path / "settings"
+    target = holder / "rhizoma.json"
+    code, out, err = _run(["init", "--path", str(target)])
+    assert code == 0
+    assert target.is_file()
+    # The temp file is replaced, never left beside the settings file.
+    assert sorted(p.name for p in holder.iterdir()) == ["rhizoma.json"]
+
+
+def test_shipped_example_is_valid_json_with_loopback_only_urls_and_unchanged_keys():
+    example = REPO / "pi" / "rhizoma" / "settings.example.json"
+    document = json.loads(example.read_text(encoding="utf-8"))
+    assert list(document) == EXAMPLE_KEY_ORDER
+    for key in ("embedBaseUrl", "rerankBaseUrl"):
+        value = document[key]
+        if value is not None:
+            assert is_local_endpoint(value), f"{key} must be loopback, got {value!r}"
+
+
+def test_module_transport_doctor_no_probe(isolated_env):
+    env = _subprocess_env()
+    env["RHIZOMA_EMBED_BASE_URL"] = LOOPBACK_PRESET_URL
+    proc = subprocess.run(
+        [sys.executable, "-m", "rhizoma_cli", "doctor", "--no-probe"],
+        capture_output=True, text=True, env=env, cwd=str(REPO),
+    )
+    assert proc.returncode == 0
+    report = json.loads(proc.stdout)
+    assert report["embed"]["loopback"] is True
+    assert report["embed"]["reachable"] is None
     assert proc.stderr == ""

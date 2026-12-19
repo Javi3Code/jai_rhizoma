@@ -24,6 +24,14 @@ surfaces the repository already ships, so adoption needs no new code:
   reports the counts as data; ``--out`` writes the merged envelope through
   ``write_envelope``, inheriting the *local* envelope's metadata (the merge
   never invents a sender or an instant).
+* ``doctor`` is the read-only local-first readiness report (product-evolution
+  E2, S9): the resolved provider configuration, the local-only switch, and per
+  endpoint whether the base URL is loopback and reachable -- never a
+  credential, and the shipped ``local_only_rejection`` text verbatim on stderr
+  when the guard rejects a non-loopback endpoint.
+* ``init`` writes the local-first settings file (E2, S10): embed and rerank on
+  loopback, atomically, refusing to overwrite without ``--force`` and refusing
+  a remote endpoint while ``RHIZOMA_LOCAL_ONLY`` is on.
 
 Contract, in one paragraph: every command prints one stable JSON document on
 stdout and nothing else; errors print ``rhiz: <message>`` on stderr with an
@@ -46,11 +54,15 @@ Limits, stated so they are not mistaken for coverage
 
 import argparse
 import json
+import os
 import sys
+import tempfile
+import urllib.error
+import urllib.request
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from candidate_store import keyword_score
 from cache_maintenance import (
@@ -61,6 +73,22 @@ from cache_maintenance import (
     verify_cache,
 )
 from context_builder import build_context
+from provider_config import (
+    DEFAULT_BASE_URL,
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_RERANK_MODEL,
+    EMBED_API_KEY_CHAIN,
+    EMBED_BASE_URL_CHAIN,
+    EMBED_MODEL_CHAIN,
+    RERANK_API_KEY_CHAIN,
+    RERANK_BASE_URL_CHAIN,
+    RERANK_MODEL_CHAIN,
+    is_local_endpoint,
+    local_only_rejection,
+    resolve_local_only,
+    resolve_provider_config,
+    resolve_provider_name,
+)
 from rhizoma import ContextRetrieval, load_wiki, note_terms
 from memory_backup import BackupError, create_backup, restore_backup
 from memory_envelope import (
@@ -107,6 +135,35 @@ DEMO_RELATIONS = (
         "valid_from": "2026-01-01T00:00:00+00:00",
     },
 )
+
+# The loopback server and embeddings model the shipped example preset points
+# at (``pi/rhizoma/settings.example.json``): ``rhiz init``'s defaults, so the
+# bootstrap writes exactly the preset the repository ships. No rerank model
+# name ships anywhere in the repository, so ``init`` never invents one: the
+# rerank model is the value ``--rerank-model`` passes, or null.
+INIT_DEFAULT_BASE_URL = "http://127.0.0.1:8082/v1"
+INIT_DEFAULT_EMBED_MODEL = "Qwen3-Embedding-8B-4bit-DWQ"
+
+# The bounded probe timeout for ``doctor``: two seconds, the ceiling the task
+# sets, so a dead endpoint costs a moment and never hangs the report.
+PROBE_TIMEOUT_SECONDS = 2.0
+
+# Per capability: the base-url, model and credential chains plus the default
+# model, the same triples ``provider_config`` resolves from.
+_DOCTOR_CHAINS = {
+    "embed": (
+        EMBED_BASE_URL_CHAIN,
+        EMBED_MODEL_CHAIN,
+        EMBED_API_KEY_CHAIN,
+        DEFAULT_EMBED_MODEL,
+    ),
+    "rerank": (
+        RERANK_BASE_URL_CHAIN,
+        RERANK_MODEL_CHAIN,
+        RERANK_API_KEY_CHAIN,
+        DEFAULT_RERANK_MODEL,
+    ),
+}
 
 _EPILOG = """\
 Exit codes:
@@ -181,6 +238,68 @@ def _keyword_candidates(query: str):
 def _emit(payload: Any) -> None:
     """The one stable JSON document on stdout."""
     sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _first_env_value(
+    chain: Tuple[str, ...], default: Optional[str] = None
+) -> Tuple[Optional[str], Optional[str]]:
+    """``(variable, value)`` of the first non-blank entry of *chain*.
+
+    Mirrors ``provider_config._first_set`` -- blank is absent, the chain order
+    is the contract -- so the doctor report quotes the same value the resolver
+    would read when the resolver itself refused to return one (the local-only
+    guard raising inside ``resolve_provider_config``).
+    """
+    for name in chain:
+        raw = os.environ.get(name)
+        if raw is None:
+            continue
+        value = str(raw).strip()
+        if value:
+            return name, value
+    return None, default
+
+
+def _probe_endpoint(base_url: str, api_key: Optional[str]) -> Tuple[bool, str]:
+    """One bounded GET to ``{base_url}/models``: ``(reachable, detail)``.
+
+    The credential rides only in the request header and is never rendered: the
+    detail quotes the HTTP status or the error type and message, never the key.
+    A probe failure is data -- ``reachable: false`` with the reason -- never a
+    crash and never an exit code of its own (S9: the exit rule is the
+    local-only one).
+    """
+    url = base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(
+            request, timeout=PROBE_TIMEOUT_SECONDS
+        ) as response:
+            return True, f"probe: HTTP {response.status}"
+    except urllib.error.HTTPError as exc:
+        return False, f"probe: HTTP {exc.code}"
+    except Exception as exc:  # URLError, timeout, DNS, anything: a report line
+        detail = f"probe: {type(exc).__name__}"
+        text = str(exc).strip()
+        if text:
+            detail = f"{detail}: {text}"
+        return False, detail[:160]
+
+
+def _default_settings_path() -> Path:
+    """The settings path the shipped product reads first.
+
+    The extension's ``settingsPath()`` honours the ``RHIZOMA_SETTINGS``
+    override (legacy ``SMART_RETRIEVAL_SETTINGS``) before
+    ``~/.pi/agent/rhizoma.json``, so ``rhiz init`` without ``--path`` writes
+    exactly the file the product would read first -- never the bundled example.
+    """
+    for name in ("RHIZOMA_SETTINGS", "SMART_RETRIEVAL_SETTINGS"):
+        raw = os.environ.get(name)
+        if raw is not None and str(raw).strip():
+            return Path(str(raw).strip()).expanduser()
+    return Path.home() / ".pi" / "agent" / "rhizoma.json"
 
 
 # --- the commands --------------------------------------------------------------------
@@ -301,6 +420,200 @@ def _cmd_envelope(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    """``rhiz doctor`` -- the read-only local-first readiness report (S9).
+
+    Resolves the provider configuration with the shipped
+    ``resolve_provider_config`` and the local-only switch with
+    ``resolve_local_only``, and reports per endpoint whether the base URL is
+    loopback and -- unless ``--no-probe`` -- reachable. The CLI reads the
+    provider configuration from the environment only and never reads the
+    settings file chain, so the report says so honestly
+    (``settings_source: "env"`` plus a warning) instead of inventing one.
+
+    Exit codes: 0 when ``ok``; 1 when ``RHIZOMA_LOCAL_ONLY`` is on and any
+    endpoint base URL is not loopback -- stderr then carries the exact
+    ``local_only_rejection`` text verbatim (the shipped guard's message when
+    the guard fired, the report rule's own when it did not); 2 on usage.
+    Unlike every other command's error path, the report JSON is emitted even
+    when the guard rejects, and the rejection rides on stderr without the
+    ``rhiz: `` wrapper because S9 pins the exact shipped sentence.
+    """
+    local_only = resolve_local_only(os.environ)
+    provider = resolve_provider_name(os.environ)
+
+    rejection: Optional[str] = None
+    config = None
+    try:
+        config = resolve_provider_config(os.environ)
+    except ValueError as exc:
+        # The shipped local-only guard fired: a configured endpoint is not
+        # loopback. Its message is the exact ``local_only_rejection`` text S9
+        # requires on stderr; any other ValueError is a real validation error
+        # and travels the usual ``rhiz: ...`` path.
+        if not (local_only and str(exc).startswith("local-only mode")):
+            raise
+        rejection = str(exc)
+
+    endpoints: dict = {}
+    violations: List[str] = []
+    for capability, (url_chain, model_chain, key_chain, default_model) in (
+        _DOCTOR_CHAINS.items()
+    ):
+        if config is not None:
+            url = getattr(config, f"{capability}_base_url")
+            model = getattr(config, f"{capability}_model")
+            api_key = getattr(config, f"{capability}_api_key")
+        else:
+            # The guard refused resolution, so the report mirrors the chains
+            # the resolver reads (same normalization: first non-blank, trailing
+            # slash stripped, shipped defaults last).
+            _name, url = _first_env_value(url_chain, DEFAULT_BASE_URL)
+            url = url.rstrip("/")
+            _model_name, model = _first_env_value(model_chain, default_model)
+            _key_name, api_key = _first_env_value(key_chain, None)
+        loopback = is_local_endpoint(url)
+        if args.no_probe:
+            reachable: Optional[bool] = None
+            detail = "probe skipped (--no-probe)"
+        else:
+            reachable, detail = _probe_endpoint(url, api_key)
+        endpoints[capability] = {
+            "base_url": url,
+            "model": model,
+            "loopback": loopback,
+            "reachable": reachable,
+            "detail": detail,
+        }
+        if local_only and not loopback and rejection is None:
+            # The guard above only fires for configured URLs (or a credential
+            # on the default); the report rule is wider: any non-loopback
+            # endpoint while the guard is on, including the unconfigured
+            # default. On this path a non-loopback URL can only be the default
+            # -- a configured one would have tripped the guard.
+            violations.append(
+                local_only_rejection(
+                    capability,
+                    f"{capability}_base_url",
+                    url,
+                    "the unconfigured default",
+                    url_chain[0],
+                )
+            )
+    if violations:
+        rejection = " ".join(violations)
+
+    issues = [
+        "the rhiz CLI resolves configuration from the environment only "
+        "(RHIZOMA_* > JAI_CTX_* > NAN_* > defaults); it never reads the "
+        "settings file chain (~/.pi/agent/rhizoma.json, RHIZOMA_SETTINGS, the "
+        "legacy files), which the Pi extension and "
+        "tools/settings/settings_bridge.py read"
+    ]
+    if rejection is not None:
+        issues.append(rejection)
+
+    _emit(
+        {
+            "provider": provider,
+            "local_only": local_only,
+            "settings_source": "env",
+            "embed": endpoints["embed"],
+            "rerank": endpoints["rerank"],
+            "ok": rejection is None,
+            "issues": issues,
+        }
+    )
+    if rejection is not None:
+        sys.stderr.write(rejection + "\n")
+        return EXIT_ERROR
+    return EXIT_OK
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    """``rhiz init`` -- write the local-first settings file (S10).
+
+    Embed and rerank both start on loopback (``http://127.0.0.1:8082/v1``, the
+    shipped example preset's server, overridable by flag), the embeddings model
+    defaults to the preset's ``Qwen3-Embedding-8B-4bit-DWQ``, and the rerank
+    model is the value ``--rerank-model`` passes or null: no rerank model name
+    ships in the repository, and init never invents one. The written file holds
+    only the four keys this command owns (``embedBaseUrl``, ``embedModel``,
+    ``rerankBaseUrl``, ``rerankModel``), so an overwrite never copies anything
+    -- a credential or otherwise -- from an existing file; nothing is read from
+    the target at all.
+
+    An existing file is refused without ``--force`` (exit 1, stderr starts with
+    ``settings file already exists:`` and names the path -- the one message
+    this task pins verbatim, so it rides on stderr without the ``rhiz: ``
+    wrapper). With ``RHIZOMA_LOCAL_ONLY`` on, a non-loopback endpoint is
+    refused with the shipped ``local_only_rejection`` text before any byte is
+    written. The write is atomic: a temp file beside the target, then replace.
+    """
+    local_only = resolve_local_only(os.environ)
+    path = Path(args.path) if args.path else _default_settings_path()
+    if path.exists() and not args.force:
+        sys.stderr.write(f"settings file already exists: {path}\n")
+        return EXIT_ERROR
+
+    embed_url = (args.embed_url or INIT_DEFAULT_BASE_URL).rstrip("/")
+    rerank_url = (args.rerank_url or INIT_DEFAULT_BASE_URL).rstrip("/")
+    embed_model = args.embed_model or INIT_DEFAULT_EMBED_MODEL
+    rerank_model = args.rerank_model  # null unless stated: never invented
+
+    if local_only:
+        violations = []
+        for capability, url, flag, url_chain in (
+            ("embed", embed_url, "--embed-url", EMBED_BASE_URL_CHAIN),
+            ("rerank", rerank_url, "--rerank-url", RERANK_BASE_URL_CHAIN),
+        ):
+            if not is_local_endpoint(url):
+                violations.append(
+                    local_only_rejection(
+                        capability,
+                        f"{capability}_base_url",
+                        url,
+                        f"stated explicitly via rhiz init {flag}",
+                        url_chain[0],
+                    )
+                )
+        if violations:
+            raise ValueError(" ".join(violations))
+
+    document = {
+        "embedBaseUrl": embed_url,
+        "embedModel": embed_model,
+        "rerankBaseUrl": rerank_url,
+        "rerankModel": rerank_model,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as fh:
+            json.dump(document, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(temp, path)
+    except BaseException:
+        # The half-written temp is this command's own scratch: remove it,
+        # never leave it beside the settings file.
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+    _emit(
+        {
+            "path": str(path),
+            "embed": {"base_url": embed_url, "model": embed_model},
+            "rerank": {"base_url": rerank_url, "model": rerank_model},
+            "local_only": local_only,
+        }
+    )
+    return EXIT_OK
+
+
 _COMMANDS = {
     "search": _cmd_search,
     "context": _cmd_context,
@@ -309,6 +622,8 @@ _COMMANDS = {
     "restore": _cmd_restore,
     "cache": _cmd_cache,
     "envelope": _cmd_envelope,
+    "doctor": _cmd_doctor,
+    "init": _cmd_init,
 }
 
 
@@ -320,8 +635,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="rhiz",
         description=(
             "Rhizoma: the unified product CLI -- search, "
-            "context, view export, backup/restore, cache maintenance and "
-            "envelope merge over the shipped modules."
+            "context, view export, backup/restore, cache maintenance, "
+            "envelope merge, doctor and init over the shipped modules."
         ),
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -424,6 +739,61 @@ def _build_parser() -> argparse.ArgumentParser:
         "--out",
         default=None,
         help="write the merged envelope here (inherits the local envelope's metadata)",
+    )
+
+    doctor = sub.add_parser(
+        "doctor",
+        help=(
+            "read-only local-first readiness report over the resolved "
+            "provider configuration"
+        ),
+    )
+    doctor.add_argument(
+        "--no-probe",
+        action="store_true",
+        help="skip the network probe (every endpoint reports reachable: null)",
+    )
+
+    init = sub.add_parser(
+        "init",
+        help="write a local-first settings file with embed and rerank on loopback",
+    )
+    init.add_argument(
+        "--path",
+        default=None,
+        help=(
+            "the settings file to write (default: the path the product reads "
+            "first -- RHIZOMA_SETTINGS, legacy SMART_RETRIEVAL_SETTINGS, else "
+            "~/.pi/agent/rhizoma.json)"
+        ),
+    )
+    init.add_argument(
+        "--embed-url",
+        default=None,
+        help=f"the embeddings endpoint (default: {INIT_DEFAULT_BASE_URL})",
+    )
+    init.add_argument(
+        "--rerank-url",
+        default=None,
+        help=f"the rerank endpoint (default: {INIT_DEFAULT_BASE_URL})",
+    )
+    init.add_argument(
+        "--embed-model",
+        default=None,
+        help=f"the embeddings model (default: {INIT_DEFAULT_EMBED_MODEL})",
+    )
+    init.add_argument(
+        "--rerank-model",
+        default=None,
+        help=(
+            "the rerank model (default: null -- the repository ships no rerank "
+            "model name, and init never invents one)"
+        ),
+    )
+    init.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing settings file",
     )
     return parser
 
