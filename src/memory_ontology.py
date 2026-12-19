@@ -100,6 +100,7 @@ from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Dict,
+    FrozenSet,
     List,
     Optional,
     Set,
@@ -464,6 +465,16 @@ class OntologySchema:
     ``RelationPredicate``. Every operation validates fully before mutating
     anything, so a rejected call leaves the schema exactly as it was.
 
+    Two derived caches keep the lookups O(1) (efficiency-pass S2):
+    ``_closure_cache`` maps every type key to its full ancestor closure (self
+    included) so ``is_subtype`` answers with one set membership, and
+    ``_order_cache`` holds the topological order so ``types_in_order`` returns
+    the cached tuple. Both start empty on every fresh schema (``__init__``,
+    hence ``from_dict``) and are dropped on every ``_types`` mutation
+    (``register_type``), so they can never go stale; a refused call mutates
+    nothing and leaves them intact, and predicate registration does not touch
+    ``_types`` so it never invalidates them.
+
     * ``register_type(name, parents=())`` registers a type with optional
       parents (multiple inheritance allowed) and returns the stored
       ``ConceptType``. Registering an existing name with identical parents is
@@ -495,6 +506,38 @@ class OntologySchema:
     def __init__(self) -> None:
         self._types: Dict[str, ConceptType] = {}
         self._predicates: Dict[str, RelationPredicate] = {}
+        # O(1) lookup caches (efficiency-pass S2): the full ancestor closure
+        # per type key and the cached topological type order. Every _types
+        # mutation drops both via _invalidate_type_caches.
+        self._closure_cache: Dict[str, FrozenSet[str]] = {}
+        self._order_cache: Optional[Tuple[str, ...]] = None
+
+    def _invalidate_type_caches(self) -> None:
+        """Drop every type-derived cache; call after each ``_types`` mutation.
+
+        A type mutation can change the ancestor closure of any type that has
+        it as an ancestor, and the topological order, so the whole cache is
+        dropped -- never a single entry. Refused registrations mutate nothing
+        and never reach this; predicate registration never touches ``_types``.
+        """
+        self._closure_cache = {}
+        self._order_cache = None
+
+    def _ancestor_closure(self, key: str) -> FrozenSet[str]:
+        """The full ancestor closure of *key*, self included (walked once).
+
+        The hierarchy is acyclic by construction (registration and
+        ``from_dict`` both validate before mutating), so the closure is a
+        plain parent walk with a seen-set; the result is cached by the caller.
+        """
+        seen: Set[str] = {key}
+        stack = list(self._types[key].parents)
+        while stack:
+            current = stack.pop()
+            if current not in seen:
+                seen.add(current)
+                stack.extend(self._types[current].parents)
+        return frozenset(seen)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, OntologySchema):
@@ -614,6 +657,7 @@ class OntologySchema:
                 )
             updated = ConceptType(key, parent_keys)
             self._types[key] = updated
+            self._invalidate_type_caches()
             return updated
         for parent in parent_keys:
             if parent not in self._types:
@@ -622,6 +666,7 @@ class OntologySchema:
                 )
         stored = ConceptType(key, parent_keys)
         self._types[key] = stored
+        self._invalidate_type_caches()
         return stored
 
     def is_subtype(self, child: str, parent: str) -> bool:
@@ -630,9 +675,11 @@ class OntologySchema:
         Both names are normalized; an unknown type on either side raises
         ``OntologyValidationError`` (``"ontology schema is_subtype: unknown
         type ..."``). ``is_subtype(x, x)`` is ``True`` for every known *x*
-        (reflexive), and the check walks the full parent closure, so a child
-        of a child of ... a type is a subtype of it (transitive). A type that
-        is not in the closure of *child* is ``False`` -- never silently True.
+        (reflexive), and the check reads the cached ancestor closure of
+        *child* (built once per type per schema version), so a child of a
+        child of ... a type is a subtype of it (transitive) in O(1) set
+        membership. A type that is not in the closure of *child* is ``False``
+        -- never silently True.
         """
         child_key = _name_key(child, context="ontology subtype name")
         parent_key = _name_key(parent, context="ontology subtype name")
@@ -643,16 +690,11 @@ class OntologySchema:
                 )
         if child_key == parent_key:
             return True
-        seen: Set[str] = {child_key}
-        stack = list(self._types[child_key].parents)
-        while stack:
-            current = stack.pop()
-            if current == parent_key:
-                return True
-            if current not in seen:
-                seen.add(current)
-                stack.extend(self._types[current].parents)
-        return False
+        closure = self._closure_cache.get(child_key)
+        if closure is None:
+            closure = self._ancestor_closure(child_key)
+            self._closure_cache[child_key] = closure
+        return parent_key in closure
 
     def types_in_order(self) -> Tuple[str, ...]:
         """Every type key in a deterministic topological order.
@@ -661,8 +703,16 @@ class OntologySchema:
         lexicographically smallest ready type (one whose parents are all
         already emitted) is taken. Registration refuses cycles, so the order
         always terminates and is identical in every run, on every platform,
-        with no clock, locale or network involved.
+        with no clock, locale or network involved. The ordered tuple is
+        computed once per schema version and cached, so every later call
+        returns the identical cached tuple (efficiency-pass S2).
         """
+        if self._order_cache is None:
+            self._order_cache = self._compute_types_in_order()
+        return self._order_cache
+
+    def _compute_types_in_order(self) -> Tuple[str, ...]:
+        """The topological order computation (cached by ``types_in_order``)."""
         emitted: List[str] = []
         emitted_set: Set[str] = set()
         remaining: Set[str] = set(self._types)
@@ -1049,7 +1099,9 @@ class OntologySchema:
                 )
             )
         # All rows are well-formed: build the fresh schema, then validate every
-        # reference against the finished graph before returning it.
+        # reference against the finished graph before returning it. The fresh
+        # instance starts with empty caches (``cls()``), so the direct
+        # assignments below never need invalidation.
         schema = cls()
         for key, parents in type_rows:
             schema._types[key] = ConceptType(key, parents)

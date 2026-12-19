@@ -12,6 +12,9 @@ Rules pinned here, through the public interface only:
   compatible in both directions, and loud on unknown types;
 * ``types_in_order`` returns a deterministic topological ordering (parents
   before children, lexicographic tie-break), identical across runs;
+* ``is_subtype`` and ``types_in_order`` answer from caches -- the per-type
+  ancestor closure and the ordered tuple -- that every schema type mutation
+  invalidates, so the lookups stay O(1) and the results never go stale;
 * ``register_predicate`` validates domain/range type references, symmetric/
   transitive flags, inverse predicates (no unknown, no self-inverse) and
   redefinition conflicts loudly, before mutating anything;
@@ -263,6 +266,172 @@ def test_types_in_order_is_a_deterministic_topological_order():
     assert second.returncode == 0, second.stderr
     assert first.stdout == second.stdout
     assert first.stdout.strip() == "('alpha', 'beta', 'zeta', 'gamma')"
+
+
+# --- O(1) lookup caches (efficiency-pass S2) ----------------------------------
+
+
+class _CountingTypeDict(dict):
+    """A ``_types`` stand-in that counts hierarchy walks (``__getitem__``).
+
+    ``is_subtype``'s existence checks use ``__contains__``; only the parent
+    closure walk reads ``self._types[key].parents`` through ``__getitem__``,
+    so a warm cache must produce zero counted reads.
+    """
+
+    def __init__(self, mapping):
+        super().__init__(mapping)
+        self.item_calls = 0
+
+    def __getitem__(self, key):
+        self.item_calls += 1
+        return super().__getitem__(key)
+
+
+def test_is_subtype_answers_from_the_cached_closure_without_rewalking():
+    schema = OntologySchema()
+    schema.register_type("entity")
+    schema.register_type("person", ["entity"])
+    schema.register_type("employee", ["person"])
+    schema.register_type("manager", ["employee"])
+    # warm-up: the first check builds each child's ancestor closure once
+    assert schema.is_subtype("manager", "entity") is True
+    assert schema.is_subtype("manager", "person") is True
+    assert schema.is_subtype("employee", "entity") is True
+    assert schema.is_subtype("entity", "manager") is False
+    # swap in a counting stand-in for _types: every later check must answer
+    # from the cached closure, never by walking the hierarchy again
+    types = _CountingTypeDict(schema._types)
+    schema._types = types
+    for _ in range(50):
+        assert schema.is_subtype("manager", "entity") is True
+        assert schema.is_subtype("manager", "person") is True
+        assert schema.is_subtype("employee", "entity") is True
+        assert schema.is_subtype("entity", "manager") is False
+    assert types.item_calls == 0
+    # the cached closure is the full ancestor set, self included
+    assert schema._closure_cache["manager"] == frozenset(
+        {"manager", "employee", "person", "entity"}
+    )
+    assert schema._closure_cache["entity"] == frozenset({"entity"})
+
+
+def test_types_in_order_returns_the_cached_ordered_tuple(monkeypatch):
+    schema = OntologySchema()
+    schema.register_type("zeta")
+    schema.register_type("alpha")
+    schema.register_type("beta", ["alpha"])
+    schema.register_type("gamma", ["beta", "zeta"])
+    first = schema.types_in_order()
+    assert first == ("alpha", "beta", "zeta", "gamma")
+    # the cached tuple: the identical object on every call, same order rule
+    second = schema.types_in_order()
+    assert first is second
+    # the computation runs once per schema mutation, not once per call
+    real = getattr(OntologySchema, "_compute_types_in_order", None)
+    assert real is not None, (
+        "types_in_order must compute the order through _compute_types_in_order"
+    )
+    calls = []
+
+    def counting(self):
+        calls.append(1)
+        return real(self)
+
+    monkeypatch.setattr(OntologySchema, "_compute_types_in_order", counting)
+    assert schema.types_in_order() is first  # warm cache: no recomputation
+    assert calls == []
+    schema.register_type("delta", ["gamma"])  # a mutation invalidates the cache
+    assert calls == []  # lazily: nothing recomputed until the next query
+    third = schema.types_in_order()
+    assert calls == [1]  # the invalidation forces exactly one recomputation
+    assert third == ("alpha", "beta", "zeta", "gamma", "delta")
+    assert schema.types_in_order() is third
+    assert calls == [1]  # the cached tuple answers the next call
+
+
+def test_register_type_invalidates_the_cached_closures_and_order():
+    schema = OntologySchema()
+    schema.register_type("a")
+    schema.register_type("b", ["a"])
+    schema.register_type("d", ["b"])
+    # warm every cache path on the original hierarchy
+    assert schema.is_subtype("d", "a") is True
+    assert schema.types_in_order() == ("a", "b", "d")
+    # a new type is reflected immediately: caches never go stale
+    schema.register_type("c", ["b"])
+    assert schema.is_subtype("c", "a") is True
+    assert schema.is_subtype("b", "c") is False
+    assert schema.types_in_order() == ("a", "b", "c", "d")
+    # redefining parents drops the whole cache: descendants' closures follow
+    # the redefined type's new parents, not a stale entry
+    schema.register_type("e")
+    updated = schema.register_type("b", ["e"])
+    assert updated == ConceptType(name="b", parents=("e",))
+    assert schema.is_subtype("b", "a") is False
+    assert schema.is_subtype("b", "e") is True
+    assert schema.is_subtype("d", "a") is False
+    assert schema.is_subtype("d", "e") is True
+    assert schema.types_in_order() == ("a", "e", "b", "c", "d")
+    # predicate registration does not touch _types: caches stay valid
+    schema.register_predicate("knows", domain=["b"], range=["b"])
+    assert schema.is_subtype("d", "e") is True
+    assert schema.is_subtype("d", "a") is False
+    assert schema.types_in_order() == ("a", "e", "b", "c", "d")
+
+
+def test_cycle_refusal_leaves_the_caches_consistent():
+    schema = OntologySchema()
+    schema.register_type("a")
+    schema.register_type("b", ["a"])
+    assert schema.is_subtype("b", "a") is True
+    order = schema.types_in_order()
+    assert order == ("a", "b")
+    with pytest.raises(OntologyValidationError) as excinfo:
+        schema.register_type("a", ["b"])
+    assert str(excinfo.value) == (
+        "ontology type registration: registering type 'a' would create a "
+        "cycle; refusing"
+    )
+    # the refusal mutated nothing and left nothing stale: the caches still
+    # answer the old truth
+    assert schema.is_subtype("b", "a") is True
+    assert schema.is_subtype("a", "b") is False
+    assert schema.types_in_order() == order
+
+
+def test_from_dict_rebuild_caches_are_fresh_and_unshared():
+    schema = OntologySchema()
+    schema.register_type("entity")
+    schema.register_type("person", ["entity"])
+    schema.register_type("employee", ["person"])
+    # warm both cache paths on the original
+    assert schema.is_subtype("employee", "entity") is True
+    original_order = schema.types_in_order()
+    twin = OntologySchema.from_dict(schema.to_dict())
+    # the twin is an equal schema with its own fresh caches: identical public
+    # results, and its own cached tuple
+    assert twin == schema
+    assert twin.is_subtype("employee", "entity") is True
+    assert twin.is_subtype("entity", "employee") is False
+    assert twin.types_in_order() == original_order
+    assert twin.types_in_order() is twin.types_in_order()
+    # the rebuild never touched the original's caches
+    assert schema.types_in_order() is original_order
+    assert schema.is_subtype("employee", "entity") is True
+    # a payload with a different hierarchy rebuilds into working caches too
+    replaced = OntologySchema.from_dict(
+        {
+            "types": [
+                {"name": "employee", "parents": ["person"]},
+                {"name": "person", "parents": []},
+            ],
+            "predicates": [],
+        }
+    )
+    assert replaced.is_subtype("employee", "person") is True
+    assert replaced.is_subtype("person", "employee") is False
+    assert replaced.types_in_order() == ("person", "employee")
 
 
 # --- register_predicate -------------------------------------------------------
