@@ -83,6 +83,7 @@ py-modules = [
   "context_builder",
   "keyword_index",
   "jai_cli",
+  "capabilities",
 ]
 
 [tool.pytest.ini_options]

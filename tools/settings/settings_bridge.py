@@ -68,6 +68,20 @@ MAPPING = {
     # mentions them keeps emitting exactly the lines it emitted before.
     "enableSmartSearch": "RHIZOMA_ENABLE_SMART_SEARCH",
     "enableFindRelated": "RHIZOMA_ENABLE_FIND_RELATED",
+    # Per-tool switches for the four tools that shipped without one
+    # (product-evolution E7, S15/S17): the switch generalises from the two
+    # shipped tool flags to every published tool. Placement rule: a new key is
+    # mapped beside the family it belongs to -- here, immediately after the two
+    # shipped tool flags, NOT appended at the end -- following the `localOnly`
+    # precedent above: the bridge prints one line per key a settings file
+    # actually sets, so a key no file mentions moves no existing line wherever
+    # it sits, and `null` (or an absent key) emits nothing. A settings file
+    # that never mentions these four keeps emitting exactly the lines it
+    # emitted before, and the position-pinned line-order tests cannot move.
+    "enableBuildContext": "RHIZOMA_ENABLE_BUILD_CONTEXT",
+    "enableProspectiveDue": "RHIZOMA_ENABLE_PROSPECTIVE_DUE",
+    "enableTransactiveWhoKnows": "RHIZOMA_ENABLE_TRANSACTIVE_WHO_KNOWS",
+    "enableSchemaDerive": "RHIZOMA_ENABLE_SCHEMA_DERIVE",
     # The rebrand key (rhizoma-rebrand T2): the new head name for the retrieval
     # mode, mapped to the same variable as the legacy `jaiContextMode` below.
     # Inserted immediately BEFORE the legacy key so the position-pinned
@@ -152,11 +166,17 @@ SCHEMA = {
     # honours, so it keeps the ordinary boolean text instead of the literal `1`.
     "localOnly": {"type": "boolean", "nullable": True},
     # Per-tool switches (T2). `null` and absent both mean "load it": the shipped
-    # behaviour is both tools registered, so an untouched settings file emits no
+    # behaviour is every tool registered, so an untouched settings file emits no
     # line and the tool list cannot shrink by accident. `false` is the only value
-    # that removes a tool (`tools/mcp/rhizoma_mcp.py`, `tool_enabled`).
+    # that removes a tool (`tools/mcp/rhizoma_mcp.py`, `tool_enabled`). The four
+    # keys appended after the two shipped ones generalise the switch to every
+    # published tool (product-evolution E7, S15/S17), with the same shape.
     "enableSmartSearch": {"type": "boolean", "nullable": True},
     "enableFindRelated": {"type": "boolean", "nullable": True},
+    "enableBuildContext": {"type": "boolean", "nullable": True},
+    "enableProspectiveDue": {"type": "boolean", "nullable": True},
+    "enableTransactiveWhoKnows": {"type": "boolean", "nullable": True},
+    "enableSchemaDerive": {"type": "boolean", "nullable": True},
     # The retrieval mode (T3). Two names and no third: an unknown value makes
     # `src/rhizoma.resolve_mode` raise, so the settings file must
     # refuse it at load time instead of handing the module a value it would

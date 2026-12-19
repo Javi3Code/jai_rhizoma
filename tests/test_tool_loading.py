@@ -366,11 +366,19 @@ def test_an_unrecognised_value_keeps_the_tool_and_says_so():
 
 
 def test_the_switches_are_one_variable_per_tool():
+    # Generalised to all six published tools (product-evolution E7, S15):
+    # one variable per tool, the exact contents pinned.
     assert mcp.TOOL_SWITCHES == {
         "smart_search": "RHIZOMA_ENABLE_SMART_SEARCH",
         "find_related": "RHIZOMA_ENABLE_FIND_RELATED",
+        "build_context": "RHIZOMA_ENABLE_BUILD_CONTEXT",
+        "prospective_due": "RHIZOMA_ENABLE_PROSPECTIVE_DUE",
+        "transactive_who_knows": "RHIZOMA_ENABLE_TRANSACTIVE_WHO_KNOWS",
+        "schema_derive": "RHIZOMA_ENABLE_SCHEMA_DERIVE",
     }
-    # The legacy spelling stays as the chain's second link (S4).
+    # The legacy spelling stays as the chain's second link (S4): exactly the
+    # two shipped entries, unchanged. The four newer tools never had a
+    # pre-rename spelling, so none is invented.
     assert mcp.TOOL_SWITCHES_LEGACY == {
         "smart_search": "JAI_CTX_ENABLE_SMART_SEARCH",
         "find_related": "JAI_CTX_ENABLE_FIND_RELATED",
@@ -381,6 +389,10 @@ def test_the_switches_are_one_variable_per_tool():
     assert mcp.TOOL_SETTINGS_KEYS == {
         "smart_search": "enableSmartSearch",
         "find_related": "enableFindRelated",
+        "build_context": "enableBuildContext",
+        "prospective_due": "enableProspectiveDue",
+        "transactive_who_knows": "enableTransactiveWhoKnows",
+        "schema_derive": "enableSchemaDerive",
     }
     # The published order is the declaration order, so a client sees a stable list.
     assert mcp.enabled_tool_names() == MCP_TOOL_NAMES

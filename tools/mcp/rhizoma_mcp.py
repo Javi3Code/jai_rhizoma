@@ -12,6 +12,7 @@ if _SRC not in sys.path:
 
 import telemetry
 import gating
+import capabilities
 from context_builder import build_context
 
 # Embeddings live next to telemetry, in the one state directory this project
@@ -55,31 +56,31 @@ TRANSACTIVE_WHO_KNOWS_DESCRIPTION = "Read-only who-knows-what query over memory 
 SCHEMA_DERIVE_DESCRIPTION = "Deterministic episode-to-schema gist extraction from the memory-OS schema surface. Pass episodes as JSON objects with id, title, content and optional tags; episodes are grouped by tag slug, groups below min_support (default 2) are skipped, and each surviving group yields one gist record (id, topic, gist, source_ids, tags, token_count, gist_coverage). Pure curation over explicit structured fields — no model, no network, no writes — and the result order is a documented total order, so two runs cannot disagree."
 
 # ---------------------------------------------------------------------------
-# Loadable tools (T2, S1/S2/S5).
+# Loadable tools (T2, S1/S2/S5; generalised to all six published tools by
+# product-evolution E7, S15/S17).
 #
-# One repository, two tools, and each one can be loaded or not: the switch decides
-# whether the tool is *published* (``tools/list``, and what the extension
-# registers), so a user who wants only related-memory discovery keeps one tool
-# instead of trusting the model not to call the other. Both default to enabled, so
-# an install that never mentions a switch gets exactly the two tools it got before,
-# with the same names, descriptions and result envelope.
+# Every tool can be loaded or not: the switch decides whether the tool is
+# *published* (``tools/list``, and what the extension registers) AND whether a
+# call to it is refused — one decision, so the list and the dispatch cannot
+# disagree about what is loaded. All default to enabled, so an install that
+# never mentions a switch gets exactly the tools it got before, with the same
+# names, descriptions and result envelope.
 #
-# Each switch has one spelling per surface and they live together, so the rejection
-# message cannot name a variable the schema does not map:
-# ``enableSmartSearch`` (settings) -> ``RHIZOMA_ENABLE_SMART_SEARCH`` (environment),
-# with the legacy ``JAI_CTX_ENABLE_SMART_SEARCH`` as the chain's second link.
+# The switch tables are declared once, in the resolver (``src/capabilities.py``),
+# and derived here so there are no duplicated literal entries:
+# ``enableBuildContext`` (settings) -> ``RHIZOMA_ENABLE_BUILD_CONTEXT``
+# (environment), and the two shipped tools keep their legacy
+# ``JAI_CTX_ENABLE_SMART_SEARCH`` / ``JAI_CTX_ENABLE_FIND_RELATED`` spellings
+# as the chain's second link (T1, S4). The four newer tools never had a
+# pre-rename spelling, so none is invented.
+#
+# Resolution is global settings -> workspace settings (inherited up the tree)
+# -> environment, environment beating workspace beating global; a typo never
+# hides a tool (it is named on stderr and the tool stays); and
+# ``RHIZOMA_TOOL_DENY`` narrows this process only, never editing a stored rule.
 # ---------------------------------------------------------------------------
 
 # Declaration order, which is also the order a client sees.
-#
-# ``build_context`` (T15 / S6) ships without a switch: it is always loaded,
-# like the server itself. The two retrieval tools above keep their switches,
-# and disabling one of them cannot hide ``build_context``.
-#
-# The three memory-OS curation tools (P2) ship without a switch too: they are
-# pure, read-only and deterministic — no retriever, no store, no environment —
-# so there is nothing a switch could protect, and like ``build_context`` they
-# are always published next to the retrieval tools.
 TOOL_ORDER: Tuple[str, ...] = (
     "smart_search",
     "find_related",
@@ -89,24 +90,19 @@ TOOL_ORDER: Tuple[str, ...] = (
     "schema_derive",
 )
 
-TOOL_SWITCHES: Dict[str, str] = {
-    "smart_search": "RHIZOMA_ENABLE_SMART_SEARCH",
-    "find_related": "RHIZOMA_ENABLE_FIND_RELATED",
-}
+# Derived from the resolver's single declaration (``src/capabilities.py``):
+# one variable per tool, the two shipped legacy spellings unchanged, one
+# settings key per tool. No literal entry is duplicated here.
+TOOL_SWITCHES: Dict[str, str] = dict(capabilities.TOOL_SWITCHES)
 
-# The legacy spellings of the two switches, consulted when the Rhizoma head is
-# absent or blank (T1, S4): an install that already works keeps its tool list.
-TOOL_SWITCHES_LEGACY: Dict[str, str] = {
-    "smart_search": "JAI_CTX_ENABLE_SMART_SEARCH",
-    "find_related": "JAI_CTX_ENABLE_FIND_RELATED",
-}
+# The legacy spellings of the two shipped switches, consulted when the Rhizoma
+# head is absent or blank (T1, S4): an install that already works keeps its
+# tool list. Exactly the two shipped entries.
+TOOL_SWITCHES_LEGACY: Dict[str, str] = dict(capabilities.TOOL_SWITCHES_LEGACY)
 
-# The plugin settings key behind each variable, so one error can name the surface
-# the reader actually has in front of them.
-TOOL_SETTINGS_KEYS: Dict[str, str] = {
-    "smart_search": "enableSmartSearch",
-    "find_related": "enableFindRelated",
-}
+# The plugin settings key behind each variable, so one error can name the
+# surface the reader actually has in front of them.
+TOOL_SETTINGS_KEYS: Dict[str, str] = dict(capabilities.TOOL_SETTINGS_KEYS)
 
 # What a switch accepts. `true`/`false` is the text the settings bridge prints for
 # a boolean; the rest are the spellings a shell profile tends to carry.
@@ -117,55 +113,74 @@ SWITCH_OFF = frozenset({"0", "false", "no", "off"})
 def tool_enabled(name: str, env: Optional[Mapping[str, str]] = None) -> bool:
     """Whether the tool *name* is loadable in *env* (default: this process).
 
-    Unset, blank or unrecognised means **enabled**: both tools loaded is the
-    shipped behaviour, so only an explicit off removes one. An unrecognised value
-    is a typo, not a decision -- it is named on stderr and the tool stays, the way
-    ``NAN_PARALLEL_SOURCES`` reports a bad count. A typo that silently hid a tool
-    would be the one failure the user cannot see in ``tools/list``.
-    """
-    variable = TOOL_SWITCHES.get(name)
-    if variable is None:
-        return True  # not a switchable tool: nothing here can hide it
+    Resolved by the single capability resolver (``src/capabilities.py``) for
+    the workspace this process serves — ``RHIZOMA_WORKSPACE``, else the
+    process working directory, where the host spawns the server in the project
+    directory — across the global settings chain, the workspace file and the
+    environment (environment beating workspace beating global).
 
-    source: Mapping[str, str] = os.environ if env is None else env
-    raw = source.get(variable)
-    if raw is None or not str(raw).strip():
-        # Blank or absent at the head falls through to the legacy spelling
-        # (S4); a set-but-unrecognised value is a typo and stays the answer.
-        legacy = TOOL_SWITCHES_LEGACY.get(name)
-        if legacy is not None:
-            raw = source.get(legacy)
-            variable = legacy
-    value = str(raw).strip().lower() if raw is not None else ""
-    if not value or value in SWITCH_ON:
-        return True
-    if value in SWITCH_OFF:
-        return False
-    sys.stderr.write(
-        f"WARNING: {variable}={raw!r} is not a switch; expected one of "
-        f"{', '.join(sorted(SWITCH_ON | SWITCH_OFF))}. Keeping {name} enabled.\n"
-    )
-    sys.stderr.flush()
-    return True
+    Unset, blank or unrecognised means **enabled**: every tool loaded is the
+    shipped behaviour, so only an explicit off removes one. An unrecognised
+    value is a typo, not a decision -- it is named on stderr and the tool
+    stays, the way ``NAN_PARALLEL_SOURCES`` reports a bad count. A typo that
+    silently hid a tool would be the one failure the user cannot see in
+    ``tools/list``.
+    """
+    return capabilities.is_tool_enabled(name, env=env)
 
 
 def enabled_tool_names(env: Optional[Mapping[str, str]] = None) -> List[str]:
-    """The tools this process publishes, in declaration order."""
-    return [name for name in TOOL_ORDER if tool_enabled(name, env)]
+    """The tools this process publishes, in declaration order.
+
+    The resolver's decision for the workspace this process serves, with the
+    per-session narrowing (``RHIZOMA_TOOL_DENY``) applied: a disabled tool is
+    both hidden here and refused on call, one decision for both.
+    """
+    return capabilities.enabled_tool_names(env=env)
 
 
-def disabled_tool_error(name: str) -> str:
+def disabled_tool_error(
+    name: str,
+    workspace: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
     """The rejection for a tool the configuration switched off.
 
     It names both surfaces -- the variable and the settings key -- because the
     caller may have either in hand, and it says what loads the tool again. A
     refusal that only said "not found" would be a lie: the tool exists and is one
     setting away.
+
+    The shipped text is byte-identical. The one additive extension (product-
+    evolution E7, S17) names the workspace settings file when the workspace
+    file is what decided, because that is the surface the caller may not have
+    in hand.
     """
-    return (
+    text = (
         f"Tool '{name}' is disabled. Set {TOOL_SWITCHES[name]}=true in the "
         f"environment, or \"{TOOL_SETTINGS_KEYS[name]}\": true in the plugin "
         "settings file, to load it."
+    )
+    _enabled, source, source_path = capabilities.resolve_tool(
+        name, workspace=workspace, env=env
+    )
+    if source == "workspace" and source_path:
+        text += f" Disabled by the workspace settings file {source_path}."
+    return text
+
+
+def session_denied_tool_error(name: str) -> str:
+    """The rejection for a tool the per-session narrowing removed.
+
+    ``RHIZOMA_TOOL_DENY`` narrows this process only and never edits the stored
+    rule, so the message names the session variable and says how to restore —
+    not the switch: setting the switch would not bring the tool back.
+    """
+    return (
+        f"Tool '{name}' is not served in this session: "
+        f"{capabilities.TOOL_DENY_ENV} denies it for this process only and "
+        f"never edits the stored rule. Remove '{name}' from "
+        f"{capabilities.TOOL_DENY_ENV} (or unset it) to serve it again."
     )
 
 
@@ -1244,10 +1259,15 @@ def handle_call(
 
     A disabled tool is refused here, before any read and before a retriever is
     built, by the same rule that keeps it out of ``tools/list``: one decision, so
-    the list and the dispatch cannot disagree about what is loaded.
+    the list and the dispatch cannot disagree about what is loaded. The
+    stored rule is checked first (its message is the shipped one); a tool the
+    per-session narrowing removed is refused next, with a message that names
+    the session variable — the narrowing never edits the stored rule.
     """
     if name in TOOL_SWITCHES and not tool_enabled(name, env):
-        raise ValueError(disabled_tool_error(name))
+        raise ValueError(disabled_tool_error(name, env=env))
+    if name in capabilities.denied_tool_names(env=env):
+        raise ValueError(session_denied_tool_error(name))
 
     if name == "smart_search":
         query = arguments.get("query")

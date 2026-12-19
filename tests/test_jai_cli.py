@@ -74,6 +74,16 @@ CLEAN_ENV_KEYS = (
     "RHIZOMA_TIMEOUT", "JAI_CTX_TIMEOUT", "NAN_TIMEOUT",
     "RHIZOMA_MAX_RETRIES", "JAI_CTX_MAX_RETRIES", "NAN_MAX_RETRIES",
     "RHIZOMA_MAX_RETRY_WAIT", "JAI_CTX_MAX_RETRY_WAIT", "NAN_MAX_RETRY_WAIT",
+    # The capability-resolution surface (product-evolution E7): every test
+    # starts with no tool switch, no session narrowing and no workspace
+    # override set.
+    "RHIZOMA_WORKSPACE", "RHIZOMA_TOOL_DENY",
+    "RHIZOMA_ENABLE_SMART_SEARCH", "RHIZOMA_ENABLE_FIND_RELATED",
+    "RHIZOMA_ENABLE_BUILD_CONTEXT", "RHIZOMA_ENABLE_PROSPECTIVE_DUE",
+    "RHIZOMA_ENABLE_TRANSACTIVE_WHO_KNOWS", "RHIZOMA_ENABLE_SCHEMA_DERIVE",
+    "JAI_CTX_ENABLE_SMART_SEARCH", "JAI_CTX_ENABLE_FIND_RELATED",
+    "JAI_CTX_ENABLE_BUILD_CONTEXT", "JAI_CTX_ENABLE_PROSPECTIVE_DUE",
+    "JAI_CTX_ENABLE_TRANSACTIVE_WHO_KNOWS", "JAI_CTX_ENABLE_SCHEMA_DERIVE",
 )
 
 NOTE_ROWS = [
@@ -147,7 +157,7 @@ def test_help_documents_every_command_and_exit_codes(isolated_env):
     assert err == ""
     for command in (
         "search", "context", "export-view", "backup", "restore",
-        "cache", "envelope", "doctor", "init",
+        "cache", "envelope", "doctor", "init", "capabilities",
     ):
         assert command in out
     # The documented exit codes appear in the help text itself.
@@ -875,4 +885,199 @@ def test_module_transport_doctor_no_probe(isolated_env):
     report = json.loads(proc.stdout)
     assert report["embed"]["loopback"] is True
     assert report["embed"]["reachable"] is None
+    assert proc.stderr == ""
+
+
+# --- capabilities: the machine envelope readout (product-evolution E7) ---
+
+# The six published tools, in declaration order, and the catalogue's one
+# capability switch: the envelope's capabilities list carries both kinds.
+CAPABILITY_TOOL_ORDER = [
+    "smart_search",
+    "find_related",
+    "build_context",
+    "prospective_due",
+    "transactive_who_knows",
+    "schema_derive",
+]
+
+
+def _isolated_home(tmp_path, monkeypatch):
+    """A temporary HOME with no settings files: the global chain finds nothing."""
+    home = tmp_path / "capabilities-home"
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+def test_capabilities_envelope_with_no_configuration(isolated_env, tmp_path, monkeypatch):
+    """The stable-key envelope, in the documented key order, with every tool
+    published by default and the local-only switch off."""
+    import capabilities
+
+    home = _isolated_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    code, out, err = _run(["capabilities"])
+    assert code == 0
+    assert err == ""
+    envelope = json.loads(out)
+    assert list(envelope) == [
+        "kind", "contract_fingerprint", "scope", "capabilities", "denied",
+        "tools_published", "exit_codes", "limits", "offline",
+    ]
+    assert envelope["kind"] == "rhizoma.capabilities"
+    assert envelope["contract_fingerprint"] == capabilities.contract_fingerprint()
+    assert envelope["scope"]["workspace_root"] == str(workspace)
+    globals_ = [f for f in envelope["scope"]["files_considered"] if f["kind"] == "global"]
+    assert [f["path"] for f in globals_] == [
+        str(home / ".pi" / "agent" / "rhizoma.json"),
+        str(home / ".pi" / "agent" / "jai-context-retrieval.json"),
+        str(home / ".pi" / "agent" / "smart-retrieval.json"),
+    ]
+    assert all(f["existed"] is False for f in globals_)
+    names = [entry["name"] for entry in envelope["capabilities"]]
+    assert names == sorted(names)
+    assert len(names) == 7  # the six tools plus the local-only switch
+    assert "local_only" in names
+    for entry in envelope["capabilities"]:
+        assert list(entry) == ["name", "kind", "enabled", "source", "source_path"]
+        assert entry["source"] in {"global", "workspace", "env", "session", "default"}
+    tools = [e for e in envelope["capabilities"] if e["kind"] == "tool"]
+    assert [e["name"] for e in tools] == sorted(CAPABILITY_TOOL_ORDER)
+    for entry in tools:
+        assert entry["enabled"] is True
+        assert entry["source"] == "default"
+        assert entry["source_path"] is None
+    local_only = [e for e in envelope["capabilities"] if e["name"] == "local_only"][0]
+    assert local_only["kind"] == "capability"
+    assert local_only["enabled"] is False
+    assert envelope["denied"] == []
+    assert envelope["tools_published"] == CAPABILITY_TOOL_ORDER
+    assert envelope["exit_codes"] == {"ok": 0, "error": 1, "usage": 2}
+    assert envelope["limits"]
+    assert all(isinstance(limit, str) and limit for limit in envelope["limits"])
+    assert envelope["offline"] is False
+
+
+def test_capabilities_is_read_only_and_writes_nothing(isolated_env, tmp_path, monkeypatch):
+    home = _isolated_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    code, out, err = _run(["capabilities", "--workspace", str(workspace)])
+    assert code == 0
+    # The readout decides what is offered and never grants anything: it writes
+    # no file, anywhere.
+    assert list(workspace.iterdir()) == []
+    assert not home.exists() or list(home.iterdir()) == []
+
+
+def test_capabilities_workspace_flag_reads_the_workspace_file(isolated_env, tmp_path, monkeypatch):
+    import capabilities
+
+    home = _isolated_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    rule = workspace / ".rhizoma.json"
+    document = {"enableSmartSearch": False, "localOnly": True}
+    rule.write_text(json.dumps(document), encoding="utf-8")
+    code, out, err = _run(["capabilities", "--workspace", str(workspace)])
+    assert code == 0
+    envelope = json.loads(out)
+    assert envelope["scope"]["workspace_root"] == str(workspace)
+    smart = [e for e in envelope["capabilities"] if e["name"] == "smart_search"][0]
+    assert smart["enabled"] is False
+    assert smart["source"] == "workspace"
+    assert smart["source_path"] == str(rule)
+    assert envelope["offline"] is True
+    assert "smart_search" not in envelope["tools_published"]
+    assert envelope["tools_published"] == [
+        "find_related", "build_context", "prospective_due",
+        "transactive_who_knows", "schema_derive",
+    ]
+    # The readout never edits the stored rule.
+    assert json.loads(rule.read_text(encoding="utf-8")) == document
+
+
+def test_capabilities_session_deny_is_reported(isolated_env, tmp_path, monkeypatch):
+    home = _isolated_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setenv("RHIZOMA_TOOL_DENY", "schema_derive")
+    code, out, err = _run(["capabilities", "--workspace", str(workspace)])
+    assert code == 0
+    envelope = json.loads(out)
+    assert envelope["denied"] == ["schema_derive"]
+    assert "schema_derive" not in envelope["tools_published"]
+    assert len(envelope["tools_published"]) == 5
+    entry = [e for e in envelope["capabilities"] if e["name"] == "schema_derive"][0]
+    assert entry["enabled"] is False
+    assert entry["source"] == "session"
+    assert entry["source_path"] == "RHIZOMA_TOOL_DENY"
+
+
+def test_capabilities_malformed_workspace_file_exits_1(isolated_env, tmp_path, monkeypatch):
+    home = _isolated_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    bad = workspace / ".rhizoma.json"
+    bad.write_text("{not json", encoding="utf-8")
+    code, out, err = _run(["capabilities", "--workspace", str(workspace)])
+    assert code == 1
+    assert out == ""
+    assert err.startswith("rhiz: malformed capabilities settings file")
+    assert str(bad) in err
+
+
+def test_capabilities_malformed_global_file_exits_1(isolated_env, tmp_path, monkeypatch):
+    home = _isolated_home(tmp_path, monkeypatch)
+    agent = home / ".pi" / "agent"
+    agent.mkdir(parents=True)
+    bad = agent / "rhizoma.json"
+    bad.write_text("[1, 2, 3]", encoding="utf-8")  # valid JSON, wrong shape
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    code, out, err = _run(["capabilities", "--workspace", str(workspace)])
+    assert code == 1
+    assert out == ""
+    assert err.startswith("rhiz: malformed capabilities settings file")
+    assert str(bad) in err
+
+
+def test_capabilities_fingerprint_is_stable_across_runs(isolated_env, tmp_path, monkeypatch):
+    import capabilities
+
+    home = _isolated_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    first = json.loads(_run(["capabilities", "--workspace", str(workspace)])[1])
+    second = json.loads(_run(["capabilities", "--workspace", str(workspace)])[1])
+    assert first["contract_fingerprint"] == second["contract_fingerprint"]
+    assert first["contract_fingerprint"] == capabilities.contract_fingerprint()
+
+
+def test_capabilities_limits_state_the_documented_limits(isolated_env, tmp_path, monkeypatch):
+    home = _isolated_home(tmp_path, monkeypatch)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    envelope = json.loads(_run(["capabilities", "--workspace", str(workspace)])[1])
+    joined = " ".join(envelope["limits"])
+    assert "per process" in joined
+    assert "never grants" in joined
+    assert "never edits" in joined
+
+
+def test_module_transport_capabilities(isolated_env):
+    env = _subprocess_env()
+    env["HOME"] = str(isolated_env / "capabilities-home")
+    workspace = isolated_env / "cap-ws"
+    workspace.mkdir()
+    proc = subprocess.run(
+        [sys.executable, "-m", "rhizoma_cli", "capabilities", "--workspace", str(workspace)],
+        capture_output=True, text=True, env=env, cwd=str(REPO),
+    )
+    assert proc.returncode == 0, proc.stderr
+    envelope = json.loads(proc.stdout)
+    assert envelope["kind"] == "rhizoma.capabilities"
+    assert envelope["tools_published"] == CAPABILITY_TOOL_ORDER
     assert proc.stderr == ""

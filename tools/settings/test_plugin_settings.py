@@ -1174,6 +1174,16 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         # It is mapped after the two write locations, last of all, so the line
         # order every position-pinned test asserts cannot move.
         "rhizomaMode": None,
+        # The four per-tool switches added by product-evolution E7 (S15/S17),
+        # null for the same reason: an untouched install loads every tool and
+        # emits no line, so the golden stdout below cannot move. They are
+        # mapped beside the switch family in MAPPING, not appended at the end
+        # (the `localOnly` precedent), so the position-pinned tail cannot move
+        # either.
+        "enableBuildContext": None,
+        "enableProspectiveDue": None,
+        "enableTransactiveWhoKnows": None,
+        "enableSchemaDerive": None,
     }
 
     EXPECTED_STDOUT = (

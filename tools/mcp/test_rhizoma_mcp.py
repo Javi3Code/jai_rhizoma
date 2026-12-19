@@ -1066,5 +1066,280 @@ def test_the_curation_tools_are_published_and_write_nothing():
         assert files_under(home) == [], f"a curation tool wrote into {home}"
 
 
+# ---------------------------------------------------------------------------
+# Capability resolution over the transport (product-evolution E7, S15/S17):
+# the server publishes and enforces from the single resolver in src/.
+# A disabled tool is hidden AND refused (the hard boundary); the refusal is
+# the shipped text, extended additively to name the workspace file when the
+# workspace file decided; the per-session narrowing never edits a stored rule.
+# Every test below runs over an isolated HOME and workspace.
+# ---------------------------------------------------------------------------
+
+
+def _isolated_setup(work, workspace_file=None, workspace_doc=None):
+    """(home, workspace, rule_path): a temp HOME and workspace, optionally
+    with a ``.rhizoma.json`` written into the workspace."""
+    home = os.path.join(work, "home")
+    workspace = os.path.join(work, "workspace")
+    os.makedirs(workspace, exist_ok=True)
+    rule_path = None
+    if workspace_file:
+        rule_path = os.path.join(workspace, workspace_file)
+        with open(rule_path, "w", encoding="utf-8") as handle:
+            json.dump(workspace_doc, handle)
+    return home, workspace, rule_path
+
+
+def test_an_untouched_install_publishes_the_six_tools_byte_identically():
+    """PRESERVE: with no configuration anywhere (isolated HOME, empty
+    workspace), the published list is the shipped one, in declaration order --
+    byte-identical to the pre-E7 server."""
+    with tempfile.TemporaryDirectory() as work:
+        home, workspace, _ = _isolated_setup(work)
+        env = harness_env(extra={"HOME": home, "RHIZOMA_WORKSPACE": workspace})
+        with StdioServer(env) as server:
+            server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            listing = server.send(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+        assert [tool["name"] for tool in listing["result"]["tools"]] == [
+            "smart_search",
+            "find_related",
+            "build_context",
+            "prospective_due",
+            "transactive_who_knows",
+            "schema_derive",
+        ]
+
+
+def test_a_workspace_file_hides_the_tool_and_the_refusal_names_the_file():
+    """S17: a tool the workspace file switches off is absent from
+    ``tools/list`` AND refused on call, and the refusal names the workspace
+    file that decided it -- the additive extension of the shipped text."""
+    with tempfile.TemporaryDirectory() as work:
+        home, workspace, rule = _isolated_setup(
+            work, ".rhizoma.json", {"enableSmartSearch": False}
+        )
+        env = harness_env(extra={"HOME": home, "RHIZOMA_WORKSPACE": workspace})
+        with StdioServer(env) as server:
+            server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            listing = server.send(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+            refusal = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "smart_search", "arguments": {"query": "q"}},
+                }
+            )
+    names = [tool["name"] for tool in listing["result"]["tools"]]
+    assert names == [
+        "find_related",
+        "build_context",
+        "prospective_due",
+        "transactive_who_knows",
+        "schema_derive",
+    ]
+    assert "result" not in refusal
+    message = refusal["error"]["message"]
+    # The shipped base text, byte-identical, plus the additive sentence naming
+    # the workspace file that decided.
+    base = (
+        "Tool 'smart_search' is disabled. Set RHIZOMA_ENABLE_SMART_SEARCH=true "
+        'in the environment, or "enableSmartSearch": true in the plugin '
+        "settings file, to load it."
+    )
+    assert message.startswith(base)
+    assert rule in message
+
+
+def test_a_global_file_hides_the_tool_and_the_refusal_is_the_shipped_text():
+    """The additive workspace sentence appears ONLY when the workspace file
+    decided: a global-file decision keeps the shipped refusal byte-identical."""
+    with tempfile.TemporaryDirectory() as work:
+        home = os.path.join(work, "home")
+        agent_dir = os.path.join(home, ".pi", "agent")
+        os.makedirs(agent_dir)
+        global_file = os.path.join(agent_dir, "rhizoma.json")
+        with open(global_file, "w", encoding="utf-8") as handle:
+            json.dump({"enableFindRelated": False}, handle)
+        workspace = os.path.join(work, "workspace")
+        os.makedirs(workspace)
+        env = harness_env(extra={"HOME": home, "RHIZOMA_WORKSPACE": workspace})
+        with StdioServer(env) as server:
+            server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            listing = server.send(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+            refusal = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "find_related", "arguments": {"obs_id": 1}},
+                }
+            )
+    names = [tool["name"] for tool in listing["result"]["tools"]]
+    assert "find_related" not in names
+    assert len(names) == 5
+    message = refusal["error"]["message"]
+    shipped = (
+        "Tool 'find_related' is disabled. Set RHIZOMA_ENABLE_FIND_RELATED=true "
+        'in the environment, or "enableFindRelated": true in the plugin '
+        "settings file, to load it."
+    )
+    assert message == shipped
+    assert global_file not in message
+
+
+def test_a_session_deny_hides_and_refuses_without_editing_the_stored_rule():
+    """RHIZOMA_TOOL_DENY narrows this process only: the denied tool is hidden
+    and refused with a message naming the session variable, the stored rule is
+    untouched, and a tool disabled by the stored rule keeps the shipped
+    refusal (the stored rule is the primary truth)."""
+    with tempfile.TemporaryDirectory() as work:
+        home, workspace, rule = _isolated_setup(
+            work, ".rhizoma.json", {"enableSmartSearch": False}
+        )
+        with open(rule, "rb") as handle:
+            before = handle.read()
+        env = harness_env(
+            extra={
+                "HOME": home,
+                "RHIZOMA_WORKSPACE": workspace,
+                "RHIZOMA_TOOL_DENY": "schema_derive",
+            }
+        )
+        with StdioServer(env) as server:
+            server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            listing = server.send(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+            denied_call = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "schema_derive", "arguments": {"episodes": []}},
+                }
+            )
+            stored_call = server.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "smart_search", "arguments": {"query": "q"}},
+                }
+            )
+        with open(rule, "rb") as handle:
+            after = handle.read()
+    names = [tool["name"] for tool in listing["result"]["tools"]]
+    assert names == [
+        "find_related", "build_context", "prospective_due", "transactive_who_knows",
+    ]
+    assert "result" not in denied_call
+    message = denied_call["error"]["message"]
+    assert "schema_derive" in message
+    assert "RHIZOMA_TOOL_DENY" in message
+    assert "session" in message.lower()
+    # The stored-rule refusal keeps its own message, unchanged.
+    assert "result" not in stored_call
+    assert "RHIZOMA_ENABLE_SMART_SEARCH" in stored_call["error"]["message"]
+    assert rule in stored_call["error"]["message"]
+    # Narrowing never edits the stored rule.
+    assert after == before
+
+
+def test_the_four_new_switches_hide_and_refuse_over_the_transport():
+    """S17: the switch generalises from the two shipped tools to every
+    published tool -- each of the four newer tools is hidden and refused on
+    its own switch, and the refusal names its variable and settings key."""
+    cases = [
+        ("build_context", "RHIZOMA_ENABLE_BUILD_CONTEXT", "enableBuildContext",
+         {"query": "q", "max_tokens": 10}),
+        ("prospective_due", "RHIZOMA_ENABLE_PROSPECTIVE_DUE", "enableProspectiveDue",
+         {"intentions": [], "now": PROSPECTIVE_NOW}),
+        ("transactive_who_knows", "RHIZOMA_ENABLE_TRANSACTIVE_WHO_KNOWS",
+         "enableTransactiveWhoKnows", {"records": [], "query": "q"}),
+        ("schema_derive", "RHIZOMA_ENABLE_SCHEMA_DERIVE", "enableSchemaDerive",
+         {"episodes": []}),
+    ]
+    for name, variable, settings_key, arguments in cases:
+        with tempfile.TemporaryDirectory() as work:
+            home, workspace, _ = _isolated_setup(work)
+            env = harness_env(extra={"HOME": home, "RHIZOMA_WORKSPACE": workspace, variable: "false"})
+            with StdioServer(env) as server:
+                server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+                listing = server.send(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+                )
+                refusal = server.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    }
+                )
+        names = [tool["name"] for tool in listing["result"]["tools"]]
+        assert name not in names, f"{variable}=false must hide {name}"
+        assert len(names) == 5
+        assert "result" not in refusal
+        message = refusal["error"]["message"]
+        assert variable in message
+        assert settings_key in message
+        assert "disabled" in message
+
+
+def test_a_typo_in_a_new_switch_keeps_the_tool_and_warns_on_stderr():
+    """The shipped typo rule generalises: an unrecognised value never hides a
+    tool; stderr names the variable, the value and the accepted spellings."""
+    with tempfile.TemporaryDirectory() as work:
+        home, workspace, _ = _isolated_setup(work)
+        env = harness_env(
+            extra={"HOME": home, "RHIZOMA_WORKSPACE": workspace, "RHIZOMA_ENABLE_BUILD_CONTEXT": "flase"}
+        )
+        with StdioServer(env) as server:
+            server.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            listing = server.send(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+            )
+            server.stop()
+            stderr = server.process.stderr.read()
+    names = [tool["name"] for tool in listing["result"]["tools"]]
+    assert len(names) == 6
+    assert "RHIZOMA_ENABLE_BUILD_CONTEXT" in stderr
+    assert "flase" in stderr
+    assert "Keeping build_context enabled." in stderr
+
+
+def test_handle_call_refuses_a_workspace_disabled_tool_naming_the_file():
+    """The rejection belongs to the tool, not only to the stdio loop: a direct
+    handle_call against a workspace-file-disabled tool is refused with the
+    shipped text plus the workspace file path."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import rhizoma_mcp as mcp
+
+    with tempfile.TemporaryDirectory() as work:
+        home, workspace, rule = _isolated_setup(
+            work, ".rhizoma.json", {"enableSchemaDerive": False}
+        )
+        env = {"HOME": home, "RHIZOMA_WORKSPACE": workspace}
+        try:
+            mcp.handle_call("schema_derive", {"episodes": []}, env=env)
+        except ValueError as exc:
+            message = str(exc)
+            assert "schema_derive" in message
+            assert "RHIZOMA_ENABLE_SCHEMA_DERIVE" in message
+            assert "enableSchemaDerive" in message
+            assert rule in message
+        else:
+            raise AssertionError("a workspace-disabled tool must be refused")
+
+
 if __name__ == "__main__":
     test_mcp()

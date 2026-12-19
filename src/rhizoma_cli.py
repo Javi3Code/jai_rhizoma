@@ -37,6 +37,12 @@ surfaces the repository already ships, so adoption needs no new code:
 * ``init`` writes the local-first settings file (E2, S10): embed and rerank on
   loopback, atomically, refusing to overwrite without ``--force`` and refusing
   a remote endpoint while ``RHIZOMA_LOCAL_ONLY`` is on.
+* ``capabilities`` is the machine envelope readout (product-evolution E7,
+  S23(c)): the resolved capability catalogue for one workspace -- what this
+  process would publish, which layer decided each capability, the per-session
+  narrowing, the contract fingerprint and the documented limits -- as stable
+  JSON on stdout. Informational only: it decides what is offered and never
+  grants anything, it is read-only, and it never edits a stored rule.
 
 Contract, in one paragraph: every command prints one stable JSON document on
 stdout and nothing else; errors print ``rhiz: <message>`` on stderr with an
@@ -78,6 +84,7 @@ from cache_maintenance import (
     verify_cache,
 )
 from context_builder import build_context
+import capabilities
 from provider_config import (
     DEFAULT_BASE_URL,
     DEFAULT_EMBED_MODEL,
@@ -626,6 +633,56 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# The documented limits of the capability resolution, stated in the envelope so
+# a host cannot mistake the readout for coverage (S23(c)).
+_CAPABILITIES_LIMITS = (
+    "resolution is per process: RHIZOMA_TOOL_DENY narrows this process only "
+    "and never edits any stored rule",
+    "the readout decides what is offered and never grants anything",
+    "workspace settings are inherited by subdirectories: the nearest "
+    ".rhizoma.json above the workspace decides",
+    "a missing settings file is not an error; a malformed one is refused "
+    "loudly, naming the path",
+    "settings files are re-read on every resolution: they are small and "
+    "read-only, and nothing is cached across processes",
+)
+
+
+def _cmd_capabilities(args: argparse.Namespace) -> int:
+    """``rhiz capabilities`` -- the machine envelope readout (E7, S23(c)).
+
+    Resolves the capability catalogue for one workspace through the single
+    resolver (``src/capabilities.py``) and prints the envelope: what this
+    process would publish, which layer decided each capability, the
+    per-session narrowing, the contract fingerprint and the documented limits.
+
+    The readout is informational only: it decides what is offered and never
+    grants anything. It is read-only -- it writes no file and never edits a
+    stored rule.
+
+    Exit codes: 0 ok; 1 a malformed workspace or global settings file (the
+    resolver's documented error, naming the path); 2 usage.
+    """
+    report = capabilities.resolve_report(workspace=args.workspace, env=os.environ)
+    _emit(
+        {
+            "kind": capabilities.CONTRACT_KIND,
+            "contract_fingerprint": capabilities.contract_fingerprint(),
+            "scope": {
+                "workspace_root": report["workspace_root"],
+                "files_considered": report["files_considered"],
+            },
+            "capabilities": report["capabilities"],
+            "denied": report["denied"],
+            "tools_published": report["tools_published"],
+            "exit_codes": {"ok": EXIT_OK, "error": EXIT_ERROR, "usage": EXIT_USAGE},
+            "limits": list(_CAPABILITIES_LIMITS),
+            "offline": report["offline"],
+        }
+    )
+    return EXIT_OK
+
+
 _COMMANDS = {
     "search": _cmd_search,
     "context": _cmd_context,
@@ -636,6 +693,7 @@ _COMMANDS = {
     "envelope": _cmd_envelope,
     "doctor": _cmd_doctor,
     "init": _cmd_init,
+    "capabilities": _cmd_capabilities,
 }
 
 
@@ -648,7 +706,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Rhizoma: the unified product CLI -- search, "
             "context, view export, backup/restore, cache maintenance, "
-            "envelope merge, doctor and init over the shipped modules."
+            "envelope merge, doctor, init and the capabilities readout over "
+            "the shipped modules."
         ),
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -818,6 +877,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="overwrite an existing settings file",
+    )
+
+    cap_parser = sub.add_parser(
+        "capabilities",
+        help=(
+            "read-only machine envelope: the resolved capability catalogue "
+            "for one workspace (what this process would publish)"
+        ),
+    )
+    cap_parser.add_argument(
+        "--workspace",
+        default=None,
+        help=(
+            "the workspace directory to resolve (default: the process cwd, "
+            "or RHIZOMA_WORKSPACE when set)"
+        ),
     )
     return parser
 
