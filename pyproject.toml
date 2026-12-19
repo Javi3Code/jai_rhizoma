@@ -86,6 +86,7 @@ py-modules = [
   "jai_cli",
   "capabilities",
   "local_store",
+  "memory_placement",
 ]
 
 [tool.pytest.ini_options]
