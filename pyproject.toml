@@ -58,6 +58,7 @@ py-modules = [
   "late_interaction",
   "candidate_store",
   "parallel",
+  "parallel_scoring",
   "jai_context_retrieval",
   "memory_stack",
   "memory_identity",

@@ -27,6 +27,11 @@ from provider_config import (
 )
 from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
 from fusion import RRFFusion, WeightedFusion
+from parallel_scoring import (
+    MIN_PARALLEL_ITEMS,
+    parallel_map_chunks,
+    resolve_parallel_workers,
+)
 from tiering import tiers
 from memory import MemoryFactors
 from memory_graph import (
@@ -543,6 +548,37 @@ class SmartRetrieval:
         if norm_a == 0 or norm_b == 0:
             return 0.0
         return max(0.0, min(1.0, dot_product / (norm_a * norm_b)))
+
+    def _score_candidate_pool(
+        self, query_vec: List[float], doc_vecs: List[List[float]], n: int
+    ) -> List[float]:
+        """Cosine scores of the candidate pool, sequentially or via dynamic chunks.
+
+        E15 / S25: ``RHIZOMA_PARALLEL_SCORING`` (the repo's env-chain head)
+        asks for a thread fan-out of the semantic scoring loop over the
+        candidate pool. Accepted values: an unset/blank environment, ``1``, or
+        a positive integer worker count; any other value is a ``RuntimeWarning``
+        on stderr and stays sequential (the shipped knob rule). Default
+        unset/``1`` is the shipped path byte for byte: the same
+        ``_cosine_similarity`` calls on the same operands in declaration order,
+        so the numbers and the tie-breaks do not move when the switch is on.
+        Pools below ``MIN_PARALLEL_ITEMS`` stay sequential even with the switch
+        on -- the thread handoff does not pay below one default chunk. The
+        process executor is never enabled here; the measured verdict on threads
+        versus processes for this loop lives in ``bench/parallel_scoring_bench.py``
+        and ``docs/benchmark.md`` §34.
+        """
+        workers = resolve_parallel_workers()
+        if workers > 1 and n >= MIN_PARALLEL_ITEMS:
+            return parallel_map_chunks(
+                range(n),
+                lambda i: self._cosine_similarity(query_vec, doc_vecs[i]),
+                workers=workers,
+            )
+        return [
+            self._cosine_similarity(query_vec, doc_vecs[i])
+            for i in range(n)
+        ]
 
     def _apply_contract_keys(self, r: Dict[str, Any]) -> Dict[str, Any]:
         """Ensures every result dict carries all required keys.
@@ -1103,10 +1139,12 @@ class SmartRetrieval:
             # most of the corpus and cost ~0.4 recall@1 against the same fusion
             # computed over the full pool.
             keyword_scores = [float(r.get("keyword_score", 0.0)) for r in keyword_results]
-            semantic_scores = [
-                self._cosine_similarity(query_vec, doc_vecs[i])
-                for i in range(len(keyword_results))
-            ]
+            # The semantic scoring loop (E15/S25): the same per-pool cosine
+            # scan the shipped path ran, behind the ``RHIZOMA_PARALLEL_SCORING``
+            # switch -- sequential and byte-identical unless asked otherwise.
+            semantic_scores = self._score_candidate_pool(
+                query_vec, doc_vecs, len(keyword_results)
+            )
             prelim = [0.5 * k + 0.5 * s for k, s in zip(keyword_scores, semantic_scores)]
             depth = max(1, min(len(contents), int(self.rerank_depth)))
             # Partial selection for the rerank window (E14/S24): the top
