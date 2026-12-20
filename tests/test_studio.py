@@ -815,3 +815,595 @@ def test_studio_stays_off_the_default_retrieval_path():
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0, proc.stderr
+
+# --- the control center: gaia visibility, opt-in admin mode, explanations (audit-v020 T3, S3) ---
+#
+# The S3 contract: read-only Gaia visibility over the real caretaker state,
+# an opt-in admin mode (per-session random token, never default) whose ONLY
+# mutations are the allowlisted Gaia plan apply and quarantine restore, a
+# before/after comparison, decision visualization, and a retrieval
+# explanation that discloses the keyword-only parity limit. Every read
+# surface reports "unavailable" honestly when no Gaia state exists; no
+# endpoint ever leaks the admin token, environment variables or credentials.
+
+def _observations():
+    from memory_stack import Observation
+
+    return [
+        Observation(
+            id="ep-old",
+            title="Old note",
+            content="an obsolete note from long ago that retention no longer keeps",
+            source="wiki",
+            valid_from="2020-01-01T00:00:00+00:00",
+            salience=0.0,
+        ),
+        Observation(
+            id="ep-fresh",
+            title="Fresh note",
+            content="a current note with high salience",
+            source="wiki",
+            valid_from="2026-12-01T00:00:00+00:00",
+            salience=0.9,
+        ),
+        Observation(
+            id="ep-dup-a",
+            title="Dup",
+            content="identical duplicated content for the dedup pass",
+            source="wiki",
+            valid_from="2026-12-01T00:00:00+00:00",
+            salience=0.7,
+        ),
+        Observation(
+            id="ep-dup-b",
+            title="Dup",
+            content="identical duplicated content for the dedup pass",
+            source="wiki",
+            valid_from="2026-12-02T00:00:00+00:00",
+            salience=0.6,
+        ),
+    ]
+
+
+def _real_provider(tmp_path):
+    """``(store, engine, data)``: a real LocalStore, a real Gaia caretaker and
+    a ``StudioData`` reading them -- the shipped modules, no fakes."""
+    from gaia import Gaia, GaiaConfig
+    from local_store import LocalStore
+
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write(_observations())
+    engine = Gaia(store, config=GaiaConfig(state_dir=str(tmp_path / "gaia-state")))
+    data = studio.StudioData(
+        store=studio.SqliteStoreView(store.path),
+        store_path=store.path,
+        graph_path=tmp_path / "absent-graph.sqlite3",
+        invalidations_path=tmp_path / "absent-invalidations.json",
+        provenance_path=tmp_path / "absent-provenance.json",
+        backups_dir=tmp_path / "absent-backups",
+        gaia=engine,
+    )
+    return store, engine, data
+
+
+def _serve_admin(data, token=None):
+    """Bind an admin-mode server on loopback port 0 in a daemon thread."""
+    httpd = studio.make_server(
+        data, host="127.0.0.1", port=0, admin=True, admin_token=token
+    )
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, port
+
+
+def _raw_request(port, method, path, headers=None, body=None):
+    """A request whose Host/Origin headers the test states exactly.
+
+    ``http.client`` adds its own loopback Host only when the caller did not
+    state one, so a non-loopback Host test really sends the stated header.
+    """
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        hdrs = dict(headers or {})
+        payload = None
+        if body is not None:
+            hdrs.setdefault("Content-Type", "application/json")
+            payload = body.encode("utf-8")
+        conn.request(method, path, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        raw = resp.read()
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            payload = None
+        return resp.status, payload
+    finally:
+        conn.close()
+
+
+# -- the retrieval explanation ------------------------------------------------------
+
+
+def test_retrieval_explain_ranks_by_keyword_evidence_and_discloses_keyword_only(tmp_path):
+    data = _data(tmp_path)
+    report = data.retrieval_explain("deployment wheel")
+    assert report["path"] == "keyword-only"
+    assert "keyword" in report["disclosure"]
+    assert "smart_search" in report["disclosure"]
+    assert "semantic" in report["disclosure"]
+    assert report["terms"] == ["deployment", "wheel"]
+    assert report["matched"] == 1
+    item = report["items"][0]
+    assert item["rank"] == 1
+    assert item["id"] == "ep-1"
+    assert item["title"] == "Deployment"
+    assert item["score"] == 2.0  # one title hit + one content hit, the SQL's own math
+    matched = {entry["term"]: entry for entry in item["matched_terms"]}
+    assert matched["deployment"]["in_title"] is True
+    assert matched["deployment"]["in_content"] is False
+    assert matched["wheel"]["in_title"] is False
+    assert matched["wheel"]["in_content"] is True
+    # The explanation is slim evidence: no content copies beyond the store views.
+    assert "content" not in item
+    assert report["capped"] is False
+
+
+def test_retrieval_explain_validates_the_cap(tmp_path):
+    data = _data(tmp_path)
+    with pytest.raises(ValueError):
+        data.retrieval_explain("deployment", max_items=0)
+    with pytest.raises(ValueError):
+        data.retrieval_explain("deployment", max_items=101)
+    with pytest.raises(ValueError):
+        data.retrieval_explain("")
+    report = data.retrieval_explain("note", max_items=1)
+    assert report["returned"] <= 1
+
+
+# -- the gaia read views: honest unavailability -------------------------------------
+
+
+def test_gaia_views_are_unavailable_without_a_caretaker_and_create_nothing(tmp_path):
+    data = _data(tmp_path)  # no gaia configured
+    for report in (
+        data.gaia_status(),
+        data.gaia_review(),
+        data.gaia_quarantine(),
+        data.gaia_trace(),
+        data.gaia_decisions(),
+        data.gaia_comparison("ep-1"),
+    ):
+        assert report["available"] is False
+        assert report["reason"]
+    # A read request never creates the caretaker state -- and never creates
+    # anything else either: the fake store writes nothing.
+    assert not (tmp_path / "gaia-state").exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_gaia_views_report_unavailable_when_the_state_dir_is_missing(tmp_path):
+    from gaia import Gaia, GaiaConfig
+    from local_store import LocalStore
+
+    store = LocalStore(tmp_path / "store.sqlite3")
+    engine = Gaia(store, config=GaiaConfig(state_dir=str(tmp_path / "gaia-state")))
+    data = studio.StudioData(
+        store=studio.SqliteStoreView(store.path),
+        store_path=store.path,
+        graph_path=tmp_path / "absent-graph.sqlite3",
+        invalidations_path=tmp_path / "absent-invalidations.json",
+        provenance_path=tmp_path / "absent-provenance.json",
+        backups_dir=tmp_path / "absent-backups",
+        gaia=engine,
+    )
+    # Gaia has never run: the state dir does not exist. The status readout is
+    # honest about it; the action views refuse to create state from a read.
+    status = data.gaia_status()
+    assert status["exists"] is False
+    for report in (data.gaia_review(), data.gaia_quarantine(), data.gaia_trace()):
+        assert report["available"] is False
+        assert "never run" in report["reason"] or "state directory" in report["reason"]
+    assert not (tmp_path / "gaia-state").exists()
+
+
+def test_gaia_views_read_real_caretaker_state(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()  # the old low-retention note lands in quarantine
+    quarantine = data.gaia_quarantine()
+    assert quarantine["available"] is True
+    keys = [record["key"] for record in quarantine["records"]]
+    assert "ep-old" in keys
+    record = next(r for r in quarantine["records"] if r["key"] == "ep-old")
+    assert record["reason"] == "retention-low"
+    assert record["expires_at"]
+    # The listing carries no memory content copies.
+    assert "content" not in record
+    assert "observation" not in record
+
+    trace = data.gaia_trace(limit=10)
+    assert trace["available"] is True
+    ops = {(entry["op"], entry.get("target")) for entry in trace["entries"]}
+    assert ("purge", "ep-old") in ops
+
+    status = data.gaia_status()
+    assert status["available"] is True
+    assert status["counters"]["purged"] == 1
+
+    decisions = data.gaia_decisions(limit=10)
+    assert decisions["available"] is True
+    assert decisions["note"]
+    blob = json.dumps(decisions)
+    assert "observation" not in blob  # decision reasons only, never content copies
+    assert "obsolete note" not in blob
+
+
+def test_gaia_comparison_shows_before_and_after(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    before_state = engine.purge()
+    assert before_state["counts"]["quarantined"] == 1
+
+    comparison = data.gaia_comparison("ep-old")
+    assert comparison["available"] is True
+    assert comparison["key"] == "ep-old"
+    assert comparison["found"] is True
+    assert comparison["before"]["content"] == (
+        "an obsolete note from long ago that retention no longer keeps"
+    )
+    assert comparison["quarantine"]["reason"] == "retention-low"
+    assert comparison["quarantine"]["restored_at"] is None
+
+    # A key gaia never acted on: found only when the row is stored.
+    untouched = data.gaia_comparison("ep-fresh")
+    assert untouched["found"] is False
+    assert untouched["after"] is not None
+    with pytest.raises(ValueError):
+        data.gaia_comparison("")
+
+
+def test_gaia_review_gates_on_an_existing_state_dir_and_reports_findings(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()  # the state dir now exists
+    review = data.gaia_review()
+    assert review["available"] is True
+    assert review["store_mutated"] is False
+    assert "duplicates" in review
+    assert "counts" in review
+    # The duplicate pair is a finding of the review pass.
+    assert review["counts"]["duplicates"] >= 1
+
+
+# -- the opt-in admin mode -------------------------------------------------------------
+
+
+def test_admin_mutation_routes_are_405_without_admin_mode(tmp_path):
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        for path in ("/api/admin/gaia/apply", "/api/admin/gaia/restore"):
+            status, payload = _raw_request(port, "POST", path, body='{"op": "cure"}')
+            assert status == 405, (path, status)
+            assert payload["error"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_admin_mode_requires_the_per_session_token(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    httpd, port = _serve_admin(data)
+    token = httpd.admin.token
+    assert token  # a per-session random token exists
+    try:
+        # Missing token: refused, and nothing was written.
+        status, payload = _raw_request(
+            port, "POST", "/api/admin/gaia/apply", body='{"op": "cure"}'
+        )
+        assert status == 403
+        assert "token" in payload["error"].lower()
+        # Wrong token: refused the same way.
+        status, _payload = _raw_request(
+            port,
+            "POST",
+            "/api/admin/gaia/apply",
+            headers={"X-Rhizoma-Admin-Token": "wrong-token"},
+            body='{"op": "cure"}',
+        )
+        assert status == 403
+        # A valid token on a non-allowlisted route: refused, allowlist named.
+        status, payload = _raw_request(
+            port,
+            "POST",
+            "/api/admin/gaia/restore",
+            headers={"X-Rhizoma-Admin-Token": token},
+            body='{"keys": ["nope"]}',
+        )
+        # restore IS allowlisted, so this one reaches gaia and reports unknown.
+        assert status == 200
+        status, payload = _raw_request(
+            port,
+            "POST",
+            "/api/episodes",
+            headers={"X-Rhizoma-Admin-Token": token},
+            body="{}",
+        )
+        assert status == 403
+        assert "allowlist" in payload["error"].lower() or "not an allowlisted" in payload["error"].lower()
+        # The store and the caretaker state are unchanged by every refusal.
+        assert store.stats().rows == 4
+        assert not engine.trace_file.exists()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_admin_mode_rejects_non_loopback_host_and_origin(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    httpd, port = _serve_admin(data)
+    token = httpd.admin.token
+    try:
+        # A non-loopback Host: refused even for the tokenless case and with a
+        # valid token alike.
+        status, _payload = _raw_request(
+            port, "GET", "/api/stats", headers={"Host": "evil.example.com"}
+        )
+        assert status == 403
+        status, _payload = _raw_request(
+            port,
+            "POST",
+            "/api/admin/gaia/apply",
+            headers={"Host": "evil.example.com", "X-Rhizoma-Admin-Token": token},
+            body='{"op": "cure"}',
+        )
+        assert status == 403
+        # A non-loopback Origin: refused.
+        status, _payload = _raw_request(
+            port,
+            "POST",
+            "/api/admin/gaia/apply",
+            headers={"Origin": "http://evil.example.com", "X-Rhizoma-Admin-Token": token},
+            body='{"op": "cure"}',
+        )
+        assert status == 403
+        # A loopback Host/Origin: accepted (the loopback rule, not a refusal).
+        status, payload = _raw_request(
+            port,
+            "POST",
+            "/api/admin/gaia/apply",
+            headers={"Host": "localhost:8765", "X-Rhizoma-Admin-Token": token},
+            body='{"op": "cure"}',
+        )
+        assert status == 200
+        assert payload["op"] == "cure"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_admin_apply_plan_through_http_validates_strictly(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    httpd, port = _serve_admin(data)
+    token = httpd.admin.token
+    try:
+        headers = {"X-Rhizoma-Admin-Token": token}
+        # A non-allowlisted op: 400, and nothing applied.
+        status, payload = _raw_request(
+            port, "POST", "/api/admin/gaia/apply", headers=headers, body='{"op": "expire"}'
+        )
+        assert status == 400
+        assert payload["error"]
+        # Malformed JSON: 400.
+        status, _payload = _raw_request(
+            port, "POST", "/api/admin/gaia/apply", headers=headers, body="not json"
+        )
+        assert status == 400
+        # A missing op: 400.
+        status, _payload = _raw_request(
+            port, "POST", "/api/admin/gaia/apply", headers=headers, body='{}'
+        )
+        assert status == 400
+        # The allowlisted apply: the purge op quarantines through gaia's guards.
+        status, payload = _raw_request(
+            port, "POST", "/api/admin/gaia/apply", headers=headers, body='{"op": "purge"}'
+        )
+        assert status == 200
+        assert payload["op"] == "purge"
+        assert payload["counts"]["quarantined"] == 1
+        # The decision is recorded in the caretaker's bounded trace.
+        ops = [entry["op"] for entry in engine.trace(limit=50)["entries"]]
+        assert "purge" in ops
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_admin_restore_through_http_restores_and_records_the_decision(tmp_path):
+    from memory_placement import ARCHIVED_TAG
+
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()  # ep-old quarantined, row archived-marked
+    assert store.read("ep-old") and ARCHIVED_TAG in store.read("ep-old")[0].tags
+
+    httpd, port = _serve_admin(data)
+    token = httpd.admin.token
+    try:
+        headers = {"X-Rhizoma-Admin-Token": token}
+        status, payload = _raw_request(
+            port,
+            "POST",
+            "/api/admin/gaia/restore",
+            headers=headers,
+            body='{"keys": ["ep-old"]}',
+        )
+        assert status == 200
+        assert payload["restored"] == ["ep-old"]
+        # The row is really back through gaia: the archive mark is gone and the
+        # pre-purge observation is stored again.
+        row = store.read("ep-old")[0]
+        assert ARCHIVED_TAG not in row.tags
+        assert row.content == "an obsolete note from long ago that retention no longer keeps"
+        # The decision is recorded: the quarantine record and the trace.
+        records = engine._quarantine_records()
+        record = next(r for _, r in records if r["key"] == "ep-old")
+        assert record["restored_at"] is not None
+        ops = {(entry["op"], entry.get("target")) for entry in engine.trace(limit=50)["entries"]}
+        assert ("restore", "ep-old") in ops
+        assert engine.status()["counters"]["restored"] == 1
+
+        # Strict input validation: bad keys refuse with 400 and change nothing.
+        for bad in ('{"keys": []}', '{"keys": "ep-old"}', '{"keys": [""]}',
+                    '{"keys": ["a/b"]}', '{"keys": [1]}'):
+            status, _payload = _raw_request(
+                port, "POST", "/api/admin/gaia/restore", headers=headers, body=bad
+            )
+            assert status == 400, bad
+        # An unknown key is reported honestly, not silently.
+        status, payload = _raw_request(
+            port, "POST", "/api/admin/gaia/restore", headers=headers,
+            body='{"keys": ["nobody"]}',
+        )
+        assert status == 200
+        assert payload["unknown"] == ["nobody"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_admin_without_gaia_refuses_mutations(tmp_path):
+    httpd, port = _serve_admin(_data(tmp_path))
+    token = httpd.admin.token
+    try:
+        for path, body in (
+            ("/api/admin/gaia/apply", '{"op": "cure"}'),
+            ("/api/admin/gaia/restore", '{"keys": ["ep-1"]}'),
+        ):
+            status, payload = _raw_request(
+                port, "POST", path, headers={"X-Rhizoma-Admin-Token": token}, body=body
+            )
+            assert status == 503
+            assert "unavailable" in payload["error"].lower()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# -- the new read endpoints over HTTP ---------------------------------------------------
+
+
+def test_gaia_and_explain_endpoints_over_http(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()
+    httpd, port = _serve(data)
+    try:
+        status, payload = _raw_request(port, "GET", "/api/gaia/status")
+        assert status == 200
+        assert payload["available"] is True
+        assert payload["counters"]["purged"] == 1
+
+        status, payload = _raw_request(port, "GET", "/api/gaia/review")
+        assert status == 200
+        assert payload["available"] is True
+
+        status, payload = _raw_request(port, "GET", "/api/gaia/quarantine")
+        assert status == 200
+        assert payload["available"] is True
+        assert payload["count"] == 1
+
+        status, payload = _raw_request(port, "GET", "/api/gaia/trace?limit=5")
+        assert status == 200
+        assert payload["entry_count"] <= 5
+
+        status, _payload = _raw_request(port, "GET", "/api/gaia/trace?limit=0")
+        assert status == 400
+
+        status, payload = _raw_request(port, "GET", "/api/gaia/decisions")
+        assert status == 200
+        assert payload["available"] is True
+
+        status, payload = _raw_request(port, "GET", "/api/gaia/comparison?key=ep-old")
+        assert status == 200
+        assert payload["found"] is True
+        assert payload["before"]["content"]
+
+        status, _payload = _raw_request(port, "GET", "/api/gaia/comparison")
+        assert status == 400
+
+        status, payload = _raw_request(port, "GET", "/api/retrieval-explain?query=obsolete")
+        assert status == 200
+        assert payload["path"] == "keyword-only"
+        assert payload["items"]
+        assert "smart_search" in payload["disclosure"]
+
+        status, _payload = _raw_request(port, "GET", "/api/retrieval-explain")
+        assert status == 400
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_gaia_endpoints_report_unavailable_over_http_without_state(tmp_path):
+    httpd, port = _serve(_data(tmp_path))  # no gaia configured
+    try:
+        for path in (
+            "/api/gaia/status",
+            "/api/gaia/review",
+            "/api/gaia/quarantine",
+            "/api/gaia/trace",
+            "/api/gaia/decisions",
+            "/api/gaia/comparison?key=ep-1",
+        ):
+            status, payload = _raw_request(port, "GET", path)
+            assert status == 200, path  # honest data, never a crash
+            assert payload["available"] is False
+            assert payload["reason"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_admin_token_and_secrets_never_leak_in_get_responses(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()
+    httpd, port = _serve_admin(data)
+    token = httpd.admin.token
+    try:
+        for path in (
+            "/",
+            "/api/system",
+            "/api/gaia/status",
+            "/api/gaia/review",
+            "/api/gaia/quarantine",
+            "/api/gaia/trace",
+            "/api/gaia/decisions",
+            "/api/gaia/comparison?key=ep-old",
+            "/api/retrieval-explain?query=obsolete",
+            "/api/stats",
+            "/api/agent-network",
+        ):
+            status, raw = _raw_request(port, "GET", path)
+            if path == "/":
+                assert status == 200
+                continue
+            assert status == 200, path
+            blob = json.dumps(raw)
+            assert token not in blob, path
+            assert "RHIZOMA_" not in blob, path
+            assert "os.environ" not in blob, path
+        # The system readout discloses the admin mode without the token.
+        status, system = _raw_request(port, "GET", "/api/system")
+        assert system["admin"]["enabled"] is True
+        assert system["admin"]["token_header"] == "X-Rhizoma-Admin-Token"
+        assert "/api/admin/gaia/apply" in system["admin"]["mutation_routes"]
+        assert token not in json.dumps(system["admin"])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_index_html_states_the_admin_mode_limits():
+    html = studio.INDEX_HTML
+    assert "X-Rhizoma-Admin-Token" in html
+    assert "opt-in" in html.lower()
+    # The read-only default disclosure stays verbatim.
+    assert "read-only memory inspector" in html

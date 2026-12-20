@@ -81,12 +81,19 @@ surfaces the repository already ships, so adoption needs no new code:
   ``RHIZOMA_GAIA_ENABLED``), the optional agent hook is refused under
   ``localOnly`` when its endpoint is not loopback, and the deterministic path
   needs no API key and no network.
-* ``studio`` serves the read-only local web UI (audit backlog B4, S7): a
-  stdlib-only ``http.server`` app bound to loopback (a non-loopback host is
-  refused before a socket exists), serving one self-contained HTML page and
-  GET-only JSON views over the stored data -- memory graph, episode explorer,
-  timeline, contradictions, provenance, context inspector, backups and
-  retrieval stats. It writes nothing: every write method is refused with 405.
+* ``studio`` serves the local web UI (audit backlog B4/S7, control center
+  audit-v020 S3): a stdlib-only ``http.server`` app bound to loopback (a
+  non-loopback host is refused before a socket exists), serving one
+  self-contained HTML page and GET-only JSON views over the stored data --
+  memory graph, episode explorer, timeline, contradictions, provenance,
+  context inspector, backups, retrieval stats, read-only Gaia visibility
+  (status/review findings/quarantine/trace/decisions/before-after comparison)
+  and retrieval explanations. It is read-only by default: every write method
+  is refused with 405. The opt-in admin mode (``--admin``, never default)
+  prints a per-session random token to the local console -- never in the JSON
+  document, never stored, never re-served -- and gates the only two mutations,
+  Gaia plan apply and quarantine restore, through the caretaker's own guards;
+  every other write stays refused (405/403).
 
 Contract, in one paragraph: every command prints one stable JSON document on
 stdout and nothing else; errors print ``rhiz: <message>`` on stderr with an
@@ -285,6 +292,12 @@ The gaia caretaker is opt-in: its operations that write require the
 gaiaEnabled approval ('rhiz gaia provision' or RHIZOMA_GAIA_ENABLED=1), its
 agent hook is refused under localOnly when the endpoint is not loopback, and
 its deterministic path needs no API key and no network.
+
+The studio is read-only by default; its admin mode ('rhiz studio --admin') is
+opt-in per session: the CLI prints a random token to the local console --
+never stored, never logged, never re-served by any endpoint -- and only the
+allowlisted Gaia mutations (plan apply, quarantine restore) run with it,
+through the caretaker's own guards.
 """
 
 
@@ -1155,13 +1168,23 @@ def _cmd_capabilities(args: argparse.Namespace) -> int:
 
 
 def _cmd_studio(args: argparse.Namespace) -> int:
-    """``rhiz studio`` -- serve the read-only local web UI (audit B4, S7).
+    """``rhiz studio`` -- serve the local web UI (audit B4/S7, control S3).
 
     Binds loopback only (``--host`` defaults to ``127.0.0.1``; a non-loopback
     host is a usage refusal, exit 2, before a socket exists), over the store
     ``--db`` names (default: the documented ``LocalStore`` path). The command
     emits its startup document -- the bound URL -- and then serves until
-    interrupted; the studio module itself is read-only and writes nothing.
+    interrupted.
+
+    The server is read-only by default: every write method is refused. The
+    opt-in admin mode (``--admin``, never default) prints a per-session random
+    token to the local console -- never in the JSON document, never stored,
+    never re-served -- and gates the allowlisted Gaia mutations (plan apply,
+    quarantine restore) behind it. ``--gaia-state-dir`` names the caretaker
+    state (the documented default under HOME otherwise); the caretaker tends
+    the same store ``--db`` names, through gaia's own guards. The read-only
+    gaia views are enabled by ``--admin`` or ``--gaia-state-dir`` and report
+    an honest unavailable when the caretaker has never run.
     """
     from studio import (
         DEFAULT_HOST,
@@ -1169,6 +1192,7 @@ def _cmd_studio(args: argparse.Namespace) -> int:
         DEFAULT_STORE_PATH,
         StudioData,
         StudioError,
+        build_gaia,
         make_server,
     )
 
@@ -1176,15 +1200,32 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     if port < 0 or port > 65535:
         raise _Usage(f"--port must be an integer in 0..65535, got {port}")
     host = args.host if args.host else DEFAULT_HOST
+    store_path = args.db or DEFAULT_STORE_PATH
+    admin = bool(getattr(args, "admin", False))
+    gaia_state_dir = getattr(args, "gaia_state_dir", None)
+    if gaia_state_dir is not None and not str(gaia_state_dir).strip():
+        raise _Usage("--gaia-state-dir must be a non-empty path")
+    # The caretaker is opt-in: it exists for the admin mode, or for the
+    # read-only gaia views when the state dir is stated. Building it writes
+    # nothing (the store file and the state dir appear on the first gaia
+    # operation), so the default path stays byte-identical.
+    gaia = None
+    if admin or (gaia_state_dir is not None and str(gaia_state_dir).strip()):
+        try:
+            gaia = build_gaia(store_path, state_dir=gaia_state_dir)
+        except ValueError as exc:
+            # A rejected caretaker configuration is a usage error, like every
+            # other rejected option.
+            raise _Usage(str(exc))
     # The studio is inert about the backup module (the hygiene rule exempts
     # only this CLI wrapper), so the product surface injects the registry it
     # already imports: the backups view reports the shipped kinds, and the
     # single source of truth stays in the backup module.
     data = StudioData(
-        store_path=args.db or DEFAULT_STORE_PATH, backup_kinds=known_kinds()
+        store_path=store_path, backup_kinds=known_kinds(), gaia=gaia
     )
     try:
-        httpd = make_server(data, host=host, port=port)
+        httpd = make_server(data, host=host, port=port, admin=admin)
     except StudioError as exc:
         # The loopback rule: refused before a socket exists, as a usage error.
         raise _Usage(str(exc))
@@ -1198,6 +1239,11 @@ def _cmd_studio(args: argparse.Namespace) -> int:
             "pid": os.getpid(),
         }
     )
+    if admin:
+        # The per-session token goes to the local console only: never in the
+        # JSON document above (which a consumer could capture and re-serve),
+        # never stored, never logged, and never served by any endpoint.
+        print(f"admin mode: ON -- session token: {httpd.admin.token}")
     sys.stdout.flush()
     try:
         httpd.serve_forever()
@@ -1981,8 +2027,8 @@ def _build_parser() -> argparse.ArgumentParser:
     studio = sub.add_parser(
         "studio",
         help=(
-            "serve the read-only local web UI over stored data "
-            "(loopback only, stdlib only, offline)"
+            "serve the local web UI over stored data (loopback only, stdlib "
+            "only, offline; opt-in admin mode for Gaia review and approval)"
         ),
     )
     studio.add_argument(
@@ -2006,6 +2052,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "the local store path to read (default: "
             "~/.local/share/rhizoma/store.sqlite3)"
+        ),
+    )
+    studio.add_argument(
+        "--admin",
+        action="store_true",
+        help=(
+            "opt-in admin mode (never default): print a per-session random "
+            "token to this console -- never stored, never re-served -- and "
+            "accept the allowlisted Gaia mutations (plan apply, quarantine "
+            "restore) only when the client sends the token in the "
+            "X-Rhizoma-Admin-Token header; every other write stays refused"
+        ),
+    )
+    studio.add_argument(
+        "--gaia-state-dir",
+        default=None,
+        help=(
+            "the gaia caretaker state directory (default: the documented "
+            "~/.local/share/rhizoma/gaia); --admin or this flag enables the "
+            "read-only gaia views, which report an honest unavailable when "
+            "the caretaker has never run"
         ),
     )
 

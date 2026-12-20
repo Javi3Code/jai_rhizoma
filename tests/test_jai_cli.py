@@ -1397,3 +1397,266 @@ def test_search_expand_degrades_without_an_engram_store(isolated_env, tmp_path, 
     expanded = _run(["search", "--query", "deployment", "--expand"])
     assert expanded[0] == 0
     assert expanded[1] == plain[1]
+
+
+# --- studio: the opt-in admin mode wiring (audit-v020 T3/S3) -------------------------
+#
+# The CLI contract for the studio control center: ``--admin`` is opt-in per
+# session -- the per-session random token prints to the local console only,
+# never in the JSON startup document (which could be captured and re-served)
+# and never in any endpoint's JSON; the allowlisted Gaia mutations are the
+# only writes; ``--gaia-state-dir`` names the caretaker state (the documented
+# default under HOME otherwise) and ``--db`` names the store the caretaker
+# tends. Without ``--admin`` the startup behavior is byte-identical to the
+# read-only studio: no token line, GET-only server.
+
+ADMIN_TOKEN_HEADER = "X-Rhizoma-Admin-Token"
+
+
+def _studio_http(port, method, path, body=None, headers=None):
+    """One request to a running studio, as ``(status, raw_body_text)``."""
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        hdrs = dict(headers or {})
+        payload = None
+        if body is not None:
+            hdrs.setdefault("Content-Type", "application/json")
+            payload = body.encode("utf-8")
+        conn.request(method, path, body=payload, headers=hdrs)
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode("utf-8")
+    finally:
+        conn.close()
+
+
+def _serve_studio(isolated_env, extra):
+    """``rhiz studio --port 0`` plus *extra*, as a live subprocess."""
+    env = _subprocess_env(isolated_env)
+    return subprocess.Popen(
+        [sys.executable, "-m", "rhizoma_cli", "studio", "--port", "0", *extra],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        cwd=str(REPO),
+    )
+
+
+def _read_startup_document(proc):
+    """Accumulate stdout lines until the startup JSON document parses."""
+    chunks = []
+    while True:
+        line = proc.stdout.readline()
+        assert line, f"studio exited before its startup document: {proc.stderr.read()}"
+        chunks.append(line)
+        try:
+            return json.loads("".join(chunks)), "".join(chunks)
+        except json.JSONDecodeError:
+            continue
+
+
+def _terminate(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def _seed_old_note(db_path):
+    """One old, low-retention observation -- a purge candidate -- at *db_path*."""
+    from local_store import LocalStore
+    from memory_stack import Observation
+
+    store = LocalStore(db_path)
+    store.write(
+        [
+            Observation(
+                id="ep-old",
+                title="Old note",
+                content="an obsolete note from long ago",
+                source="wiki",
+                valid_from="2020-01-01T00:00:00+00:00",
+                salience=0.0,
+            )
+        ]
+    )
+    store.close()
+
+
+def test_studio_help_documents_the_admin_flags(isolated_env):
+    code, out, err = _run(["studio", "--help"])
+    assert code == 0
+    assert "--admin" in out
+    assert "--gaia-state-dir" in out
+    assert "--port" in out and "--host" in out and "--db" in out
+
+
+def test_studio_without_admin_prints_no_token_and_stays_get_only(isolated_env, tmp_path):
+    db = tmp_path / "store.sqlite3"
+    _seed_old_note(db)
+    proc = _serve_studio(isolated_env, ["--db", str(db)])
+    try:
+        document, doc_text = _read_startup_document(proc)
+        assert document["command"] == "studio"
+        # The default startup document is byte-identical to the read-only studio.
+        assert set(document) == {"command", "host", "port", "url", "pid"}
+        assert "token" not in doc_text.lower()
+        port = document["port"]
+        status, body = _studio_http(port, "GET", "/api/stats")
+        assert status == 200
+        assert json.loads(body)["path"] == str(db)  # --db resolution honored
+        # The GET-only rule holds with the new flags absent: every write 405.
+        for method, path in (
+            ("POST", "/api/admin/gaia/apply"),
+            ("POST", "/api/admin/gaia/restore"),
+            ("POST", "/api/episodes"),
+            ("PUT", "/api/episodes"),
+        ):
+            status, _body = _studio_http(port, method, path, body="{}")
+            assert status == 405, (method, path)
+        # The startup output carries no token, now or after the run ends.
+        _terminate(proc)
+        rest = proc.stdout.read()
+        assert "session token" not in doc_text + rest
+        assert "admin mode" not in (doc_text + rest).lower()
+    finally:
+        _terminate(proc)
+
+
+def test_studio_admin_prints_the_token_and_accepts_only_the_allowlisted_mutations(
+    isolated_env, tmp_path
+):
+    db = tmp_path / "store.sqlite3"
+    state_dir = tmp_path / "gaia-state"
+    _seed_old_note(db)
+    proc = _serve_studio(
+        isolated_env,
+        ["--admin", "--db", str(db), "--gaia-state-dir", str(state_dir)],
+    )
+    try:
+        document, doc_text = _read_startup_document(proc)
+        port = document["port"]
+        # The token prints to the local console -- one line, and never in the
+        # JSON document that could be captured and re-served.
+        token_line = proc.stdout.readline()
+        assert "session token" in token_line
+        token = token_line.split("session token: ", 1)[1].strip()
+        assert token
+        assert token not in doc_text
+        # The caretaker is configured over the --db store and the stated state
+        # dir: the status readout is honest before any run.
+        status, body = _studio_http(port, "GET", "/api/gaia/status")
+        assert status == 200
+        report = json.loads(body)
+        assert report["available"] is True
+        assert report["exists"] is False
+        assert token not in body
+        # A wrong token and a non-allowlisted route are refused; the
+        # allowlisted mutation runs through gaia's own guards.
+        status, _body = _studio_http(
+            port,
+            "POST",
+            "/api/admin/gaia/apply",
+            body='{"op": "cure"}',
+            headers={ADMIN_TOKEN_HEADER: "wrong"},
+        )
+        assert status == 403
+        status, _body = _studio_http(
+            port,
+            "POST",
+            "/api/episodes",
+            body="{}",
+            headers={ADMIN_TOKEN_HEADER: token},
+        )
+        assert status == 403
+        status, body = _studio_http(
+            port,
+            "POST",
+            "/api/admin/gaia/apply",
+            body='{"op": "purge"}',
+            headers={ADMIN_TOKEN_HEADER: token},
+        )
+        assert status == 200
+        assert json.loads(body)["counts"]["quarantined"] == 1
+        # The stated state dir is honored: the caretaker wrote its checkpoint
+        # and its bounded trace there, and the decision is recorded.
+        assert (state_dir / "state.json").is_file()
+        assert (state_dir / "trace.jsonl").is_file()
+        # The quarantine really holds the purged key, and the token never
+        # surfaces in any JSON readout.
+        status, body = _studio_http(port, "GET", "/api/gaia/quarantine")
+        assert status == 200
+        quarantine = json.loads(body)
+        assert [record["key"] for record in quarantine["records"]] == ["ep-old"]
+        assert token not in body
+        status, body = _studio_http(port, "GET", "/api/system")
+        assert status == 200
+        system = json.loads(body)
+        assert system["admin"]["enabled"] is True
+        assert token not in body
+    finally:
+        _terminate(proc)
+
+
+def test_studio_admin_defaults_the_gaia_state_dir_under_home(isolated_env, tmp_path):
+    db = tmp_path / "store.sqlite3"
+    _seed_old_note(db)
+    proc = _serve_studio(isolated_env, ["--admin", "--db", str(db)])
+    try:
+        document, _doc_text = _read_startup_document(proc)
+        port = document["port"]
+        token_line = proc.stdout.readline()
+        token = token_line.split("session token: ", 1)[1].strip()
+        # No --gaia-state-dir: the documented caretaker default under the
+        # isolated HOME -- never the real user's home.
+        status, body = _studio_http(port, "GET", "/api/gaia/status")
+        assert status == 200
+        assert json.loads(body)["available"] is True
+        status, _body = _studio_http(
+            port,
+            "POST",
+            "/api/admin/gaia/apply",
+            body='{"op": "purge"}',
+            headers={ADMIN_TOKEN_HEADER: token},
+        )
+        assert status == 200
+        default_dir = (
+            isolated_env / "cli-home" / ".local" / "share" / "rhizoma" / "gaia"
+        )
+        assert (default_dir / "state.json").is_file()
+    finally:
+        _terminate(proc)
+
+
+def test_studio_gaia_state_dir_flag_enables_read_only_views_without_admin(
+    isolated_env, tmp_path
+):
+    db = tmp_path / "store.sqlite3"
+    state_dir = tmp_path / "gaia-state"
+    proc = _serve_studio(
+        isolated_env, ["--db", str(db), "--gaia-state-dir", str(state_dir)]
+    )
+    try:
+        document, _doc_text = _read_startup_document(proc)
+        port = document["port"]
+        status, body = _studio_http(port, "GET", "/api/gaia/status")
+        assert status == 200
+        assert json.loads(body)["available"] is True
+        # Visibility without admin: every mutation stays refused.
+        status, _body = _studio_http(
+            port, "POST", "/api/admin/gaia/apply", body='{"op": "cure"}'
+        )
+        assert status == 405
+    finally:
+        _terminate(proc)
+
+
+def test_studio_refuses_a_blank_gaia_state_dir_with_exit_2(isolated_env):
+    code, out, err = _run(["studio", "--admin", "--gaia-state-dir", "  "])
+    assert code == 2
+    assert out == ""
+    assert "gaia-state-dir" in err

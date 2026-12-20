@@ -14,10 +14,30 @@ with inline JS/CSS and no network assets, and answers a closed set of
 to the store, the sidecars or the backups directory: it is a viewer, not a
 curation surface.
 
+The control center (audit-v020 S3): the studio grows read-only Gaia
+visibility -- ``/api/gaia/status``, ``/api/gaia/review``,
+``/api/gaia/quarantine``, ``/api/gaia/trace``, ``/api/gaia/decisions`` and
+``/api/gaia/comparison`` -- over the real caretaker state, reporting an
+honest ``unavailable`` when gaia never ran instead of inventing data, and
+``/api/retrieval-explain``, which explains why each memory is retrieved
+(matched terms, score, rank, component evidence) and discloses the
+keyword-only parity limit. On top of that sits the **opt-in admin mode**
+(``make_server(..., admin=True)``, never default): a per-session random
+token printed by the CLI and sent in ``X-Rhizoma-Admin-Token`` gates the
+only two mutations the admin mode can perform -- applying a Gaia plan
+(``cure``/``reorder``/``purge``, each through the caretaker's own guards:
+reversibility, budgets, the single-flight lock) and restoring a quarantine
+item -- behind a non-loopback Host/Origin refusal on every request. Without
+the flag or a valid token every mutating request stays refused (405/403) and
+the store is unchanged.
+
 The seam: ``make_server``/``serve`` take a *data provider* -- any object with
-the eleven read methods ``StudioData`` ships (``graph``, ``episodes``,
-``episode``, ``timeline``, ``contradictions``, ``provenance``, ``context``,
-``backups``, ``stats``, ``agent_network``, ``system``). Tests inject a fake
+the read methods ``StudioData`` ships: the eleven original read methods
+(``graph``, ``episodes``, ``episode``, ``timeline``, ``contradictions``,
+``provenance``, ``context``, ``backups``, ``stats``, ``agent_network``,
+``system``) plus the control-center read methods (``gaia_status``,
+``gaia_review``, ``gaia_quarantine``, ``gaia_trace``, ``gaia_decisions``,
+``gaia_comparison``, ``retrieval_explain``). Tests inject a fake
 provider (or a fake store behind the real provider) without SQLite. ``StudioData`` is the shipped provider: it
 reads the store through ``SqliteStoreView`` (a read-only sqlite view over the
 ``LocalStore`` file, refusing an unknown schema version loudly, the shipped
@@ -67,19 +87,22 @@ Deliberate limits, stated so they are not mistaken for coverage:
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
 import socket
 import sqlite3
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from candidate_store import keyword_score, normalize_scope
 from contradiction import load_invalidations, resolve_invalidations_path
 from context_builder import build_context
+from gaia import GaiaError, GaiaLockError
 from local_store import SCHEMA_VERSION as STORE_SCHEMA_VERSION, TABLE_NAME
 from memory_graph import MEMORY_GRAPH_FILENAME, resolve_memory_graph_path
 from memory_transactive import (
@@ -91,15 +114,21 @@ from memory_transactive import (
 from rhizoma import load_provenance, note_terms
 
 __all__ = [
+    "ADMIN_APPLY_OPS",
+    "ADMIN_MUTATION_ROUTES",
+    "ADMIN_TOKEN_HEADER",
     "DEFAULT_HOST",
     "DEFAULT_PORT",
     "DEFAULT_STORE_PATH",
     "LOOPBACK_HOSTS",
     "STORE_SCHEMA_VERSION",
+    "AdminMode",
     "StudioData",
     "StudioError",
     "SqliteStoreView",
+    "build_gaia",
     "make_server",
+    "new_admin_token",
     "serve",
     "validate_host",
 ]
@@ -116,6 +145,31 @@ DEFAULT_STORE_PATH = "~/.local/share/rhizoma/store.sqlite3"
 # of 127.0.0.0/8 are refused on purpose -- the tool binds the one address the
 # documentation names, and a wider range is a decision, not a default.
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+# The opt-in admin mode (audit-v020 S3): never default. The client sends the
+# per-session random token in this header; the allowlisted mutations below
+# are the ONLY writes the admin mode can perform, and each one runs through
+# the caretaker's own guards (reversibility, budgets, the single-flight
+# lock). Physical deletion (gaia ``expire``) and undo are never exposed here.
+ADMIN_TOKEN_HEADER = "X-Rhizoma-Admin-Token"
+ADMIN_MUTATION_ROUTES: Tuple[str, ...] = (
+    "/api/admin/gaia/apply",
+    "/api/admin/gaia/restore",
+)
+ADMIN_APPLY_OPS: Tuple[str, ...] = ("cure", "reorder", "purge")
+
+# The bounded shapes of the admin and read surfaces.
+MAX_ADMIN_BODY_BYTES = 64 * 1024
+MAX_RESTORE_KEYS = 100
+MAX_KEY_LENGTH = 256
+MAX_TRACE_LIMIT = 200
+DEFAULT_EXPLAIN_MAX_ITEMS = 20
+MAX_EXPLAIN_MAX_ITEMS = 100
+
+LOOPBACK_CLIENT_ERROR = (
+    "studio serves loopback clients only: the Host/Origin headers must "
+    "name a loopback host"
+)
 
 
 class StudioError(RuntimeError):
@@ -318,6 +372,7 @@ class StudioData:
         provenance_path: Any = None,
         backups_dir: Any = None,
         backup_kinds: Any = None,
+        gaia: Any = None,
     ) -> None:
         self._store = (
             store
@@ -364,6 +419,31 @@ class StudioData:
         # backup module itself, so a bare StudioData reports an empty registry
         # rather than a restated copy that could drift.
         self._backup_kinds = list(backup_kinds) if backup_kinds else []
+        # The caretaker the gaia views read (audit-v020 S3): injected, never
+        # constructed here -- a provider without it reports the honest
+        # unavailable readouts instead of inventing gaia state.
+        self._gaia = gaia
+
+    @property
+    def gaia(self) -> Any:
+        """The Gaia caretaker this provider reads, or ``None``."""
+        return self._gaia
+
+    def admin_gaia(self) -> Any:
+        """A caretaker engine bound to the calling thread, for admin writes.
+
+        ``LocalStore`` caches its writable sqlite connection in the thread
+        that first writes, and the HTTP server runs requests on worker
+        threads: an admin mutation must therefore run over a freshly built
+        engine -- the same store path, the same caretaker state dir and the
+        same configuration -- constructed in the request thread. The read
+        paths keep using the injected engine, whose reads open short-lived
+        connections; the engine's guards run untouched either way.
+        """
+        if self._gaia is None:
+            return None
+        store_path = getattr(self._gaia.store, "path", None)
+        return build_gaia(store_path, config=self._gaia.config)
 
     # -- the views ----------------------------------------------------------
 
@@ -632,6 +712,264 @@ class StudioData:
             },
         }
 
+    # -- the gaia visibility and the retrieval explanation (audit-v020 S3) ----
+
+    def _gaia_unavailable(self, reason: str) -> Dict[str, Any]:
+        return {"available": False, "reason": reason}
+
+    def _gaia_gate(self) -> Tuple[Any, Optional[Dict[str, Any]]]:
+        """The caretaker, or the honest unavailability when it never ran.
+
+        A read view never creates gaia state: with no state directory the
+        caretaker has never run, and the view reports that instead of
+        inventing data (or creating the very directory it would read).
+        """
+        if self._gaia is None:
+            return None, self._gaia_unavailable(
+                "no gaia caretaker is configured for this studio session; "
+                "the gaia readout is unavailable"
+            )
+        if not self._gaia.root.is_dir():
+            return None, self._gaia_unavailable(
+                "the gaia state directory does not exist yet; gaia has never "
+                "run and read views never create state"
+            )
+        return self._gaia, None
+
+    def gaia_status(self) -> Dict[str, Any]:
+        """The caretaker state readout; ``status()`` creates nothing."""
+        if self._gaia is None:
+            return self._gaia_unavailable(
+                "no gaia caretaker is configured for this studio session; "
+                "the gaia readout is unavailable"
+            )
+        report = self._gaia.status()
+        report["available"] = True
+        return report
+
+    def gaia_review(self) -> Dict[str, Any]:
+        """The read-only findings pass (the plan preview).
+
+        ``gaia.review()`` never mutates the memory store (``store_mutated:
+        False`` is its own contract); it advances the caretaker's resumable
+        cursor and appends to its bounded trace, which is gaia's documented
+        behaviour, reused untouched -- never bypassed or reimplemented.
+        """
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        report = gaia.review()
+        report["available"] = True
+        return report
+
+    def gaia_quarantine(self) -> Dict[str, Any]:
+        """The quarantine listing: record metadata only, never content.
+
+        The shipped reader ``gaia._quarantine_records`` is the one operation
+        that produces the listing (gaia ships no public quarantine list); the
+        view strips the record's content copies -- the store view already
+        serves what the store holds, and the listing never adds a second copy.
+        """
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        records = [
+            {
+                "key": record.get("key"),
+                "reason": record.get("reason"),
+                "created_at": record.get("created_at"),
+                "expires_at": record.get("expires_at"),
+                "restored_at": record.get("restored_at"),
+                "undone_at": record.get("undone_at"),
+                "backup": record.get("backup"),
+                "run_id": record.get("run_id"),
+            }
+            for _, record in gaia._quarantine_records()
+        ]
+        return {
+            "available": True,
+            "count": len(records),
+            "records": records,
+            "note": "the listing carries the record metadata only; the "
+                    "quarantine record's content copies stay inside the "
+                    "caretaker state, and the store view already serves what "
+                    "the store holds",
+        }
+
+    def gaia_trace(self, limit: int = 20) -> Dict[str, Any]:
+        """The bounded recent trace; trace records never carry memory content."""
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        _validate_limit(limit)
+        report = gaia.trace(limit=limit)
+        report["available"] = True
+        return report
+
+    def gaia_decisions(self, limit: int = 50) -> Dict[str, Any]:
+        """The decision visualization payload: why each item was acted on.
+
+        The reasons come from the caretaker's bounded trace (purge reasons,
+        restore sources, cure kinds, reorder actions) -- bounded history only,
+        no full memory content copies beyond what the store already shows.
+        """
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        _validate_limit(limit)
+        trace = gaia.trace(limit=limit)
+        return {
+            "available": True,
+            "note": "decision reasons from the caretaker's bounded trace: "
+                    "why each item was flagged, purged or restored. Bounded "
+                    "history only -- trace records never carry memory content.",
+            "entries": [
+                {
+                    "ts": entry.get("ts"),
+                    "run_id": entry.get("run_id"),
+                    "op": entry.get("op"),
+                    "target": entry.get("target"),
+                    "outcome": entry.get("outcome"),
+                    "detail": entry.get("detail"),
+                }
+                for entry in trace["entries"]
+            ],
+            "summary": trace["summary"],
+        }
+
+    def gaia_comparison(self, key: str) -> Dict[str, Any]:
+        """The before/after comparison for one key: what changes.
+
+        ``before`` is the state the caretaker recorded when it acted (the
+        quarantine record's observation); ``after`` is the row as stored now,
+        through the read-only store view. No content copies beyond what the
+        store already serves.
+        """
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("gaia comparison needs a non-empty memory id")
+        if len(key) > MAX_KEY_LENGTH:
+            raise ValueError(
+                f"comparison keys are limited to {MAX_KEY_LENGTH} characters"
+            )
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        before = None
+        quarantine = None
+        found = False
+        for _, record in gaia._quarantine_records():
+            if record.get("key") == key:
+                found = True
+                observation = record.get("observation")
+                before = (
+                    dict(observation)
+                    if isinstance(observation, Mapping)
+                    else {"content": record.get("content")}
+                )
+                quarantine = {
+                    "reason": record.get("reason"),
+                    "created_at": record.get("created_at"),
+                    "expires_at": record.get("expires_at"),
+                    "restored_at": record.get("restored_at"),
+                    "undone_at": record.get("undone_at"),
+                    "backup": record.get("backup"),
+                    "run_id": record.get("run_id"),
+                }
+                break
+        after = self._store.row(key)
+        if not found:
+            status = "in-store" if after is not None else "no-record"
+        elif quarantine.get("undone_at") is not None:
+            status = "undone"
+        elif quarantine.get("restored_at") is not None:
+            status = "restored"
+        else:
+            status = "quarantined"
+        return {
+            "available": True,
+            "key": key,
+            "found": found,
+            "status": status,
+            "before": before,
+            "after": after,
+            "quarantine": quarantine,
+            "explanation": "before is the state the caretaker recorded when "
+                           "it acted; after is the row as stored now (read-only "
+                           "store view); no content copies beyond what the "
+                           "store already serves",
+        }
+
+    def retrieval_explain(
+        self, query: str, max_items: int = DEFAULT_EXPLAIN_MAX_ITEMS
+    ) -> Dict[str, Any]:
+        """Why each memory is retrieved for *query*, with the keyword evidence.
+
+        The explanation is the shipped keyword path itself: ``note_terms``
+        tokenises the query and ``candidate_store.keyword_score`` scores each
+        row (one point per term/column match -- the SQL's own math), so every
+        item names its matched terms and where they matched. It discloses the
+        parity limit plainly: this is the keyword path, not the full semantic
+        pipeline, so Studio's output may differ from what MCP ``smart_search``
+        would actually return.
+        """
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("retrieval explanation needs a non-empty query")
+        if (
+            isinstance(max_items, bool)
+            or not isinstance(max_items, int)
+            or max_items < 1
+            or max_items > MAX_EXPLAIN_MAX_ITEMS
+        ):
+            raise ValueError(
+                "retrieval explanation max_items must be an integer within "
+                f"1..{MAX_EXPLAIN_MAX_ITEMS}, got {max_items!r}"
+            )
+        terms = note_terms(query)
+        scored: List[Dict[str, Any]] = []
+        for row in self._store.rows():
+            title = str(row.get("title") or "")
+            content = str(row.get("content") or "")
+            matched: List[Dict[str, Any]] = []
+            for term in terms:
+                in_title = term in title.lower()
+                in_content = term in content.lower()
+                if in_title or in_content:
+                    matched.append(
+                        {"term": term, "in_title": in_title, "in_content": in_content}
+                    )
+            if not matched:
+                continue
+            scored.append(
+                {
+                    "id": row.get("id"),
+                    "title": title,
+                    "score": keyword_score(terms, title, content),
+                    "matched_terms": matched,
+                }
+            )
+        scored.sort(key=lambda item: (-item["score"], str(item["id"])))
+        total = len(scored)
+        returned = scored[:max_items]
+        return {
+            "query": query,
+            "path": "keyword-only",
+            "disclosure": (
+                "This explanation ranks stored rows with the shipped keyword "
+                "path (note_terms + candidate_store.keyword_score), not the "
+                "full semantic pipeline: no provider is consulted and no "
+                "network is touched, so what Studio shows may differ from the "
+                "context the agent would actually retrieve through MCP "
+                "smart_search."
+            ),
+            "terms": terms,
+            "items": [
+                dict(item, rank=index + 1) for index, item in enumerate(returned)
+            ],
+            "matched": total,
+            "returned": len(returned),
+            "capped": total > len(returned),
+        }
+
     # -- internals ------------------------------------------------------------
 
     def _relations(self) -> List[Dict[str, Any]]:
@@ -703,6 +1041,131 @@ def _knows_record(row: Dict[str, Any], owner: str) -> KnowsRecord:
     )
 
 
+def _validate_limit(limit: Any, *, maximum: int = MAX_TRACE_LIMIT) -> int:
+    """A bounded positive integer, or a loud ``ValueError``."""
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 1
+        or limit > maximum
+    ):
+        raise ValueError(
+            f"limit must be an integer within 1..{maximum}, got {limit!r}"
+        )
+    return limit
+
+
+# --- the opt-in admin mode and the caretaker factory (audit-v020 S3) -------------------
+
+
+def new_admin_token() -> str:
+    """A fresh per-session random admin token (URL-safe, 32 bytes)."""
+    return secrets.token_urlsafe(32)
+
+
+class AdminMode:
+    """The opt-in admin session: a per-session random token, never default.
+
+    The product CLI prints the token when it starts an admin-mode server; a
+    client sends it in the ``X-Rhizoma-Admin-Token`` header. Without a valid
+    token every mutating request is refused and the store is untouched. The
+    token is never served by any GET endpoint, never logged and never stored.
+    """
+
+    def __init__(self, token: Any = None) -> None:
+        if token is None:
+            token = new_admin_token()
+        if not isinstance(token, str) or not token.strip():
+            raise StudioError(
+                "the admin token must be a non-empty string or None, got "
+                f"{token!r}"
+            )
+        self.token = token
+
+
+def build_gaia(
+    store_path: Any = None, *, state_dir: Any = None, config: Any = None
+):
+    """The Gaia caretaker the studio's gaia views and admin mutations use.
+
+    Lazy imports: studio stays inert about the caretaker on the default path,
+    and the engine is constructed only when a host (the CLI's admin mode)
+    asks for it. The store is a real ``LocalStore`` over *store_path* and the
+    caretaker state lives under *state_dir* (the documented gaia default when
+    unstated); *config* reuses an existing caretaker configuration instead of
+    building defaults -- every gaia guard (reversibility, budgets, the
+    single-flight lock) runs untouched inside ``gaia`` itself; studio never
+    bypasses them.
+    """
+    from gaia import DEFAULT_STATE_DIR, Gaia, GaiaConfig
+    from local_store import LocalStore
+
+    path = str(store_path) if store_path is not None else DEFAULT_STORE_PATH
+    if config is not None:
+        engine_config = config
+    else:
+        directory = (
+            str(state_dir) if state_dir is not None else DEFAULT_STATE_DIR
+        )
+        engine_config = GaiaConfig(state_dir=directory, store_path=path)
+    store = LocalStore(path)
+    return Gaia(store, config=engine_config)
+
+
+def _admin_apply(gaia: Any, payload: Mapping) -> Dict[str, Any]:
+    """One allowlisted plan apply: the caretaker's own operation, untouched."""
+    op = payload.get("op")
+    if not isinstance(op, str) or op not in ADMIN_APPLY_OPS:
+        raise ValueError(
+            "op must be one of " + ", ".join(ADMIN_APPLY_OPS) + f", got {op!r}"
+        )
+    report = {"cure": gaia.cure, "reorder": gaia.reorder, "purge": gaia.purge}[op]()
+    report = dict(report)
+    report["admin"] = {"applied_via": "studio", "op": op}
+    return report
+
+
+def _admin_restore(gaia: Any, payload: Mapping) -> Dict[str, Any]:
+    """The allowlisted quarantine restore: strictly validated keys, then
+    ``gaia.restore`` -- the record, the trace and the counters are gaia's own,
+    so the decision is recorded by the caretaker itself."""
+    keys = payload.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("keys must be a non-empty list of memory ids")
+    if len(keys) > MAX_RESTORE_KEYS:
+        raise ValueError(f"keys carries more than {MAX_RESTORE_KEYS} ids")
+    cleaned: List[str] = []
+    for key in keys:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("every restore key must be a non-empty string")
+        if len(key) > MAX_KEY_LENGTH:
+            raise ValueError(
+                f"restore keys are limited to {MAX_KEY_LENGTH} characters"
+            )
+        if any(char in key for char in ("\x00", "/", "\\")):
+            # Quarantine files are sha256-named, so a key can never reach the
+            # filesystem -- the refusal keeps the surface strict anyway.
+            raise ValueError("restore keys carry path characters; refused")
+        if key not in cleaned:
+            cleaned.append(key)
+    return dict(gaia.restore(cleaned))
+
+
+def _admin_report(server: Any) -> Dict[str, Any]:
+    """The admin disclosure for ``/api/system`` -- the mode and the allowlist,
+    never the token itself."""
+    admin = getattr(server, "admin", None)
+    return {
+        "enabled": admin is not None,
+        "token_header": ADMIN_TOKEN_HEADER,
+        "mutation_routes": list(ADMIN_MUTATION_ROUTES),
+        "apply_ops": list(ADMIN_APPLY_OPS),
+        "note": "admin mode is opt-in per session: the CLI prints a random "
+                "token at startup and only the allowlisted Gaia mutations "
+                "above are accepted with it; every other write stays refused.",
+    }
+
+
 # --- the HTTP layer ----------------------------------------------------------------------
 
 INDEX_HTML = """<!doctype html>
@@ -744,6 +1207,7 @@ INDEX_HTML = """<!doctype html>
   <h1>Rhizoma Studio</h1>
   <p>read-only local view over stored memory &mdash; loopback only, offline, GET only</p>
   <p>Studio is a read-only memory inspector: it cannot edit memories, resolve contradictions, restore backups, modify relations or agent memory.</p>
+  <p>Gaia review, plan approval, quarantine restore and before/after comparison live behind an opt-in admin mode: a per-session random token in the X-Rhizoma-Admin-Token header, never default; without it every write is refused.</p>
 </header>
 <nav id="nav">
   <button data-view="graph">graph</button>
@@ -756,6 +1220,8 @@ INDEX_HTML = """<!doctype html>
   <button data-view="stats">stats</button>
   <button data-view="agent-network">agent network</button>
   <button data-view="system">system</button>
+  <button data-view="gaia">gaia</button>
+  <button data-view="why-retrieved">why retrieved</button>
 </nav>
 <main id="view"><p class="muted">loading&hellip;</p></main>
 <script>
@@ -771,6 +1237,20 @@ function esc(value) {
 
 async function api(path) {
   const response = await fetch(path);
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error((payload && payload.error) || ("HTTP " + response.status));
+  }
+  return payload;
+}
+
+async function apiPost(path, body, token) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json",
+               "X-Rhizoma-Admin-Token": token },
+    body: JSON.stringify(body)
+  });
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
     throw new Error((payload && payload.error) || ("HTTP " + response.status));
@@ -911,7 +1391,73 @@ const views = {
         Object.entries(server),
         (pair) => "<tr><td>" + esc(pair[0]) + "</td><td>" +
           esc(Array.isArray(pair[1]) ? pair[1].join(", ") : pair[1]) + "</td></tr>"
-      );
+      ) +
+      "<h3>admin mode</h3>" + (report.admin && report.admin.enabled
+        ? '<p class="muted">admin mode is ON for this session: the CLI printed a random token at startup; it is never stored or logged. Only the allowlisted mutations below are accepted with it (' + esc(report.admin.mutation_routes.join(", ")) + ").</p>" +
+          '<div class="row"><input id="admin-token" type="password" placeholder="' + esc(report.admin.token_header) + '" size="32"></div>' +
+          '<div class="row"><select id="admin-op">' +
+            report.admin.apply_ops.map((op) => "<option>" + esc(op) + "</option>").join("") +
+          '</select><button id="admin-apply">apply plan</button></div>' +
+          '<div class="row"><input id="admin-keys" placeholder="quarantine key to restore" size="32">' +
+          '<button id="admin-restore">restore item</button></div>' +
+          '<div id="admin-result"></div>'
+        : '<p class="muted">admin mode is off: this server is the read-only inspector. The opt-in admin flag enables the allowlisted Gaia mutations (plan apply, quarantine restore) behind a per-session token; without it every write is refused.</p>');
+  },
+  async gaia() {
+    const status = await api("/api/gaia/status");
+    if (status.available === false) {
+      return "<h2>gaia</h2><p class=\"muted\">unavailable: " + esc(status.reason) + "</p>";
+    }
+    let html = "<h2>gaia</h2>" +
+      '<p class="muted">state dir: ' + esc(status.state_dir) + " &mdash; " +
+      (status.exists ? "caretaker state present" : "caretaker has never run") + "</p>" +
+      "<h3>status</h3>" + table(["key", "value"], [
+        { key: "cursor", value: JSON.stringify(status.cursor) },
+        { key: "last_run", value: status.last_run ? status.last_run.run_id : "" },
+        { key: "footprint_bytes", value: status.footprint.total_bytes },
+        { key: "quarantine_records", value: status.quarantine.records },
+        { key: "lock_held", value: status.lock.held }
+      ], (row) => "<tr><td>" + esc(row.key) + "</td><td>" + esc(row.value) + "</td></tr>");
+    const review = await api("/api/gaia/review");
+    html += "<h3>review findings (plan preview)</h3>";
+    if (review.available) {
+      html += '<p class="muted">findings over the bounded window; the pass never mutates the memory store (store_mutated: false) -- it advances the caretaker\'s resumable cursor</p>' +
+        table(["kind", "count"], Object.entries(review.counts).map(([kind, count]) => ({ kind, count })),
+          (row) => "<tr><td>" + esc(row.kind) + "</td><td>" + esc(row.count) + "</td></tr>");
+    } else {
+      html += '<p class="muted">unavailable: ' + esc(review.reason) + "</p>";
+    }
+    const quarantine = await api("/api/gaia/quarantine");
+    html += "<h3>quarantine</h3>";
+    if (quarantine.available) {
+      html += table(["key", "reason", "created_at", "expires_at", "restored_at"],
+        quarantine.records,
+        (row) => "<tr><td>" + esc(row.key) + "</td><td>" + esc(row.reason) + "</td><td>" +
+          esc(row.created_at) + "</td><td>" + esc(row.expires_at) + "</td><td>" +
+          esc(row.restored_at) + "</td></tr>");
+    } else {
+      html += '<p class="muted">unavailable: ' + esc(quarantine.reason) + "</p>";
+    }
+    const decisions = await api("/api/gaia/decisions");
+    html += "<h3>decision history (bounded)</h3>";
+    if (decisions.available) {
+      html += '<p class="muted">' + esc(decisions.note) + "</p>" +
+        table(["ts", "op", "target", "outcome", "detail"], decisions.entries,
+          (row) => "<tr><td>" + esc(row.ts) + "</td><td>" + esc(row.op) + "</td><td>" +
+            esc(row.target) + "</td><td>" + esc(row.outcome) + "</td><td>" +
+            esc(JSON.stringify(row.detail)) + "</td></tr>");
+    } else {
+      html += '<p class="muted">unavailable: ' + esc(decisions.reason) + "</p>";
+    }
+    return html + "<h3>before/after comparison</h3>" +
+      '<div class="row"><input id="cmp-key" placeholder="memory id" size="30">' +
+      '<button id="cmp-go">compare</button></div><div id="cmp-result"></div>';
+  },
+  async "why-retrieved"() {
+    return "<h2>why each memory is retrieved</h2>" +
+      '<p class="muted">keyword matching over the stored text, not the full semantic pipeline: this explanation may not match what MCP smart_search would return.</p>' +
+      '<div class="row"><input id="why-query" placeholder="query" size="40">' +
+      '<button id="why-go">explain</button></div><div id="why-result"></div>';
   },
 };
 
@@ -970,6 +1516,65 @@ function wireView(name) {
       }
     });
   }
+  if (name === "gaia") {
+    main.querySelector("#cmp-go").addEventListener("click", async () => {
+      const target = main.querySelector("#cmp-result");
+      const key = main.querySelector("#cmp-key").value.trim();
+      if (!key) return;
+      try {
+        const report = await api("/api/gaia/comparison?key=" + encodeURIComponent(key));
+        target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+      } catch (error) {
+        target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+      }
+    });
+  }
+  if (name === "why-retrieved") {
+    main.querySelector("#why-go").addEventListener("click", async () => {
+      const target = main.querySelector("#why-result");
+      const query = main.querySelector("#why-query").value.trim();
+      if (!query) return;
+      try {
+        const report = await api("/api/retrieval-explain?query=" + encodeURIComponent(query));
+        target.innerHTML = '<p class="muted">' + esc(report.disclosure) + "</p>" +
+          table(["rank", "id", "title", "score", "matched terms"], report.items,
+            (item) => "<tr><td>" + esc(item.rank) + "</td><td>" + esc(item.id) + "</td><td>" +
+              esc(item.title) + "</td><td>" + esc(item.score) + "</td><td>" +
+              esc(item.matched_terms.map((m) => m.term + (m.in_title ? " (title)" : "") +
+                (m.in_content ? " (content)" : "")).join(", ")) + "</td></tr>");
+      } catch (error) {
+        target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+      }
+    });
+  }
+  if (name === "system") {
+    const apply = main.querySelector("#admin-apply");
+    if (apply) {
+      apply.addEventListener("click", async () => {
+        const target = main.querySelector("#admin-result");
+        const token = main.querySelector("#admin-token").value.trim();
+        const op = main.querySelector("#admin-op").value;
+        try {
+          const report = await apiPost("/api/admin/gaia/apply", { op }, token);
+          target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+        } catch (error) {
+          target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+        }
+      });
+      main.querySelector("#admin-restore").addEventListener("click", async () => {
+        const target = main.querySelector("#admin-result");
+        const token = main.querySelector("#admin-token").value.trim();
+        const key = main.querySelector("#admin-keys").value.trim();
+        if (!key) return;
+        try {
+          const report = await apiPost("/api/admin/gaia/restore", { keys: [key] }, token);
+          target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+        } catch (error) {
+          target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+        }
+      });
+    }
+  }
 }
 
 nav.addEventListener("click", (event) => {
@@ -1020,9 +1625,50 @@ def _make_handler(studio_data: Any):
             self.end_headers()
             self.wfile.write(body)
 
+        # -- the loopback client rule (audit-v020 S3) --------------------------
+
+        def _loopback_client(self) -> bool:
+            """True when the Host (and any Origin) header names a loopback host.
+
+            The refusal is DNS-rebinding defence on every request: a browser
+            page on another origin must not read or mutate the loopback tool
+            by resolving its own hostname to 127.0.0.1.
+            """
+            host_header = self.headers.get("Host")
+            if not host_header:
+                return False
+            value = host_header.strip()
+            if value.startswith("["):
+                end = value.find("]")
+                if end == -1:
+                    return False
+                head = value[1:end]
+                rest = value[end + 1 :]
+                if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+                    return False
+            elif ":" in value:
+                head, _, port = value.rpartition(":")
+                if port and not port.isdigit():
+                    return False
+            else:
+                head = value
+            if head.strip().lower() not in LOOPBACK_HOSTS:
+                return False
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in ("http", "https"):
+                return False
+            hostname = parsed.hostname
+            return bool(hostname) and hostname.strip().lower() in LOOPBACK_HOSTS
+
         # -- routing ---------------------------------------------------------
 
         def do_GET(self) -> None:  # noqa: N802 (http.server's name)
+            if not self._loopback_client():
+                self._send_json({"error": LOOPBACK_CLIENT_ERROR}, status=403)
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             try:
@@ -1053,9 +1699,30 @@ def _make_handler(studio_data: Any):
                 elif path == "/api/agent-network":
                     self._send_json(studio_data.agent_network())
                 elif path == "/api/system":
-                    self._send_json(studio_data.system())
+                    report = studio_data.system()
+                    report["admin"] = _admin_report(self.server)
+                    self._send_json(report)
+                elif path == "/api/gaia/status":
+                    self._send_json(studio_data.gaia_status())
+                elif path == "/api/gaia/review":
+                    self._send_json(studio_data.gaia_review())
+                elif path == "/api/gaia/quarantine":
+                    self._send_json(studio_data.gaia_quarantine())
+                elif path == "/api/gaia/trace":
+                    self._gaia_trace(parsed.query)
+                elif path == "/api/gaia/decisions":
+                    self._gaia_decisions(parsed.query)
+                elif path == "/api/gaia/comparison":
+                    self._gaia_comparison(parsed.query)
+                elif path == "/api/retrieval-explain":
+                    self._retrieval_explain(parsed.query)
                 else:
                     self._send_json({"error": f"no route: {path}"}, status=404)
+            except GaiaError as exc:
+                # A caretaker refusal (the single-flight lock, a budget, a
+                # corrupt state) is data: a 409/500 naming it, never a crash.
+                status = 409 if isinstance(exc, GaiaLockError) else 500
+                self._send_json({"error": str(exc)}, status=status)
             except (ValueError, OSError) as exc:
                 # A provider failure is data: a 500 naming it, never a crash.
                 self._send_json({"error": str(exc)}, status=500)
@@ -1087,21 +1754,182 @@ def _make_handler(studio_data: Any):
                 return
             self._send_json(studio_data.context(query, max_tokens=max_tokens))
 
-        # The read-only rule: every write method is refused with 405.
-        do_POST = _refuse_write  # noqa: N815 (http.server's name)
-        do_PUT = _refuse_write  # noqa: N815
+        def _bounded_int(
+            self, query_string: str, name: str, default: int, maximum: int
+        ) -> Optional[int]:
+            """A bounded integer query parameter, or ``None`` after a 400."""
+            raw = (urllib.parse.parse_qs(query_string).get(name) or [str(default)])[0]
+            try:
+                value = int(raw)
+            except ValueError:
+                self._send_json(
+                    {"error": f"{name} must be an integer, got {raw!r}"}, status=400
+                )
+                return None
+            if value < 1 or value > maximum:
+                self._send_json(
+                    {"error": f"{name} must be within 1..{maximum}, got {value}"},
+                    status=400,
+                )
+                return None
+            return value
+
+        def _gaia_trace(self, query_string: str) -> None:
+            limit = self._bounded_int(query_string, "limit", 20, MAX_TRACE_LIMIT)
+            if limit is None:
+                return
+            self._send_json(studio_data.gaia_trace(limit=limit))
+
+        def _gaia_decisions(self, query_string: str) -> None:
+            limit = self._bounded_int(query_string, "limit", 50, MAX_TRACE_LIMIT)
+            if limit is None:
+                return
+            self._send_json(studio_data.gaia_decisions(limit=limit))
+
+        def _gaia_comparison(self, query_string: str) -> None:
+            key = (urllib.parse.parse_qs(query_string).get("key") or [""])[0]
+            if not key.strip():
+                self._send_json({"error": "missing key"}, status=400)
+                return
+            if len(key) > MAX_KEY_LENGTH:
+                self._send_json(
+                    {"error": f"key is limited to {MAX_KEY_LENGTH} characters"},
+                    status=400,
+                )
+                return
+            self._send_json(studio_data.gaia_comparison(key))
+
+        def _retrieval_explain(self, query_string: str) -> None:
+            params = urllib.parse.parse_qs(query_string)
+            query = (params.get("query") or [""])[0].strip()
+            if not query:
+                self._send_json({"error": "missing query"}, status=400)
+                return
+            max_items = self._bounded_int(
+                query_string, "max_items", DEFAULT_EXPLAIN_MAX_ITEMS,
+                MAX_EXPLAIN_MAX_ITEMS,
+            )
+            if max_items is None:
+                return
+            self._send_json(
+                studio_data.retrieval_explain(query, max_items=max_items)
+            )
+
+        # -- the opt-in admin mode (audit-v020 S3) ------------------------------
+
+        def _admin_body(self) -> Dict[str, Any]:
+            """The request body as a JSON object, strictly bounded."""
+            length = self.headers.get("Content-Length")
+            try:
+                size = int(length or 0)
+            except ValueError:
+                raise ValueError(
+                    "admin request Content-Length must be an integer"
+                ) from None
+            if size < 0 or size > MAX_ADMIN_BODY_BYTES:
+                raise ValueError(
+                    f"admin request body must be within 0..{MAX_ADMIN_BODY_BYTES} "
+                    f"bytes, got {size}"
+                )
+            raw = self.rfile.read(size) if size > 0 else b""
+            try:
+                payload = json.loads(raw.decode("utf-8")) if raw else None
+            except (ValueError, UnicodeDecodeError):
+                raise ValueError("admin request body must be valid JSON") from None
+            if not isinstance(payload, dict):
+                raise ValueError("admin request body must be a JSON object")
+            return payload
+
+        def do_POST(self) -> None:  # noqa: N802 (http.server's name)
+            if not self._loopback_client():
+                self._send_json({"error": LOOPBACK_CLIENT_ERROR}, status=403)
+                return
+            admin = getattr(self.server, "admin", None)
+            if admin is None:
+                # Read-only by construction: every write method is refused.
+                self._refuse_write()
+                return
+            provided = self.headers.get(ADMIN_TOKEN_HEADER)
+            if not isinstance(provided, str) or not hmac.compare_digest(
+                provided.encode("utf-8"), admin.token.encode("utf-8")
+            ):
+                self._send_json(
+                    {"error": "admin mode requires the per-session token in "
+                              "the " + ADMIN_TOKEN_HEADER + " header"},
+                    status=403,
+                )
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            if path not in ADMIN_MUTATION_ROUTES:
+                self._send_json(
+                    {"error": f"{path} is not an allowlisted admin mutation; "
+                              "allowed: " + ", ".join(ADMIN_MUTATION_ROUTES)},
+                    status=403,
+                )
+                return
+            admin_gaia_fn = getattr(studio_data, "admin_gaia", None)
+            if callable(admin_gaia_fn):
+                gaia = admin_gaia_fn()
+            else:
+                gaia = getattr(studio_data, "gaia", None)
+            if gaia is None:
+                self._send_json(
+                    {"error": "the gaia caretaker is unavailable for this "
+                              "studio session; admin mutations refuse"},
+                    status=503,
+                )
+                return
+            try:
+                payload = self._admin_body()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            try:
+                if path == "/api/admin/gaia/apply":
+                    report = _admin_apply(gaia, payload)
+                else:
+                    report = _admin_restore(gaia, payload)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except GaiaLockError as exc:
+                # The single-flight refusal: a live caretaker run holds it.
+                self._send_json({"error": str(exc)}, status=409)
+            except GaiaError as exc:
+                self._send_json({"error": str(exc)}, status=500)
+            else:
+                self._send_json(report)
+
+        # The read-only rule: every write method is refused with 405. The admin
+        # mode adds exactly the two allowlisted POST mutations above; PUT,
+        # DELETE and PATCH stay refused even with a valid token.
+        do_PUT = _refuse_write  # noqa: N815 (http.server's name)
         do_DELETE = _refuse_write  # noqa: N815
         do_PATCH = _refuse_write  # noqa: N815
 
     return _Handler
 
 
-def make_server(studio: Any, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
+def make_server(
+    studio: Any,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    admin: bool = False,
+    admin_token: Optional[str] = None,
+):
     """The bound studio server, or a loud ``StudioError`` for a non-loopback host.
 
     The host is validated before a socket exists, so a refused host never
     binds. ``port=0`` lets the OS pick an ephemeral port (the tests' route);
     the bound port is readable from ``server_address[1]``.
+
+    ``admin=True`` turns the opt-in admin mode on for this server session
+    only: a per-session random token (``admin_token`` when stated, else
+    generated) gates the allowlisted Gaia mutations, and without a valid
+    token every mutating request is refused. The token is readable from
+    ``httpd.admin.token`` -- the product CLI prints it at startup and never
+    stores or logs it. Without ``admin`` the server keeps the read-only
+    contract: every write method is refused with 405.
     """
     validate_host(host)
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
@@ -1114,18 +1942,31 @@ def make_server(studio: Any, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
             "address_family": family,
         },
     )
-    return server_class((host, port), _make_handler(studio))
+    httpd = server_class((host, port), _make_handler(studio))
+    httpd.admin = AdminMode(admin_token) if admin else None
+    return httpd
 
 
-def serve(studio: Any, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
+def serve(
+    studio: Any,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    admin: bool = False,
+    admin_token: Optional[str] = None,
+) -> int:
     """Bind, serve until interrupted, and return the exit code.
 
-    *studio* is the data provider (``StudioData`` or any object with its
-    eleven read methods). The server runs until ``KeyboardInterrupt``;
-    ``finally`` closes the listener, so a refused or interrupted run leaves
-    no socket.
+    *studio* is the data provider (``StudioData`` or any object with its read
+    methods). The server runs until ``KeyboardInterrupt``; ``finally`` closes
+    the listener, so a refused or interrupted run leaves no socket. The admin
+    mode is opt-in here too; a caller that must print the token uses
+    ``make_server`` directly (the product CLI's route), since the token is
+    only readable from the bound server object.
     """
-    httpd = make_server(studio, host=host, port=port)
+    httpd = make_server(
+        studio, host=host, port=port, admin=admin, admin_token=admin_token
+    )
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
