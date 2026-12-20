@@ -26,6 +26,7 @@ sys.path.append(str(BENCH_DIR))
 
 from local_perf_bench import (  # noqa: E402
     DEFAULT_SIZES,
+    _bench_gaia_cap,
     build_hash_embedder,
     build_parser,
     percentile,
@@ -77,6 +78,93 @@ def _run_report(args, env_extra=None):
     result = _run_cli(args, env_extra)
     assert result.returncode == 0, f"bench failed:\n{result.stderr}"
     return json.loads(result.stdout)
+
+
+# --- the Gaia budget: the bench's isolated cap, the shipped guard intact ------------------
+
+
+def test_bench_gaia_cap_floor_is_the_shipped_default():
+    """Small stores keep the shipped 64 MiB default: the floor is the guard."""
+    from gaia import GaiaConfig
+
+    shipped = GaiaConfig().max_state_bytes
+    assert shipped == 64 * 1024 * 1024
+    assert _bench_gaia_cap(0) == shipped
+    assert _bench_gaia_cap(1024) == shipped
+
+
+def test_bench_gaia_cap_scales_with_store_size():
+    """The cap is exactly max(shipped default, 4x the store size)."""
+    from gaia import GaiaConfig
+
+    shipped = GaiaConfig().max_state_bytes
+    assert _bench_gaia_cap(20 * 1024 * 1024) == 80 * 1024 * 1024
+    assert _bench_gaia_cap(20 * 1024 * 1024) > shipped
+
+
+def test_bench_gaia_cap_covers_two_cycles_at_observed_scale():
+    """The cap covers both measured cycles at the parent's failed 100k scale.
+
+    The parent's official full run failed verbatim at 100 000 memories: the
+    cold cycle's footprint was 53 959 281 B (store 53 813 248 B, one
+    full-store backup), and the warm cycle's second backup grew the state to
+    107 918 929 B, past the shipped 67 108 864 B (64 MiB) default. The bench
+    cap must cover both cycles at that exact observed scale -- and the shipped
+    default genuinely would not have (the guard was right to refuse).
+    """
+    observed_store = 53_813_248
+    observed_two_cycle_footprint = 107_918_929
+    assert _bench_gaia_cap(observed_store) >= observed_two_cycle_footprint
+    assert 64 * 1024 * 1024 < observed_two_cycle_footprint
+
+
+def test_gaia_budget_guard_still_refuses_an_over_budget_state():
+    """The shipped guard is never weakened or bypassed.
+
+    An artificially low cap still raises ``GaiaBudgetError`` from ``_reserve``:
+    the bench scales its own isolated config, it does not disarm Gaia.
+    """
+    from gaia import Gaia, GaiaBudgetError, GaiaConfig
+    from local_store import LocalStore
+    from memory_stack import Observation
+
+    with tempfile.TemporaryDirectory() as scratch:
+        store = LocalStore(Path(scratch) / "store.sqlite3")
+        store.write(
+            [
+                Observation(id="a", title="a", content="token bucket rate"),
+            ]
+        )
+        engine = Gaia(
+            store,
+            config=GaiaConfig(
+                state_dir=str(Path(scratch) / "state"),
+                store_path=str(store.path),
+                max_state_bytes=1,
+            ),
+        )
+        with pytest.raises(GaiaBudgetError):
+            engine._reserve(1024, "test")
+        store.close()
+
+
+def test_gaia_step_discloses_the_bench_cap_and_completes():
+    """Every Gaia measurement discloses the isolated cap it ran under.
+
+    The cycle completes (seconds > 0, deterministic fallback) and the report
+    names the cap and the policy -- at both the per-state block and the
+    config level.
+    """
+    report = run_bench(
+        sizes=(300,), queries=5, seed=42, top_k=5,
+        json_out=None, embed_url=None, rerank_url=None,
+    )
+    gaia = report["runs"][0]["cache_states"]["cold"]["gaia_consolidation"]
+    assert gaia["max_state_bytes"] >= 64 * 1024 * 1024
+    assert "bench-isolated" in gaia["state_cap_policy"]
+    assert gaia["seconds"] > 0.0
+    assert gaia["deterministic_fallback"] is True
+    assert "bench-isolated" in report["config"]["gaia_state_cap_policy"]
 
 
 # --- the deterministic offline embedder ------------------------------------------------

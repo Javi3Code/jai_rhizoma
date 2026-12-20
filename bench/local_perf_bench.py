@@ -26,7 +26,12 @@ re-implemented:
 * Gaia consolidation: ``Gaia.run()`` -- the deterministic review/cure/reorder/
   purge cycle -- over a second ``LocalStore`` seeded with the same corpus. The
   optional ``complete`` model hook is never injected, so Gaia's deterministic
-  fallback is what runs (``deterministic_fallback: true`` in the report);
+  fallback is what runs (``deterministic_fallback: true`` in the report). Each
+  cycle's pre-purge backup is a copy of the whole store, so the bench's
+  isolated ``GaiaConfig`` carries a store-scaled state cap (the larger of the
+  shipped 64 MiB default and 4x the seeded store, disclosed in the report):
+  the shipped guard is never weakened or bypassed, and a ``GaiaBudgetError``
+  fails the run loudly -- it is never caught and labelled a success;
 * resources: peak RSS from ``resource.getrusage`` (stdlib) and CPU user+system
   seconds from ``time.process_time``-family counters, read per cache state.
 
@@ -159,6 +164,34 @@ class EndpointUnreachable(RuntimeError):
     no numbers), never a silent fall back to the keyword path labelled as the
     semantic arm.
     """
+
+
+# Gaia's shipped state budget (64 MiB ``max_state_bytes``) guards the user's
+# state dir; the bench's state dir is ephemeral scratch, and each
+# consolidation cycle's pre-purge backup is a copy of the whole store, so the
+# footprint grows with the corpus. The parent's official 100k run overflowed
+# on the warm cycle's second backup (observed: cold cycle 53 959 281 B, warm
+# cycle's second backup grew the state to 107 918 929 B, past the shipped
+# 67 108 864 B default -- the guard was right to refuse). The bench's
+# isolated GaiaConfig therefore gets a cap scaled to the seeded store: the
+# larger of the shipped default and 4x the store size (two cycle backups at
+# 1.00x each, plus state/trace/quarantine overhead, with a 2x margin). The
+# shipped guard itself is never weakened or bypassed: an over-budget state
+# still raises GaiaBudgetError, and the bench never catches it.
+GAIA_BENCH_CAP_HEADROOM = 4
+
+
+def _bench_gaia_cap(store_bytes: int) -> int:
+    """The bench-isolated Gaia state cap for a store of *store_bytes*.
+
+    ``max(shipped default, GAIA_BENCH_CAP_HEADROOM x store size)``: small
+    stores keep the shipped 64 MiB default, and larger stores get headroom
+    proportional to the full-store backups each measured cycle creates. The
+    cap applies to the bench's own isolated state dir only; Gaia's guard is
+    unchanged and still refuses any state that grows past it.
+    """
+    shipped_default = GaiaConfig().max_state_bytes
+    return max(shipped_default, GAIA_BENCH_CAP_HEADROOM * max(0, store_bytes))
 
 SCENARIO_LABEL = "own-scenario"
 SCENARIO_DISCLAIMER = (
@@ -472,9 +505,18 @@ def _measure_gaia(store: LocalStore, state_dir: Path) -> Dict[str, Any]:
     -> purge) over a bounded window from the durable cursor. The optional
     ``complete`` model hook is never injected, so Gaia's deterministic fallback
     is what runs -- no network, no key. The state dir is scratch: the caller
-    owns its lifetime.
+    owns its lifetime. The isolated ``GaiaConfig`` carries the bench's
+    store-scaled state cap (``_bench_gaia_cap``) so both measured cycles'
+    full-store backups fit; the shipped 64 MiB guard is unchanged and a
+    ``GaiaBudgetError`` is never caught -- it fails the run loudly.
     """
-    config = GaiaConfig(state_dir=str(state_dir), store_path=str(store.path))
+    store_bytes = store.path.stat().st_size if store.path.is_file() else 0
+    cap = _bench_gaia_cap(store_bytes)
+    config = GaiaConfig(
+        state_dir=str(state_dir),
+        store_path=str(store.path),
+        max_state_bytes=cap,
+    )
     engine = Gaia(store, config=config)
     started = time.perf_counter()
     report = engine.run()
@@ -485,6 +527,13 @@ def _measure_gaia(store: LocalStore, state_dir: Path) -> Dict[str, Any]:
         "window_count": report.get("window_count", 0),
         "run_id": report.get("run_id"),
         "deterministic_fallback": True,
+        "max_state_bytes": cap,
+        "state_cap_policy": (
+            "bench-isolated scratch cap: max(shipped 64 MiB default, "
+            "4x the seeded store size) so both measured cycles' pre-purge "
+            "backups fit; the shipped guard is unchanged and an over-budget "
+            "state still raises GaiaBudgetError"
+        ),
     }
 
 
@@ -641,6 +690,12 @@ def run_bench(
             "embed_model": embed_model if semantic else None,
             "rerank_model": rerank_model if semantic else None,
             "rerank_mode": rerank_mode,
+            "gaia_state_cap_policy": (
+                "bench-isolated GaiaConfig: max(shipped 64 MiB default, "
+                "4x the seeded store size) per size, so both measured "
+                "cycles' full-store backups fit; the shipped guard is never "
+                "weakened or bypassed"
+            ),
             "quick": quick,
         },
         "runs": runs,
