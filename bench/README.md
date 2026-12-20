@@ -104,6 +104,7 @@ All offline, stdlib-only, seeded (deterministic per `--seed`, default 42; only l
 | Script | What it measures |
 | :--- | :--- |
 | `memory_eval.py` | a long-horizon conversational memory scenario (six sessions, 22 documents, 4 queries): `current_fact_hit@k`, `obsolete_recovered@k` (lower is better), `conflict_resolved`, `missed`, `tokens_consumed`, latency, plus LongMemEval-shaped `ability_slices` and the keyword-path abstention rule |
+| `agent_sim_eval.py` | the agent-simulation instrument (S6): 5 agents, 30 simulated days, 10 000 memories by default / 100 000 via `--sizes`, with contradictory, stale, identity-change and pending-intent families plus context-limit pressure; measures retrieval accuracy, old-information recovery, contradiction resolution, consolidation quality, token consumption (context builder's accounting), latency and agent isolation — own-scenario numbers only |
 | `reflection_eval.py` | the observational reflection/dreaming pass: resolution accuracy per family, idempotency, provenance and history retention, through `memory_reflection.reflect` and `MemoryManager` |
 | `metamorphic_eval.py` | six metamorphic relations over retrieval, budget, scope and supersession (MR-1..MR-6); exit 0 only when all pass |
 | `mutation_check.py` | seeded stdlib AST mutants of a module: killed/survived counts, mutation score with a Wilson 95% interval, survivor backlog |
@@ -114,6 +115,8 @@ All offline, stdlib-only, seeded (deterministic per `--seed`, default 42; only l
 
 ```bash
 env -u NAN_API_KEY python3 bench/memory_eval.py
+env -u NAN_API_KEY python3 bench/agent_sim_eval.py                  # 10 000 memories, ~1 s
+env -u NAN_API_KEY python3 bench/agent_sim_eval.py --sizes 10000,100000
 env -u NAN_API_KEY python3 bench/reflection_eval.py
 env -u NAN_API_KEY python3 bench/metamorphic_eval.py
 env -u NAN_API_KEY python3 bench/mutation_check.py \
@@ -125,6 +128,25 @@ env -u NAN_API_KEY python3 bench/keyword_index_bench.py --sizes 500,2000,8000,16
 ```
 
 **Keyword index guarantees.** The index's scores are exactly the shipped `keyword_score` (bench tokenizer and stopwords reproduced verbatim and pinned equal), so correctness is exact top-k id equality against the exhaustive reference. The index is opt-in (`SmartRetrieval(keyword_index=True)`), default off, with no persistence — it is derived state, rebuildable from the corpus. Read the bench's caveats before quoting a speedup: the two arms are not symmetric by design (the exhaustive arm times the whole per-query retrieval, the index arm times `KeywordIndex.search` only), and the end-to-end gain is diluted by the shared candidate build the index does not replace.
+
+### Agent-simulation instrument: method and limits (S6)
+
+`agent_sim_eval.py` simulates five agents over thirty days and measures the shipped
+components — `SmartRetrieval` + `KeywordProvider` with the `agent` scope filter for
+retrieval, `contradiction.decide`/`invalidations_from_decisions`/`resolve_invalidations`
+at a pinned instant for contradiction resolution, `MemoryManager.consolidate` over the
+episodic/long-term adapters on a temporary ledger for consolidation quality, and
+`context_builder.build_context` for token consumption under a budget — against its own
+seeded scenario (stale chains, assert/deny contradictions, identity changes, pending
+intents, filler to the requested size; the filler is lexically disjoint from every probe
+query, asserted at build time). Method and the measured numbers with their limits are
+recorded in [docs/benchmark.md](../docs/benchmark.md) §35. Limits, in short: own-scenario
+numbers only, no published-corpus quality claim; offline keyword path only (no semantic
+arms, no key); token figures are the context builder's chars/4 heuristic, not a model
+tokenizer; the contradiction rules are lexical patterns over closed vocabularies, so a
+different seed changes names and values, never verdicts; quality is size-invariant in this
+scenario by construction (disjoint filler), so corpus size moves the latency, not the
+quality figures; latency is the only machine-measured value and varies run to run.
 
 ## Product-evolution instruments
 
@@ -158,7 +180,7 @@ The measurement instruments shipped by the product-evolution wave, one line each
 - `engram_engine.py` — a standalone SQLite FTS5 replica of Engram's engine.
 - `corpus.jsonl` / `queries.jsonl` — the corpus and the queries with ground truth.
 - `judged_scenarios.jsonl` / `judged_oracle.py` — the judged oracle and its scorer.
-- `paired_eval.py`, `memory_eval.py`, `reflection_eval.py`, `metamorphic_eval.py`, `mutation_check.py`, `stats_compare.py`, `defect_bank.py`, `scaling_bench.py`, `keyword_index_bench.py` — the evaluation tools above.
+- `paired_eval.py`, `memory_eval.py`, `agent_sim_eval.py`, `reflection_eval.py`, `metamorphic_eval.py`, `mutation_check.py`, `stats_compare.py`, `defect_bank.py`, `scaling_bench.py`, `keyword_index_bench.py` — the evaluation tools above.
 - `pipeline_loss_diag.py`, `expansion_eval.py`, `parallel_scoring_bench.py`, `efficiency_bench.py --growth` — the product-evolution instruments above.
 - `aggregate_runs.py` — folds runs into a distribution (refuses throttled ones).
 - `audit_queries.py` — class audit; proves paraphrases share no content word.
