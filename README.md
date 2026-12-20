@@ -97,7 +97,7 @@ The first three are the retrieval surface; the last three are pure read-only mem
 The primary install is one command from GitHub — clone the repo and run the idempotent installer:
 
 ```bash
-git clone https://github.com/Javi3Code/rhizoma.git && cd rhizoma && ./install.sh
+git clone https://github.com/Javi3Code/jai_rhizoma.git && cd jai_rhizoma && ./install.sh
 ```
 
 That installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle Shell extension, and the local-first bootstrap; the agent skills are local-only material and are not part of this distributed install. The `--dry-run` / `--uninstall` variants and the pip / library-only details are below.
