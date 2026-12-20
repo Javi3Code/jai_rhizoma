@@ -88,6 +88,23 @@ MAPPING = {
     # settings file that never mentions it emits exactly the lines it emitted
     # before.
     "localStorePath": "RHIZOMA_LOCAL_STORE_PATH",
+    # Gaia, the opt-in symbolic memory caretaker (gaia.md G2): the caretaker's
+    # own configuration family. Placement: inside the `RHIZOMA_*` tail, right
+    # after the standalone `localStorePath` (the storage-path key the caretaker
+    # also reads as a store fallback) and before the tool-switch tail, so the
+    # position-pinned tails cannot move -- the bridge prints one line per key a
+    # settings file actually sets, so a key no file mentions moves no existing
+    # line wherever it sits, and `null` emits nothing. No credential ships in
+    # this family: the agent's key stays in the environment
+    # (RHIZOMA_GAIA_AGENT_API_KEY, legacy NAN_API_KEY), and the credential-name
+    # detector below refuses credential-shaped names exactly as before.
+    "gaiaEnabled": "RHIZOMA_GAIA_ENABLED",
+    "gaiaStorePath": "RHIZOMA_GAIA_STORE_PATH",
+    "gaiaStateDir": "RHIZOMA_GAIA_STATE_DIR",
+    "gaiaBatchSize": "RHIZOMA_GAIA_BATCH_SIZE",
+    "gaiaMaxStateBytes": "RHIZOMA_GAIA_MAX_STATE_BYTES",
+    "gaiaAgentModel": "RHIZOMA_GAIA_AGENT_MODEL",
+    "gaiaAgentBaseUrl": "RHIZOMA_GAIA_AGENT_BASE_URL",
     # Per-tool switches (T2): one variable per tool, named after it, appended last
     # for the same reason as the generic family -- a settings file that never
     # mentions them keeps emitting exactly the lines it emitted before.
@@ -160,6 +177,20 @@ SCHEMA = {
     # relative one stay legal, exactly like `cachePath`. `null` emits nothing and
     # leaves the shipped Engram candidate path as the default.
     "localStorePath": {"type": "string", "nullable": True},
+    # Gaia, the opt-in memory caretaker (gaia.md G2): one nullable key per
+    # caretaker setting, each shaped like the family it resembles -- the switch
+    # like `localOnly`, the paths like `localStorePath` (a path, not an
+    # endpoint: no "format": "url"), the budgets like `telemetryMaxBytes`, the
+    # agent endpoint like `embedBaseUrl`. `null` and an absent key both mean
+    # the documented default (the caretaker off, the store at the documented
+    # default path), so a settings file that never mentions them emits no line.
+    "gaiaEnabled": {"type": "boolean", "nullable": True},
+    "gaiaStorePath": {"type": "string", "nullable": True},
+    "gaiaStateDir": {"type": "string", "nullable": True},
+    "gaiaBatchSize": {"type": "integer", "min": 1, "nullable": True},
+    "gaiaMaxStateBytes": {"type": "integer", "min": 1, "nullable": True},
+    "gaiaAgentModel": {"type": "string", "nullable": True},
+    "gaiaAgentBaseUrl": {"type": "string", "format": "url", "nullable": True},
     "telemetryPath": {"type": "string", "nullable": True},
     "telemetryMaxBytes": {"type": "integer", "min": 1024, "nullable": True},
     "timeoutSeconds": {"type": "integer", "min": 1},

@@ -54,6 +54,17 @@ surfaces the repository already ships, so adoption needs no new code:
   narrowing, the contract fingerprint and the documented limits -- as stable
   JSON on stdout. Informational only: it decides what is offered and never
   grants anything, it is read-only, and it never edits a stored rule.
+* ``gaia`` is the opt-in memory caretaker (``odd/tasks/gaia.md`` G2, S1/S2):
+  ``provision`` writes the caretaker's settings keys non-destructively (never
+  a credential), the operations ``run``/``review``/``cure``/``reorder``/
+  ``purge``/``restore``/``expire``/``status``/``trace`` map flags to
+  ``gaia.GaiaConfig`` and the engine over a ``local_store.LocalStore``, and
+  ``cron --print`` prints a crontab/kron-compatible invocation line without
+  touching the user's crontab. The caretaker is opt-in: every operation that
+  writes requires the ``gaiaEnabled`` approval (``rhiz gaia provision``, or
+  ``RHIZOMA_GAIA_ENABLED``), the optional agent hook is refused under
+  ``localOnly`` when its endpoint is not loopback, and the deterministic path
+  needs no API key and no network.
 * ``studio`` serves the read-only local web UI (audit backlog B4, S7): a
   stdlib-only ``http.server`` app bound to loopback (a non-loopback host is
   refused before a socket exists), serving one self-contained HTML page and
@@ -90,7 +101,7 @@ import urllib.request
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from candidate_store import keyword_score
 from cache_maintenance import (
@@ -186,6 +197,41 @@ INIT_DEFAULT_LOCAL_STORE_PATH = "~/.local/share/rhizoma/store.sqlite3"
 # sets, so a dead endpoint costs a moment and never hangs the report.
 PROBE_TIMEOUT_SECONDS = 2.0
 
+# Gaia (``odd/tasks/gaia.md`` G2): the opt-in caretaker's configuration family.
+# The head is ``RHIZOMA_GAIA_*`` and there is no legacy spelling -- the family
+# is new (S1). The settings keys the bridge maps (``gaiaEnabled``,
+# ``gaiaStorePath``, ``gaiaStateDir``, ``gaiaBatchSize``, ``gaiaMaxStateBytes``,
+# ``gaiaAgentModel``, ``gaiaAgentBaseUrl``) are the settings layer of the same
+# chain; the CLI reads flag > env > settings > the engine's documented default.
+GAIA_ENABLED_ENV = "RHIZOMA_GAIA_ENABLED"
+GAIA_STORE_PATH_ENV = "RHIZOMA_GAIA_STORE_PATH"
+GAIA_STATE_DIR_ENV = "RHIZOMA_GAIA_STATE_DIR"
+GAIA_BATCH_SIZE_ENV = "RHIZOMA_GAIA_BATCH_SIZE"
+GAIA_MAX_STATE_BYTES_ENV = "RHIZOMA_GAIA_MAX_STATE_BYTES"
+GAIA_AGENT_MODEL_ENV = "RHIZOMA_GAIA_AGENT_MODEL"
+GAIA_AGENT_BASE_URL_ENV = "RHIZOMA_GAIA_AGENT_BASE_URL"
+# The agent's credential, never in a settings file: the dedicated variable
+# first, then the shared key the extension exports. Resolved, never printed.
+GAIA_AGENT_API_KEY_CHAIN: Tuple[str, ...] = (
+    "RHIZOMA_GAIA_AGENT_API_KEY",
+    "NAN_API_KEY",
+)
+# The standalone store keys the ``--store`` chain falls back to before the
+# engine's documented default (the same file both names).
+GAIA_LOCAL_STORE_ENV = "RHIZOMA_LOCAL_STORE_PATH"
+GAIA_LOCAL_STORE_KEY = "localStorePath"
+# The spellings that turn the gaia opt-in on -- the same asymmetry the
+# local-only guard uses: a mistyped value is off, never a crash.
+GAIA_TRUTHY = frozenset({"1", "true", "yes", "on"})
+# The half-hour schedule ``rhiz gaia cron --print`` suggests by default.
+GAIA_DEFAULT_SCHEDULE = "*/30 * * * *"
+# The operations that write Gaia state and therefore require the opt-in
+# approval. ``status``, ``trace`` and ``cron`` are read-only or print, and
+# never gate; ``provision`` is the act of approving itself.
+GAIA_GATE_OPS = (
+    "review", "cure", "reorder", "purge", "restore", "expire", "run",
+)
+
 # Per capability: the base-url, model and credential chains plus the default
 # model, the same triples ``provider_config`` resolves from.
 _DOCTOR_CHAINS = {
@@ -214,6 +260,11 @@ and context rank the wiki notes (RHIZOMA_WIKI_PATH, the shipped default
 otherwise) through the ContextRetrieval facade -- semantic when the
 environment configures a provider, keyword fallback with no API key and no
 network. Every write validates before it writes and never partial-writes.
+
+The gaia caretaker is opt-in: its operations that write require the
+gaiaEnabled approval ('rhiz gaia provision' or RHIZOMA_GAIA_ENABLED=1), its
+agent hook is refused under localOnly when the endpoint is not loopback, and
+its deterministic path needs no API key and no network.
 """
 
 
@@ -821,6 +872,521 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# --- gaia: the opt-in memory caretaker (gaia.md G2, S1/S2) -----------------------
+
+
+def _gaia_settings_document() -> Tuple[dict, Path]:
+    """``(document, path)`` of the settings file the product reads first.
+
+    The same resolution ``rhiz init`` writes to (``RHIZOMA_SETTINGS``, legacy
+    ``SMART_RETRIEVAL_SETTINGS``, else ``~/.pi/agent/rhizoma.json``). A missing
+    file is not an error -- it reads as ``{}``; a malformed one is a loud
+    refusal naming the path, the same rule the capabilities resolver applies.
+    """
+    path = _default_settings_path()
+    if not path.is_file():
+        return {}, path
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"settings file {str(path)!r} is corrupt: {exc}"
+        ) from exc
+    if not isinstance(document, dict):
+        raise ValueError(
+            f"settings file {str(path)!r} is corrupt: the document is not an "
+            "object"
+        )
+    return document, path
+
+
+def _validate_gaia_settings(settings: dict) -> None:
+    """The gaia keys of a settings document, with their documented shapes.
+
+    The file is read directly here (not through the bridge), so a hand-edited
+    value is validated before it reaches the engine: the switch is a boolean,
+    the paths and the agent endpoint are strings, the budgets are positive
+    integers. A wrong shape is a loud refusal naming the key, never a silent
+    fall back to the default.
+    """
+    for key, kind in (
+        ("gaiaEnabled", bool),
+        ("gaiaStorePath", str),
+        ("gaiaStateDir", str),
+        ("gaiaAgentModel", str),
+        ("gaiaAgentBaseUrl", str),
+    ):
+        value = settings.get(key)
+        if value is not None and not isinstance(value, kind):
+            raise ValueError(
+                f"settings key {key!r} must be {kind.__name__}, got "
+                f"{type(value).__name__}"
+            )
+    for key in ("gaiaBatchSize", "gaiaMaxStateBytes"):
+        value = settings.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 1
+        ):
+            raise ValueError(
+                f"settings key {key!r} must be a positive integer, got "
+                f"{value!r}"
+            )
+
+
+def _gaia_env_text(name: str) -> Optional[str]:
+    """The first non-blank value of *name*, else ``None``: blank is absent."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    return value or None
+
+
+def _gaia_enabled(settings: dict) -> bool:
+    """Whether the caretaker opt-in is approved for this invocation.
+
+    The environment decides first (``RHIZOMA_GAIA_ENABLED``, the same truthy
+    spellings the local-only guard accepts); the settings key decides when the
+    environment does not carry the variable. Absent or ``false`` is off: the
+    caretaker is opt-in (S1), and the refusal names the remedy.
+    """
+    raw = _gaia_env_text(GAIA_ENABLED_ENV)
+    if raw is not None:
+        return raw.lower() in GAIA_TRUTHY
+    return settings.get("gaiaEnabled") is True
+
+
+def _gaia_number(
+    flag_value: Optional[int], env_name: str, settings_key: str, settings: dict
+) -> Optional[int]:
+    """One positive integer through flag > env > settings > ``None``.
+
+    ``None`` means "not stated here": the caller omits the key and the
+    engine's own documented default decides. Every link names the variable or
+    key that has to be fixed when the value is not a positive integer.
+    """
+    if flag_value is not None:
+        return flag_value
+    raw = _gaia_env_text(env_name)
+    if raw is not None:
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(
+                f"{env_name} must be an integer, got {raw!r}"
+            ) from None
+        if value < 1:
+            raise ValueError(f"{env_name} must be a positive integer, got {value}")
+        return value
+    value = settings.get(settings_key)
+    if value is not None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(
+                f"settings key {settings_key!r} must be a positive integer, "
+                f"got {value!r}"
+            )
+        return value
+    return None
+
+
+def _gaia_abs(path: str) -> str:
+    """The path as an absolute, user-expanded path (no symlink resolution).
+
+    The cron line is an absolute invocation a scheduler can run from any
+    cwd; resolving symlinks would rename a perfectly good ``tmp`` path, so
+    the expansion stops at absolute.
+    """
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    return str(candidate)
+
+
+def _resolve_rhiz_command() -> str:
+    """The absolute ``rhiz`` (or legacy ``jai-ctx``) launcher, or the module.
+
+    A scheduler line needs a command that runs without the user's shell PATH:
+    the installed launcher when one is on it, otherwise the interpreter that
+    is running this CLI with ``-m rhizoma_cli``.
+    """
+    import shutil
+
+    for name in ("rhiz", "jai-ctx"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return f"{sys.executable} -m rhizoma_cli"
+
+
+def _gaia_cron_line(store_path: str, state_dir: str, schedule: str) -> str:
+    """One crontab/kron-compatible non-interactive invocation line.
+
+    Absolute paths, the ``--json`` contract spelled out, and the caretaker's
+    bounded incremental ``run`` as the operation: successive invocations
+    resume from the durable cursor, and the single-flight lock refuses an
+    overlapping launch without corrupting state. The line is printed, never
+    installed: the user's crontab is theirs.
+    """
+    import shlex
+
+    store = shlex.quote(_gaia_abs(store_path))
+    state = shlex.quote(_gaia_abs(state_dir))
+    parts = [
+        _resolve_rhiz_command(),
+        "gaia", "run",
+        "--store", store,
+        "--state-dir", state,
+        "--json",
+    ]
+    return f"{schedule} " + " ".join(parts)
+
+
+def _gaia_store_and_state(args: argparse.Namespace, settings: dict) -> Tuple[str, str]:
+    """The resolved ``(store_path, state_dir)`` through flag > env > settings.
+
+    The store chain additionally falls back to the standalone keys
+    (``RHIZOMA_LOCAL_STORE_PATH`` / ``localStorePath``) before the engine's
+    documented default -- the same ``LocalStore`` file both names, so a
+    standalone deployment's caretaker maintains its own store. The state dir
+    falls back to the engine's documented default.
+    """
+    from gaia import DEFAULT_STATE_DIR, DEFAULT_STORE_PATH
+
+    store = (
+        getattr(args, "store", None)
+        or _gaia_env_text(GAIA_STORE_PATH_ENV)
+        or settings.get("gaiaStorePath")
+        or _gaia_env_text(GAIA_LOCAL_STORE_ENV)
+        or settings.get(GAIA_LOCAL_STORE_KEY)
+        or DEFAULT_STORE_PATH
+    )
+    state_dir = (
+        getattr(args, "state_dir", None)
+        or _gaia_env_text(GAIA_STATE_DIR_ENV)
+        or settings.get("gaiaStateDir")
+        or DEFAULT_STATE_DIR
+    )
+    return str(Path(store).expanduser()), str(Path(state_dir).expanduser())
+
+
+def _gaia_agent(
+    args: argparse.Namespace, settings: dict
+) -> Tuple[Optional[Any], Optional[dict]]:
+    """The optional agent hook and its honest summary, or ``(None, None)``.
+
+    The agent resolves through flag > env > settings (``gaiaAgentModel`` /
+    ``gaiaAgentBaseUrl``, the ``RHIZOMA_GAIA_AGENT_*`` heads). With neither
+    half stated there is no agent: the deterministic path, no hook, no network
+    (S1). The credential resolves through
+    ``RHIZOMA_GAIA_AGENT_API_KEY`` > ``NAN_API_KEY`` and is never rendered.
+
+    ``localOnly`` is enforced with the shipped guard's vocabulary: a stated
+    agent endpoint that is not loopback while the guard is on is refused --
+    the model path is not constructed, the deterministic planner runs, and the
+    refusal text rides in the summary (``used: false``) instead of sending
+    anything off-machine.
+    """
+    from provider_config import (
+        is_local_endpoint,
+        local_only_rejection,
+        resolve_local_only,
+    )
+
+    model = (
+        getattr(args, "agent_model", None)
+        or _gaia_env_text(GAIA_AGENT_MODEL_ENV)
+        or settings.get("gaiaAgentModel")
+    )
+    base_url = (
+        getattr(args, "agent_base_url", None)
+        or _gaia_env_text(GAIA_AGENT_BASE_URL_ENV)
+        or settings.get("gaiaAgentBaseUrl")
+    )
+    if not model or not base_url:
+        return None, None
+    base_url = str(base_url).rstrip("/")
+    summary: Dict[str, Any] = {
+        "configured": True,
+        "used": False,
+        "refusal": None,
+        "model": str(model),
+        "base_url": base_url,
+    }
+    if resolve_local_only(os.environ) and not is_local_endpoint(base_url):
+        if getattr(args, "agent_base_url", None):
+            origin = "stated explicitly as --agent-base-url"
+        elif _gaia_env_text(GAIA_AGENT_BASE_URL_ENV) is not None:
+            origin = f"set by {GAIA_AGENT_BASE_URL_ENV}"
+        else:
+            origin = "set by gaiaAgentBaseUrl"
+        refusal = local_only_rejection(
+            "gaia-agent",
+            "gaiaAgentBaseUrl",
+            base_url,
+            origin,
+            GAIA_AGENT_BASE_URL_ENV,
+        )
+        summary["refusal"] = refusal
+        return None, summary
+    from memory_placement_model import openai_compatible_complete
+
+    _key_name, api_key = _first_env_value(GAIA_AGENT_API_KEY_CHAIN)
+    hook = openai_compatible_complete(base_url, str(model), api_key=api_key)
+    summary["used"] = True
+    return hook, summary
+
+
+def _load_settings_bridge():
+    """The settings bridge, imported from the repository layout.
+
+    ``rhiz gaia provision`` writes through the bridge's own validation -- the
+    single mapping and schema -- so the written file is exactly what the bridge
+    and the extension accept, and a credential-shaped name or a credential-
+    shaped value is refused by the same rule everywhere else. The bridge is a
+    repository tool, not a package module: an install without the repository
+    layout refuses loudly instead of writing a file nothing validates.
+    """
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    bridge_path = root / "tools" / "settings" / "settings_bridge.py"
+    if not bridge_path.is_file():
+        raise ValueError(
+            "rhiz gaia provision needs the repository's settings bridge at "
+            f"{str(bridge_path)!r}; run it from the repository checkout"
+        )
+    spec = importlib.util.spec_from_file_location(
+        "_rhizoma_settings_bridge", bridge_path
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _gaia_provision(args: argparse.Namespace) -> int:
+    """``rhiz gaia provision`` -- approve the opt-in and configure the agent.
+
+    Writes/merges the caretaker's settings keys into the settings file
+    non-destructively: the existing document is kept key for key, only the
+    stated gaia keys are added or replaced, and ``gaiaEnabled: true`` records
+    the approval (S1: "la opcion a aprobacionar y configurar con el agente de
+    turno que sea"). The merged document passes the bridge's own validation
+    before a byte is written, so a credential-shaped name or value is refused
+    and nothing is written; there is no flag that carries a credential at all.
+    The write is atomic (temp sibling beside the target, then replace), and
+    ``--dry-run`` prints the intended changes without writing.
+    """
+    bridge = _load_settings_bridge()
+    path = Path(args.path) if args.path else _default_settings_path()
+
+    updates: Dict[str, Any] = {"gaiaEnabled": True}
+    if args.store_path:
+        updates["gaiaStorePath"] = str(Path(args.store_path).expanduser())
+    if args.state_dir:
+        updates["gaiaStateDir"] = str(Path(args.state_dir).expanduser())
+    if args.agent_model:
+        updates["gaiaAgentModel"] = args.agent_model
+    if args.agent_base_url:
+        updates["gaiaAgentBaseUrl"] = args.agent_base_url.rstrip("/")
+    if args.batch_size is not None:
+        updates["gaiaBatchSize"] = _positive_int(args.batch_size, "batch-size")
+    if args.max_state_bytes is not None:
+        updates["gaiaMaxStateBytes"] = _positive_int(
+            args.max_state_bytes, "max-state-bytes"
+        )
+
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"settings file {str(path)!r} is corrupt: {exc}"
+            ) from exc
+        if not isinstance(existing, dict):
+            raise ValueError(
+                f"settings file {str(path)!r} is corrupt: the document is not "
+                "an object"
+            )
+    else:
+        existing = {}
+    merged = dict(existing)
+    merged.update(updates)
+
+    # The whole merged document must pass the bridge: provision writes keys
+    # the bridge accepts, and refuses loudly a file it cannot (an existing
+    # credential-shaped or unknown key is a refusal, never a silent carry).
+    for key, value in merged.items():
+        bridge.validate_setting(key, value)
+
+    report: Dict[str, Any] = {
+        "command": "gaia provision",
+        "path": str(path),
+        "dry_run": bool(args.dry_run),
+        "written": dict(updates),
+        "kept": sorted(set(existing) - set(updates)),
+    }
+    if args.schedule:
+        store = (
+            updates.get("gaiaStorePath")
+            or existing.get("gaiaStorePath")
+            or existing.get(GAIA_LOCAL_STORE_KEY)
+        )
+        state_dir = (
+            updates.get("gaiaStateDir")
+            or existing.get("gaiaStateDir")
+        )
+        from gaia import DEFAULT_STATE_DIR, DEFAULT_STORE_PATH
+
+        report["schedule"] = args.schedule
+        report["cron_line"] = _gaia_cron_line(
+            store or DEFAULT_STORE_PATH, state_dir or DEFAULT_STATE_DIR,
+            args.schedule,
+        )
+    if args.dry_run:
+        _emit(report)
+        return EXIT_OK
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as fh:
+            json.dump(merged, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(temp, path)
+    except BaseException:
+        # The half-written temp is this command's own scratch: remove it.
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+    _emit(report)
+    return EXIT_OK
+
+
+def _gaia_cron(args: argparse.Namespace) -> int:
+    """``rhiz gaia cron --print`` -- the scheduler-friendly line (S2).
+
+    Prints one crontab/kron-compatible invocation of the bounded incremental
+    ``run`` with absolute paths and the ``--json`` contract, using the same
+    store/state resolution the operations use. The user's crontab is never
+    touched and nothing is written: the line is data for the user's scheduler.
+    """
+    settings, _ = _gaia_settings_document()
+    _validate_gaia_settings(settings)
+    store, state_dir = _gaia_store_and_state(args, settings)
+    schedule = args.schedule or GAIA_DEFAULT_SCHEDULE
+    _emit(
+        {
+            "command": "gaia cron",
+            "schedule": schedule,
+            "cron_line": _gaia_cron_line(store, state_dir, schedule),
+            "store": _gaia_abs(store),
+            "state_dir": _gaia_abs(state_dir),
+            "written": False,
+        }
+    )
+    return EXIT_OK
+
+
+def _cmd_gaia(args: argparse.Namespace) -> int:
+    """``rhiz gaia ...`` -- the opt-in memory caretaker (gaia.md G2).
+
+    ``provision`` approves the opt-in and writes the settings keys; the
+    operations construct ``gaia.Gaia`` over a ``local_store.LocalStore`` with a
+    ``GaiaConfig`` resolved flag > env > settings > default, and emit the
+    engine's report as the CLI's one JSON document (with the observed
+    footprint and the next cursor for ``run``, and the ``agent`` summary for
+    the operations that can carry the optional hook). The single-flight lock
+    refusal and the disk-budget refusal are the documented non-zero errors:
+    a clear ``rhiz: ...`` on stderr, empty stdout, no corruption. Every
+    operation that writes requires the opt-in (``gaiaEnabled`` or
+    ``RHIZOMA_GAIA_ENABLED``); ``status``, ``trace`` and ``cron`` do not.
+    """
+    if args.operation == "provision":
+        return _gaia_provision(args)
+    if args.operation == "cron":
+        return _gaia_cron(args)
+
+    # The lazy import keeps the caretaker off every default CLI path (S1):
+    # a host that never calls ``gaia`` never imports it.
+    from gaia import (
+        Gaia,
+        GaiaConfig,
+        GaiaError,
+    )
+    from local_store import LocalStore
+
+    settings, _ = _gaia_settings_document()
+    _validate_gaia_settings(settings)
+    if args.operation in GAIA_GATE_OPS and not _gaia_enabled(settings):
+        raise ValueError(
+            "gaia is not enabled: run 'rhiz gaia provision' to approve the "
+            "opt-in (or set RHIZOMA_GAIA_ENABLED=1 for this invocation)"
+        )
+    store_path, state_dir = _gaia_store_and_state(args, settings)
+
+    batch_size = _gaia_number(args.batch_size, GAIA_BATCH_SIZE_ENV,
+                              "gaiaBatchSize", settings)
+    # The action cap is a flag-only knob: no settings key ships for it, so it
+    # never travels the settings chain and the bridge schema stays closed.
+    max_actions = _positive_int(args.max_actions_per_run, "max-actions-per-run")
+    max_state_bytes = _gaia_number(args.max_state_bytes,
+                                   GAIA_MAX_STATE_BYTES_ENV,
+                                   "gaiaMaxStateBytes", settings)
+    config_fields: Dict[str, Any] = {
+        "state_dir": state_dir,
+        "store_path": store_path,
+    }
+    if batch_size is not None:
+        config_fields["batch_size"] = batch_size
+    if max_actions is not None:
+        config_fields["max_actions_per_run"] = max_actions
+    if max_state_bytes is not None:
+        config_fields["max_state_bytes"] = max_state_bytes
+    config = GaiaConfig(**config_fields)
+
+    store = LocalStore(store_path)
+    hook, agent_summary = _gaia_agent(args, settings)
+    # The hook rides only the operations that consult a model (run carries
+    # reorder); every other operation is deterministic by construction.
+    complete = hook if args.operation in ("run", "reorder") else None
+    try:
+        engine = Gaia(store, config=config, complete=complete)
+        operation = args.operation
+        if operation == "run":
+            report = engine.run()
+        elif operation == "review":
+            report = engine.review()
+        elif operation == "cure":
+            report = engine.cure()
+        elif operation == "reorder":
+            report = engine.reorder()
+        elif operation == "purge":
+            report = engine.purge()
+        elif operation == "restore":
+            report = engine.restore(args.key or None, backup_path=args.backup_path)
+        elif operation == "expire":
+            report = engine.expire()
+        elif operation == "status":
+            report = engine.status()
+        elif operation == "trace":
+            report = engine.trace(limit=_positive_int(args.limit, "limit") or 20)
+        else:
+            raise _Usage(f"unknown gaia operation {operation!r}")
+    except GaiaError as exc:
+        # The single-flight lock and the disk budget: the documented non-zero
+        # errors. A clear message, empty stdout, and the state untouched.
+        sys.stderr.write(f"rhiz: {exc}\n")
+        return EXIT_ERROR
+    if agent_summary is not None and args.operation in ("run", "reorder"):
+        report["agent"] = agent_summary
+    _emit(report)
+    return EXIT_OK
+
+
 _COMMANDS = {
     "search": _cmd_search,
     "context": _cmd_context,
@@ -832,6 +1398,7 @@ _COMMANDS = {
     "doctor": _cmd_doctor,
     "init": _cmd_init,
     "capabilities": _cmd_capabilities,
+    "gaia": _cmd_gaia,
     "studio": _cmd_studio,
 }
 
@@ -845,8 +1412,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Rhizoma: the unified product CLI -- search, "
             "context, view export, backup/restore, cache maintenance, "
-            "envelope merge, doctor, init, the capabilities readout and the "
-            "read-only local web UI (studio) over the shipped modules."
+            "envelope merge, doctor, init, the capabilities readout, the "
+            "opt-in gaia caretaker and the read-only local web UI (studio) "
+            "over the shipped modules."
         ),
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1084,6 +1652,210 @@ def _build_parser() -> argparse.ArgumentParser:
             "the workspace directory to resolve (default: the process cwd, "
             "or RHIZOMA_WORKSPACE when set)"
         ),
+    )
+
+    gaia = sub.add_parser(
+        "gaia",
+        help=(
+            "the opt-in memory caretaker: provision the approval, run bounded "
+            "incremental cycles, review/cure/reorder/purge/restore/expire, "
+            "status/trace readouts and the cron/kron scheduler line"
+        ),
+    )
+    gaia_sub = gaia.add_subparsers(dest="operation", required=True,
+                                  metavar="OPERATION")
+
+    def _add_gaia_op_flags(parser):
+        """The shared operation flags: every link of the resolution chain."""
+        parser.add_argument(
+            "--store",
+            default=None,
+            help=(
+                "the LocalStore path (flag > RHIZOMA_GAIA_STORE_PATH > "
+                "gaiaStorePath > RHIZOMA_LOCAL_STORE_PATH > localStorePath > "
+                "the documented default)"
+            ),
+        )
+        parser.add_argument(
+            "--state-dir",
+            default=None,
+            help=(
+                "the caretaker state directory (flag > RHIZOMA_GAIA_STATE_DIR "
+                "> gaiaStateDir > the documented default)"
+            ),
+        )
+        parser.add_argument(
+            "--batch-size", type=int, default=None,
+            help=(
+                "the bounded window size (flag > RHIZOMA_GAIA_BATCH_SIZE > "
+                "gaiaBatchSize > the engine's 50)"
+            ),
+        )
+        parser.add_argument(
+            "--max-actions-per-run", type=int, default=None,
+            help="the mutating-action cap per cycle (flag only; the engine's 200)",
+        )
+        parser.add_argument(
+            "--max-state-bytes", type=int, default=None,
+            help=(
+                "the total state budget (flag > RHIZOMA_GAIA_MAX_STATE_BYTES "
+                "> gaiaMaxStateBytes > the engine's 64 MiB)"
+            ),
+        )
+        parser.add_argument(
+            "--agent-model", default=None,
+            help=(
+                "the optional agent model (flag > RHIZOMA_GAIA_AGENT_MODEL > "
+                "gaiaAgentModel; unset = the deterministic planner)"
+            ),
+        )
+        parser.add_argument(
+            "--agent-base-url", default=None,
+            help=(
+                "the optional agent endpoint (flag > RHIZOMA_GAIA_AGENT_BASE_URL "
+                "> gaiaAgentBaseUrl); refused under localOnly when not loopback, "
+                "falling back to the deterministic planner"
+            ),
+        )
+        parser.add_argument(
+            "--json", action="store_true",
+            help=(
+                "emit the JSON document (the CLI's contract; accepted so "
+                "scheduler lines stay explicit)"
+            ),
+        )
+
+    gaia_run = gaia_sub.add_parser(
+        "run",
+        help=(
+            "one bounded incremental cycle (review -> cure -> reorder -> "
+            "purge), resuming from the durable cursor"
+        ),
+    )
+    _add_gaia_op_flags(gaia_run)
+    gaia_run.add_argument(
+        "--once", action="store_true",
+        help=(
+            "one bounded cycle -- the default: successive invocations resume "
+            "from the cursor, so --once never changes the behaviour"
+        ),
+    )
+
+    for gaia_name, gaia_help in (
+        ("review", "the read-only findings pass over the bounded window (never mutates the store)"),
+        ("cure", "the safe deterministic cleanups: dedup supersede + invalidation sidecar"),
+        ("reorder", "the placement plan, applied reversibly through the ledger"),
+        ("purge", "candidates to the quarantine, never irreversible by default"),
+        ("expire", "permanently delete ONLY expired quarantine entries (explicit)"),
+    ):
+        _add_gaia_op_flags(gaia_sub.add_parser(gaia_name, help=gaia_help))
+
+    gaia_restore = gaia_sub.add_parser(
+        "restore",
+        help="quarantined entries (and an optional backup file) back into the store",
+    )
+    _add_gaia_op_flags(gaia_restore)
+    gaia_restore.add_argument(
+        "--key", action="append", default=None,
+        help="a quarantined key to restore (repeatable; default: all)",
+    )
+    gaia_restore.add_argument(
+        "--backup-path", default=None,
+        help="a backup file to restore through the store's restore surface",
+    )
+
+    gaia_status = gaia_sub.add_parser(
+        "status",
+        help=(
+            "the caretaker state, the lock, the caps and the observed "
+            "footprint (read-only, needs no opt-in)"
+        ),
+    )
+    _add_gaia_op_flags(gaia_status)
+
+    gaia_trace = gaia_sub.add_parser(
+        "trace",
+        help="the bounded recent trace entries and their bytes (read-only)",
+    )
+    _add_gaia_op_flags(gaia_trace)
+    gaia_trace.add_argument(
+        "--limit", type=int, default=20,
+        help="the number of recent entries to report (default: 20)",
+    )
+
+    gaia_cron = gaia_sub.add_parser(
+        "cron",
+        help=(
+            "print a crontab/kron-compatible non-interactive invocation line "
+            "(never installs it: the user's crontab is theirs)"
+        ),
+    )
+    gaia_cron.add_argument(
+        "--store", default=None,
+        help="the store the printed line names (same chain as the operations)",
+    )
+    gaia_cron.add_argument(
+        "--state-dir", default=None,
+        help="the state dir the printed line names (same chain as the operations)",
+    )
+    gaia_cron.add_argument(
+        "--schedule", default=None,
+        help=f"the crontab schedule (default: {GAIA_DEFAULT_SCHEDULE})",
+    )
+    gaia_cron.add_argument(
+        "--print", action="store_true",
+        help="print the line (the JSON document always carries it)",
+    )
+
+    gaia_provision = gaia_sub.add_parser(
+        "provision",
+        help=(
+            "approve the opt-in and write the caretaker settings keys "
+            "non-destructively (never a credential)"
+        ),
+    )
+    gaia_provision.add_argument(
+        "--path", default=None,
+        help=(
+            "the settings file to write (default: the path the product reads "
+            "first -- RHIZOMA_SETTINGS, legacy SMART_RETRIEVAL_SETTINGS, else "
+            "~/.pi/agent/rhizoma.json)"
+        ),
+    )
+    gaia_provision.add_argument(
+        "--store-path", default=None,
+        help="the gaiaStorePath value to write (the caretaker's LocalStore)",
+    )
+    gaia_provision.add_argument(
+        "--state-dir", default=None,
+        help="the gaiaStateDir value to write (the caretaker's state dir)",
+    )
+    gaia_provision.add_argument(
+        "--agent-model", default=None,
+        help="the gaiaAgentModel value to write (the agent of the turn)",
+    )
+    gaia_provision.add_argument(
+        "--agent-base-url", default=None,
+        help=(
+            "the gaiaAgentBaseUrl value to write (http(s), no credential; "
+            "refused under localOnly when not loopback)"
+        ),
+    )
+    gaia_provision.add_argument(
+        "--batch-size", type=int, default=None,
+        help="the gaiaBatchSize value to write",
+    )
+    gaia_provision.add_argument(
+        "--max-state-bytes", type=int, default=None,
+        help="the gaiaMaxStateBytes value to write",
+    )
+    gaia_provision.add_argument(
+        "--schedule", default=None,
+        help="include a suggested cron line with this schedule in the report",
+    )
+    gaia_provision.add_argument(
+        "--dry-run", action="store_true",
+        help="print the intended changes without writing",
     )
     return parser
 

@@ -1238,6 +1238,117 @@ class TestStringValuesStayOnOneLine(unittest.TestCase):
                 )
 
 
+class TestGaiaSettingsKeys(unittest.TestCase):
+    """Gaia, the opt-in memory caretaker (gaia.md G2): one nullable key per
+    caretaker setting, mapped onto the new ``RHIZOMA_GAIA_*`` family.
+
+    The family follows the conventions of the keys it resembles: the switch is
+    a nullable boolean like ``localOnly``, the paths are nullable strings like
+    ``localStorePath`` (paths, never endpoints, so no URL validator), the
+    budgets are nullable integers with a minimum like ``telemetryMaxBytes``,
+    and the agent endpoint is a nullable URL like ``embedBaseUrl``. No
+    credential ships in the family: the agent's key stays in the environment
+    (``RHIZOMA_GAIA_AGENT_API_KEY``, legacy ``NAN_API_KEY``), and the names
+    pass the credential detector untouched.
+    """
+
+    KEYS = {
+        "gaiaEnabled": "RHIZOMA_GAIA_ENABLED",
+        "gaiaStorePath": "RHIZOMA_GAIA_STORE_PATH",
+        "gaiaStateDir": "RHIZOMA_GAIA_STATE_DIR",
+        "gaiaBatchSize": "RHIZOMA_GAIA_BATCH_SIZE",
+        "gaiaMaxStateBytes": "RHIZOMA_GAIA_MAX_STATE_BYTES",
+        "gaiaAgentModel": "RHIZOMA_GAIA_AGENT_MODEL",
+        "gaiaAgentBaseUrl": "RHIZOMA_GAIA_AGENT_BASE_URL",
+    }
+
+    def test_each_key_converts_to_its_variable(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        import settings_bridge
+
+        for key, variable in self.KEYS.items():
+            with self.subTest(key=key):
+                self.assertEqual(settings_bridge.MAPPING[key], variable)
+                self.assertFalse(settings_bridge.is_forbidden_key(key))
+
+    def test_absent_and_null_emit_nothing(self):
+        for key in self.KEYS:
+            with self.subTest(key=key):
+                result = run_bridge(json.dumps({}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(self.KEYS[key], result.stdout)
+                result = run_bridge(json.dumps({key: None}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn(self.KEYS[key], result.stdout)
+
+    def test_the_switch_and_the_budgets_refuse_their_wrong_types(self):
+        for key, value in (
+            ("gaiaEnabled", "yes"),
+            ("gaiaEnabled", 1),
+            ("gaiaBatchSize", "25"),
+            ("gaiaBatchSize", True),
+            ("gaiaBatchSize", 0),
+            ("gaiaMaxStateBytes", "big"),
+            ("gaiaMaxStateBytes", False),
+        ):
+            with self.subTest(key=key, value=value):
+                result = run_bridge(json.dumps({key: value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn(key, result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_the_agent_endpoint_goes_through_the_url_validator(self):
+        for value in ("ftp://host", "127.0.0.1:8082", "http://"):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"gaiaAgentBaseUrl": value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn("gaiaAgentBaseUrl", result.stderr)
+        # A loopback URL -- the agent of the turn on a local server -- is the
+        # shipped shape and passes untouched.
+        result = run_bridge(
+            json.dumps({"gaiaAgentBaseUrl": "http://127.0.0.1:8082/v1"})
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "RHIZOMA_GAIA_AGENT_BASE_URL=http://127.0.0.1:8082/v1",
+            result.stdout,
+        )
+
+    def test_the_paths_are_not_put_through_the_url_validator(self):
+        for value in ("~/.local/share/rhizoma/store.sqlite3", "-", "relative/x"):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({"gaiaStorePath": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"RHIZOMA_GAIA_STORE_PATH={value}", result.stdout)
+
+    def test_a_credential_shaped_agent_key_is_still_refused(self):
+        # PRESERVE: the family does not open the schema -- a credential-shaped
+        # name inside the family's own vocabulary is refused as a credential.
+        result = run_bridge(json.dumps({"gaiaAgentApiKey": "x"}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not allowed", result.stderr)
+        self.assertIn("gaiaAgentApiKey", result.stderr)
+
+    def test_the_shipped_example_ships_the_family_as_null(self):
+        example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
+        with open(example, "r", encoding="utf-8") as f:
+            shipped = json.load(f)
+        for key in self.KEYS:
+            self.assertIn(key, shipped)
+            self.assertIsNone(shipped[key])
+        result = subprocess.run(
+            ['python3', 'tools/settings/settings_bridge.py', example],
+            capture_output=True,
+            text=True,
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for variable in self.KEYS.values():
+            self.assertNotIn(variable, result.stdout)
+
+
 class TestValidFileOutputIsUnchanged(unittest.TestCase):
     """PRESERVE: a settings file that validated before this change still
     validates and still emits byte-identical output.
@@ -1260,6 +1371,19 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         # Engram candidate path and emits no line, so the golden stdout below
         # cannot move.
         "localStorePath": None,
+        # The gaia caretaker family (gaia.md G2), null for the same reason:
+        # an untouched install keeps the caretaker off and emits no line, so
+        # the golden stdout below cannot move. They are mapped beside
+        # `localStorePath` (the storage-path key the caretaker also reads as a
+        # store fallback), not appended at the end, so the position-pinned
+        # tails cannot move either.
+        "gaiaEnabled": None,
+        "gaiaStorePath": None,
+        "gaiaStateDir": None,
+        "gaiaBatchSize": None,
+        "gaiaMaxStateBytes": None,
+        "gaiaAgentModel": None,
+        "gaiaAgentBaseUrl": None,
         "telemetryPath": "/tmp/telemetry.jsonl",
         "telemetryMaxBytes": 1048576,
         "timeoutSeconds": 45,

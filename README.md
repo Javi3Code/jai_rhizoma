@@ -79,6 +79,34 @@ Rhizoma's default path is Engram-compatible: `smart_search`, `find_related` and 
 
 **When it is not configured.** If Engram is unavailable and standalone is unconfigured (no `localStorePath`), the retrieval tools return a clear error naming the remedy — ensure Engram is running and `~/.engram/engram.db` is accessible, or seed a `LocalStore` and set `localStorePath` — never a silent empty. `tests/test_standalone_mode.py` pins this: a seeded `LocalStore` with standalone config, no `engram.db` and `localOnly` on returns results with no network; an unconfigured standalone with missing Engram fails loudly; `rhiz init --local-only` writes coherent keys; and the settings bridge round-trips `localStorePath`.
 
+## Gaia — the memory caretaker
+
+"Gaia" — symbolically Mother Earth — is the opt-in memory caretaker: an agent that reviews, cures, restores, purges and reorders memories. Nothing on a default path imports or runs it; a host that never calls `rhiz gaia` keeps today's behaviour byte for byte (`src/gaia.py`, spec `odd/tasks/gaia.md`).
+
+**Opt-in provisioning with the agent of the turn.** `rhiz gaia provision` writes the caretaker's settings keys (`gaiaEnabled`, `gaiaStorePath`, `gaiaStateDir`, `gaiaBatchSize`, `gaiaMaxStateBytes`, `gaiaAgentModel`, `gaiaAgentBaseUrl`) into the settings file non-destructively: existing keys are preserved, every key passes the settings bridge before a byte is written, the write is atomic, and a credential is never written — there is no flag that carries one, and the agent's key stays in the environment (`RHIZOMA_GAIA_AGENT_API_KEY`, legacy `NAN_API_KEY`). `--dry-run` prints the intended changes without writing. Every operation that writes requires the approval (`gaiaEnabled: true`, or `RHIZOMA_GAIA_ENABLED=1` for one invocation); `status`, `trace` and `cron` do not.
+
+The optional agent is the model of the turn: `gaiaAgentModel` / `gaiaAgentBaseUrl` (or the `RHIZOMA_GAIA_AGENT_*` environment variables) point the placement planner at any OpenAI-compatible endpoint. Under `localOnly` a non-loopback agent endpoint is refused — the caretaker falls back to its deterministic planner and the report says why, with no outbound call. With no agent configured, no key, or a refusal, the deterministic path runs: no API key, no network, byte-identical planner output.
+
+**Manual launch and scheduling.** Every operation is one bounded invocation emitting one JSON document, with stable exit codes (0 success, 1 runtime/validation error, 2 usage):
+
+```bash
+rhiz gaia provision --agent-model qwen-local --agent-base-url http://127.0.0.1:8082/v1
+rhiz gaia run    # one bounded incremental cycle over the store
+rhiz gaia review # read-only findings; cure / reorder / purge / restore / expire likewise
+rhiz gaia status # state, lock, caps and the observed footprint
+rhiz gaia cron --print
+```
+
+`rhiz gaia cron --print` prints a crontab/kron-compatible line such as `*/30 * * * * /abs/rhiz gaia run --store /abs/store.sqlite3 --state-dir /abs/gaia --json` for whatever scheduler you use; the single-flight lock refuses an overlapping launch without corrupting state, and the CLI never modifies the user's crontab. No daemon is started by default: the repo contract stays "an explicit callable step the host schedules".
+
+**The five operations and their reversibility.** `review` is the read-only findings pass (duplicates, contradiction candidates, low-retention candidates, metadata gaps) and never mutates the store; `cure` performs the safe deterministic cleanups (duplicate groups collapse by superseding the suppressed members, binding contradiction verdicts land in the invalidation sidecar), every pre-state in a bounded undo journal; `reorder` applies the placement plan through the JSONL ledger and is reversible through `revert_plan`; `purge` moves candidates to the quarantine with an optional pre-purge backup — never irreversible by default, and hard expiry only through the explicit `expire`; `restore` brings quarantined entries (and a backup file) back into the store, atomically and idempotently. Scope boundaries and the existing guards stay intact.
+
+**Bounded incremental processing.** Each `run` is one bounded cycle (review → cure → reorder → purge) over at most `batch_size` items (default 50) and `max_actions_per_run` mutating actions (default 200), advancing a durable cursor — successive runs resume where the previous one stopped, "poco a poco" over every memory. Gaia keeps its own ephemeral per-run scratch (cleaned at run end, TTL-pruned when a run crashed) and a separate long-term bounded trace of its own actions (what it did previously, outcomes, undo references) — never a copy of the memories' full content.
+
+**Hard disk caps.** Every Gaia artifact — the trace (rotated segments compacted into a bounded summary), the quarantine (TTL and byte cap), backups (retention), the undo journal, the ephemeral scratch, and the total state budget (`gaiaMaxStateBytes`, default 64 MiB) — has a hard configurable cap enforced by code: a run refuses to grow past its budget and reports the observed footprint instead of silently consuming disk, and idempotent re-runs do not duplicate state. `rhiz gaia status` reports the observed footprint, the counters, the caps and the lock.
+
+No quality claims are made here: the caretaker composes the shipped deterministic building blocks (`dedup`, `contradiction`, `memory_retention`, `memory_placement`, `memory_backup`, `local_store`, `telemetry`); what it improves is measured by the store's own tools, not asserted.
+
 ## Why
 
 Keyword search misses semantic connections: "proveedor inference" will not find "configurar modelo NaN", and when no word is shared there is no result at all. Rhizoma layers on top of keyword results, scores them semantically and re-ranks them — it enhances keyword search where it falls short.
@@ -166,6 +194,7 @@ Nothing raises at call time: every failure mode degrades to a documented outcome
 | `rhiz doctor` | read-only local-first readiness report |
 | `rhiz init` | write a local-first settings file; `--local-only` writes the local-only guarantee into it |
 | `rhiz capabilities` | machine-readable capability catalogue for one workspace |
+| `rhiz gaia` | the opt-in memory caretaker: `provision` approves it and writes its settings keys, `run`/`review`/`cure`/`reorder`/`purge`/`restore`/`expire` maintain the store in bounded incremental cycles, `status`/`trace` report it, `cron --print` prints a crontab/kron line (never installs it) |
 | `rhiz studio` | serve the read-only local web UI over stored data (loopback only, stdlib only, offline, GET only; read-only inspector — no edits, restores or relation changes; `--port`, default 8765) |
 
 Exit codes: `0` success (JSON on stdout) · `1` runtime or validation error · `2` usage (argparse refusals).
@@ -214,7 +243,7 @@ Opt-in, stdlib-only extensions sit on the same seams and are inert by default: s
 
 ## Opt-in pieces
 
-Four shipped pieces that are inert by default — a host that never configures them keeps today's behaviour byte for byte:
+Five shipped pieces that are inert by default — a host that never configures them keeps today's behaviour byte for byte:
 
 **Local persistence (`LocalStore`).** `src/local_store.py` is an opt-in local `MemoryPort` persistence adapter on stdlib `sqlite3`, no dependency: `LocalStore(path, *, name="local", clock=None)` with `read` / `write` / `vector` / `metadata` / `stats` / `verify` / `compact` / `backup` / `restore` / `reset` / `close`. The store file is versioned (`PRAGMA user_version` 1; an unknown version refuses loudly before any report), vectors are float32 little-endian blobs, and the store is registered only through `memory_stack.register_adapter("local", store)` — never by default. Engram stays the system of record for every non-opting host.
 
@@ -223,6 +252,8 @@ Four shipped pieces that are inert by default — a host that never configures t
 **Memory placement planner.** `src/memory_placement.py` decides, per record, its destination and form — layer, store, format (episode, gist, wiki, typed relation) and action (keep, promote, merge, supersede, evict) — through deterministic procedures the repository owns: `plan_placement`, `validate_plan`, `apply_plan`, `revert_plan`, with ledgered provenance and reversible application. `src/memory_placement_model.py` adds the optional model-backed path behind `RHIZOMA_MODEL_PLACEMENT` / `modelPlacement`: `plan_placement_with_model` / `plan_placement_auto` / `openai_compatible_complete`, where model output is validated as a typed plan and falls back to the deterministic planner when invalid, unavailable or slow. No new user-facing tool: its effects show as placement quality and in the ledger.
 
 **MCP output guardrail.** `src/mcp_guardrail.py` is a stdlib regex guardrail over the MCP surface's untrusted text: six rules (`instruction_override`, `role_marker`, `exfiltration`, `control_chars`, `credential`, `fence_breakout`), three sanitize modes (`flag` / `wrap` / `strip`), fenced in the documented delimiters `<<RHIZOMA-UNTRUSTED>> … <<RHIZOMA-UNTRUSTED-END>>`. Opt-in via `RHIZOMA_OUTPUT_GUARDRAIL` / `outputGuardrail`; with the capability off the MCP tool output is byte-identical to before.
+
+**Memory caretaker (`gaia`).** `src/gaia.py` is the opt-in symbolic caretaker (Mother Earth): review / cure / reorder / purge / restore over the building blocks above, bounded incremental cycles with a durable cursor, its own ephemeral scratch and bounded long-term trace, hard disk caps on every artifact, a single-flight lock, and an optional injected model hook with a deterministic fallback that respects `localOnly`. It is explicit maintenance only: nothing on a default path imports or runs it, and `rhiz gaia` (CLI) is its only surface. See [Gaia — the memory caretaker](#gaia-the-memory-caretaker).
 
 ## Configuration
 
@@ -242,6 +273,7 @@ Provider-neutral names are `RHIZOMA_*`; the legacy `JAI_CTX_*` and `NAN_*` names
 | embedding cache | `NAN_CACHE_PATH` | `~/.engram/smart-retrieval/embeddings.json` (`-`/`off` = memory only) |
 | memory store | `NAN_ENGRAM_DB` | `~/.engram/engram.db` (always read-only) |
 | local-only guard | `RHIZOMA_LOCAL_ONLY` | off; truthy values require loopback endpoints |
+| gaia caretaker | `RHIZOMA_GAIA_*` (settings keys `gaia*`) | off; opt-in via `rhiz gaia provision` (see [Gaia — the memory caretaker](#gaia-the-memory-caretaker)) |
 
 Embeddings and rerank resolve independently, so one can run on a local server while the other stays remote:
 

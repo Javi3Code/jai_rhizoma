@@ -95,6 +95,23 @@ type Settings = {
    *  itself — it validates the file through the bridge, which is the single
    *  mapping. `null` or absent emits nothing, keeping the Engram default. */
   localStorePath?: string | null;
+  /** Gaia, the opt-in symbolic memory caretaker (``odd/tasks/gaia.md`` G2).
+   *  The bridge maps the family to `RHIZOMA_GAIA_*`; the CLI (`rhiz gaia ...`)
+   *  reads it. `gaiaEnabled` is the approval `rhiz gaia provision` writes;
+   *  the rest configure the caretaker's store, state dir, budgets and the
+   *  optional agent of the turn (the agent's credential never ships here — it
+   *  stays in the environment as `RHIZOMA_GAIA_AGENT_API_KEY`, legacy
+   *  `NAN_API_KEY`). The extension reads none of these keys itself — it
+   *  validates the file through the bridge, which is the single mapping.
+   *  `null` or absent emits nothing: the caretaker ships off and
+   *  unprovisioned. */
+  gaiaEnabled?: boolean | null;
+  gaiaStorePath?: string | null;
+  gaiaStateDir?: string | null;
+  gaiaBatchSize?: number | null;
+  gaiaMaxStateBytes?: number | null;
+  gaiaAgentModel?: string | null;
+  gaiaAgentBaseUrl?: string | null;
   /** The retrieval mode: `read` (default) delegates and writes nothing; `full`
    *  lets the module own its sidecars. The bridge maps this key, and the
    *  legacy `jaiContextMode` below, to `RHIZOMA_MODE`. */

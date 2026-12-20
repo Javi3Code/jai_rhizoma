@@ -630,7 +630,12 @@ LOOPBACK_PRESET_MODEL = "Qwen3-Embedding-8B-4bit-DWQ"
 EXAMPLE_KEY_ORDER = [
     "enabled", "transport", "repoRoot", "enableSmartSearch", "enableFindRelated",
     "provider", "fusion", "rerankDepth", "topK", "cachePath", "rerankCachePath",
-    "engramDb", "useEngramCandidates", "localStorePath", "telemetryPath",
+    "engramDb", "useEngramCandidates", "localStorePath",
+    # The gaia caretaker family (gaia.md G2), null: the caretaker ships off
+    # and unprovisioned, and `null` emits nothing.
+    "gaiaEnabled", "gaiaStorePath", "gaiaStateDir", "gaiaBatchSize",
+    "gaiaMaxStateBytes", "gaiaAgentModel", "gaiaAgentBaseUrl",
+    "telemetryPath",
     "telemetryMaxBytes", "timeoutSeconds", "maxRetries", "localOnly",
     "embedBaseUrl", "embedModel", "embedInstruction", "embedMaxChars",
     "rerankBaseUrl", "rerankModel", "reviewMode", "rhizomaMode",
