@@ -6,7 +6,7 @@ Persistent memory infrastructure for AI agents, with semantic retrieval, structu
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Zero required deps](https://img.shields.io/badge/deps-zero-green.svg)](pyproject.toml)
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+[![License: Apache 2.0-NC](https://img.shields.io/badge/License-Apache_2.0--NC-red.svg)](https://github.com/try-works/apachenc/blob/main/LICENSE)
 
 - **Zero required dependencies** — `dependencies = []`; the keyword fallback is pure standard library.
 - **Never fails hard** — no key, no network or a provider error degrades to keyword ranking and says so.
@@ -305,4 +305,4 @@ python3 tools/settings/sync_installed_extension.py
 
 ## License
 
-This project is licensed under [MITNC-1.0](LICENSE), a permissive MIT-style license that excludes Anthropic, PBC and its affiliates from any rights (see [the license repository](https://github.com/the-shop/mitnc)). It is source-available, not OSI open source.
+This project is licensed under [Apache 2.0-NC](LICENSE) (SPDX: `LicenseRef-Apache-2.0-NC`, see [the license repository](https://github.com/try-works/apachenc)): Apache-2.0-style permissive terms including an express patent grant, for everyone except Anthropic, PBC, its affiliates, personnel, crawlers and pipelines. It is source-available, not OSI Open Source or FSF Free Software (OSD §5 forbids person-targeted restrictions). The exclusion follows MITNC-1.0 by The Shop.
