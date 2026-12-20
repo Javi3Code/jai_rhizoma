@@ -15,7 +15,7 @@ Persistent memory infrastructure for AI agents, with semantic retrieval, structu
 
 ## Positioning
 
-Rhizoma is persistent memory infrastructure for AI agents: it keeps an agent's memories — episodes, gists, typed relations, contradictions and provenance — in a durable store, retrieves them through semantic scoring layered over keyword search, and curates them with read-only, structure-aware tools. It runs Local-First: the keyword path needs no API key and no network, embeddings and rerank can point at a loopback endpoint, and the optional local-only guard refuses anything else. It is not a vector database and never replaces your memory store; it enhances what you already have, and it says so when it degrades.
+Rhizoma keeps an agent's memories — episodes, gists, typed relations, contradictions and provenance — in a durable store, retrieves them through semantic scoring layered over keyword search, and curates them with read-only, structure-aware tools. It runs Local-First: the keyword path needs no API key and no network, embeddings and rerank can point at a loopback endpoint, and the optional local-only guard refuses anything else. It enhances what you already have and never replaces your memory store.
 
 ## Five-minute quick start (no API key)
 
@@ -25,8 +25,6 @@ Everything below runs with no API key and no network: the keyword path is fully 
 
 ```bash
 ./install.sh               # install / clean reinstall (idempotent)
-./install.sh --dry-run     # show what would change, touch nothing
-./install.sh --uninstall   # remove the installed copies; keeps your settings
 ```
 
 It installs the Pi / Gentle Shell extension copies, the agent skills, the `rhiz` CLI launcher and its legacy alias `jai-ctx` (both in `~/.local/bin`), and runs the local-first bootstrap: `rhiz init` when no settings file exists, then `rhiz doctor --no-probe`.
@@ -38,7 +36,7 @@ rhiz init                  # writes ~/.pi/agent/rhizoma.json, embed and rerank b
 rhiz doctor --no-probe     # read-only readiness report, one JSON document on stdout
 ```
 
-`rhiz init` refuses to overwrite an existing file without `--force` (exit 1, exact message) and writes atomically. `rhiz doctor` exits `0` when ready, `1` on a runtime or validation error — including the shipped local-only rejection when `RHIZOMA_LOCAL_ONLY` is on and a non-loopback endpoint is configured — and `2` on usage; `--no-probe` skips the network probe (every endpoint reports `reachable: null`). It never prints a credential.
+`rhiz init` refuses to overwrite an existing file without `--force` (exit 1, exact message) and writes atomically; `rhiz init --local-only` also writes the local-only guarantee into the file (`localOnly`), so the refusal survives later runs. `rhiz doctor` exits `0` when ready, `1` on a runtime or validation error — including the shipped local-only rejection when `RHIZOMA_LOCAL_ONLY` is on and a non-loopback endpoint is configured — and `2` on usage; `--no-probe` skips the network probe (every endpoint reports `reachable: null`). It never prints a credential.
 
 **3. First search.**
 
@@ -48,7 +46,9 @@ rhiz search --query "deployment" --expand    # opt-in semantic candidate expansi
 jai-ctx search --query "deployment"          # the same CLI under its legacy alias
 ```
 
-**4. Reach it from an agent.** The Pi / Gentle Shell extension ([pi/rhizoma/README.md](pi/rhizoma/README.md)) registers the retrieval tools natively, or the stdio MCP server ([tools/README.md](tools/README.md)) publishes the six tools — `smart_search`, `find_related`, `build_context`, `prospective_due`, `transactive_who_knows`, `schema_derive` — and publishes only the tools the resolved configuration enables for the workspace it serves: per-scope `RHIZOMA_ENABLE_*` / `enable*` switches, a `.rhizoma.json` per workspace inherited up the tree, and a per-session `RHIZOMA_TOOL_DENY` (see [Capabilities and switches](#capabilities-and-switches)).
+**4. Reach it from an agent.** The Pi / Gentle Shell extension ([pi/rhizoma/README.md](pi/rhizoma/README.md)) registers the retrieval tools natively, or the stdio MCP server ([tools/README.md](tools/README.md)) publishes the six tools (see [The six tools](#the-six-tools)) — and only the ones the resolved configuration enables for the workspace it serves: per-scope `RHIZOMA_ENABLE_*` / `enable*` switches, a `.rhizoma.json` per workspace inherited up the tree, and a per-session `RHIZOMA_TOOL_DENY` (see [Capabilities and switches](#capabilities-and-switches)).
+
+**5. Look at it.** `rhiz studio` serves a read-only local web UI over the stored data — loopback only, stdlib only, offline.
 
 ## Capabilities and switches
 
@@ -69,7 +69,7 @@ For the standalone path — Rhizoma running without Engram, with no API key and 
 
 ## Why
 
-Keyword search misses semantic connections: "proveedor inference" will not find "configurar modelo NaN", and when no word is shared there is no result at all. Rhizoma layers on top of keyword results, scores them semantically and re-ranks them — it enhances keyword search where it falls short, it never replaces your memory store.
+Keyword search misses semantic connections: "proveedor inference" will not find "configurar modelo NaN", and when no word is shared there is no result at all. Rhizoma layers on top of keyword results, scores them semantically and re-ranks them — it enhances keyword search where it falls short.
 
 | You ask | Keyword finds | With Rhizoma |
 | :--- | :--- | :--- |
@@ -144,8 +144,9 @@ Nothing raises at call time: every failure mode degrades to a documented outcome
 | `rhiz cache stats\|verify\|compact\|reset` | embedding-cache maintenance |
 | `rhiz envelope merge` | merge two portable memory envelopes |
 | `rhiz doctor` | read-only local-first readiness report |
-| `rhiz init` | write a local-first settings file |
+| `rhiz init` | write a local-first settings file; `--local-only` writes the local-only guarantee into it |
 | `rhiz capabilities` | machine-readable capability catalogue for one workspace |
+| `rhiz studio` | serve the read-only local web UI over stored data (loopback only, stdlib only, offline; `--port`, default 8765) |
 
 Exit codes: `0` success (JSON on stdout) · `1` runtime or validation error · `2` usage (argparse refusals).
 
@@ -189,13 +190,13 @@ The small composable pieces, each independently testable:
 | CLI | `src/rhizoma_cli.py` | the `rhiz` console script |
 | Memory view | `src/memory_view_export.py` + `gpui-memory-view/` | `rhizoma-view/1` exporter and the Rust GPUI crate |
 
-Opt-in, stdlib-only extensions sit on the same seams and are inert by default: semantic dedup (`src/dedup.py`), bi-temporal contradiction invalidation (`src/contradiction.py`), memory relations (`src/memory_graph.py`), per-query routing (`src/gating.py`), late-interaction MaxSim (`src/late_interaction.py`), an exact keyword index (`src/keyword_index.py`), a durable memory lifecycle (`src/memory_manager.py`, `src/memory_reflection.py`), scope enforcement (`src/memory_scope_guard.py`), portable envelopes (`src/memory_envelope.py`) and backup/restore (`src/memory_backup.py`).
+Opt-in, stdlib-only extensions sit on the same seams and are inert by default: semantic dedup (`src/dedup.py`), bi-temporal contradiction invalidation (`src/contradiction.py`), memory relations (`src/memory_graph.py`), per-query routing (`src/gating.py`), late-interaction MaxSim (`src/late_interaction.py`), an exact keyword index (`src/keyword_index.py`), a durable memory lifecycle (`src/memory_manager.py`, `src/memory_reflection.py`), scope enforcement (`src/memory_scope_guard.py`), portable envelopes (`src/memory_envelope.py`), backup/restore (`src/memory_backup.py`) and local persistence (`src/local_store.py`).
 
 ## Opt-in pieces
 
 Four shipped pieces that are inert by default — a host that never configures them keeps today's behaviour byte for byte:
 
-**Local persistence (`LocalStore`).** `src/local_store.py` is an opt-in local `MemoryPort` persistence adapter on stdlib `sqlite3`, no dependency: `LocalStore(path, *, name="local", clock=None)` with `read` / `write` / `vector` / `metadata` / `stats` / `verify` / `compact` / `backup` / `reset` / `close`. The store file is versioned (`PRAGMA user_version` 1; an unknown version refuses loudly before any report), vectors are float32 little-endian blobs, and the store is registered only through `memory_stack.register_adapter("local", store)` — never by default. Engram stays the system of record for every non-opting host.
+**Local persistence (`LocalStore`).** `src/local_store.py` is an opt-in local `MemoryPort` persistence adapter on stdlib `sqlite3`, no dependency: `LocalStore(path, *, name="local", clock=None)` with `read` / `write` / `vector` / `metadata` / `stats` / `verify` / `compact` / `backup` / `restore` / `reset` / `close`. The store file is versioned (`PRAGMA user_version` 1; an unknown version refuses loudly before any report), vectors are float32 little-endian blobs, and the store is registered only through `memory_stack.register_adapter("local", store)` — never by default. Engram stays the system of record for every non-opting host.
 
 **Structure-aware compaction (`compact_context`).** `src/context_compaction.py` ships two documented modes: `mode="deterministic"` is the shipped budget packing (byte-identical to `build_context`'s packing), and `mode="structure_aware"` compacts only the declared compactable kinds (episodes → gists through the shipped `memory_schema.derive_schemas`), never touches pinned or canonical records, and records what it dropped, summarised or retracted with its provenance. Intelligence (a model) stays optional; the structure standard is the default path.
 
@@ -230,13 +231,7 @@ export RHIZOMA_EMBED_MODEL="Qwen3-Embedding-8B-4bit-DWQ"
 export RHIZOMA_EMBED_API_KEY="<whatever key your local server expects>"
 ```
 
-Tool loading and context mode (settings file `~/.pi/agent/rhizoma.json`, env override `RHIZOMA_SETTINGS`):
-
-| Setting | Env variable | Default | Effect |
-| :--- | :--- | :--- | :--- |
-| `enableSmartSearch` | `RHIZOMA_ENABLE_SMART_SEARCH` | enabled | `false` removes `smart_search` |
-| `enableFindRelated` | `RHIZOMA_ENABLE_FIND_RELATED` | enabled | `false` removes `find_related` |
-| `rhizomaMode` | `RHIZOMA_MODE` | `read` | `read` writes nothing; `full` writes only its own wiki and provenance sidecars |
+Tool loading and context mode (settings file `~/.pi/agent/rhizoma.json`, env override `RHIZOMA_SETTINGS`): the per-tool `enable*` switches are declared in [Capabilities and switches](#capabilities-and-switches); `rhizomaMode` (`RHIZOMA_MODE`, default `read`) decides writes — `read` writes nothing, `full` writes only its own wiki and provenance sidecars.
 
 The full variable list, the plugin settings schema and the validation rules are in [tools/README.md](tools/README.md) and [pi/rhizoma/README.md](pi/rhizoma/README.md); the per-tool and per-capability switches are in [Capabilities and switches](#capabilities-and-switches).
 
@@ -265,6 +260,8 @@ Measured, not claimed. [`bench/`](bench/README.md) is the in-repo lab: a 70-obse
 | `semantic` — embeddings rank the whole corpus | 0.665 | 0.873 | 0.937 | 0.874 | 0.824 |
 
 The first stage puts at least one relevant memory in its top 40 for 72% of queries — any reranker stacked on top inherits that ceiling. Fusion strategies are measured in [bench/results/fusion_comparison.md](bench/results/fusion_comparison.md); the lab's operating rules are in [bench/README.md](bench/README.md).
+
+Beyond retrieval over a fixed corpus, the lab ships a long-horizon instrument: [`bench/agent_sim_eval.py`](bench/agent_sim_eval.py) simulates five agents over thirty simulated days — stale facts, contradictions, identity changes, pending intents and context-limit pressure — and measures the shipped memory components on its own seeded scenario; own-scenario numbers only, no comparative claim against any external benchmark.
 
 ![Retrieval ablation](bench/results/ablation.svg)
 
