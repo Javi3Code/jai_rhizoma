@@ -87,6 +87,7 @@ py-modules = [
   "jai_cli",
   "capabilities",
   "local_store",
+  "gaia",
   "memory_placement",
   "memory_placement_model",
   "mcp_guardrail",
