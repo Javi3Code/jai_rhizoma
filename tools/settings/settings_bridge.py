@@ -63,6 +63,19 @@ MAPPING = {
     # passing: the bridge prints one line per key a settings file actually
     # sets, so a key no file mentions moves no existing line wherever it sits.
     "localOnly": "RHIZOMA_LOCAL_ONLY",
+    # The two capability switches the resolver declares but the bridge never
+    # mapped until the audit backlog (audit-2026-12 S3): `modelPlacement` and
+    # `outputGuardrail` are read by src/capabilities.py on the heads
+    # RHIZOMA_MODEL_PLACEMENT / RHIZOMA_OUTPUT_GUARDRAIL, so a settings file
+    # carrying them used to fail bridge validation with an unknown-key error --
+    # the caveat the Pi README documented until this mapping landed. Placement:
+    # the candidate-expansion neighbourhood and the tail are pinned by
+    # tests/test_capabilities.py and tests/test_provider_config.py, so the pair
+    # follows the "beside the family" rule as far as the pins allow -- right
+    # after the `localOnly` guard, inside the RHIZOMA_* tail block -- and moves
+    # no existing line: null and an absent key emit nothing.
+    "modelPlacement": "RHIZOMA_MODEL_PLACEMENT",
+    "outputGuardrail": "RHIZOMA_OUTPUT_GUARDRAIL",
     # Per-tool switches (T2): one variable per tool, named after it, appended last
     # for the same reason as the generic family -- a settings file that never
     # mentions them keeps emitting exactly the lines it emitted before.
@@ -174,6 +187,13 @@ SCHEMA = {
     # its printed `true`/`false` are exactly the spellings `resolve_local_only`
     # honours, so it keeps the ordinary boolean text instead of the literal `1`.
     "localOnly": {"type": "boolean", "nullable": True},
+    # The two capability switches (audit-2026-12 S3), the same nullable boolean
+    # as `candidateExpansion`: null and absent both mean the documented default
+    # (off), and the printed true/false are exactly the spellings
+    # src/capabilities.py accepts on RHIZOMA_MODEL_PLACEMENT /
+    # RHIZOMA_OUTPUT_GUARDRAIL.
+    "modelPlacement": {"type": "boolean", "nullable": True},
+    "outputGuardrail": {"type": "boolean", "nullable": True},
     # Per-tool switches (T2). `null` and absent both mean "load it": the shipped
     # behaviour is every tool registered, so an untouched settings file emits no
     # line and the tool list cannot shrink by accident. `false` is the only value

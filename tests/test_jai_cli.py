@@ -621,12 +621,15 @@ LOOPBACK_PRESET_URL = "http://127.0.0.1:8082/v1"
 LOOPBACK_PRESET_MODEL = "Qwen3-Embedding-8B-4bit-DWQ"
 
 # The shipped example's exact key list and order: a preset edit may move values
-# between loopback and remote, never add, remove or reorder a key.
+# between loopback and remote, never add, remove or reorder a key. The list
+# carries the audit-2026-12 S2 addition -- `localOnly` after `maxRetries`, the
+# Local-First guard the shipped preset sets -- so the pin still refuses any
+# other key move.
 EXAMPLE_KEY_ORDER = [
     "enabled", "transport", "repoRoot", "enableSmartSearch", "enableFindRelated",
     "provider", "fusion", "rerankDepth", "topK", "cachePath", "rerankCachePath",
     "engramDb", "useEngramCandidates", "telemetryPath", "telemetryMaxBytes",
-    "timeoutSeconds", "maxRetries", "embedBaseUrl", "embedModel",
+    "timeoutSeconds", "maxRetries", "localOnly", "embedBaseUrl", "embedModel",
     "embedInstruction", "embedMaxChars", "rerankBaseUrl", "rerankModel",
     "reviewMode", "rhizomaMode", "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",
 ]

@@ -839,3 +839,199 @@ def test_enabled_non_guard_config_error_still_raises_under_auto(
     message = str(excinfo.value)
     assert "JAI_CTX_TIMEOUT" in message
     assert "JAI_CTX_LOCAL_ONLY" not in message, "the guard error must not be the one raised"
+
+
+# --- audit-2026-12 T2 (S2): the shipped surface is Local-First, proven ---------
+#
+# The audit requirement: "Si el usuario selecciona modo Local-Only, ninguna
+# operación semántica puede abandonar su máquina" -- proven by integration
+# tests, not documentation. The shipped example must not mix a local embedding
+# endpoint with a remote rerank fallback, and the guard must block both
+# capabilities across provider auto and injected configs with no outbound
+# request, while the keyword fallback stays intact.
+
+EXAMPLE_PATH = REPO_ROOT / "pi" / "rhizoma" / "settings.example.json"
+
+
+def _example_urls():
+    """The embed and rerank endpoints the shipped example names."""
+    document = json.loads(EXAMPLE_PATH.read_text(encoding="utf-8"))
+    return document["embedBaseUrl"], document["rerankBaseUrl"]
+
+
+def test_the_shipped_example_passes_bridge_validation(clean_provider_env):
+    """The preset the installer ships is a valid settings file: the bridge
+    validates it and emits one env line per key it sets."""
+    result = subprocess.run(
+        [sys.executable, str(SETTINGS_BRIDGE), str(EXAMPLE_PATH)],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Validation Error" not in result.stderr
+    assert result.stdout.strip() != ""
+
+
+def test_the_shipped_example_resolves_both_capabilities_on_loopback_under_the_guard(
+    clean_provider_env,
+):
+    """S2: the shipped preset must not mix a local embedding endpoint with a
+    remote rerank fallback. Both endpoints it names are loopback, the preset
+    sets the guard itself (`localOnly: true`), and the guard accepts the
+    shipped configuration unchanged -- the same preset `rhiz init` writes."""
+    document = json.loads(EXAMPLE_PATH.read_text(encoding="utf-8"))
+    embed_url, rerank_url = document["embedBaseUrl"], document["rerankBaseUrl"]
+    assert embed_url is not None, "the example must name a loopback embed endpoint"
+    assert rerank_url is not None, (
+        "the example must name a loopback rerank endpoint, not the remote fallback"
+    )
+    assert document["localOnly"] is True, (
+        "the shipped preset must set the Local-First guard itself"
+    )
+    clean_provider_env.setenv("RHIZOMA_EMBED_BASE_URL", embed_url)
+    clean_provider_env.setenv("RHIZOMA_RERANK_BASE_URL", rerank_url)
+    clean_provider_env.setenv("RHIZOMA_LOCAL_ONLY", "true")
+
+    config = provider_config.resolve_provider_config()
+
+    assert provider_config.is_local_endpoint(config.embed_base_url)
+    assert provider_config.is_local_endpoint(config.rerank_base_url)
+    assert config.embed_base_url == embed_url.rstrip("/")
+    assert config.rerank_base_url == rerank_url.rstrip("/")
+
+
+def test_the_shipped_example_emits_the_local_only_guard_the_resolver_honours():
+    """S2: the shipped preset's guard is not just in the file -- the bridge
+    emits it at its own MAPPING position, and the emitted text is exactly the
+    spelling ``resolve_local_only`` honours, so every process reading the
+    settings chain gets the guard."""
+    document = json.loads(EXAMPLE_PATH.read_text(encoding="utf-8"))
+    assert document["localOnly"] is True
+
+    result = subprocess.run(
+        [sys.executable, str(SETTINGS_BRIDGE), str(EXAMPLE_PATH)],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    assert result.returncode == 0, result.stderr
+    emitted = [
+        line
+        for line in result.stdout.splitlines()
+        if line.startswith("RHIZOMA_LOCAL_ONLY=")
+    ]
+    assert emitted == ["RHIZOMA_LOCAL_ONLY=true"]
+    assert provider_config.resolve_local_only({"RHIZOMA_LOCAL_ONLY": "true"}) is True
+    assert provider_config.resolve_local_only({"RHIZOMA_LOCAL_ONLY": "false"}) is False
+
+
+def test_the_shipped_example_configuration_degrades_to_keyword_without_a_credential(
+    clean_provider_env, no_network
+):
+    """S2: the shipped preset under the guard with no credential never selects
+    the semantic provider -- auto-selection answers the keyword pool, the
+    fallback that must keep working without credentials, and nothing leaves
+    the machine."""
+    embed_url, rerank_url = _example_urls()
+    clean_provider_env.setenv("RHIZOMA_EMBED_BASE_URL", embed_url)
+    clean_provider_env.setenv("RHIZOMA_RERANK_BASE_URL", rerank_url)
+    clean_provider_env.setenv("RHIZOMA_LOCAL_ONLY", "true")
+
+    retriever = sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
+
+    assert isinstance(retriever.provider, providers.KeywordProvider)
+    assert retriever._auto_fallback_reason == "no_semantic_provider"
+
+    results = retriever.smart_search("worktree", keyword_results=list(CANDIDATES))
+
+    assert [result["id"] for result in results] == [1, 2], "keyword order is untouched"
+    assert {result["tier"] for result in results} == {"keyword"}
+
+
+def test_local_only_blocks_a_remote_rerank_endpoint_under_provider_auto_with_no_outbound(
+    clean_provider_env, no_network
+):
+    """S2 integration: a local embed plus a remote rerank is still a violating
+    configuration -- the rerank arm would send queries off-machine -- so
+    provider auto selection degrades to the keyword pool with a recorded
+    reason, and the spy pins that no request was attempted."""
+    clean_provider_env.setenv("RHIZOMA_LOCAL_ONLY", "true")
+    clean_provider_env.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")
+    clean_provider_env.setenv("RHIZOMA_EMBED_API_KEY", "sk-local")
+    clean_provider_env.setenv("RHIZOMA_RERANK_BASE_URL", "https://api.nan.builders/v1")
+    clean_provider_env.setenv("RHIZOMA_RERANK_API_KEY", "sk-remote")
+
+    retriever = sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
+
+    assert isinstance(retriever.provider, providers.KeywordProvider)
+    assert retriever._auto_fallback_reason == "local_only_rejected"
+
+    results = retriever.smart_search("worktree", keyword_results=list(CANDIDATES))
+
+    assert [result["id"] for result in results] == [1, 2], "keyword order is untouched"
+    assert {result["tier"] for result in results} == {"keyword"}
+    assert {result["degraded_reason"] for result in results} == {
+        "local_only_rejected"
+    }
+
+
+def test_local_only_blocks_remote_embed_and_rerank_in_one_injected_config(
+    clean_provider_env, no_network
+):
+    """S2 integration: an injected ProviderConfig that states remote endpoints
+    for both capabilities is refused at the construction boundary, naming
+    both, and no client -- therefore no request -- is ever built."""
+    clean_provider_env.setenv("RHIZOMA_LOCAL_ONLY", "true")
+    config = provider_config.ProviderConfig(
+        embed_base_url="https://embed.example/v1",
+        embed_api_key="sk-test",
+        rerank_base_url="https://rerank.example/v1",
+        rerank_api_key="sk-test-rerank",
+    )
+
+    with pytest.raises(ValueError) as excinfo:
+        providers.NaNProvider(config=config)
+
+    message = str(excinfo.value)
+    assert "embed" in message
+    assert "rerank" in message
+    assert "https://embed.example/v1" in message
+    assert "https://rerank.example/v1" in message
+    assert "loopback" in message
+
+
+def test_local_only_blocks_the_shared_legacy_url_for_both_capabilities_in_one_error(
+    clean_provider_env, no_network
+):
+    """S2 integration: ``NAN_BASE_URL`` feeds both capabilities, so one remote
+    shared URL under the guard is refused naming *both* endpoints in the one
+    error -- the fail-closed answer for provider auto is one rejection that
+    covers embeddings and rerank alike, never a partial pass."""
+    clean_provider_env.setenv("RHIZOMA_LOCAL_ONLY", "true")
+    clean_provider_env.setenv("NAN_BASE_URL", "https://api.nan.builders/v1")
+    clean_provider_env.setenv("NAN_API_KEY", "sk-legacy")
+
+    with pytest.raises(ValueError) as excinfo:
+        provider_config.resolve_provider_config()
+
+    message = str(excinfo.value)
+    assert "embed" in message
+    assert "rerank" in message
+    assert "NAN_BASE_URL" in message
+    assert "https://api.nan.builders/v1" in message
+    assert "loopback" in message
+
+    # Provider auto degrades instead of raising, like every guard path, and
+    # the keyword answer stays available with nothing sent anywhere.
+    retriever = sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
+    assert isinstance(retriever.provider, providers.KeywordProvider)
+    assert retriever._auto_fallback_reason == "local_only_rejected"
+
+    results = retriever.smart_search("worktree", keyword_results=list(CANDIDATES))
+
+    assert [result["id"] for result in results] == [1, 2]
+    assert {result["degraded_reason"] for result in results} == {
+        "local_only_rejected"
+    }
+

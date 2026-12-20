@@ -147,9 +147,12 @@ class TestSplitEndpointSettings(unittest.TestCase):
         "rerankModel": "rerank",
     }
 
-    # What settings.example.json ships as the fresh-install embedding preset:
-    # the local omlx embeddings server. Rerank stays on the shared fallback,
-    # so its two keys ship as null.
+    # What settings.example.json ships as the fresh-install preset (audit-2026-12
+    # S2): embeddings AND rerank on the local omlx loopback server -- the same
+    # preset `rhiz init` writes -- so a Local-First install never mixes a local
+    # embedding endpoint with a remote rerank fallback. No rerank model name
+    # ships anywhere in the repository, so `rerankModel` stays null and init
+    # never invents one.
     SHIPPED_EMBED_PRESET = {
         "embedBaseUrl": "http://127.0.0.1:8082/v1",
         "embedModel": "Qwen3-Embedding-8B-4bit-DWQ",
@@ -157,6 +160,7 @@ class TestSplitEndpointSettings(unittest.TestCase):
             "Given a search query, retrieve relevant passages that answer the query"
         ),
     }
+    SHIPPED_RERANK_PRESET_URL = "http://127.0.0.1:8082/v1"
 
     def test_each_new_key_converts_to_its_provider_variable(self):
         expected = {
@@ -267,10 +271,14 @@ class TestSplitEndpointSettings(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
 
     # The complete stdout the shipped example must emit, pinned as an ordered
-    # list: the embedding persistence path (U2) is now explicit in the preset,
-    # so `cachePath` prints its `NAN_CACHE_PATH` line between `NAN_TOP_K` and
-    # `NAN_ENGRAM_DB`, exactly where the bridge's MAPPING puts it. A key added
-    # or removed from the example, or reordered, fails here.
+    # list: the embedding persistence path (U2) is explicit in the preset, so
+    # `cachePath` prints its `NAN_CACHE_PATH` line between `NAN_TOP_K` and
+    # `NAN_ENGRAM_DB`; the audit-2026-12 S2 rerank alignment prints its
+    # `NAN_RERANK_BASE_URL` line after the embed keys, and the S2 guard the
+    # preset sets prints its `RHIZOMA_LOCAL_ONLY=true` line after that --
+    # exactly where the bridge's MAPPING puts them (localOnly sits with the
+    # RHIZOMA_* tail, after the endpoint family). A key added or removed from
+    # the example, or reordered, fails here.
     SHIPPED_EXAMPLE_STDOUT = [
         "NAN_PROVIDER=auto",
         "NAN_FUSION=weighted",
@@ -284,13 +292,15 @@ class TestSplitEndpointSettings(unittest.TestCase):
         "NAN_EMBED_BASE_URL=http://127.0.0.1:8082/v1",
         "NAN_EMBED_MODEL=Qwen3-Embedding-8B-4bit-DWQ",
         "NAN_EMBED_INSTRUCTION=Given a search query, retrieve relevant passages that answer the query",
+        "NAN_RERANK_BASE_URL=http://127.0.0.1:8082/v1",
+        "RHIZOMA_LOCAL_ONLY=true",
     ]
 
     def test_shipped_example_settings_validates_and_emits_the_local_omlx_preset(self):
-        # The fresh-install preset points embeddings at the local omlx
-        # embeddings server and persists the embedding cache explicitly; rerank
-        # keeps the shared fallback (null keys emit nothing) and no credential
-        # can ship in the file.
+        # The fresh-install preset points embeddings AND rerank at the local
+        # loopback server (audit-2026-12 S2: the preset must not mix a local
+        # embedding endpoint with a remote rerank fallback), persists the
+        # embedding cache explicitly, and no credential can ship in the file.
         example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
         result = subprocess.run(
             ['python3', 'tools/settings/settings_bridge.py', example],
@@ -307,14 +317,16 @@ class TestSplitEndpointSettings(unittest.TestCase):
                     f"NAN_EMBED_BASE_URL={self.SHIPPED_EMBED_PRESET['embedBaseUrl']}",
                     f"NAN_EMBED_MODEL={self.SHIPPED_EMBED_PRESET['embedModel']}",
                     f"NAN_EMBED_INSTRUCTION={self.SHIPPED_EMBED_PRESET['embedInstruction']}",
+                    f"NAN_RERANK_BASE_URL={self.SHIPPED_RERANK_PRESET_URL}",
                 ]
             ),
         )
-        # Rerank stays on the shared base URL: no rerank endpoint line, and no
-        # credential line anywhere (keys live in the environment, never here).
+        # Rerank ships on the same loopback server: exactly one rerank endpoint
+        # line, and no credential line anywhere (keys live in the environment,
+        # never here).
         self.assertEqual(
             [line for line in split_endpoint_lines(result) if line.startswith("NAN_RERANK_")],
-            [],
+            [f"NAN_RERANK_BASE_URL={self.SHIPPED_RERANK_PRESET_URL}"],
         )
         self.assertNotIn("API_KEY", result.stdout)
         with open(example, "r", encoding="utf-8") as f:
@@ -327,9 +339,16 @@ class TestSplitEndpointSettings(unittest.TestCase):
         self.assertEqual(
             shipped["cachePath"], "~/.engram/smart-retrieval/embeddings.json"
         )
-        for key in ("rerankBaseUrl", "rerankModel"):
-            self.assertIn(key, shipped)
-            self.assertIsNone(shipped[key])
+        self.assertEqual(shipped["rerankBaseUrl"], self.SHIPPED_RERANK_PRESET_URL)
+        # No rerank model name ships anywhere in the repository: init never
+        # invents one, and the example does not either.
+        self.assertIn("rerankModel", shipped)
+        self.assertIsNone(shipped["rerankModel"])
+        # The Local-First guard ships on (audit-2026-12 S2): the preset sets
+        # `localOnly: true`, the bridge emits it in its own MAPPING position,
+        # and the emitted text is exactly the spelling the resolver honours.
+        self.assertIs(shipped["localOnly"], True)
+        self.assertIn("RHIZOMA_LOCAL_ONLY=true", result.stdout.split('\n'))
 
 
 class TestRerankCachePathSetting(unittest.TestCase):
@@ -836,6 +855,119 @@ class TestContextPathSettings(unittest.TestCase):
             self.assertNotIn(variable, result.stdout)
 
 
+class TestCapabilitySwitchSettings(unittest.TestCase):
+    """The two capability switches the resolver declares (audit-2026-12 S3).
+
+    ``src/capabilities.py`` resolves ``modelPlacement`` and ``outputGuardrail``
+    on the heads ``RHIZOMA_MODEL_PLACEMENT`` / ``RHIZOMA_OUTPUT_GUARDRAIL``,
+    but the bridge refused both keys as unknown settings, so a settings file
+    carrying them failed bridge validation -- the caveat the Pi README
+    documented until this mapping landed. Same nullable-boolean shape as
+    ``candidateExpansion``: absent or ``null`` emits nothing (the resolver's
+    documented default, off), and the printed ``true``/``false`` are exactly
+    the spellings the resolver accepts.
+    """
+
+    KEYS = {
+        "modelPlacement": "RHIZOMA_MODEL_PLACEMENT",
+        "outputGuardrail": "RHIZOMA_OUTPUT_GUARDRAIL",
+    }
+
+    def test_each_key_converts_to_its_variable(self):
+        for key, variable in self.KEYS.items():
+            for value in (True, False):
+                with self.subTest(key=key, value=value):
+                    result = run_bridge(json.dumps({key: value}))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        result.stdout.strip().split('\n'),
+                        [f"{variable}={'true' if value else 'false'}"],
+                    )
+
+    def test_absent_and_null_emit_nothing(self):
+        for settings in ({}, {key: None for key in self.KEYS}):
+            with self.subTest(settings=settings):
+                result = run_bridge(json.dumps(settings))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "")
+
+    def test_a_non_boolean_is_refused(self):
+        for key in self.KEYS:
+            for value in ("yes", "on", 1, 0, []):
+                with self.subTest(key=key, value=json.dumps(value)):
+                    result = run_bridge(json.dumps({key: value}))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Validation Error", result.stderr)
+                    self.assertIn(key, result.stderr)
+                    self.assertIn("must be a boolean", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_the_keys_are_mapped_nullable_booleans_and_not_credentials(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        import settings_bridge
+
+        for key, variable in self.KEYS.items():
+            with self.subTest(key=key):
+                self.assertEqual(settings_bridge.MAPPING[key], variable)
+                self.assertEqual(
+                    settings_bridge.SCHEMA[key], {"type": "boolean", "nullable": True}
+                )
+                self.assertFalse(settings_bridge.is_forbidden_key(key))
+
+    def test_the_mapping_matches_the_resolver_declaration(self):
+        """One source of truth: the bridge maps the exact env head and settings
+        key ``src/capabilities.py`` declares for both switches."""
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
+        import capabilities
+        import settings_bridge
+
+        self.assertEqual(
+            settings_bridge.MAPPING["modelPlacement"],
+            capabilities.MODEL_PLACEMENT_ENV_CHAIN[0],
+        )
+        self.assertEqual(
+            settings_bridge.MAPPING["outputGuardrail"],
+            capabilities.OUTPUT_GUARDRAIL_ENV_CHAIN[0],
+        )
+        self.assertEqual(capabilities.MODEL_PLACEMENT_SETTINGS_KEY, "modelPlacement")
+        self.assertEqual(
+            capabilities.OUTPUT_GUARDRAIL_SETTINGS_KEY, "outputGuardrail"
+        )
+
+    def test_the_emitted_booleans_round_trip_into_the_resolver(self):
+        """The bridge's text is the resolver's input: the printed ``true`` /
+        ``false`` are the spellings ``resolve_model_placement`` and
+        ``resolve_output_guardrail`` accept on their env head."""
+        sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
+        import capabilities
+
+        for key, variable, resolver in (
+            ("modelPlacement", "RHIZOMA_MODEL_PLACEMENT", capabilities.resolve_model_placement),
+            ("outputGuardrail", "RHIZOMA_OUTPUT_GUARDRAIL", capabilities.resolve_output_guardrail),
+        ):
+            for value in (True, False):
+                with self.subTest(key=key, value=value):
+                    result = run_bridge(json.dumps({key: value}))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    emitted = result.stdout.strip().partition("=")[2]
+                    enabled, source, source_path = resolver(
+                        env={variable: emitted}
+                    )
+                    self.assertIs(enabled, value)
+                    self.assertEqual(source, "env")
+                    self.assertEqual(source_path, variable)
+
+    def test_an_unmapped_key_is_still_rejected(self):
+        # PRESERVE: adding these two mappings does not open the schema -- a key
+        # that is not declared still fails bridge validation by name.
+        result = run_bridge(json.dumps({"modelPlacementExtra": True}))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Unknown setting", result.stderr)
+        self.assertIn("modelPlacementExtra", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+
 class TestCredentialKeyShapes(unittest.TestCase):
     """The settings file refuses a *credential-shaped name*, not every name that
     happens to contain the word.
@@ -1189,6 +1321,12 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         # the documented default (off) and emits no line, so the golden stdout
         # below cannot move.
         "candidateExpansion": None,
+        # The two capability switches the bridge mapped for the audit backlog
+        # (audit-2026-12 S3), null for the same reason: an untouched install
+        # keeps the documented default (off) and emits no line, so the golden
+        # stdout below cannot move.
+        "modelPlacement": None,
+        "outputGuardrail": None,
     }
 
     EXPECTED_STDOUT = (

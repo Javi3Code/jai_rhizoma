@@ -24,7 +24,8 @@ Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put a
 | `embedModel` | `"Qwen3-Embedding-8B-4bit-DWQ"` | embeddings model id of the shipped local preset; `null` keeps the module's own default |
 | `embedInstruction` | `"Given a search query, retrieve relevant passages that answer the query"` | query-side task instruction sent with every text embedded as a **query** (never with a document); `null` or blank leaves it off |
 | `embedMaxChars` | `null` | pre-embedding text cap in **characters**, per text (queries included, never the rerank texts); `null`, `0` or negative means off |
-| `rerankBaseUrl` / `rerankModel` | `null` | rerank endpoint and model; `null` keeps the module's own defaults |
+| `rerankBaseUrl` / `rerankModel` | `"http://127.0.0.1:8082/v1"` / `null` | rerank endpoint and model; the shipped example points rerank at the same local loopback server as embeddings — the `rhiz init` default — so a fresh install never mixes a local embedding endpoint with a remote rerank fallback. `null` falls back to the shared base URL; no rerank model name ships anywhere, and `init` never invents one |
+| `localOnly` | `true` (shipped) | the Local-First guard the shipped example sets: every non-loopback semantic endpoint — embeddings, rerank, provider auto and injected configs alike — is refused before any request leaves the machine, degrading to the keyword pool instead of sending data off-machine. To run remote endpoints, set `"localOnly": false` (or remove the key) and unset `RHIZOMA_LOCAL_ONLY` |
 | `reviewMode` | `null` | accepted and ignored by design — the native review switch is owned by the host app, not by user config |
 | `enableSmartSearch` | `null` (enabled) | `false` retires `smart_search`; maps to `RHIZOMA_ENABLE_SMART_SEARCH` |
 | `enableFindRelated` | `null` (enabled) | `false` retires `find_related`; maps to `RHIZOMA_ENABLE_FIND_RELATED` |
@@ -33,8 +34,8 @@ Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put a
 | `enableTransactiveWhoKnows` | `null` (enabled) | `false` retires `transactive_who_knows`; maps to `RHIZOMA_ENABLE_TRANSACTIVE_WHO_KNOWS` |
 | `enableSchemaDerive` | `null` (enabled) | `false` retires `schema_derive`; maps to `RHIZOMA_ENABLE_SCHEMA_DERIVE` |
 | `candidateExpansion` | `null` (off) | `true` turns on the opt-in semantic candidate expansion for the MCP `smart_search` tool and the CLI; maps to `RHIZOMA_CANDIDATE_EXPANSION` |
-| `modelPlacement` | `null` (off) | `true` turns on the optional model-backed placement planner; resolved directly by the capability resolver (`src/capabilities.py`) — the settings bridge does not map this key yet, so a settings file carrying it fails bridge validation until that follow-up unit lands |
-| `outputGuardrail` | `null` (off) | `true` turns on the MCP output guardrail; same resolver-direct status as `modelPlacement` (env head `RHIZOMA_OUTPUT_GUARDRAIL`) |
+| `modelPlacement` | `null` (off) | `true` turns on the optional model-backed placement planner; maps to `RHIZOMA_MODEL_PLACEMENT`, the env head `src/capabilities.py` resolves |
+| `outputGuardrail` | `null` (off) | `true` turns on the MCP output guardrail; maps to `RHIZOMA_OUTPUT_GUARDRAIL`, the env head `src/capabilities.py` resolves |
 | `rhizomaMode` | `null` (`read`) | `read` (default) delegates and writes nothing; `full` lets `src/rhizoma.py` own its `jaiWikiPath` / `jaiSidecarPath` sidecars. Maps to `RHIZOMA_MODE`; legacy key `jaiContextMode` still works |
 | `jaiWikiPath` / `jaiSidecarPath` | `null` | where `full` keeps its note rows and provenance ledger; map to `RHIZOMA_WIKI_PATH` / `RHIZOMA_SIDECAR_PATH` |
 | `jaiProvider` / `jaiEmbedBaseUrl` / `jaiEmbedModel` / `jaiRerankBaseUrl` / `jaiRerankModel` / `jaiTimeoutSeconds` / `jaiMaxRetries` / `jaiMaxRetryWaitSeconds` / `jaiStrict` | `null` | the provider-neutral family: each key emits its `RHIZOMA_*` variable, and the legacy `JAI_CTX_*` / `NAN_*` names keep resolving through the chain |
@@ -47,12 +48,12 @@ Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put a
 {
   "embedBaseUrl": "http://127.0.0.1:8082/v1",
   "embedModel": "Qwen3-Embedding-8B-4bit-DWQ",
-  "rerankBaseUrl": null,
+  "rerankBaseUrl": "http://127.0.0.1:8082/v1",
   "rerankModel": null
 }
 ```
 
-That is what the shipped example already holds: a fresh install starts with embeddings on the local server and rerank on the shared fallback. `null` emits nothing, so that capability falls back to the shared base URL.
+That is what the shipped example holds: a fresh install starts with both embeddings and rerank on the local loopback server — the same preset `rhiz init` writes — so a Local-First install never mixes a local embedding endpoint with a remote rerank fallback, and the preset sets `"localOnly": true` so the guard is durable for every process reading the file. A `null` endpoint emits nothing, so that capability falls back to the shared base URL; under `localOnly: true` the guard then refuses the shared remote fallback whenever the capability carries a credential, which is exactly why the shipped preset names the loopback endpoint for both.
 
 Three rules the schema enforces, because a mistake here would cost a silent fallback instead of an error:
 

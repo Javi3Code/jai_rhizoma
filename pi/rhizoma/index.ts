@@ -79,6 +79,15 @@ type Settings = {
    *  transport publishes the same list. */
   enableSmartSearch: boolean | null;
   enableFindRelated: boolean | null;
+  /** Capability switches the resolver declares (`src/capabilities.py`) and the
+   *  settings bridge maps (audit-2026-12 S3). `modelPlacement` turns on the
+   *  optional model-backed placement planner (`RHIZOMA_MODEL_PLACEMENT`);
+   *  `outputGuardrail` turns on the MCP output guardrail
+   *  (`RHIZOMA_OUTPUT_GUARDRAIL`). Both default to off; `null` or absent
+   *  emits nothing. The extension reads neither key itself — it validates the
+   *  file through the bridge, which is the single mapping. */
+  modelPlacement?: boolean | null;
+  outputGuardrail?: boolean | null;
   /** The retrieval mode: `read` (default) delegates and writes nothing; `full`
    *  lets the module own its sidecars. The bridge maps this key, and the
    *  legacy `jaiContextMode` below, to `RHIZOMA_MODE`. */
