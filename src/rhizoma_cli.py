@@ -174,6 +174,14 @@ DEMO_RELATIONS = (
 INIT_DEFAULT_BASE_URL = "http://127.0.0.1:8082/v1"
 INIT_DEFAULT_EMBED_MODEL = "Qwen3-Embedding-8B-4bit-DWQ"
 
+# The documented standalone LocalStore path (audit-2026-12 S4): the same default
+# the studio reads and ``pi/rhizoma/README.md`` documents, where a standalone
+# deployment keeps its store. ``rhiz init --local-only`` writes it as
+# ``localStorePath`` so the standalone-capable config names a known place to
+# point at; the store is created on its first write, so pointing at the default
+# before then is coherent.
+INIT_DEFAULT_LOCAL_STORE_PATH = "~/.local/share/rhizoma/store.sqlite3"
+
 # The bounded probe timeout for ``doctor``: two seconds, the ceiling the task
 # sets, so a dead endpoint costs a moment and never hangs the report.
 PROBE_TIMEOUT_SECONDS = 2.0
@@ -671,6 +679,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
         # key), so the written file re-activates the guard for every process
         # that reads it -- no new env family, no second key.
         document["localOnly"] = True
+        # The standalone-capable half of the flag (audit-2026-12 S4): the
+        # settings chain maps ``localStorePath`` to ``RHIZOMA_LOCAL_STORE_PATH``,
+        # so the written file names where a standalone deployment keeps its
+        # LocalStore. The store is created on its first write; pointing at the
+        # documented default is coherent before then.
+        document["localStorePath"] = INIT_DEFAULT_LOCAL_STORE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temp = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"

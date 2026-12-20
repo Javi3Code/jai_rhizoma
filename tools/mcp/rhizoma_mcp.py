@@ -567,6 +567,170 @@ def get_candidate_store(name: Optional[str] = None, engram_source=None):
     return candidate_store.resolve_candidate_source(key)
 
 
+def resolve_local_store_path(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The configured standalone LocalStore path, or ``None``.
+
+    Standalone mode (audit-2026-12 S4): ``RHIZOMA_LOCAL_STORE_PATH`` (settings
+    key ``localStorePath``) names the ``local_store.LocalStore`` file the
+    candidate path reads when Rhizoma runs without Engram. Delegated to
+    ``sources.resolve_local_store_path`` so the resolver lives with the
+    candidate sources, not restated here.
+    """
+    import sources
+
+    return sources.resolve_local_store_path(env=env)
+
+
+class LocalStoreCandidateStore:
+    """Read-only keyword candidate store over a standalone ``LocalStore``.
+
+    Standalone mode (audit-2026-12 S4): when ``RHIZOMA_LOCAL_STORE_PATH`` is
+    configured, this is the candidate source instead of Engram. It is
+    deliberately NOT registered in ``candidate_store``'s global registry -- the
+    shipped registry stays exactly ``{engram, memory, caller}`` (pinned by
+    ``tests/test_candidate_store.py``) -- it is built here for the standalone
+    candidate path only.
+
+    ``search`` scores every stored row with the same term policy and
+    ``keyword_score`` the SQL adapters reproduce (``candidate_store.query_terms``
+    / ``keyword_score``), so a standalone pool ranks exactly like the Engram pool
+    on the same rows. ``get`` resolves one observation by id, the row-store
+    lookup ``find_related`` needs. Writes are refused: the standalone store is
+    the caller's, and this transport never writes to it.
+    """
+
+    name = "local_store"
+
+    def __init__(self, store, path):
+        self._store = store
+        self._path = path
+        self.last_error: Optional[str] = None
+
+    def is_available(self) -> bool:
+        """The store file exists and is a readable version-1 store. Never raises."""
+        import local_store
+
+        try:
+            stats = self._store.stats()
+        except ValueError as exc:
+            # The loud unknown-version refusal is a fact of the store, not a crash.
+            self.last_error = f"local_store_unavailable: {exc}"
+            return False
+        except Exception as exc:
+            self.last_error = f"local_store_unavailable: {type(exc).__name__}: {exc}"
+            return False
+        if not stats.present:
+            self.last_error = f"local_store_unavailable: no store file at {self._path}"
+            return False
+        if stats.schema_version != local_store.SCHEMA_VERSION:
+            self.last_error = (
+                f"local_store_unavailable: {self._path} has unsupported version "
+                f"{stats.schema_version!r}; this build reads version "
+                f"{local_store.SCHEMA_VERSION}"
+            )
+            return False
+        return True
+
+    def search(self, query: str, top_k: int = 10):
+        """Candidates matching *query*, best first. Never raises."""
+        import candidate_store
+
+        self.last_error = None
+        if top_k is None or top_k <= 0:
+            return []
+        try:
+            stored = self._store.observations()
+        except ValueError as exc:
+            self.last_error = f"local_store_read_failed: {exc}"
+            return []
+        except Exception as exc:
+            self.last_error = f"local_store_read_failed: {type(exc).__name__}: {exc}"
+            return []
+        terms = candidate_store.query_terms(query)
+        if not terms:
+            return []
+        scored = []
+        for position, obs in enumerate(stored):
+            score = candidate_store.keyword_score(
+                terms, obs.title or "", obs.content or ""
+            )
+            if score <= 0.0:
+                continue
+            scored.append(
+                (
+                    candidate_store.Candidate(
+                        id=obs.id,
+                        title=obs.title,
+                        content=obs.content,
+                        score=score,
+                    ),
+                    position,
+                )
+            )
+        ranked = sorted(scored, key=lambda pair: (-pair[0].score, pair[1]))
+        return [candidate for candidate, _ in ranked[:top_k]]
+
+    def get(self, obs_id):
+        """Resolve one observation by id, or ``None``. Never raises."""
+        self.last_error = None
+        try:
+            (obs,) = self._store.read(str(obs_id))
+        except ValueError as exc:
+            self.last_error = f"local_store_read_failed: {exc}"
+            return None
+        except Exception as exc:
+            self.last_error = f"local_store_read_failed: {type(exc).__name__}: {exc}"
+            return None
+        if obs is None:
+            return None
+        return {"id": obs.id, "title": obs.title, "content": obs.content}
+
+    def _refuse(self, operation: str):
+        import candidate_store
+
+        self.last_error = f"read_only: {operation} refused on the local store"
+        raise candidate_store.ReadOnlyCandidateStoreError(
+            f"local store candidate stores are read-only; {operation} was refused"
+        )
+
+    def add(self, candidates):
+        self._refuse("add")
+
+    def upsert(self, candidates):
+        self._refuse("upsert")
+
+    def delete(self, ids):
+        self._refuse("delete")
+
+
+def get_local_store_candidate_store(path):
+    """The LocalStore-backed candidate store for standalone mode.
+
+    Built here, never registered in ``candidate_store``'s global registry: the
+    standalone candidate source is a transport concern, and the shipped registry
+    stays exactly ``{engram, memory, caller}``.
+    """
+    import local_store
+
+    return LocalStoreCandidateStore(local_store.LocalStore(path), path)
+
+
+def standalone_unavailable_message(path, store) -> str:
+    """The loud remedy for an unavailable standalone LocalStore.
+
+    Names the configured path and the three ways out -- seed it, point the
+    variable at a readable store, or unset it to fall back to Engram -- so a
+    standalone misconfiguration is never a silent empty.
+    """
+    reason = store.last_error or "the local store could not be read"
+    return (
+        f"Standalone candidate source is unavailable: {reason}. Seed the local "
+        f"store at {path}, or point localStorePath / "
+        f"RHIZOMA_LOCAL_STORE_PATH at a readable version-1 store, or unset it to "
+        "fall back to Engram."
+    )
+
+
 def get_telemetry() -> telemetry.NullTelemetry:
     """Telemetry is opt-in: only a NAN_TELEMETRY_PATH setting turns it on."""
     return telemetry.get_telemetry(os.environ.get("NAN_TELEMETRY_PATH"))
@@ -737,7 +901,26 @@ def run_smart_search(
     # below reuses it when there is one, and opens its own when not.
     source_obj: Optional[Any] = None
 
-    if keyword_results is None and use_engram_candidates:
+    # Standalone mode (audit-2026-12 S4): a configured LocalStore is the
+    # candidate source instead of Engram. The store is built here, never
+    # registered in candidate_store's global registry (the shipped registry stays
+    # exactly engram/memory/caller). An unavailable store is a loud error naming
+    # the remedy, never a silent empty.
+    local_store_path = resolve_local_store_path()
+    if keyword_results is None and local_store_path:
+        store = get_local_store_candidate_store(local_store_path)
+        if not store.is_available():
+            return [], standalone_unavailable_message(local_store_path, store)
+        from candidate_store import candidate_row
+
+        keyword_results = [
+            candidate_row(candidate) for candidate in store.search(query, top_k=pool_width)
+        ]
+        source = "local_store"
+        if store.last_error:
+            degraded_reason = "local_store_read_failed"
+            log_error(f"smart_search: local store read failed ({store.last_error})")
+    elif keyword_results is None and use_engram_candidates:
         source_obj = None
         try:
             from candidate_store import candidate_row
@@ -750,7 +933,12 @@ def run_smart_search(
             store = get_candidate_store(candidate_name, source_obj)
             if not store.is_available():
                 if store.name == "engram":
-                    return [], "Engram DB is unavailable. Please ensure Engram is running and ~/.engram/engram.db is accessible."
+                    return [], (
+                        "Engram DB is unavailable. Please ensure Engram is running "
+                        "and ~/.engram/engram.db is accessible, or run standalone: "
+                        "seed a LocalStore and set localStorePath "
+                        "(RHIZOMA_LOCAL_STORE_PATH)."
+                    )
                 return [], f"Candidate source '{store.name}' is unavailable."
             # Wider than top_k: the first stage is a LIKE over at most eight
             # OR-joined terms, so the requested count is a ceiling on the pool
@@ -903,31 +1091,24 @@ def run_find_related(
     can_rank = not isinstance(retriever.provider, KeywordProvider)
 
     if can_rank and (content is None or not corpus):
-        source_obj = None
-        try:
-            source_obj = get_engram_source()
-        except ImportError as e:
-            degraded_reason = "engram_unavailable"
-            log_error(f"find_related: EngramSource is unavailable ({e})")
-        except Exception as e:
-            degraded_reason = "engram_read_failed"
-            log_error(f"find_related: building EngramSource failed ({type(e).__name__}: {e})")
-
-        if source_obj is not None:
-            if not source_obj.is_available():
-                degraded_reason = "engram_unavailable"
-                log_error(f"find_related: Engram DB unavailable; obs {obs_id} was not resolved")
+        # Standalone mode (audit-2026-12 S4): a configured LocalStore resolves
+        # the observation and builds the pool instead of Engram. An unavailable
+        # store degrades exactly like an unavailable Engram read (find_related
+        # is semantic-only and returns []), and is recorded, never swallowed.
+        local_store_path = resolve_local_store_path()
+        if local_store_path:
+            store = get_local_store_candidate_store(local_store_path)
+            if not store.is_available():
+                degraded_reason = "local_store_unavailable"
+                log_error(
+                    f"find_related: standalone local store unavailable ({store.last_error})"
+                )
             else:
                 try:
                     from candidate_store import candidate_row
 
-                    # The observation is still resolved from Engram -- it is the
-                    # row store, and a candidate source is not -- while the pool
-                    # comes from whichever store NAN_CANDIDATE_SOURCE names.
-                    candidate_name = resolve_candidate_source_name()
-                    store = get_candidate_store(candidate_name, source_obj)
                     if content is None:
-                        row = source_obj.get(obs_id)  # None for unknown/deleted ids
+                        row = store.get(obs_id)  # None for unknown ids
                         if row:
                             content = row.get("content")
                     if not corpus and content is not None:
@@ -937,25 +1118,69 @@ def run_find_related(
                             candidate_row(candidate)
                             for candidate in store.search(content, top_k=max(top_k, 20))
                         ]
-                        source = "engram_db" if store.name == "engram" else f"{store.name}_store"
-                except ValueError:
-                    # A misconfigured NAN_CANDIDATE_SOURCE is not a degraded read.
-                    raise
-                except ImportError as e:
-                    degraded_reason = "engram_unavailable"
-                    log_error(f"find_related: Engram read is unavailable ({e})")
+                        source = "local_store"
                 except Exception as e:
-                    degraded_reason = "engram_read_failed"
-                    log_error(f"find_related: Engram read failed ({type(e).__name__}: {e})")
-                if degraded_reason is None and source_obj.last_error:
-                    # The read never raises; it records what went wrong instead.
-                    kind, _, detail = str(source_obj.last_error).partition(": ")
-                    if kind == "engram_unavailable":
-                        degraded_reason = kind
-                        log_error(f"find_related: Engram store unavailable ({detail})")
-                    else:
+                    degraded_reason = "local_store_read_failed"
+                    log_error(
+                        f"find_related: local store read failed ({type(e).__name__}: {e})"
+                    )
+                if degraded_reason is None and store.last_error:
+                    degraded_reason = "local_store_read_failed"
+                    log_error(f"find_related: local store read failed ({store.last_error})")
+        else:
+            source_obj = None
+            try:
+                source_obj = get_engram_source()
+            except ImportError as e:
+                degraded_reason = "engram_unavailable"
+                log_error(f"find_related: EngramSource is unavailable ({e})")
+            except Exception as e:
+                degraded_reason = "engram_read_failed"
+                log_error(f"find_related: building EngramSource failed ({type(e).__name__}: {e})")
+
+            if source_obj is not None:
+                if not source_obj.is_available():
+                    degraded_reason = "engram_unavailable"
+                    log_error(f"find_related: Engram DB unavailable; obs {obs_id} was not resolved")
+                else:
+                    try:
+                        from candidate_store import candidate_row
+
+                        # The observation is still resolved from Engram -- it is the
+                        # row store, and a candidate source is not -- while the pool
+                        # comes from whichever store NAN_CANDIDATE_SOURCE names.
+                        candidate_name = resolve_candidate_source_name()
+                        store = get_candidate_store(candidate_name, source_obj)
+                        if content is None:
+                            row = source_obj.get(obs_id)  # None for unknown/deleted ids
+                            if row:
+                                content = row.get("content")
+                        if not corpus and content is not None:
+                            # Wider than top_k so the semantic layer orders a real
+                            # neighbourhood instead of just the requested count.
+                            corpus = [
+                                candidate_row(candidate)
+                                for candidate in store.search(content, top_k=max(top_k, 20))
+                            ]
+                            source = "engram_db" if store.name == "engram" else f"{store.name}_store"
+                    except ValueError:
+                        # A misconfigured NAN_CANDIDATE_SOURCE is not a degraded read.
+                        raise
+                    except ImportError as e:
+                        degraded_reason = "engram_unavailable"
+                        log_error(f"find_related: Engram read is unavailable ({e})")
+                    except Exception as e:
                         degraded_reason = "engram_read_failed"
-                        log_error(f"find_related: Engram read failed ({detail})")
+                        log_error(f"find_related: Engram read failed ({type(e).__name__}: {e})")
+                    if degraded_reason is None and source_obj.last_error:
+                        # The read never raises; it records what went wrong instead.
+                        kind, _, detail = str(source_obj.last_error).partition(": ")
+                        if kind == "engram_unavailable":
+                            degraded_reason = kind
+                            log_error(f"find_related: Engram store unavailable ({detail})")
+                        else:
+                            degraded_reason = "engram_read_failed"
+                            log_error(f"find_related: Engram read failed ({detail})")
 
     started = time.monotonic()
     try:

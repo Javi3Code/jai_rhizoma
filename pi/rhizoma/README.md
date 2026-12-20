@@ -18,6 +18,7 @@ Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put a
 | `rerankCachePath` | `null` | rerank score cache: `null` puts it beside the embedding cache, a path persists the scores there, `-` / `off` keeps them in memory |
 | `engramDb` | `"~/.engram/engram.db"` | read-only candidate source |
 | `useEngramCandidates` | `true` | `false` means only caller-supplied candidates are ranked |
+| `localStorePath` | `null` | standalone mode (audit-2026-12 S4): the `LocalStore` SQLite file the MCP candidate path reads **instead of Engram** when set, so Rhizoma runs with no Engram, no API key and no network under `localOnly: true`; maps to `RHIZOMA_LOCAL_STORE_PATH`. Not a new candidate registry entry — the registry stays `{engram, memory, caller}` — and `null` keeps the Engram default. `rhiz init --local-only` writes it pointing at `~/.local/share/rhizoma/store.sqlite3` |
 | `timeoutSeconds` | `30` | per-request timeout |
 | `maxRetries` | `2` | bounded retries on 429 / 5xx |
 | `embedBaseUrl` | `"http://127.0.0.1:8082/v1"` | embeddings endpoint; the shipped example points embeddings at a local OpenAI-compatible server. `null` falls back to the shared base URL |
@@ -39,6 +40,8 @@ Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put a
 | `rhizomaMode` | `null` (`read`) | `read` (default) delegates and writes nothing; `full` lets `src/rhizoma.py` own its `jaiWikiPath` / `jaiSidecarPath` sidecars. Maps to `RHIZOMA_MODE`; legacy key `jaiContextMode` still works |
 | `jaiWikiPath` / `jaiSidecarPath` | `null` | where `full` keeps its note rows and provenance ledger; map to `RHIZOMA_WIKI_PATH` / `RHIZOMA_SIDECAR_PATH` |
 | `jaiProvider` / `jaiEmbedBaseUrl` / `jaiEmbedModel` / `jaiRerankBaseUrl` / `jaiRerankModel` / `jaiTimeoutSeconds` / `jaiMaxRetries` / `jaiMaxRetryWaitSeconds` / `jaiStrict` | `null` | the provider-neutral family: each key emits its `RHIZOMA_*` variable, and the legacy `JAI_CTX_*` / `NAN_*` names keep resolving through the chain |
+
+**Standalone mode.** Setting `localStorePath` (or `RHIZOMA_LOCAL_STORE_PATH`) makes the MCP candidate path read a local `LocalStore` instead of Engram, so Rhizoma runs with no Engram, no API key and no network under `localOnly: true`. It is not a new candidate registry entry — the registry stays `{engram, memory, caller}` — and a `null` value emits nothing, keeping the Engram-compatible default. `rhiz init --local-only` writes a coherent standalone-capable config; when Engram is unavailable and standalone is unconfigured, the retrieval tools return a clear error naming the remedy rather than a silent empty. See the repository [README — Standalone mode](../../README.md#standalone-mode-no-engram) for the full modality.
 
 ## Moving one capability
 

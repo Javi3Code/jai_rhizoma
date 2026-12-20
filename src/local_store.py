@@ -378,6 +378,24 @@ class LocalStore:
             return ()
         return (self._row_to_observation(row),)
 
+    def observations(self) -> List[Observation]:
+        """Every stored observation, in deterministic ``key`` order. Read-only.
+
+        The standalone candidate path (audit-2026-12 S4) scores the whole store,
+        so this returns every row as an ``Observation`` ordered by ``key`` -- the
+        store's own primary key, deterministic and stable across runs, exactly
+        like ``EngramSource.corpus``'s ``ORDER BY id``. A missing file is an
+        empty list and creates nothing; an unknown schema version refuses loudly
+        before any read, the same gate ``read`` applies.
+        """
+        if not self._path.is_file():
+            return []
+        with self._ro_connection() as conn:
+            rows = conn.execute(
+                f"SELECT {SELECT_COLUMNS} FROM {TABLE_NAME} ORDER BY key ASC"
+            ).fetchall()
+        return [self._row_to_observation(row) for row in rows]
+
     def write(self, items: Iterable) -> int:
         """Store *items*; return how many were accepted.
 

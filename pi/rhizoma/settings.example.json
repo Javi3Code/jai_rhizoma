@@ -12,6 +12,7 @@
   "rerankCachePath": null,
   "engramDb": "~/.engram/engram.db",
   "useEngramCandidates": true,
+  "localStorePath": null,
   "telemetryPath": null,
   "telemetryMaxBytes": null,
   "timeoutSeconds": 30,

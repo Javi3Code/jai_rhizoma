@@ -88,6 +88,13 @@ type Settings = {
    *  file through the bridge, which is the single mapping. */
   modelPlacement?: boolean | null;
   outputGuardrail?: boolean | null;
+  /** Standalone LocalStore path (audit-2026-12 S4). The bridge maps this key to
+   *  `RHIZOMA_LOCAL_STORE_PATH`; when set, the MCP candidate path reads this
+   *  `LocalStore` instead of Engram, so Rhizoma runs with no Engram, no API key
+   *  and no network. The extension reads neither this key nor the variable
+   *  itself — it validates the file through the bridge, which is the single
+   *  mapping. `null` or absent emits nothing, keeping the Engram default. */
+  localStorePath?: string | null;
   /** The retrieval mode: `read` (default) delegates and writes nothing; `full`
    *  lets the module own its sidecars. The bridge maps this key, and the
    *  legacy `jaiContextMode` below, to `RHIZOMA_MODE`. */

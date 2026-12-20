@@ -65,7 +65,19 @@ Every capability is declared once (`src/capabilities.py`) and resolved once: env
 | Per-tool switches | `RHIZOMA_ENABLE_<TOOL>` (legacy `JAI_CTX_ENABLE_*` for the two that shipped with one) | `enableSmartSearch`, `enableFindRelated`, `enableBuildContext`, `enableProspectiveDue`, `enableTransactiveWhoKnows`, `enableSchemaDerive` | **on** (all six) | `false` hides the tool from `tools/list` **and** refuses it on call |
 | Per-session narrowing | `RHIZOMA_TOOL_DENY` (comma-separated tool names) | — | unset | removes tools for this process only; never edits a stored rule |
 
-For the standalone path — Rhizoma running without Engram, with no API key and no network — see [design/engram-independence.md](design/engram-independence.md) (local-only design note — not part of the published repository).
+## Standalone mode (no Engram)
+
+Rhizoma's default path is Engram-compatible: `smart_search`, `find_related` and `build_context` resolve candidates from the Engram store at `~/.engram/engram.db`. Nothing here changes that default. Standalone mode is the supported alternative for running with no Engram, no API key and no network: the candidate path reads a local `LocalStore` instead, and local providers do the scoring.
+
+**Persistence — a local `LocalStore`.** `src/local_store.py` is an opt-in SQLite `MemoryPort`: create-on-write, gated on `PRAGMA user_version`, never `enable_load_extension`. It stores observations in the same shape the Engram store does, so a seeded store is a real candidate pool; `LocalStore.observations()` reads every row back for the candidate path, read-only.
+
+**The standalone candidate source.** Point `localStorePath` (settings key) / `RHIZOMA_LOCAL_STORE_PATH` (environment) at a `LocalStore` file and the MCP candidate path reads it instead of Engram. This is deliberately *not* a new entry in the candidate registry — the shipped registry stays exactly `{engram, memory, caller}` — it is a transport branch built for the standalone path only (`LocalStoreCandidateStore` in `tools/mcp/rhizoma_mcp.py`), scoring rows with the same term policy and `keyword_score` the SQL adapters reproduce.
+
+**Local operation.** The `localOnly` guard (`RHIZOMA_LOCAL_ONLY`, settings key `localOnly`) requires loopback embed/rerank endpoints and refuses anything else, so no retrieval call leaves the machine. Keyword-only scoring needs no provider at all; local semantic scoring uses a loopback provider (`http://127.0.0.1`). `find_related` is semantic-only, so it resolves its pool from the `LocalStore` and degrades to an empty result — recorded, never swallowed — when no ranker is available.
+
+**Configuring it.** `rhiz init --local-only` writes a coherent standalone-capable config: `localOnly: true`, loopback `embedBaseUrl` / `rerankBaseUrl`, and `localStorePath` pointing at the documented default `~/.local/share/rhizoma/store.sqlite3` (the store is created on its first write). Or set `localStorePath` / `RHIZOMA_LOCAL_STORE_PATH` in the settings file chain by hand.
+
+**When it is not configured.** If Engram is unavailable and standalone is unconfigured (no `localStorePath`), the retrieval tools return a clear error naming the remedy — ensure Engram is running and `~/.engram/engram.db` is accessible, or seed a `LocalStore` and set `localStorePath` — never a silent empty. `tests/test_standalone_mode.py` pins this: a seeded `LocalStore` with standalone config, no `engram.db` and `localOnly` on returns results with no network; an unconfigured standalone with missing Engram fails loudly; `rhiz init --local-only` writes coherent keys; and the settings bridge round-trips `localStorePath`.
 
 ## Why
 

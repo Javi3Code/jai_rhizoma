@@ -623,15 +623,18 @@ LOOPBACK_PRESET_MODEL = "Qwen3-Embedding-8B-4bit-DWQ"
 # The shipped example's exact key list and order: a preset edit may move values
 # between loopback and remote, never add, remove or reorder a key. The list
 # carries the audit-2026-12 S2 addition -- `localOnly` after `maxRetries`, the
-# Local-First guard the shipped preset sets -- so the pin still refuses any
+# Local-First guard the shipped preset sets -- and the audit-2026-12 S4
+# addition -- `localStorePath` after `useEngramCandidates`, the standalone
+# LocalStore path the preset exposes as null -- so the pin still refuses any
 # other key move.
 EXAMPLE_KEY_ORDER = [
     "enabled", "transport", "repoRoot", "enableSmartSearch", "enableFindRelated",
     "provider", "fusion", "rerankDepth", "topK", "cachePath", "rerankCachePath",
-    "engramDb", "useEngramCandidates", "telemetryPath", "telemetryMaxBytes",
-    "timeoutSeconds", "maxRetries", "localOnly", "embedBaseUrl", "embedModel",
-    "embedInstruction", "embedMaxChars", "rerankBaseUrl", "rerankModel",
-    "reviewMode", "rhizomaMode", "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",
+    "engramDb", "useEngramCandidates", "localStorePath", "telemetryPath",
+    "telemetryMaxBytes", "timeoutSeconds", "maxRetries", "localOnly",
+    "embedBaseUrl", "embedModel", "embedInstruction", "embedMaxChars",
+    "rerankBaseUrl", "rerankModel", "reviewMode", "rhizomaMode",
+    "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",
 ]
 
 
@@ -855,10 +858,16 @@ def test_init_local_only_flag_writes_the_durable_key(isolated_env, tmp_path):
     report = json.loads(out)
     assert report["local_only"] is True
     document = json.loads(target.read_text(encoding="utf-8"))
+    # The audit-2026-12 S4 addition: ``localStorePath`` joins ``localOnly`` so
+    # the --local-only file is a coherent standalone-capable config -- the bridge
+    # maps it to ``RHIZOMA_LOCAL_STORE_PATH``, naming where a standalone
+    # deployment keeps its LocalStore. The pin still refuses any other key move.
     assert list(document) == [
         "embedBaseUrl", "embedModel", "rerankBaseUrl", "rerankModel", "localOnly",
+        "localStorePath",
     ]
     assert document["localOnly"] is True
+    assert document["localStorePath"]
     assert is_local_endpoint(document["embedBaseUrl"])
     assert is_local_endpoint(document["rerankBaseUrl"])
     # Durable through the shipped settings chain itself: the bridge turns the

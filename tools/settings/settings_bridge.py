@@ -76,6 +76,18 @@ MAPPING = {
     # no existing line: null and an absent key emit nothing.
     "modelPlacement": "RHIZOMA_MODEL_PLACEMENT",
     "outputGuardrail": "RHIZOMA_OUTPUT_GUARDRAIL",
+    # The standalone candidate store (audit-2026-12 S4): the LocalStore path that
+    # lets Rhizoma run without Engram. Placement: every `RHIZOMA_*` key forms one
+    # contiguous tail of this mapping (pinned by
+    # test_the_generic_settings_keys_are_appended_and_silent_when_absent), and the
+    # tool-switch tail from `enableFindRelated` on is position-pinned by
+    # tests/test_capabilities.py, so this candidate key takes the last free slot
+    # inside the `RHIZOMA_*` region -- right after the capability guards, before the
+    # tool switches -- rather than beside the `NAN_*` candidate keys at the head,
+    # where it would split the tail. `null` and an absent key emit nothing, so a
+    # settings file that never mentions it emits exactly the lines it emitted
+    # before.
+    "localStorePath": "RHIZOMA_LOCAL_STORE_PATH",
     # Per-tool switches (T2): one variable per tool, named after it, appended last
     # for the same reason as the generic family -- a settings file that never
     # mentions them keeps emitting exactly the lines it emitted before.
@@ -143,6 +155,11 @@ SCHEMA = {
     "rerankCachePath": {"type": "string", "nullable": True},
     "engramDb": {"type": "string", "nullable": True},
     "useEngramCandidates": {"type": "boolean"},
+    # The standalone LocalStore path (audit-2026-12 S4): a filesystem path, not
+    # an endpoint, so deliberately no "format": "url" -- `-`, a `~` path and a
+    # relative one stay legal, exactly like `cachePath`. `null` emits nothing and
+    # leaves the shipped Engram candidate path as the default.
+    "localStorePath": {"type": "string", "nullable": True},
     "telemetryPath": {"type": "string", "nullable": True},
     "telemetryMaxBytes": {"type": "integer", "min": 1024, "nullable": True},
     "timeoutSeconds": {"type": "integer", "min": 1},

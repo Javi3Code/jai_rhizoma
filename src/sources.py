@@ -92,6 +92,35 @@ def resolve_expansion_limit(env=None) -> int:
     return _resolve_positive_knob(source, EXPANSION_LIMIT_ENV, DEFAULT_EXPANSION_LIMIT)
 
 
+# The standalone candidate store (audit-2026-12 S4): the ``local_store.LocalStore``
+# path that lets Rhizoma run without Engram. A new knob invents no legacy
+# spelling (the E7 rule): the chain is the new head alone. Blank is absent, like
+# every other knob here, so an unset variable leaves the shipped Engram path as
+# the default.
+LOCAL_STORE_PATH_ENV = "RHIZOMA_LOCAL_STORE_PATH"
+
+
+def resolve_local_store_path(env=None) -> Optional[str]:
+    """The configured standalone LocalStore path, or ``None``.
+
+    ``RHIZOMA_LOCAL_STORE_PATH`` names the ``local_store.LocalStore`` file the
+    MCP candidate path reads when Rhizoma runs standalone (no Engram). Blank,
+    unset or whitespace-only is "not configured" (``None``), so the shipped
+    Engram path stays the default; a value is expanded (``~``/``~user``) so a
+    home-relative path resolves like every other shipped path. The settings key
+    ``localStorePath`` (``tools/settings/settings_bridge.py``) maps to this same
+    variable, so a settings file and the environment resolve identically.
+    """
+    source = os.environ if env is None else env
+    raw = source.get(LOCAL_STORE_PATH_ENV)
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value:
+        return None
+    return os.path.expanduser(value)
+
+
 class EngramSource:
     """
     Read-only access to the Engram SQLite database.

@@ -1255,6 +1255,11 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         "rerankCachePath": "/tmp/scores.json",
         "engramDb": "~/.engram/engram.db",
         "useEngramCandidates": True,
+        # The standalone LocalStore path (audit-2026-12 S4), null for the same
+        # reason as the other nullable keys: an untouched install keeps the
+        # Engram candidate path and emits no line, so the golden stdout below
+        # cannot move.
+        "localStorePath": None,
         "telemetryPath": "/tmp/telemetry.jsonl",
         "telemetryMaxBytes": 1048576,
         "timeoutSeconds": 45,
