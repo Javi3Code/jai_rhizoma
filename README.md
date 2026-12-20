@@ -274,7 +274,7 @@ The first stage puts at least one relevant memory in its top 40 for 72% of queri
 python -m pytest                    # full suite: tests/, tools/ and bench/; no API key needed
 ```
 
-The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at this commit: **3016 passed, 202 subtests** (`.venv/bin/python -m pytest`, exit 0); re-run it as the baseline check whenever the suite changes.
+The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at this commit: **3069 passed, 202 subtests** (`.venv/bin/python -m pytest`, exit 0); re-run it as the baseline check whenever the suite changes.
 
 The Rust memory-view crate tests offline:
 
