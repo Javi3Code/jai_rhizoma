@@ -7,7 +7,7 @@ integration tests for that modality: the CLI/MCP usable standalone (a seeded
 ``~/.engram/engram.db``, zero required dependency, and a loud error naming the
 remedy when neither Engram nor a standalone store is available.
 
-Four boundaries, one per acceptance criterion:
+Five boundaries, one per acceptance criterion:
 
 (a) seeded LocalStore + standalone config + no engram.db + localOnly ->
     ``smart_search`` / ``find_related`` / ``build_context`` return results with
@@ -16,7 +16,13 @@ Four boundaries, one per acceptance criterion:
     remedy, never a silent empty;
 (c) ``rhiz init --local-only`` writes the coherent standalone-capable config
     keys;
-(d) the settings bridge round-trips the new standalone keys.
+(d) the settings bridge round-trips the new standalone keys;
+(e) audit-v020 S4 (standalone uniformity): the CLI resolves the same
+    standalone config as Pi and MCP -- ``search``/``context`` rank the
+    LocalStore when ``localStorePath`` is configured (environment or settings
+    chain), ``backup``/``restore`` round-trip the store, and ``doctor`` reports
+    the store's state -- with the same loud-remedy behaviour the MCP standalone
+    route has, and no test touches the real user config or the external network.
 
 No test here touches the external network: the keyword path needs no provider,
 and the semantic arm (``find_related``) talks only to a loopback fake endpoint
@@ -365,6 +371,356 @@ def test_the_shipped_example_carries_the_standalone_key_as_null(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "RHIZOMA_LOCAL_STORE_PATH" not in result.stdout
+
+
+# --- (e) standalone uniformity: the CLI resolves the same config (audit-v020 S4) ---
+
+
+@pytest.fixture
+def cli_env(monkeypatch, tmp_path):
+    """A scrubbed environment for an in-process ``rhiz`` CLI run.
+
+    The keyword provider is the standalone default (no credential, no network),
+    the caches and the memory graph are off, and HOME points at a temporary
+    directory so the global settings chain finds nothing: the real user config
+    never decides what these tests resolve.
+    """
+    for name in SCRUB:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("NAN_PROVIDER", "keyword")
+    monkeypatch.setenv("NAN_CACHE_PATH", "off")
+    monkeypatch.setenv("NAN_RERANK_CACHE_PATH", "off")
+    monkeypatch.setenv("NAN_MEMORY_GRAPH_PATH", "off")
+    monkeypatch.setenv("HOME", str(tmp_path / "cli-home"))
+    return monkeypatch
+
+
+def _run_cli(argv):
+    """``rhizoma_cli.main(argv)`` with the captured streams, as ``(code, out, err)``."""
+    import io
+    import contextlib
+    import rhizoma_cli
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = rhizoma_cli.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+def _write_settings(path, document):
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return str(path)
+
+
+def test_cli_search_reads_a_seeded_local_store_without_engram(cli_env, tmp_path):
+    # audit-v020 S4: with localOnly + localStorePath set and no Engram,
+    # ``rhiz search`` ranks the LocalStore -- the same pool the MCP standalone
+    # route reads -- with the same keyword fallback and no network.
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    cli_env.setenv("RHIZOMA_LOCAL_STORE_PATH", str(store_path))
+    cli_env.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    cli_env.setenv("NAN_ENGRAM_DB", str(tmp_path / "missing-engram.db"))
+
+    code, out, err = _run_cli(["search", "--query", "deployment pipeline config"])
+    assert code == 0, err
+    assert err == ""
+    results = json.loads(out)
+    assert results, "standalone rhiz search must return the LocalStore pool"
+    ids = {r["id"] for r in results}
+    assert {"deploy-1", "deploy-2"} <= ids
+    assert "worktree-1" not in ids, "a record with no shared term is not a candidate"
+    # The keyword fallback ranks with no API key: the honest degradation.
+    assert all(r["provider"] == "keyword" for r in results)
+
+
+def test_cli_context_packs_local_store_results_without_engram(cli_env, tmp_path):
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    cli_env.setenv("RHIZOMA_LOCAL_STORE_PATH", str(store_path))
+    cli_env.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    cli_env.setenv("NAN_ENGRAM_DB", str(tmp_path / "missing-engram.db"))
+
+    code, out, err = _run_cli(
+        ["context", "--query", "deployment pipeline config", "--max-tokens", "400"]
+    )
+    assert code == 0, err
+    bundle = json.loads(out)
+    assert set(bundle) == {"text", "items", "dropped", "tokens_used", "max_tokens"}
+    assert bundle["max_tokens"] == 400
+    assert bundle["items"], "standalone rhiz context must pack LocalStore results"
+
+
+def test_cli_search_resolves_local_store_path_from_the_settings_chain(
+    cli_env, tmp_path
+):
+    # The settings file is the Pi surface: ``localStorePath`` written there
+    # (no environment variable) must reach the CLI exactly as it reaches the
+    # bridge and the MCP server -- one config, three surfaces.
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json",
+        {"localOnly": True, "localStorePath": str(store_path)},
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+    cli_env.setenv("NAN_ENGRAM_DB", str(tmp_path / "missing-engram.db"))
+
+    code, out, err = _run_cli(["search", "--query", "deployment pipeline config"])
+    assert code == 0, err
+    ids = {r["id"] for r in json.loads(out)}
+    assert {"deploy-1", "deploy-2"} <= ids
+
+
+def test_cli_env_local_store_path_beats_the_settings_chain(cli_env, tmp_path):
+    # Precedence, the shipped one: the environment beats the settings chain.
+    # The settings file points at a missing store; the environment at a seeded
+    # one. Settings-first would make this a loud remedy; the run must rank the
+    # environment store.
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json",
+        {"localStorePath": str(tmp_path / "absent-store.sqlite3")},
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+    cli_env.setenv("RHIZOMA_LOCAL_STORE_PATH", str(store_path))
+
+    code, out, err = _run_cli(["search", "--query", "deployment pipeline config"])
+    assert code == 0, err
+    ids = {r["id"] for r in json.loads(out)}
+    assert {"deploy-1", "deploy-2"} <= ids
+
+
+def test_cli_search_configured_but_unavailable_store_is_a_loud_remedy(
+    cli_env, tmp_path
+):
+    # The same loud-remedy contract the MCP standalone route has: a configured
+    # but unreadable store is an error naming the remedy, never a silent empty.
+    missing = tmp_path / "absent-store.sqlite3"
+    cli_env.setenv("RHIZOMA_LOCAL_STORE_PATH", str(missing))
+    cli_env.setenv("RHIZOMA_LOCAL_ONLY", "1")
+
+    code, out, err = _run_cli(["search", "--query", "deployment"])
+    assert code == 1
+    assert out == ""
+    assert "rhiz" in err
+    assert str(missing) in err
+    assert "localStorePath" in err or "RHIZOMA_LOCAL_STORE_PATH" in err
+
+
+def test_cli_search_refuses_a_non_string_local_store_path_in_settings(
+    cli_env, tmp_path
+):
+    # A hand-edited settings file with the wrong shape is a loud refusal
+    # naming the key, never a crash or a silent fall back.
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localStorePath": 42}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+
+    code, out, err = _run_cli(["search", "--query", "deployment"])
+    assert code == 1
+    assert out == ""
+    assert "localStorePath" in err
+
+
+def test_cli_backup_and_restore_round_trip_the_local_store(cli_env, tmp_path):
+    # audit-v020 S4: the backup/restore paths work against the LocalStore --
+    # through the store's own atomic, version-gated backup/restore, not the
+    # sidecar bundle path.
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    before = {o.id for o in local_store.LocalStore(store_path).observations()}
+    assert before == {"deploy-1", "deploy-2", "worktree-1"}
+
+    backup_path = tmp_path / "store-backup.sqlite3"
+    code, out, err = _run_cli(
+        ["backup", "--out", str(backup_path), "--store", str(store_path)]
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["mode"] == "local_store"
+    assert report["store"] == str(store_path)
+    assert report["out"] == str(backup_path)
+
+    # Mutate the store after the backup, then restore into a fresh store.
+    local_store.LocalStore(store_path).write(
+        [{"id": "extra-1", "title": "Extra", "content": "a row added later"}]
+    )
+    target = tmp_path / "restored.sqlite3"
+    code, out, err = _run_cli(
+        ["restore", "--store", str(target), str(backup_path)]
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["mode"] == "local_store"
+    assert report["rows"] == 3
+    restored = {o.id for o in local_store.LocalStore(target).observations()}
+    assert restored == before
+
+
+def test_cli_backup_and_restore_use_the_configured_store_without_flags(
+    cli_env, tmp_path
+):
+    # Standalone uniformity: with localStorePath configured (settings chain),
+    # ``rhiz backup``/``rhiz restore`` need no flag -- the config decides, the
+    # way it decides for the MCP candidate route.
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localStorePath": str(store_path)}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+
+    backup_path = tmp_path / "store-backup.sqlite3"
+    code, out, err = _run_cli(["backup", "--out", str(backup_path)])
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["mode"] == "local_store"
+    assert report["store"] == str(store_path)
+
+    target = tmp_path / "restored.sqlite3"
+    code, out, err = _run_cli(["restore", str(backup_path), "--store", str(target)])
+    assert code == 0, err
+    assert json.loads(out)["rows"] == 3
+
+    # Config-driven restore: no --store/--target, the configured store is the
+    # target (it holds the same three rows; the restore replaces the contents).
+    code, out, err = _run_cli(["restore", str(backup_path)])
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["mode"] == "local_store"
+    assert report["path"] == str(store_path)
+    assert report["rows"] == 3
+
+
+def test_cli_restore_needs_a_target_or_a_store(cli_env, tmp_path):
+    # Neither file-mode --target, --store, nor a configured store: a usage
+    # refusal, never a crash.
+    code, out, err = _run_cli(["restore", str(tmp_path / "any.zip")])
+    assert code == 2
+    assert out == ""
+    assert "--store" in err or "--target" in err
+
+
+def test_cli_backup_refuses_store_and_files_together(cli_env, tmp_path):
+    source = tmp_path / "notes.txt"
+    source.write_text("bytes\n", encoding="utf-8")
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    code, out, err = _run_cli(
+        [
+            "backup", "--out", str(tmp_path / "b.zip"),
+            "--store", str(store_path), str(source),
+        ]
+    )
+    assert code == 2
+    assert out == ""
+
+
+def test_cli_restore_refuses_overwrite_with_store(cli_env, tmp_path):
+    # ``--overwrite`` belongs to file-mode restore; the store restore replaces
+    # the contents atomically by design, so the combination is a usage refusal.
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    backup_path = tmp_path / "store-backup.sqlite3"
+    local_store.LocalStore(store_path).backup(backup_path)
+    code, out, err = _run_cli(
+        ["restore", str(backup_path), "--store", str(store_path), "--overwrite"]
+    )
+    assert code == 2
+    assert out == ""
+
+
+def test_cli_doctor_reports_the_unconfigured_store_as_data(cli_env):
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 0
+    report = json.loads(out)
+    assert list(report) == [
+        "provider", "local_only", "settings_source", "embed", "rerank",
+        "local_store", "ok", "issues",
+    ]
+    store = report["local_store"]
+    assert store["configured"] is False
+    assert store["available"] is None
+    assert store["path"] is None
+    assert report["ok"] is True
+
+
+def test_cli_doctor_reports_a_configured_available_store(cli_env, tmp_path):
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    cli_env.setenv("RHIZOMA_LOCAL_STORE_PATH", str(store_path))
+    cli_env.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")
+    cli_env.setenv("RHIZOMA_RERANK_BASE_URL", "http://127.0.0.1:8082/v1")
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 0, err
+    report = json.loads(out)
+    store = report["local_store"]
+    assert store["configured"] is True
+    assert store["path"] == str(store_path)
+    assert store["source"] == "env"
+    assert store["available"] is True
+    assert store["observations"] == 3
+    assert store["schema_version"] == local_store.SCHEMA_VERSION
+    assert report["ok"] is True
+    # The store check is read-only: the file is untouched.
+
+
+def test_cli_doctor_reads_the_store_path_from_the_settings_chain(cli_env, tmp_path):
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localStorePath": str(store_path)}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 0, err
+    report = json.loads(out)
+    store = report["local_store"]
+    assert store["configured"] is True
+    assert store["source"] == "settings"
+    assert store["available"] is True
+
+
+def test_cli_doctor_configured_but_unavailable_store_fails_loudly(cli_env, tmp_path):
+    missing = tmp_path / "absent-store.sqlite3"
+    cli_env.setenv("RHIZOMA_LOCAL_STORE_PATH", str(missing))
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    # The report is still emitted -- doctor's failure path carries the document
+    # -- and the exit code names the readiness failure.
+    assert code == 1
+    report = json.loads(out)
+    store = report["local_store"]
+    assert store["configured"] is True
+    assert store["available"] is False
+    assert store["detail"]
+    assert report["ok"] is False
+    assert any("localStorePath" in issue or "RHIZOMA_LOCAL_STORE_PATH" in issue
+               for issue in report["issues"])
+    assert err != ""
+
+
+def test_cli_doctor_local_only_from_the_settings_chain(cli_env, tmp_path, monkeypatch):
+    # The guard's settings key reaches the doctor report exactly as the
+    # environment variable does: one config, honestly reported.
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localOnly": True}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+    cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")
+    cli_env.setenv("RHIZOMA_RERANK_BASE_URL", "http://127.0.0.1:8082/v1")
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["local_only"] is True
+    assert report["ok"] is True
 
 
 # --- durable regression pins (independent verification of b66b7b7) -----------

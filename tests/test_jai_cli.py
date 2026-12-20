@@ -90,6 +90,10 @@ CLEAN_ENV_KEYS = (
     # starts with the capability off and no corpus/expansion knob set.
     "RHIZOMA_CANDIDATE_EXPANSION", "RHIZOMA_EXPANSION_POOL",
     "RHIZOMA_EXPANSION_LIMIT", "NAN_ENGRAM_DB",
+    # The standalone surface (audit-v020 S4): every test starts with no
+    # standalone store configured, so the wiki path stays the default and the
+    # host environment never decides what these tests resolve.
+    "RHIZOMA_LOCAL_STORE_PATH",
 )
 
 NOTE_ROWS = [
@@ -130,9 +134,15 @@ def _rows():
 
 @pytest.fixture
 def isolated_env(tmp_path, monkeypatch):
-    """A clean environment over a seeded wiki in ``tmp_path``."""
+    """A clean environment over a seeded wiki in ``tmp_path``.
+
+    HOME points at a temporary directory, so the global settings chain (which
+    the CLI reads for the standalone keys, audit-v020 S4) finds nothing and the
+    real user config never decides what these tests resolve.
+    """
     for key in CLEAN_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "cli-home"))
     monkeypatch.setenv("NAN_MEMORY_GRAPH_PATH", "off")
     monkeypatch.setenv(
         "JAI_CTX_SIDECAR_PATH", str(tmp_path / "provenance.json")
@@ -584,24 +594,28 @@ def test_search_never_prints_a_credential(isolated_env, monkeypatch):
 # --- the transport: python -m rhizoma_cli --------------------------------------------
 
 
-def _subprocess_env():
+def _subprocess_env(isolated_env):
     env = {key: value for key, value in os.environ.items() if key not in CLEAN_ENV_KEYS}
     env["PYTHONPATH"] = str(SRC)
     env["NAN_MEMORY_GRAPH_PATH"] = "off"
+    # The same HOME isolation as the in-process fixture: the subprocess CLI
+    # reads the settings chain for the standalone keys, and the host's real
+    # config must never decide.
+    env["HOME"] = str(isolated_env / "cli-home")
     return env
 
 
 def test_module_transport_help(isolated_env):
     proc = subprocess.run(
         [sys.executable, "-m", "rhizoma_cli", "--help"],
-        capture_output=True, text=True, env=_subprocess_env(), cwd=str(REPO),
+        capture_output=True, text=True, env=_subprocess_env(isolated_env), cwd=str(REPO),
     )
     assert proc.returncode == 0
     assert "search" in proc.stdout
 
 
 def test_module_transport_search_offline(isolated_env):
-    env = _subprocess_env()
+    env = _subprocess_env(isolated_env)
     env["JAI_CTX_WIKI_PATH"] = str(isolated_env / "wiki.json")
     env["JAI_CTX_SIDECAR_PATH"] = str(isolated_env / "provenance.json")
     proc = subprocess.run(
@@ -648,14 +662,16 @@ def test_doctor_no_probe_reports_the_local_first_shape(isolated_env):
     assert code == 0
     assert err == ""
     report = json.loads(out)
+    # audit-v020 S4: the report carries the standalone LocalStore section
+    # between the endpoint sections and the verdict.
     assert list(report) == [
         "provider", "local_only", "settings_source", "embed", "rerank",
-        "ok", "issues",
+        "local_store", "ok", "issues",
     ]
     assert report["provider"] == "auto"
     assert report["local_only"] is False
-    # The shipped CLI never reads the settings file chain: the report says so
-    # honestly instead of inventing a source.
+    # The shipped CLI never reads the settings file chain for its provider
+    # configuration: the report says so honestly instead of inventing a source.
     assert report["settings_source"] == "env"
     for capability, default_model in (("embed", "qwen3-embedding"), ("rerank", "rerank")):
         endpoint = report[capability]
@@ -665,6 +681,19 @@ def test_doctor_no_probe_reports_the_local_first_shape(isolated_env):
         assert endpoint["loopback"] is False
         assert endpoint["reachable"] is None
         assert "no-probe" in endpoint["detail"]
+    # No standalone store configured: the section reports that as data.
+    store = report["local_store"]
+    assert list(store) == [
+        "configured", "path", "source", "available", "observations",
+        "schema_version", "detail",
+    ]
+    assert store["configured"] is False
+    assert store["path"] is None
+    assert store["source"] is None
+    assert store["available"] is None
+    assert store["observations"] is None
+    assert store["schema_version"] is None
+    assert store["detail"]
     assert report["ok"] is True
     assert any("settings file chain" in issue for issue in report["issues"])
 
@@ -990,7 +1019,7 @@ def test_shipped_example_is_valid_json_with_loopback_only_urls_and_unchanged_key
 
 
 def test_module_transport_doctor_no_probe(isolated_env):
-    env = _subprocess_env()
+    env = _subprocess_env(isolated_env)
     env["RHIZOMA_EMBED_BASE_URL"] = LOOPBACK_PRESET_URL
     proc = subprocess.run(
         [sys.executable, "-m", "rhizoma_cli", "doctor", "--no-probe"],
@@ -1215,7 +1244,7 @@ def test_capabilities_limits_state_the_documented_limits(isolated_env, tmp_path,
 
 
 def test_module_transport_capabilities(isolated_env):
-    env = _subprocess_env()
+    env = _subprocess_env(isolated_env)
     env["HOME"] = str(isolated_env / "capabilities-home")
     workspace = isolated_env / "cap-ws"
     workspace.mkdir()

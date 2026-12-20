@@ -284,6 +284,19 @@ export default function register(pi: any): void {
     return;
   }
 
+  // Standalone uniformity (audit-v020 S4): say so when the settings file
+  // configures a LocalStore, instead of letting the Engram-flavoured tool
+  // descriptions imply a store that is not being read. The candidate path
+  // (MCP and bridge alike) reads the configured LocalStore instead of Engram.
+  if (settings.localStorePath) {
+    console.info(
+      `rhizoma: standalone mode — candidates read from the configured LocalStore ` +
+        `(${settings.localStorePath}), not Engram; keyword fallback ranks with no ` +
+        `API key, and find_related needs a semantic ranker (empty result recorded ` +
+        `as a degradation without one).`,
+    );
+  }
+
   if (settings.transport === "mcp") {
     pi.registerMcpServer("rhizoma", {
       command: "python3",

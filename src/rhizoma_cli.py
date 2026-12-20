@@ -5,12 +5,18 @@ point -- the ``rhiz`` console script (legacy alias ``jai-ctx``, same main) and
 ``python -m rhizoma_cli`` -- over the
 surfaces the repository already ships, so adoption needs no new code:
 
-* ``search`` / ``context`` rank the wiki's notes through the
-  ``ContextRetrieval`` facade. The candidates are the wiki rows at
+* ``search`` / ``context`` rank a candidate pool through the
+  ``ContextRetrieval`` facade. Standalone (audit-v020 S4): when
+  ``localStorePath`` is configured -- environment ``RHIZOMA_LOCAL_STORE_PATH``
+  or the settings chain's key, environment first -- the pool is the
+  ``local_store.LocalStore`` rows, the same pool the MCP standalone route
+  reads and the same term policy, and an unavailable store is a loud remedy,
+  never a silent empty. Otherwise the candidates are the wiki rows at
   ``RHIZOMA_WIKI_PATH`` (the shipped default otherwise), scored with the same
   ``candidate_store.keyword_score`` the SQL adapters reproduce; the facade
   ranks them semantically when the environment configures a provider, and the
-  keyword fallback ranks them with no API key and no network. A zero-overlap
+  keyword fallback ranks them with no API key and no network (the honest
+  degradation, reported as ``provider: "keyword"``). A zero-overlap
   query abstains (``[]``), exactly as ``smart_search`` does. ``search`` also
   takes ``--expand`` (product-evolution E3b, S13/S15): it enables the opt-in
   semantic candidate expansion for that invocation only -- the
@@ -30,7 +36,12 @@ surfaces the repository already ships, so adoption needs no new code:
   names a path).
 * ``backup`` / ``restore`` are ``memory_backup.create_backup`` /
   ``restore_backup``: deterministic bundles, checksum-verified restores,
-  refusal before any byte is written.
+  refusal before any byte is written. Standalone (audit-v020 S4): ``--store``
+  names a ``LocalStore`` and the operation travels the store's own atomic
+  ``backup`` / version-gated ``restore``; with no files named (backup) or no
+  ``--target`` (restore) and a configured ``localStorePath``, the configured
+  store is what the operation works on -- the config decides, the way it
+  decides for the MCP candidate route.
 * ``cache stats|verify|compact|reset`` are the four ``cache_maintenance``
   operations over an EmbeddingStore snapshot path.
 * ``envelope merge`` parses both envelopes, runs ``merge_envelopes`` and
@@ -41,7 +52,12 @@ surfaces the repository already ships, so adoption needs no new code:
   E2, S9): the resolved provider configuration, the local-only switch, and per
   endpoint whether the base URL is loopback and reachable -- never a
   credential, and the shipped ``local_only_rejection`` text verbatim on stderr
-  when the guard rejects a non-loopback endpoint.
+  when the guard rejects a non-loopback endpoint. Standalone (audit-v020 S4):
+  a ``local_store`` section reports whether ``localStorePath`` is configured,
+  from where (``env`` / ``settings``) and whether the store is readable -- the
+  same availability check the MCP standalone route makes, reported instead of
+  raised; a configured-but-unavailable store is a loud readiness failure, the
+  report still emitted.
 * ``init`` writes the local-first settings file (E2, S10): embed and rerank on
   loopback, atomically, refusing to overwrite without ``--force`` and refusing
   a remote endpoint while ``RHIZOMA_LOCAL_ONLY`` is on. ``--local-only`` (audit
@@ -82,9 +98,12 @@ one, and every write validates before it writes and never partial-writes.
 Limits, stated so they are not mistaken for coverage
 ----------------------------------------------------
 
-* ``search``/``context`` candidates come from the wiki notes only; a caller
-  with its own candidate rows keeps using the library API, which accepts them
-  directly.
+* ``search``/``context`` candidates come from the wiki notes (or the
+  configured standalone LocalStore) only; a caller with its own candidate rows
+  keeps using the library API, which accepts them directly.
+* The CLI reads the settings file chain only for the two standalone keys
+  (``localStorePath``, ``localOnly``): provider and endpoint configuration
+  stays environment-only, and the bundled settings example is never read.
 * ``backup`` restores only what ``memory_backup`` registers; an unknown sidecar
   version is a loud refusal, never a silent empty.
 * This module is a seam, not a second implementation: it adds no ranking, no
@@ -256,10 +275,11 @@ Exit codes:
   2  usage error (argparse, or a rejected option combination)
 
 The CLI never prints a credential and starts no network of its own: search
-and context rank the wiki notes (RHIZOMA_WIKI_PATH, the shipped default
-otherwise) through the ContextRetrieval facade -- semantic when the
-environment configures a provider, keyword fallback with no API key and no
-network. Every write validates before it writes and never partial-writes.
+and context rank a candidate pool through the ContextRetrieval facade -- the
+LocalStore when localStorePath is configured (standalone, audit-v020 S4), the
+wiki notes (RHIZOMA_WIKI_PATH, the shipped default otherwise) -- semantic when
+the environment configures a provider, keyword fallback with no API key and
+no network. Every write validates before it writes and never partial-writes.
 
 The gaia caretaker is opt-in: its operations that write require the
 gaiaEnabled approval ('rhiz gaia provision' or RHIZOMA_GAIA_ENABLED=1), its
@@ -322,6 +342,19 @@ def _keyword_candidates(query: str):
             }
         )
     return facade, rows
+
+
+def _candidate_rows(query: str):
+    """``(facade, rows)``: the candidate rows ``search``/``context`` rank.
+
+    Standalone uniformity (audit-v020 S4): a configured LocalStore (environment
+    or settings chain) is the candidate source -- the pool the MCP standalone
+    route reads; otherwise the wiki notes, exactly as before.
+    """
+    store_path, _source = _resolve_local_store_path()
+    if store_path is not None:
+        return ContextRetrieval(), _local_store_candidate_rows(query, store_path)
+    return _keyword_candidates(query)
 
 
 def _emit(payload: Any) -> None:
@@ -391,13 +424,225 @@ def _default_settings_path() -> Path:
     return Path.home() / ".pi" / "agent" / "rhizoma.json"
 
 
+# --- standalone resolution (audit-v020 S4): one config, three surfaces --------
+
+
+def _standalone_settings_document() -> Tuple[dict, Optional[str]]:
+    """``(document, path)`` of the global settings file the standalone keys
+    resolve from, or ``({}, None)`` when the chain finds nothing.
+
+    The chain is the resolver's own (``src/capabilities.py``): the
+    ``RHIZOMA_SETTINGS`` override (legacy ``SMART_RETRIEVAL_SETTINGS``)
+    replaces the whole chain, otherwise the shipped three-file chain under
+    ``~/.pi/agent/``, first existing file wins -- the same order the Pi
+    extension's ``settingsPath()`` reads, minus the bundled example (a
+    template, never user config). Reusing the resolver's own path list and
+    reader keeps one chain with one malformed-file rule (loud, naming the
+    path) instead of a second one that could drift.
+    """
+    for path in capabilities._global_paths(os.environ):
+        data = capabilities._load_settings(path)
+        if data is not None:
+            return data, path
+    return {}, None
+
+
+def _resolve_local_store_path() -> Tuple[Optional[str], Optional[str]]:
+    """``(path, source)`` of the configured standalone LocalStore, or ``(None, None)``.
+
+    Standalone uniformity (audit-v020 S4): the environment head first
+    (``RHIZOMA_LOCAL_STORE_PATH``, expanded, blank is absent --
+    ``sources.resolve_local_store_path``, the same resolution the MCP
+    standalone route uses), then the settings chain's ``localStorePath`` --
+    the key ``tools/settings/settings_bridge.py`` maps to that variable, so
+    Pi and CLI resolve one config. A non-string value in a settings file is a
+    loud refusal naming the key, never a silent fall back.
+    """
+    from sources import resolve_local_store_path
+
+    env_path = resolve_local_store_path(os.environ)
+    if env_path:
+        return env_path, "env"
+    document, _settings_path = _standalone_settings_document()
+    value = document.get("localStorePath")
+    if value is None:
+        return None, None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"settings key 'localStorePath' must be a string, got "
+            f"{type(value).__name__}"
+        )
+    value = value.strip()
+    if not value:
+        return None, None
+    return os.path.expanduser(value), "settings"
+
+
+def _settings_local_only(document: dict) -> bool:
+    """The settings chain's ``localOnly`` guard, validated.
+
+    ``null``/absent is off (the shipped default); a boolean is the decision;
+    any other shape is a loud refusal naming the key. The bridge maps this key
+    to ``RHIZOMA_LOCAL_ONLY``, so the doctor report reads one guard from both
+    surfaces.
+    """
+    value = document.get("localOnly")
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ValueError(
+            f"settings key 'localOnly' must be a boolean, got "
+            f"{type(value).__name__}"
+        )
+    return value
+
+
+def _standalone_remedy(path: str, reason: str) -> str:
+    """The loud remedy for an unavailable standalone LocalStore.
+
+    Names the configured path and the ways out -- the same contract the MCP
+    standalone route has (``standalone_unavailable_message`` in
+    ``tools/mcp/rhizoma_mcp.py``): an unavailable configured store is never a
+    silent empty.
+    """
+    return (
+        f"standalone local store is unavailable: {reason}. Seed the local "
+        f"store at {path}, or point localStorePath / "
+        f"RHIZOMA_LOCAL_STORE_PATH at a readable version-1 store, or unset it "
+        "to fall back to the wiki notes (CLI) / Engram (MCP)."
+    )
+
+
+def _local_store_report(store_path: Optional[str], store_source: Optional[str]) -> Dict[str, Any]:
+    """The standalone LocalStore section of the doctor report, as data.
+
+    Standalone uniformity (audit-v020 S4): the same availability check the MCP
+    standalone route makes (``LocalStoreCandidateStore.is_available``),
+    reported instead of raised -- configured, the resolved path and where it
+    came from, whether the store is readable, its row count and schema version,
+    and the reason when it is not. Read-only: ``stats()`` never mutates the
+    store.
+    """
+    if store_path is None:
+        return {
+            "configured": False,
+            "path": None,
+            "source": None,
+            "available": None,
+            "observations": None,
+            "schema_version": None,
+            "detail": (
+                "not configured: no localStorePath / RHIZOMA_LOCAL_STORE_PATH; "
+                "the CLI ranks the wiki notes and the MCP candidate path reads "
+                "Engram"
+            ),
+        }
+    import local_store
+
+    def _unavailable(detail: str) -> Dict[str, Any]:
+        return {
+            "configured": True,
+            "path": store_path,
+            "source": store_source,
+            "available": False,
+            "observations": None,
+            "schema_version": None,
+            "detail": detail,
+        }
+
+    try:
+        stats = local_store.LocalStore(store_path).stats()
+    except ValueError as exc:
+        return _unavailable(str(exc))
+    except Exception as exc:  # a damaged file is data, never a crash
+        return _unavailable(f"{type(exc).__name__}: {exc}")
+    if not stats.present:
+        return _unavailable(f"no store file at {store_path}")
+    if stats.schema_version != local_store.SCHEMA_VERSION:
+        return _unavailable(
+            f"unsupported version {stats.schema_version!r}; this build reads "
+            f"version {local_store.SCHEMA_VERSION}"
+        )
+    return {
+        "configured": True,
+        "path": store_path,
+        "source": store_source,
+        "available": True,
+        "observations": stats.rows,
+        "schema_version": stats.schema_version,
+        "detail": "read-only check passed",
+    }
+
+
+def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, Any]]:
+    """The standalone candidate rows for *query*, with the MCP route's policy.
+
+    Standalone uniformity (audit-v020 S4): the same rows the MCP standalone
+    route scores -- ``local_store.LocalStore`` observations scored with
+    ``candidate_store.query_terms``/``keyword_score``, the one term policy the
+    SQL adapters reproduce -- ranked best-first, stable on ties. Unlike the
+    MCP route the rows are not trimmed here: the facade trims to ``top_k``
+    after the ranking stages, and a wider pool is exactly what the MCP route's
+    pool-width over-fetch exists for. An unavailable store is the loud remedy,
+    never an empty list.
+    """
+    import local_store
+    from candidate_store import Candidate, candidate_row, query_terms
+
+    store = local_store.LocalStore(store_path)
+    try:
+        stats = store.stats()
+    except ValueError as exc:
+        raise ValueError(_standalone_remedy(store_path, str(exc))) from None
+    except Exception as exc:  # a damaged file is the loud remedy, never a crash
+        raise ValueError(
+            _standalone_remedy(store_path, f"{type(exc).__name__}: {exc}")
+        ) from None
+    if not stats.present:
+        raise ValueError(
+            _standalone_remedy(store_path, f"no store file at {store_path}")
+        )
+    if stats.schema_version != local_store.SCHEMA_VERSION:
+        raise ValueError(
+            _standalone_remedy(
+                store_path,
+                f"unsupported version {stats.schema_version!r}; this build "
+                f"reads version {local_store.SCHEMA_VERSION}",
+            )
+        )
+    terms = query_terms(query)
+    try:
+        stored = store.observations()
+    except Exception as exc:
+        raise ValueError(
+            _standalone_remedy(store_path, f"{type(exc).__name__}: {exc}")
+        ) from None
+    scored: List[Tuple[Dict[str, Any], int]] = []
+    for position, obs in enumerate(stored):
+        score = keyword_score(terms, obs.title or "", obs.content or "")
+        if score <= 0.0:
+            continue
+        scored.append(
+            (
+                candidate_row(
+                    Candidate(
+                        id=obs.id, title=obs.title, content=obs.content, score=score
+                    )
+                ),
+                position,
+            )
+        )
+    scored.sort(key=lambda pair: (-pair[0]["keyword_score"], pair[1]))
+    return [row for row, _ in scored]
+
+
 # --- the commands --------------------------------------------------------------------
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
     scope = _parse_scope(args.scope)
     top_k = _positive_int(args.top_k, "top-k")
-    facade, rows = _keyword_candidates(args.query)
+    facade, rows = _candidate_rows(args.query)
     # Opt-in semantic candidate expansion (product-evolution E3b, S13/S15):
     # the capability switch governs the default (off: the call below is exactly
     # what it was, byte-identical); ``--expand`` enables the same expansion for
@@ -443,7 +688,7 @@ def _cmd_search(args: argparse.Namespace) -> int:
 def _cmd_context(args: argparse.Namespace) -> int:
     scope = _parse_scope(args.scope)
     top_k = _positive_int(args.top_k, "top-k")
-    facade, rows = _keyword_candidates(args.query)
+    facade, rows = _candidate_rows(args.query)
     results = facade.search(args.query, keyword_results=rows, top_k=top_k, scope=scope)
     # The same bundle path the MCP tool and the settings bridge travel:
     # search results packed through context_builder.build_context.
@@ -502,6 +747,39 @@ def _cmd_export_view(args: argparse.Namespace) -> int:
 
 
 def _cmd_backup(args: argparse.Namespace) -> int:
+    store_path = args.store
+    if store_path is not None and args.files:
+        raise _Usage(
+            "--store and source files are mutually exclusive: name the store "
+            "or the files to pack, not both"
+        )
+    if store_path is None and not args.files:
+        # Standalone uniformity (audit-v020 S4): with localStorePath configured
+        # (environment or settings chain) and no files named, the configured
+        # store is what backup packs -- the config decides, the way it decides
+        # for the MCP candidate route.
+        store_path, _source = _resolve_local_store_path()
+    if store_path is None and not args.files:
+        raise _Usage(
+            "backup needs the source files, --store PATH, or a configured "
+            "localStorePath (RHIZOMA_LOCAL_STORE_PATH or the settings chain)"
+        )
+    if store_path is not None:
+        # The store's own atomic backup through the sqlite3 backup API: the
+        # source is never mutated and the copy carries the same schema version.
+        from local_store import SCHEMA_VERSION, LocalStore
+
+        resolved = os.path.expanduser(store_path)
+        dest = LocalStore(resolved).backup(args.out)
+        _emit(
+            {
+                "mode": "local_store",
+                "store": resolved,
+                "out": str(dest),
+                "schema_version": SCHEMA_VERSION,
+            }
+        )
+        return EXIT_OK
     created_at = args.created_at
     if not created_at:
         created_at = datetime.now(timezone.utc).isoformat()
@@ -511,6 +789,35 @@ def _cmd_backup(args: argparse.Namespace) -> int:
 
 
 def _cmd_restore(args: argparse.Namespace) -> int:
+    store_path = args.store
+    if store_path is not None and args.target:
+        raise _Usage(
+            "--store and --target are mutually exclusive: restore into the "
+            "store or unpack the bundle into a directory, not both"
+        )
+    if store_path is not None and args.overwrite:
+        raise _Usage(
+            "--overwrite applies to file-mode restore only: the store restore "
+            "replaces the contents atomically by design"
+        )
+    if store_path is None and args.target is None:
+        # Standalone uniformity (audit-v020 S4): with localStorePath configured
+        # the configured store is the restore target, without a flag.
+        store_path, _source = _resolve_local_store_path()
+    if store_path is None and args.target is None:
+        raise _Usage(
+            "restore needs --target (file mode), --store PATH, or a configured "
+            "localStorePath (RHIZOMA_LOCAL_STORE_PATH or the settings chain)"
+        )
+    if store_path is not None:
+        # The store's own restore: validated before a single byte is written,
+        # version-gated, and atomic; a refused restore leaves the store as it
+        # was.
+        from local_store import LocalStore
+
+        report = LocalStore(os.path.expanduser(store_path)).restore(args.bundle)
+        _emit({"mode": "local_store", **asdict(report)})
+        return EXIT_OK
     report = restore_backup(args.bundle, args.target, overwrite=args.overwrite)
     _emit(asdict(report))
     return EXIT_OK
@@ -556,21 +863,33 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     Resolves the provider configuration with the shipped
     ``resolve_provider_config`` and the local-only switch with
-    ``resolve_local_only``, and reports per endpoint whether the base URL is
-    loopback and -- unless ``--no-probe`` -- reachable. The CLI reads the
-    provider configuration from the environment only and never reads the
-    settings file chain, so the report says so honestly
-    (``settings_source: "env"`` plus a warning) instead of inventing one.
+    ``resolve_local_only`` (or the settings chain's ``localOnly`` key, audit
+    v0.2.0 S4), reports per endpoint whether the base URL is loopback and --
+    unless ``--no-probe`` -- reachable, and reports the standalone LocalStore
+    section: whether ``localStorePath`` (environment or settings chain) is
+    configured, from where, and whether the store is readable -- the same
+    availability check the MCP standalone route makes, reported instead of
+    raised. The CLI reads the provider configuration from the environment
+    only; the report says so honestly (``settings_source: "env"`` plus an
+    issue naming the two standalone keys the settings chain does feed) instead
+    of inventing a source.
 
     Exit codes: 0 when ``ok``; 1 when ``RHIZOMA_LOCAL_ONLY`` is on and any
     endpoint base URL is not loopback -- stderr then carries the exact
     ``local_only_rejection`` text verbatim (the shipped guard's message when
-    the guard fired, the report rule's own when it did not); 2 on usage.
-    Unlike every other command's error path, the report JSON is emitted even
-    when the guard rejects, and the rejection rides on stderr without the
-    ``rhiz: `` wrapper because S9 pins the exact shipped sentence.
+    the guard fired, the report rule's own when it did not) -- or when a
+    configured standalone store is unavailable, stderr then carrying the loud
+    remedy; 2 on usage. Unlike every other command's error path, the report
+    JSON is emitted even when the guard rejects, and the rejection rides on
+    stderr without the ``rhiz: `` wrapper because S9 pins the exact shipped
+    sentence.
     """
-    local_only = resolve_local_only(os.environ)
+    settings_document, _settings_path = _standalone_settings_document()
+    # audit-v020 S4: the guard resolves from the environment or the settings
+    # chain's localOnly key -- one config, honestly reported from both.
+    local_only = resolve_local_only(os.environ) or _settings_local_only(
+        settings_document
+    )
     provider = resolve_provider_name(os.environ)
 
     rejection: Optional[str] = None
@@ -634,15 +953,28 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if violations:
         rejection = " ".join(violations)
 
+    # audit-v020 S4: the standalone LocalStore section -- the same availability
+    # check the MCP standalone route makes, reported instead of raised. A
+    # configured-but-unavailable store is a loud readiness failure.
+    store_path, store_source = _resolve_local_store_path()
+    local_store_report = _local_store_report(store_path, store_source)
+    store_issue: Optional[str] = None
+    if local_store_report["configured"] and not local_store_report["available"]:
+        store_issue = _standalone_remedy(store_path, local_store_report["detail"])
+
     issues = [
-        "the rhiz CLI resolves configuration from the environment only "
-        "(RHIZOMA_* > JAI_CTX_* > NAN_* > defaults); it never reads the "
-        "settings file chain (~/.pi/agent/rhizoma.json, RHIZOMA_SETTINGS, the "
-        "legacy files), which the Pi extension and "
-        "tools/settings/settings_bridge.py read"
+        "the rhiz CLI resolves provider configuration from the environment only "
+        "(RHIZOMA_* > JAI_CTX_* > NAN_* > defaults); it reads the settings file "
+        "chain (~/.pi/agent/rhizoma.json, RHIZOMA_SETTINGS, the legacy files) "
+        "only for the standalone keys localStorePath and localOnly -- every "
+        "other settings key reaches retrieval through the Pi extension and "
+        "tools/settings/settings_bridge.py, never through the CLI's provider "
+        "resolution"
     ]
     if rejection is not None:
         issues.append(rejection)
+    if store_issue is not None:
+        issues.append(store_issue)
 
     _emit(
         {
@@ -651,12 +983,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "settings_source": "env",
             "embed": endpoints["embed"],
             "rerank": endpoints["rerank"],
-            "ok": rejection is None,
+            "local_store": local_store_report,
+            "ok": rejection is None and store_issue is None,
             "issues": issues,
         }
     )
     if rejection is not None:
         sys.stderr.write(rejection + "\n")
+        return EXIT_ERROR
+    if store_issue is not None:
+        sys.stderr.write(f"rhiz: {store_issue}\n")
         return EXIT_ERROR
     return EXIT_OK
 
@@ -1481,7 +1817,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="pack sidecar files into a deterministic, checksummed bundle",
     )
     backup.add_argument("--out", required=True, help="the bundle zip path")
-    backup.add_argument("files", nargs="+", help="the source files to pack")
+    backup.add_argument(
+        "--store",
+        default=None,
+        help=(
+            "back up the LocalStore at PATH through the store's own atomic "
+            "backup (mutually exclusive with the source files; with no files "
+            "named and no --store, the configured localStorePath is what "
+            "backup packs)"
+        ),
+    )
+    backup.add_argument("files", nargs="*", help="the source files to pack")
     backup.add_argument(
         "--created-at",
         default=None,
@@ -1492,10 +1838,35 @@ def _build_parser() -> argparse.ArgumentParser:
         "restore",
         help="restore a bundle into a directory, checksum-verified",
     )
-    restore.add_argument("bundle", help="the bundle zip path")
-    restore.add_argument("--target", required=True, help="the target directory")
     restore.add_argument(
-        "--overwrite", action="store_true", help="replace existing target files"
+        "bundle",
+        help=(
+            "the backup to restore: a bundle zip in file mode, a store backup "
+            "file with --store"
+        ),
+    )
+    restore.add_argument(
+        "--target",
+        default=None,
+        help=(
+            "the target directory (file mode; mutually exclusive with --store; "
+            "with no --target and no --store, the configured localStorePath is "
+            "the target)"
+        ),
+    )
+    restore.add_argument(
+        "--store",
+        default=None,
+        help=(
+            "restore the backup file into the LocalStore at PATH through the "
+            "store's own version-gated atomic restore (mutually exclusive "
+            "with --target)"
+        ),
+    )
+    restore.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="replace existing target files (file mode only)",
     )
 
     cache = sub.add_parser(
