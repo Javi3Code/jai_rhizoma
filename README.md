@@ -65,6 +65,8 @@ Every capability is declared once (`src/capabilities.py`) and resolved once: env
 | Per-tool switches | `RHIZOMA_ENABLE_<TOOL>` (legacy `JAI_CTX_ENABLE_*` for the two that shipped with one) | `enableSmartSearch`, `enableFindRelated`, `enableBuildContext`, `enableProspectiveDue`, `enableTransactiveWhoKnows`, `enableSchemaDerive` | **on** (all six) | `false` hides the tool from `tools/list` **and** refuses it on call |
 | Per-session narrowing | `RHIZOMA_TOOL_DENY` (comma-separated tool names) | — | unset | removes tools for this process only; never edits a stored rule |
 
+For the standalone path — Rhizoma running without Engram, with no API key and no network — see [design/engram-independence.md](design/engram-independence.md) (local-only design note — not part of the published repository).
+
 ## Why
 
 Keyword search misses semantic connections: "proveedor inference" will not find "configurar modelo NaN", and when no word is shared there is no result at all. Rhizoma layers on top of keyword results, scores them semantically and re-ranks them — it enhances keyword search where it falls short, it never replaces your memory store.
