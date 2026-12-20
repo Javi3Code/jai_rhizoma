@@ -1407,3 +1407,88 @@ def test_index_html_states_the_admin_mode_limits():
     assert "opt-in" in html.lower()
     # The read-only default disclosure stays verbatim.
     assert "read-only memory inspector" in html
+
+
+# --- advisory A1: admin_gaia() must never fall back to the default store ----------
+#
+# A custom provider seam could inject a caretaker whose store exposes no
+# ``.path``; rebuilding the thread-bound engine must then fail loudly, never
+# aim admin writes at the default store nobody configured. The tests pin the
+# default store's location under a monkeypatched HOME, so a regression that
+# re-introduces the fallback would write there -- and these tests fail.
+
+class _PathlessStore:
+    """A caretaker store seam without ``.path`` -- the shape A1 names."""
+
+    def observations(self):
+        return []
+
+    def read(self, key):
+        return ()
+
+    def write(self, items):
+        return 0
+
+
+def _pathless_provider(tmp_path, monkeypatch):
+    """A ``StudioData`` over an injected Gaia engine whose store has no path.
+
+    HOME points at a temp directory: if the code ever falls back to
+    ``DEFAULT_STORE_PATH``, that write target lands under ``tmp_path`` where
+    the assertions can see it.
+    """
+    from gaia import Gaia, GaiaConfig
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    engine = Gaia(
+        _PathlessStore(),
+        config=GaiaConfig(state_dir=str(tmp_path / "gaia-state")),
+    )
+    return studio.StudioData(
+        store=FakeStore(rows=[]),
+        store_path=tmp_path / "store.sqlite3",
+        graph_path=tmp_path / "absent-graph.sqlite3",
+        invalidations_path=tmp_path / "absent-invalidations.json",
+        provenance_path=tmp_path / "absent-provenance.json",
+        backups_dir=tmp_path / "absent-backups",
+        gaia=engine,
+    )
+
+
+def test_admin_gaia_refuses_a_store_without_a_path_instead_of_falling_back(
+    tmp_path, monkeypatch
+):
+    data = _pathless_provider(tmp_path, monkeypatch)
+    with pytest.raises((ValueError, RuntimeError)) as excinfo:
+        data.admin_gaia()
+    # The refusal names the missing store path -- a clear, reportable error.
+    assert "path" in str(excinfo.value).lower()
+    # No fallback write target was created: the default store stays untouched.
+    assert not (tmp_path / "home" / ".local").exists()
+
+
+def test_admin_write_fails_loudly_when_the_caretaker_store_has_no_path(
+    tmp_path, monkeypatch
+):
+    data = _pathless_provider(tmp_path, monkeypatch)
+    httpd, port = _serve_admin(data)
+    token = httpd.admin.token
+    try:
+        status, payload = _raw_request(
+            port,
+            "POST",
+            "/api/admin/gaia/apply",
+            headers={"X-Rhizoma-Admin-Token": token},
+            body='{"op": "cure"}',
+        )
+        # A loud 500 naming the refusal -- never a silent write elsewhere.
+        assert status == 500
+        assert payload["error"]
+        assert "path" in payload["error"].lower()
+        # Nothing was written anywhere: no caretaker state under the stated
+        # dir, no default store under the monkeypatched HOME.
+        assert not (tmp_path / "gaia-state").exists()
+        assert not (tmp_path / "home" / ".local").exists()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

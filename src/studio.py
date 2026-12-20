@@ -439,10 +439,21 @@ class StudioData:
         same configuration -- constructed in the request thread. The read
         paths keep using the injected engine, whose reads open short-lived
         connections; the engine's guards run untouched either way.
+
+        A caretaker whose store exposes no ``.path`` refuses loudly (advisory
+        A1): falling back to ``DEFAULT_STORE_PATH`` would aim admin writes at
+        a store nobody configured, so the rebuild raises instead.
         """
         if self._gaia is None:
             return None
         store_path = getattr(self._gaia.store, "path", None)
+        if store_path is None:
+            raise RuntimeError(
+                "the studio admin mode rebuilds a thread-bound engine over "
+                "the caretaker store's path, but the injected gaia store "
+                "exposes no .path; refusing to fall back to the default "
+                "store -- admin writes would aim at a store nobody configured"
+            )
         return build_gaia(store_path, config=self._gaia.config)
 
     # -- the views ----------------------------------------------------------
@@ -1868,10 +1879,16 @@ def _make_handler(studio_data: Any):
                 )
                 return
             admin_gaia_fn = getattr(studio_data, "admin_gaia", None)
-            if callable(admin_gaia_fn):
-                gaia = admin_gaia_fn()
-            else:
-                gaia = getattr(studio_data, "gaia", None)
+            try:
+                if callable(admin_gaia_fn):
+                    gaia = admin_gaia_fn()
+                else:
+                    gaia = getattr(studio_data, "gaia", None)
+            except (ValueError, RuntimeError) as exc:
+                # A misconfigured provider seam fails loudly (advisory A1),
+                # never by aiming admin writes at a store nobody configured.
+                self._send_json({"error": str(exc)}, status=500)
+                return
             if gaia is None:
                 self._send_json(
                     {"error": "the gaia caretaker is unavailable for this "
