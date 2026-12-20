@@ -19,6 +19,8 @@ directory the instrument cleans up itself.
 import json
 import subprocess
 import sys
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parent
@@ -221,8 +223,6 @@ def test_cli_quick_prints_json_on_stdout():
 
 def test_cli_json_out_writes_the_file():
     """``--json-out PATH`` writes the same summary to the file, exit 0."""
-    import tempfile
-
     with tempfile.TemporaryDirectory(prefix="gaia-eval-test-") as tmp:
         out = Path(tmp) / "summary.json"
         proc = subprocess.run(
@@ -236,3 +236,75 @@ def test_cli_json_out_writes_the_file():
         report = json.loads(out.read_text(encoding="utf-8"))
         assert report["mode"] == "quick"
         assert report["metrics"]["duplicates_removed"] == 1
+
+
+# --- the honest loss path (advisory A2) ------------------------------------------------
+
+
+def test_exit_1_when_an_anchor_is_lost(monkeypatch):
+    """A ghost anchor fires the loss path: exit 1, count 1, the item id.
+
+    The ghost is added to the scenario's declared ``anchor_ids`` *after* the
+    builder's own layout self-check, so the instrument's real loss detection
+    runs end to end over a store that genuinely lacks the anchor -- an
+    "always exit 0" regression fails here on the return code, on the count
+    and on the item id, while every other quick-mode metric must stay intact.
+    """
+    import gaia_eval
+
+    real_build = gaia_eval.build_scenario
+
+    def ghosted(mode):
+        scenario = real_build(mode)
+        return replace(
+            scenario, anchor_ids=(*scenario.anchor_ids, "m999-ghost-anchor")
+        )
+
+    monkeypatch.setattr(gaia_eval, "build_scenario", ghosted)
+    with tempfile.TemporaryDirectory(prefix="gaia-eval-test-") as tmp:
+        out = Path(tmp) / "summary.json"
+        code = gaia_eval.main(["--quick", "--json-out", str(out)])
+        assert code == 1, "a lost critical anchor must exit 1"
+        report = json.loads(out.read_text(encoding="utf-8"))
+    lost = report["metrics"]["important_info_lost"]
+    assert lost["count"] == 1
+    assert lost["items"] == ["m999-ghost-anchor"]
+    # The rest of the quick ground truth is untouched by the ghost.
+    metrics = report["metrics"]
+    assert metrics["duplicates_removed"] == 1
+    assert metrics["contradictions_detected"] == 1
+    assert metrics["obsolete_retired"] == 3
+    assert metrics["false_positives"]["count"] == 0
+    assert metrics["restores_needed"] == 1
+    assert report["final"]["revive_back_in_store"] is True
+
+
+# --- the full-horizon recorded ground truth (advisory A3) --------------------------------
+
+
+def test_full_horizon_ground_truth():
+    """The full 30-day run reproduces the recorded ground truth exactly.
+
+    The volatile surfaces (footprint bytes, timing seconds) are deliberately
+    not pinned: they are host measurements. Everything scenario-derived is.
+    """
+    report = run_instrument("full")
+    metrics = report["metrics"]
+    assert report["mode"] == "full"
+    assert metrics["duplicates_removed"] == 4
+    assert metrics["contradictions_detected"] == 3
+    assert metrics["obsolete_retired"] == 7
+    assert metrics["false_positives"]["count"] == 0
+    assert metrics["false_positives"]["items"] == []
+    assert metrics["restores_needed"] == 1
+    assert metrics["important_info_lost"]["count"] == 0
+    assert metrics["important_info_lost"]["items"] == []
+    assert report["consolidation"]["cycles"] == 30
+    assert report["consolidation"]["days_simulated"] == 30
+    assert report["footprint"]["within_budget"] is True
+    anchors = report["scenario"]["anchor_ids"]
+    assert len(anchors) == 5
+    for anchor in anchors:
+        assert anchor in report["final"]["store_ids"], (
+            f"critical anchor {anchor!r} missing from the final store"
+        )
