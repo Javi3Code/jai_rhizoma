@@ -44,7 +44,10 @@ surfaces the repository already ships, so adoption needs no new code:
   when the guard rejects a non-loopback endpoint.
 * ``init`` writes the local-first settings file (E2, S10): embed and rerank on
   loopback, atomically, refusing to overwrite without ``--force`` and refusing
-  a remote endpoint while ``RHIZOMA_LOCAL_ONLY`` is on.
+  a remote endpoint while ``RHIZOMA_LOCAL_ONLY`` is on. ``--local-only`` (audit
+  backlog B1) turns the guard on for that invocation even when the environment
+  does not carry it and writes the settings chain's own ``localOnly`` key, so
+  the guarantee is durable for the written file -- no new env family.
 * ``capabilities`` is the machine envelope readout (product-evolution E7,
   S23(c)): the resolved capability catalogue for one workspace -- what this
   process would publish, which layer decided each capability, the per-session
@@ -100,6 +103,7 @@ from provider_config import (
     EMBED_API_KEY_CHAIN,
     EMBED_BASE_URL_CHAIN,
     EMBED_MODEL_CHAIN,
+    LOCAL_ONLY_ENV,
     RERANK_API_KEY_CHAIN,
     RERANK_BASE_URL_CHAIN,
     RERANK_MODEL_CHAIN,
@@ -608,11 +612,18 @@ def _cmd_init(args: argparse.Namespace) -> int:
     An existing file is refused without ``--force`` (exit 1, stderr starts with
     ``settings file already exists:`` and names the path -- the one message
     this task pins verbatim, so it rides on stderr without the ``rhiz: ``
-    wrapper). With ``RHIZOMA_LOCAL_ONLY`` on, a non-loopback endpoint is
+    wrapper). With the local-only guard on -- ``RHIZOMA_LOCAL_ONLY`` in the
+    environment or the ``--local-only`` flag -- a non-loopback endpoint is
     refused with the shipped ``local_only_rejection`` text before any byte is
-    written. The write is atomic: a temp file beside the target, then replace.
+    written, through the resolution's own enforcement (``resolve_provider_config``
+    runs ``_enforce_local_only`` over the stated endpoints), never a second
+    guard. The flag also writes the
+    settings chain's ``localOnly`` key (mapped to ``RHIZOMA_LOCAL_ONLY`` by
+    ``tools/settings/settings_bridge.py``), so the guarantee is durable for
+    the written file. The write is atomic: a temp file beside the target, then
+    replace.
     """
-    local_only = resolve_local_only(os.environ)
+    local_only = bool(args.local_only) or resolve_local_only(os.environ)
     path = Path(args.path) if args.path else _default_settings_path()
     if path.exists() and not args.force:
         sys.stderr.write(f"settings file already exists: {path}\n")
@@ -624,23 +635,22 @@ def _cmd_init(args: argparse.Namespace) -> int:
     rerank_model = args.rerank_model  # null unless stated: never invented
 
     if local_only:
-        violations = []
-        for capability, url, flag, url_chain in (
-            ("embed", embed_url, "--embed-url", EMBED_BASE_URL_CHAIN),
-            ("rerank", rerank_url, "--rerank-url", RERANK_BASE_URL_CHAIN),
-        ):
-            if not is_local_endpoint(url):
-                violations.append(
-                    local_only_rejection(
-                        capability,
-                        f"{capability}_base_url",
-                        url,
-                        f"stated explicitly via rhiz init {flag}",
-                        url_chain[0],
-                    )
-                )
-        if violations:
-            raise ValueError(" ".join(violations))
+        # The shipped guard, not a second one: the endpoints init is about to
+        # write are stated explicitly, so they travel the resolution's own
+        # local-only enforcement (``resolve_provider_config`` runs
+        # ``_enforce_local_only`` over them, and a stated endpoint is never
+        # skipped) with the guard on for this check -- the flag turns the
+        # guard on for this invocation even when the environment does not
+        # carry it.
+        guard_environ = dict(os.environ)
+        guard_environ[LOCAL_ONLY_ENV] = "1"
+        resolve_provider_config(
+            guard_environ,
+            explicit={
+                "embed_base_url": embed_url,
+                "rerank_base_url": rerank_url,
+            },
+        )
 
     document = {
         "embedBaseUrl": embed_url,
@@ -648,6 +658,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "rerankBaseUrl": rerank_url,
         "rerankModel": rerank_model,
     }
+    if args.local_only:
+        # The durable half of the flag: the settings chain already maps
+        # ``localOnly`` to ``RHIZOMA_LOCAL_ONLY`` (tools/settings/
+        # settings_bridge.py, and the capabilities resolver reads the same
+        # key), so the written file re-activates the guard for every process
+        # that reads it -- no new env family, no second key.
+        document["localOnly"] = True
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, temp = tempfile.mkstemp(
         dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
@@ -929,6 +946,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "the rerank model (default: null -- the repository ships no rerank "
             "model name, and init never invents one)"
+        ),
+    )
+    init.add_argument(
+        "--local-only",
+        action="store_true",
+        help=(
+            "activate the local-only guarantee for the written configuration: "
+            "refuse non-loopback embed/rerank endpoints (the shipped guard, "
+            "as under RHIZOMA_LOCAL_ONLY) and write the settings chain's "
+            "localOnly key so the guarantee is durable for the file"
         ),
     )
     init.add_argument(

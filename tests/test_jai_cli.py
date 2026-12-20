@@ -840,6 +840,98 @@ def test_init_under_local_only_writes_loopback(isolated_env, tmp_path, monkeypat
     assert report["rerank"]["base_url"] == LOOPBACK_PRESET_URL
 
 
+def test_init_local_only_flag_writes_the_durable_key(isolated_env, tmp_path):
+    # S2 (audit backlog B1): the flag makes the guarantee durable for the
+    # written configuration through the settings chain's own ``localOnly``
+    # key -- the bridge maps it to ``RHIZOMA_LOCAL_ONLY``, so every process
+    # that reads the file re-activates the guard. No new env family.
+    target = tmp_path / "rhizoma.json"
+    code, out, err = _run(["init", "--path", str(target), "--local-only"])
+    assert code == 0
+    assert err == ""
+    report = json.loads(out)
+    assert report["local_only"] is True
+    document = json.loads(target.read_text(encoding="utf-8"))
+    assert list(document) == [
+        "embedBaseUrl", "embedModel", "rerankBaseUrl", "rerankModel", "localOnly",
+    ]
+    assert document["localOnly"] is True
+    assert is_local_endpoint(document["embedBaseUrl"])
+    assert is_local_endpoint(document["rerankBaseUrl"])
+    # Durable through the shipped settings chain itself: the bridge turns the
+    # written file into the guard's environment variable.
+    bridge = subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "tools" / "settings" / "settings_bridge.py"),
+            str(target),
+        ],
+        capture_output=True, text=True, cwd=str(REPO),
+    )
+    assert bridge.returncode == 0
+    assert "RHIZOMA_LOCAL_ONLY=true" in bridge.stdout.splitlines()
+
+
+def test_init_local_only_flag_refuses_non_loopback_embed(isolated_env, tmp_path):
+    # The flag alone turns the guard on for this invocation, with no
+    # RHIZOMA_LOCAL_ONLY in the environment: a non-loopback embed endpoint is
+    # refused with the shipped guard's message, before any byte is written.
+    target = tmp_path / "rhizoma.json"
+    code, out, err = _run(
+        [
+            "init", "--path", str(target), "--local-only",
+            "--embed-url", "https://api.nan.builders/v1",
+        ]
+    )
+    assert code == 1
+    assert out == ""
+    assert (
+        "local-only mode (RHIZOMA_LOCAL_ONLY) requires a loopback endpoint "
+        "for embed"
+    ) in err
+    assert not target.exists()
+
+
+def test_init_local_only_flag_refuses_non_loopback_rerank(isolated_env, tmp_path):
+    target = tmp_path / "rhizoma.json"
+    code, out, err = _run(
+        [
+            "init", "--path", str(target), "--local-only",
+            "--rerank-url", "https://api.nan.builders/v1",
+        ]
+    )
+    assert code == 1
+    assert out == ""
+    assert (
+        "local-only mode (RHIZOMA_LOCAL_ONLY) requires a loopback endpoint "
+        "for rerank"
+    ) in err
+    assert not target.exists()
+
+
+def test_init_local_only_flag_accepts_loopback_variants(isolated_env, tmp_path):
+    target = tmp_path / "rhizoma.json"
+    code, out, err = _run(
+        [
+            "init", "--path", str(target), "--local-only",
+            "--embed-url", "http://localhost:9000/v1",
+            "--rerank-url", "http://[::1]:9000/v1",
+        ]
+    )
+    assert code == 0
+    assert err == ""
+    document = json.loads(target.read_text(encoding="utf-8"))
+    assert document["embedBaseUrl"] == "http://localhost:9000/v1"
+    assert document["rerankBaseUrl"] == "http://[::1]:9000/v1"
+    assert document["localOnly"] is True
+
+
+def test_init_help_documents_the_local_only_flag(isolated_env):
+    code, out, err = _run(["init", "--help"])
+    assert code == 0
+    assert "--local-only" in out
+
+
 def test_init_default_path_follows_the_settings_chain(isolated_env, tmp_path, monkeypatch):
     # The shipped product reads the RHIZOMA_SETTINGS override first, then the
     # legacy override, then ~/.pi/agent/rhizoma.json: init without --path
