@@ -632,6 +632,32 @@ def test_reorder_model_hook_garbage_falls_back_deterministically(fake, state_dir
     assert report["fallback_reason"] == "unparseable_output"
 
 
+@pytest.mark.parametrize("unusable", [None, 42, {"version": 1, "entries": []}])
+def test_reorder_model_hook_unusable_return_falls_back(
+    tmp_path, state_dir, unusable
+):
+    # A non-string return is unusable output: the run keeps the deterministic
+    # fallback result and records a clear fallback_reason, never a silent None.
+    def hook(prompt):
+        return unusable
+
+    hooked_store = FakeStore(seed_observations())
+    engine = Gaia(
+        hooked_store, config=make_config(state_dir), clock=_clock, complete=hook
+    )
+    report = engine.reorder()
+    assert report["planner"] == "deterministic"
+    assert report["fallback_reason"] == "unparseable_output"
+    assert report["model_calls"] == 1
+
+    # The deterministic fallback result is unchanged versus a no-hook run.
+    plain_store = FakeStore(seed_observations())
+    plain = make_engine(plain_store, tmp_path / "plain-state")
+    baseline = plain.reorder()
+    assert report["entries"] == baseline["entries"]
+    assert store_snapshot(hooked_store) == store_snapshot(plain_store)
+
+
 def test_reorder_model_hook_invalid_plan_falls_back(fake, state_dir):
     def hook(prompt):
         return json.dumps({"version": 99, "entries": []})
@@ -707,6 +733,49 @@ def test_purge_backup_falls_back_to_the_memory_backup_bundle(tmp_path, state_dir
     assert zip_path.suffix == ".zip"
     manifest = memory_backup.inspect_backup(zip_path)
     assert manifest.entries
+
+
+class GhostStore(FakeStore):
+    """Lists its observations but ``read()`` reports some keys absent.
+
+    The absent-from-store candidates: purge must skip them without paying for
+    a pre-purge backup when nothing real is left to quarantine.
+    """
+
+    def __init__(self, items=(), ghosts=()):
+        super().__init__(items)
+        self._ghosts = set(ghosts)
+
+    def read(self, key):
+        if key in self._ghosts:
+            return ()
+        return super().read(key)
+
+
+def test_purge_skips_the_backup_when_no_candidate_survives(fake, state_dir):
+    store = GhostStore(
+        seed_observations(), ghosts={"gap-item", "mem-trabaja", "old-fact"}
+    )
+    engine = make_engine(store, state_dir)
+    report = engine.purge()
+    assert report["counts"]["quarantined"] == 0
+    assert {row["key"] for row in report["skipped"]} == {
+        "gap-item", "mem-trabaja", "old-fact",
+    }
+    assert all(row["reason"] == "absent-from-store" for row in report["skipped"])
+    # The wasted pre-purge backup is not created when nothing is quarantined.
+    assert report["backup"]["created"] is False
+    assert not (Path(state_dir) / "backups").exists()
+    assert not quarantine_files(state_dir)
+
+
+def test_purge_still_backs_up_when_a_candidate_is_real(fake, state_dir):
+    store = GhostStore(seed_observations(), ghosts={"gap-item"})
+    engine = make_engine(store, state_dir)
+    report = engine.purge()
+    assert report["backup"]["created"] is True
+    assert {row["key"] for row in report["quarantined"]} == {"mem-trabaja", "old-fact"}
+    assert {row["key"] for row in report["skipped"]} == {"gap-item"}
 
 
 def test_purge_deletes_only_when_the_store_offers_delete_and_restore_roundtrips(
@@ -937,6 +1006,96 @@ def test_run_reclaims_a_corrupt_lock(fake, state_dir):
     assert report["op"] == "run"
 
 
+def test_two_concurrent_runs_cannot_both_win_the_lock(fake, state_dir):
+    """The atomic-acquisition pin: exactly one run wins the lock.
+
+    The rival's acquisition fires from inside the holder's clock call, i.e.
+    strictly between the holder's "is the lock free?" check and its write --
+    the exact check-then-write window a non-atomic acquire leaves open. The
+    hook sits inside the acquisition sequence, which no public call can
+    express ("acquire and stay held"), so this one pin reaches into the lock
+    internals; every other lock pin here stays public.
+    """
+    acquired = []
+    fired = []
+
+    def clock():
+        if not fired:
+            fired.append(True)
+            try:
+                rival._acquire_lock()
+                acquired.append("rival")
+            except GaiaLockError:
+                acquired.append("rival-refused")
+        return NOW
+
+    holder = Gaia(fake, config=make_config(state_dir), clock=clock)
+    rival = Gaia(fake, config=make_config(state_dir), clock=clock)
+    try:
+        with pytest.raises(GaiaLockError):
+            holder.run()
+        # The rival won and stays held; the holder was refused, not both.
+        assert acquired == ["rival"]
+        payload = json.loads(
+            (Path(state_dir) / "run.lock").read_text(encoding="utf-8")
+        )
+        assert payload["pid"] == os.getpid()
+        assert payload["started_at"] == NOW_ISO
+    finally:
+        (Path(state_dir) / "run.lock").unlink(missing_ok=True)
+
+
+def test_foreign_live_lock_is_never_replaced_or_released(fake, state_dir):
+    # A live foreign process holds the lock: the run is refused and the
+    # foreign lock file survives untouched -- never replaced, never released.
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        _write_lock(
+            state_dir, {"pid": proc.pid, "started_at": NOW_ISO, "ttl": 300}
+        )
+        held = (Path(state_dir) / "run.lock").read_bytes()
+        engine = make_engine(fake, state_dir)
+        with pytest.raises(GaiaLockError, match="lock"):
+            engine.run()
+        assert (Path(state_dir) / "run.lock").read_bytes() == held
+        status = engine.status()
+        assert status["lock"]["held"] is True
+        assert status["lock"]["stale"] is False
+        assert status["lock"]["pid"] == proc.pid
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        (Path(state_dir) / "run.lock").unlink(missing_ok=True)
+
+
+def test_release_never_removes_a_lock_it_does_not_own(fake, state_dir):
+    # Mid-run (after the holder acquired), the lock file is swapped for a
+    # foreign-pid lock: the release at the end of the run must leave it alone.
+    class SaboteurStore(FakeStore):
+        def __init__(self, items=(), state_dir=None):
+            super().__init__(items)
+            self._state_dir = Path(state_dir)
+            self._fired = False
+
+        def observations(self):
+            items = super().observations()
+            if not self._fired:
+                self._fired = True
+                foreign = {"pid": 999999, "started_at": NOW_ISO, "ttl": 300}
+                (self._state_dir / "run.lock").write_text(
+                    json.dumps(foreign), encoding="utf-8"
+                )
+            return items
+
+    store = SaboteurStore(seed_observations(), state_dir=state_dir)
+    engine = make_engine(store, state_dir)
+    engine.run()  # acquires, runs, releases: the foreign lock must survive
+    payload = json.loads(
+        (Path(state_dir) / "run.lock").read_text(encoding="utf-8")
+    )
+    assert payload["pid"] == 999999
+
+
 # --- ephemeral scratch (S4: cleaned per run, TTL-pruned when crashed) --------------------
 
 
@@ -961,6 +1120,26 @@ def test_fresh_ephemeral_scratch_survives_until_the_run_ends(fake, state_dir):
     # The run's own scratch is cleaned at the end of the run.
     ephemeral = Path(state_dir) / "ephemeral"
     assert not ephemeral.exists() or not list(ephemeral.iterdir())
+
+
+def test_ephemeral_ttl_boundary_is_pinned_at_the_cutoff(fake, state_dir):
+    # The pinned boundary: an entry is expired once its age reaches the TTL
+    # (mtime <= cutoff) -- the same inclusive rule the quarantine expiry uses
+    # -- and a younger entry survives until its own run ends.
+    engine = make_engine(fake, state_dir, ephemeral_ttl_seconds=60)
+    root = Path(state_dir) / "ephemeral"
+    at_cutoff = root / "run-at-cutoff"
+    younger = root / "run-younger"
+    for scratch in (at_cutoff, younger):
+        scratch.mkdir(parents=True)
+        (scratch / "window.jsonl").write_text("stale scratch\n", encoding="utf-8")
+    cutoff = NOW - 60
+    os.utime(at_cutoff, (cutoff, cutoff))
+    os.utime(younger, (cutoff + 1, cutoff + 1))
+
+    engine.run()
+    assert not at_cutoff.exists()  # age exactly at the TTL is expired
+    assert younger.exists()  # younger than the cutoff: kept
 
 
 # --- trace rotation, compaction and caps (S5) ---------------------------------------------
@@ -1248,3 +1427,109 @@ def test_purge_undo_puts_a_deleted_memory_back(tmp_path, state_dir):
     assert report["count"] >= 1
     restored = store.read("old-fact")
     assert restored and restored[0].content == fake_content("old-fact")
+
+
+def test_undo_stamps_a_mark_only_purge_and_restore_skips_it(fake, state_dir):
+    engine = make_engine(fake, state_dir)
+    engine.purge()  # FakeStore has no delete: mark-only purges
+    engine.undo(steps=10)
+
+    # Every undone quarantine record is stamped, mark-only included.
+    records = read_quarantine(state_dir)
+    assert set(records) == {"gap-item", "mem-trabaja", "old-fact"}
+    assert all(record["undone_at"] is not None for record in records.values())
+    after_undo = store_snapshot(fake)
+
+    # A later restore must not re-apply over the undo-restored rows.
+    report = engine.restore(keys=["old-fact"])
+    assert report["restored"] == []
+    assert report["undone"] == ["old-fact"]
+    assert store_snapshot(fake) == after_undo
+    records = read_quarantine(state_dir)
+    assert records["old-fact"]["restored_at"] is None
+    assert records["old-fact"]["undone_at"] is not None
+
+
+def test_restore_skips_an_undone_deleted_quarantine_record(tmp_path, state_dir):
+    store = DeletableFakeStore(seed_observations())
+    engine = make_engine(store, state_dir)
+    engine.purge()
+    engine.undo(steps=10)
+    report = engine.restore(keys=["old-fact"])
+    assert report["restored"] == []
+    assert report["undone"] == ["old-fact"]
+    # The undo-restored row stays, untouched by the restore.
+    assert store.read("old-fact")
+    records = read_quarantine(state_dir)
+    assert records["old-fact"]["undone_at"] is not None
+    assert records["old-fact"]["restored_at"] is None
+
+
+def test_restore_is_byte_identical_for_every_field(state_dir):
+    rich = Observation(
+        id="rich-old", title="rich-old",
+        content="Memoria antigua con metadatos completos y fuente propia",
+        source="fuente-x", tags=("cluster-x", "archivo"),
+        valid_from=iso(days_ago=400), salience=0.73, valence=-0.42,
+    )
+    store = FakeStore([rich])
+    engine = make_engine(store, state_dir)
+    original = store.read("rich-old")[0]
+
+    purge = engine.purge()
+    assert {row["key"] for row in purge["quarantined"]} == {"rich-old"}
+
+    restore = engine.restore(keys=["rich-old"])
+    assert restore["restored"] == ["rich-old"]
+    restored = store.read("rich-old")[0]
+    fields = ("id", "title", "content", "source", "tags",
+              "valid_from", "salience", "valence")
+    assert tuple(getattr(restored, field) for field in fields) == tuple(
+        getattr(original, field) for field in fields
+    )
+
+
+def test_cursor_is_durable_across_separate_gaia_instances(fake, state_dir):
+    # The resume point lives in the durable checkpoint, not in the engine:
+    # successive runs may be separate Gaia instances -- 5, 5, 2, then wrap.
+    reports = []
+    for _ in range(4):
+        engine = make_engine(fake, state_dir, batch_size=5)
+        reports.append(engine.run())
+    assert [row["window"]["count"] for row in reports] == [5, 5, 2, 5]
+    assert [row["window"]["from"] for row in reports] == [
+        "dup-a", "gist-b", "near-b", "dup-a",
+    ]
+    assert reports[2]["window"]["exhausted"] is True
+    state = read_state(state_dir)
+    assert state["counters"]["runs"] == 4
+    # The fourth instance resumed the wrapped cycle where it belongs.
+    assert state["cursor"]["last_key"] == "gist-a"
+
+
+def test_nothing_is_created_outside_the_state_dir_and_the_store_path(tmp_path):
+    state_dir = tmp_path / "gaia-state"
+    store_path = tmp_path / "store.sqlite3"
+    store = LocalStore(store_path, clock=_clock)
+    store.write(seed_observations())
+    engine = make_engine(store, state_dir)
+
+    engine.review()
+    engine.cure()
+    engine.reorder()
+    engine.purge()
+    engine.restore(keys=["old-fact"])
+    engine.expire()
+    engine.undo(steps=10)
+    engine.run()
+    engine.status()
+    engine.trace(limit=5)
+
+    store.close()
+    store_prefix = str(store_path)
+    for path in tmp_path.rglob("*"):
+        if path == tmp_path or str(path).startswith(store_prefix):
+            continue  # the container and the store file (plus -wal/-shm siblings)
+        assert path.is_relative_to(state_dir), (
+            f"created outside the gaia footprint: {path}"
+        )

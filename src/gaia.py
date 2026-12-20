@@ -52,7 +52,9 @@ The public API:
   by default.
 * ``restore(keys=None, *, backup_path=None)`` -- quarantine records back into
   the store (and a backup file through the store's restore surface or
-  ``memory_backup.restore_backup``), atomically and idempotently.
+  ``memory_backup.restore_backup``), atomically and idempotently; records
+  whose purge was undone are skipped, never re-applied over the undo-restored
+  row.
 * ``expire()`` -- permanently delete ONLY expired quarantine entries, and only
   when explicitly invoked.
 * ``undo(steps=1)`` -- replay the inverse of the most recent journal entries.
@@ -64,9 +66,11 @@ The public API:
 
 State layout under ``state_dir`` (all writes atomic -- temp sibling plus
 ``os.replace``): ``state.json`` (versioned checkpoint: schema version, cursor,
-last-run summary, counters), ``run.lock`` (single-flight lock with PID/TTL stale
-detection and reclaim), ``ephemeral/<run_id>/`` (per-run scratch, cleaned at run
-end, TTL-pruned when a run crashed), ``trace.jsonl`` plus rotated segments
+last-run summary, counters), ``run.lock`` (single-flight lock with atomic
+exclusive create, PID/TTL stale detection and reclaim), ``ephemeral/<run_id>/``
+(per-run scratch, cleaned at run end, TTL-pruned when a run crashed: an entry
+is expired once its age reaches the TTL, ``mtime <= cutoff``), ``trace.jsonl``
+plus rotated segments
 bounded by ``trace_segments`` and ``max_trace_bytes`` (the oldest segment is
 compacted into a bounded ``trace-summary.json`` of counts and last ops -- never
 memory content), ``quarantine/`` records ``{key, content, reason, created_at,
@@ -135,6 +139,10 @@ TRACE_SUMMARY_MAX_OPS: int = 20
 
 # A conservative per-entry estimate for the placement ledger reservation.
 LEDGER_LINE_ESTIMATE_BYTES: int = 1024
+
+# The bounded retry budget of the exclusive lock create: a stale reclaim may
+# race another process; after the budget the single-flight refusal stands.
+_LOCK_ACQUIRE_ATTEMPTS: int = 3
 
 
 class GaiaError(Exception):
@@ -608,41 +616,75 @@ class Gaia:
 
     def _acquire_lock(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        if self.lock_file.is_file():
-            payload: Any = None
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "started_at": _iso(self._clock()),
+                "ttl": self.config.lock_ttl_seconds,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        self._reserve(len(payload), "run lock")
+        # Atomic acquisition: exclusive create (O_CREAT|O_EXCL), so two
+        # concurrent runs can never both win a check-then-write race. A stale
+        # lock (TTL expired, pid gone, or corrupt shape) is reclaimed and the
+        # exclusive create retried within the bounded attempt budget.
+        for _ in range(_LOCK_ACQUIRE_ATTEMPTS):
             try:
-                payload = json.loads(self.lock_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                payload = None  # a corrupt lock is stale: reclaim it
-            if isinstance(payload, Mapping):
-                started = _parse_instant(payload.get("started_at"))
-                ttl = payload.get("ttl")
-                ttl = ttl if isinstance(ttl, (int, float)) and not isinstance(
-                    ttl, bool
-                ) and ttl > 0 else self.config.lock_ttl_seconds
-                fresh = (
-                    started is not None
-                    and (self._clock() - started) < ttl
+                handle = os.open(
+                    self.lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
                 )
-                if fresh and self._pid_alive(payload.get("pid")):
-                    raise GaiaLockError(
-                        f"gaia run lock is held by pid {payload.get('pid')!r}; "
-                        "single-flight refuses overlapping runs"
-                    )
-                # Otherwise the lock is stale (TTL expired, pid gone, or unknown
-                # shape): reclaim it below.
-        self._reserve(256, "run lock")
-        self._atomic_write(
-            self.lock_file,
-            json.dumps(
-                {
-                    "pid": os.getpid(),
-                    "started_at": _iso(self._clock()),
-                    "ttl": self.config.lock_ttl_seconds,
-                },
-                sort_keys=True,
-            ).encode("utf-8"),
+            except FileExistsError:
+                self._reclaim_stale_lock()
+                continue
+            try:
+                with os.fdopen(handle, "wb") as stream:
+                    stream.write(payload)
+            except BaseException:
+                try:
+                    self.lock_file.unlink()
+                except OSError:
+                    pass
+                raise
+            return
+        raise GaiaLockError(
+            "gaia run lock could not be acquired; single-flight refuses "
+            "overlapping runs"
         )
+
+    def _reclaim_stale_lock(self) -> None:
+        """Unlink the lock when it is stale; refuse when a live run holds it.
+
+        A lock is stale when its TTL expired, its pid is gone, or its shape is
+        unknown (corrupt): those are reclaimed. A fresh lock with a live pid
+        is held: the single-flight refusal raises instead.
+        """
+        payload: Any = None
+        try:
+            payload = json.loads(self.lock_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = None  # a corrupt lock is stale: reclaim it
+        if isinstance(payload, Mapping):
+            started = _parse_instant(payload.get("started_at"))
+            ttl = payload.get("ttl")
+            ttl = ttl if isinstance(ttl, (int, float)) and not isinstance(
+                ttl, bool
+            ) and ttl > 0 else self.config.lock_ttl_seconds
+            fresh = (
+                started is not None
+                and (self._clock() - started) < ttl
+            )
+            if fresh and self._pid_alive(payload.get("pid")):
+                raise GaiaLockError(
+                    f"gaia run lock is held by pid {payload.get('pid')!r}; "
+                    "single-flight refuses overlapping runs"
+                )
+        try:
+            self.lock_file.unlink()
+        except FileNotFoundError:
+            pass  # the holder already released; the retry re-checks by creating
+        except OSError:
+            raise
 
     def _release_lock(self) -> None:
         if self.lock_file.is_file():
@@ -659,7 +701,12 @@ class Gaia:
     # --- ephemeral scratch -------------------------------------------------------------------
 
     def _prune_ephemeral(self) -> None:
-        """TTL-prune the scratch of runs that crashed (clock-pinned, deterministic)."""
+        """TTL-prune the scratch of runs that crashed (clock-pinned, deterministic).
+
+        The pinned boundary: an entry is expired once its age reaches the TTL
+        (``mtime <= cutoff``), the same inclusive rule the quarantine expiry
+        uses; a younger entry survives until its own run ends.
+        """
         if not self.ephemeral_dir.is_dir():
             return
         cutoff = self._clock() - self.config.ephemeral_ttl_seconds
@@ -668,7 +715,7 @@ class Gaia:
                 mtime = entry.stat().st_mtime
             except OSError:
                 continue
-            if mtime < cutoff:
+            if mtime <= cutoff:
                 try:
                     if entry.is_dir():
                         shutil.rmtree(entry)
@@ -1340,11 +1387,16 @@ class Gaia:
                 fallback_reason = FALLBACK_PROVIDER_ERROR
             else:
                 if plan is None and fallback_reason is None:
-                    try:
-                        plan = json.loads(raw) if isinstance(raw, str) else None
-                    except ValueError:
-                        plan = None
+                    if not isinstance(raw, str):
+                        # A non-string return is unusable output: the same
+                        # fallback token as garbage text, never a silent None.
                         fallback_reason = FALLBACK_UNPARSEABLE_OUTPUT
+                    else:
+                        try:
+                            plan = json.loads(raw)
+                        except ValueError:
+                            plan = None
+                            fallback_reason = FALLBACK_UNPARSEABLE_OUTPUT
                 if plan is not None:
                     try:
                         memory_placement.validate_plan(plan, records)
@@ -1503,6 +1555,17 @@ class Gaia:
                 report["counts"]["skipped"] += 1
                 continue
             todo.append((key, reason))
+        # The absent-from-store check runs before the backup: a pre-purge
+        # backup is only worth creating when at least one candidate will
+        # actually be quarantined.
+        present = []
+        for key, reason in todo:
+            if self.store.read(key):
+                present.append((key, reason))
+            else:
+                report["skipped"].append({"key": key, "reason": "absent-from-store"})
+                report["counts"]["skipped"] += 1
+        todo = present
         if not todo or actions_left <= 0:
             return report
         report["backup"] = self._create_backup(state)
@@ -1599,6 +1662,7 @@ class Gaia:
             "run_id": run_id,
             "restored": [],
             "already_restored": [],
+            "undone": [],
             "unknown": [],
             "backup_restore": None,
         }
@@ -1619,6 +1683,11 @@ class Gaia:
                 report["unknown"].append(key)
                 continue
             path, record = row
+            if record.get("undone_at") is not None:
+                # The purge was undone: the row is already back; re-applying
+                # would overwrite the undo-restored row. Reported, never silent.
+                report["undone"].append(key)
+                continue
             if record.get("restored_at") is not None:
                 report["already_restored"].append(key)
                 continue
@@ -1753,17 +1822,19 @@ class Gaia:
                 before = entry.get("before")
                 if isinstance(before, Mapping):
                     self.store.write([_observation_from_mapping(before)])
-                if entry.get("deleted"):
-                    key = entry.get("key")
-                    for path, record in self._quarantine_records():
-                        if record.get("key") == key:
-                            record["undone_at"] = _iso(self._clock())
-                            self._atomic_write(
-                                path,
-                                json.dumps(record, sort_keys=True,
-                                           ensure_ascii=False).encode("utf-8"),
-                            )
-                            break
+                # Stamp every undone purge record (deleted or mark-only): the
+                # row is already back, and a later restore() must never
+                # re-apply over the undo-restored row.
+                key = entry.get("key")
+                for path, record in self._quarantine_records():
+                    if record.get("key") == key:
+                        record["undone_at"] = _iso(self._clock())
+                        self._atomic_write(
+                            path,
+                            json.dumps(record, sort_keys=True,
+                                       ensure_ascii=False).encode("utf-8"),
+                        )
+                        break
             report["reverted"].append(
                 {"seq": entry.get("seq"), "kind": kind, "key": entry.get("key")}
             )
