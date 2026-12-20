@@ -31,7 +31,8 @@ sortable encoded keys.
 
 Licence note (primary-verified): the Python driver package is
 ``Apache-2.0 AND Python-2.0``; the Neo4j server repository is GPLv3 with a
-commercial-override clause. This repository is MIT and vendors no Neo4j code:
+commercial-override clause. This repository is Apache 2.0-NC (SPDX
+``LicenseRef-Apache-2.0-NC``) and vendors no Neo4j code:
 the adapter is opt-in, carries no dependency, and whoever runs a local Neo4j
 server carries the responsibility for its licence. Credentials are never read,
 printed or stored from files: ``auth`` is supplied by the caller, or left to
