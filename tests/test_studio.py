@@ -114,7 +114,7 @@ def _data(tmp_path, **kwargs):
     """A ``StudioData`` over the fake store, with every sidecar path pointed
     at a missing file under ``tmp_path`` unless the test states one."""
     return studio.StudioData(
-        store=FakeStore(),
+        store=FakeStore(rows=kwargs.get("rows")),
         store_path=tmp_path / "store.sqlite3",
         graph_path=kwargs.get("graph_path", tmp_path / "absent-graph.sqlite3"),
         invalidations_path=kwargs.get(
@@ -309,6 +309,183 @@ def test_stats_pass_through_the_store(tmp_path):
     assert _data(tmp_path).stats() == STATS
 
 
+# --- the agent network and system readouts (audit 2026-12, T4/S5) -------------------
+
+SCOPED_ROWS = [
+    {
+        "id": "ep-1",
+        "title": "Deployment",
+        "content": "the product ships as a zero-dependency wheel",
+        "source": "wiki",
+        "tags": ["deploy"],
+        "valid_from": None,
+        "salience": 0.8,
+        "valence": 0.1,
+        "metadata": {
+            "scope": {
+                "kind": "agent",
+                "agent": "atlas",
+                "project": "jai",
+                "visibility": "private",
+            }
+        },
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "has_vector": False,
+    },
+    {
+        "id": "ep-2",
+        "title": "Scaling",
+        "content": "the scaling bench measures retrieval latency at size",
+        "source": "wiki",
+        "tags": [],
+        "valid_from": None,
+        "salience": 0.5,
+        "valence": 0.0,
+        "metadata": {
+            "scope": {
+                "kind": "project",
+                "agent": "atlas",
+                "user": "javitxy",
+                "visibility": "shared",
+            }
+        },
+        "created_at": "2026-02-01T00:00:00+00:00",
+        "updated_at": "2026-02-01T00:00:00+00:00",
+        "has_vector": True,
+    },
+    {
+        "id": "ep-3",
+        "title": "Unscoped",
+        "content": "a row with no scope metadata at all",
+        "source": "wiki",
+        "tags": [],
+        "valid_from": None,
+        "salience": 0.2,
+        "valence": 0.0,
+        "metadata": {"origin": "test"},
+        "created_at": "2026-03-01T00:00:00+00:00",
+        "updated_at": "2026-03-01T00:00:00+00:00",
+        "has_vector": False,
+    },
+]
+
+
+def test_agent_network_reports_unavailable_when_rows_carry_no_scope_metadata(
+    tmp_path,
+):
+    # The shipped default rows carry no scope metadata: the readout says so
+    # honestly instead of inventing an agent network.
+    report = _data(tmp_path).agent_network()
+    assert report["available"] is False
+    assert report["reason"]
+    assert report["rows"] == 2
+    assert report["rows_with_scope"] == 0
+    assert report["agents"] == {}
+    assert report["transactive"] is None
+
+
+def test_agent_network_aggregates_scope_metadata_and_transactive_memory(tmp_path):
+    report = _data(tmp_path, rows=SCOPED_ROWS).agent_network()
+    assert report["available"] is True
+    assert report["reason"] is None
+    assert report["rows"] == 3
+    assert report["rows_with_scope"] == 2
+    assert report["agents"] == {"atlas": 2}
+    assert report["projects"] == {"jai": 1}
+    assert report["users"] == {"javitxy": 1}
+    assert report["visibility"] == {"private": 1, "shared": 1}
+    assert report["kinds"] == {"agent": 1, "project": 1}
+    # Transactive memory: the agent-owned rows are the who-knows-what facts.
+    transactive = report["transactive"]
+    assert transactive is not None
+    owners = {owner["owner"] for owner in transactive["owners"]}
+    assert owners == {"atlas"}
+    atlas = next(owner for owner in transactive["owners"] if owner["owner"] == "atlas")
+    assert atlas["memories"] == 2
+    assert "deploy" in atlas["topics"]
+    assert "Deployment" in atlas["titles"]
+    summary = {row["scope_kind"]: row for row in transactive["scope_summary"]}
+    assert summary["agent"]["owners"] == ["atlas"]
+
+
+def test_agent_network_counts_invalid_scope_rows_honestly(tmp_path):
+    bad = dict(SCOPED_ROWS[0])
+    bad["id"] = "ep-bad"
+    bad["metadata"] = {"scope": {"kind": "bogus-kind"}}
+    report = _data(tmp_path, rows=[bad]).agent_network()
+    assert report["available"] is False
+    assert report["rows_with_invalid_scope"] == 1
+    assert report["rows_with_scope"] == 0
+
+
+def test_system_readout_shape_without_table_support(tmp_path):
+    # A store without a ``tables()`` method: the readout reports the absence
+    # honestly, and never exposes environment variables or credentials.
+    report = _data(tmp_path).system()
+    assert report["store"]["path"] == STATS["path"]
+    assert report["store"]["rows"] == 2
+    assert report["tables"]["available"] is False
+    assert report["tables"]["reason"]
+    assert report["backups"]["bundles"] == []
+    assert report["recovery"]["bundles"] == 0
+    assert report["recovery"]["note"]
+    server = report["server"]
+    assert server["host"] in studio.LOOPBACK_HOSTS
+    assert server["bind"] == "loopback only"
+    assert server["methods"] == ["GET"]
+    assert server["read_only"] is True
+    assert set(server["write_methods_refused"]) == {"POST", "PUT", "DELETE", "PATCH"}
+    assert server["stdlib_only"] is True
+    assert server["network"] == "none"
+    # No environment leakage: the readout carries only store/backup/server data.
+    blob = json.dumps(report)
+    assert "RHIZOMA_" not in blob
+    assert "os.environ" not in blob
+
+
+def test_system_tables_come_from_the_store_view(tmp_path):
+    db = tmp_path / "store.sqlite3"
+    _seed_store_db(db)
+    view = studio.SqliteStoreView(db)
+    report = studio.StudioData(store=view, store_path=db).system()
+    assert report["tables"]["available"] is True
+    assert report["tables"]["names"] == ["observations"]
+    missing = studio.SqliteStoreView(tmp_path / "absent.sqlite3")
+    assert missing.tables() == {"available": False, "names": []}
+
+
+# --- the honest disclosure (audit 2026-12, T4/S5) ------------------------------------
+
+
+def test_index_html_states_the_read_only_limits(tmp_path):
+    html = studio.INDEX_HTML
+    assert "read-only memory inspector" in html
+    assert (
+        "cannot edit memories, resolve contradictions, restore backups, "
+        "modify relations or agent memory"
+    ) in html
+
+
+def test_context_view_states_the_keyword_limit(tmp_path):
+    html = studio.INDEX_HTML
+    assert "keyword matching over the stored text" in html
+    assert "not the full semantic pipeline" in html
+    assert "build_context" in html and "smart_search" in html
+
+
+def test_readme_studio_section_states_the_limits():
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    assert "read-only memory inspector" in readme
+    assert (
+        "cannot edit memories, resolve contradictions, restore backups, "
+        "modify relations or agent memory"
+    ) in readme
+    assert "keyword matching over the stored text" in readme
+    assert "not the full semantic pipeline" in readme
+    assert "build_context" in readme and "smart_search" in readme
+
+
 # --- the real sqlite store view ------------------------------------------------------
 
 
@@ -460,6 +637,45 @@ def test_server_serves_the_page_and_the_read_only_endpoints(tmp_path):
         bundle = json.loads(body)
         assert bundle["max_tokens"] == 100
         assert bundle["tokens_used"] <= 100
+
+        status, _, body = _get(port, "/api/agent-network")
+        assert status == 200
+        network = json.loads(body)
+        assert network["available"] is False
+        assert network["reason"]
+
+        status, _, body = _get(port, "/api/system")
+        assert status == 200
+        system = json.loads(body)
+        assert system["server"]["methods"] == ["GET"]
+        assert system["store"]["rows"] == 2
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_server_serves_the_new_readouts_with_scope_metadata(tmp_path):
+    data = _data(tmp_path, rows=SCOPED_ROWS)
+    httpd, port = _serve(data)
+    try:
+        status, _, body = _get(port, "/api/agent-network")
+        assert status == 200
+        network = json.loads(body)
+        assert network["available"] is True
+        assert network["agents"] == {"atlas": 2}
+        assert network["transactive"]["owners"][0]["owner"] == "atlas"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_server_refuses_writing_methods_on_the_new_routes(tmp_path):
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        for method in ("POST", "PUT", "DELETE", "PATCH"):
+            for path in ("/api/agent-network", "/api/system"):
+                status, _body = _request_method(port, path, method)
+                assert status == 405, (method, path)
     finally:
         httpd.shutdown()
         httpd.server_close()

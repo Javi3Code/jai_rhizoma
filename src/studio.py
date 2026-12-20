@@ -15,10 +15,10 @@ to the store, the sidecars or the backups directory: it is a viewer, not a
 curation surface.
 
 The seam: ``make_server``/``serve`` take a *data provider* -- any object with
-the nine read methods ``StudioData`` ships (``graph``, ``episodes``,
+the eleven read methods ``StudioData`` ships (``graph``, ``episodes``,
 ``episode``, ``timeline``, ``contradictions``, ``provenance``, ``context``,
-``backups``, ``stats``). Tests inject a fake provider (or a fake store behind
-the real provider) without SQLite. ``StudioData`` is the shipped provider: it
+``backups``, ``stats``, ``agent_network``, ``system``). Tests inject a fake
+provider (or a fake store behind the real provider) without SQLite. ``StudioData`` is the shipped provider: it
 reads the store through ``SqliteStoreView`` (a read-only sqlite view over the
 ``LocalStore`` file, refusing an unknown schema version loudly, the shipped
 convention) and the sidecars through their own shipped readers
@@ -43,7 +43,12 @@ source of truth stays in the CLI.
 Deliberate limits, stated so they are not mistaken for coverage:
 
 * read-only by construction: no endpoint writes, and the store view opens
-  every file ``mode=ro``;
+  every file ``mode=ro``; the UI states plainly that Studio is a read-only
+  memory inspector -- it cannot edit memories, resolve contradictions,
+  restore backups, modify relations or agent memory;
+* the context inspector keyword-ranks the stored rows and says so in the UI:
+  keyword matching over the stored text, not the full semantic pipeline, so
+  it may not match what ``build_context``/``smart_search`` would return;
 * the episode/timeline/graph views read the ``LocalStore`` sqlite file
   directly (read-only) because ``LocalStore`` ships no list API; the schema
   constants are reused from ``local_store``, never restated;
@@ -51,6 +56,11 @@ Deliberate limits, stated so they are not mistaken for coverage:
   exists; a missing sidecar is empty edges, never an error;
 * provenance is the sidecar ledger filtered by id: a memory with no ledger
   entry reports an empty list, never an invented one;
+* the Agent Network readout derives its distributions only from the stored
+  rows' scope metadata and reports an explicit unavailable state when no row
+  carries any; the System readout reports store shape, tables, backups and
+  static server facts, and never exposes environment variables or
+  credentials;
 * single process, single page, no authentication: it is a loopback tool for
   one user's own machine, and it refuses to bind anywhere else.
 """
@@ -67,11 +77,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from candidate_store import keyword_score
+from candidate_store import keyword_score, normalize_scope
 from contradiction import load_invalidations, resolve_invalidations_path
 from context_builder import build_context
 from local_store import SCHEMA_VERSION as STORE_SCHEMA_VERSION, TABLE_NAME
 from memory_graph import MEMORY_GRAPH_FILENAME, resolve_memory_graph_path
+from memory_transactive import (
+    KnowsRecord,
+    build_index,
+    owners_for_scope_kind,
+    scope_summary,
+)
 from rhizoma import load_provenance, note_terms
 
 __all__ = [
@@ -210,6 +226,25 @@ class SqliteStoreView:
             return _row_to_dict(row) if row is not None else None
         finally:
             conn.close()
+
+    def tables(self) -> Dict[str, Any]:
+        """The table names in the store file, read-only; a missing file is
+        ``{"available": False, "names": []}`` and creates nothing."""
+        if not self._path.is_file():
+            return {"available": False, "names": []}
+        conn = self._connect()
+        assert conn is not None
+        try:
+            names = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                    " ORDER BY name"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        return {"available": True, "names": names}
 
     def stats(self) -> Dict[str, Any]:
         """The on-disk shape as data; a missing store reports ``present=False``."""
@@ -449,6 +484,154 @@ class StudioData:
         """The store's on-disk shape, as data."""
         return self._store.stats()
 
+    def agent_network(self) -> Dict[str, Any]:
+        """The Agent Network readout: scope distributions and who-knows-what.
+
+        Derived only from the stored rows' ``metadata`` scope mappings (the
+        ``candidate_store.normalize_scope`` contract). When no row carries
+        scope metadata the readout says so honestly -- ``available=False``
+        with a reason -- instead of inventing an agent network. The
+        transactive part reuses the shipped ``memory_transactive`` index over
+        the agent-owned rows (read-only; nothing here authorises anything).
+        """
+        rows = self._store.rows()
+        kinds: Dict[str, int] = {}
+        agents: Dict[str, int] = {}
+        projects: Dict[str, int] = {}
+        users: Dict[str, int] = {}
+        visibility: Dict[str, int] = {}
+        with_scope = 0
+        invalid = 0
+        records: List[KnowsRecord] = []
+        for row in rows:
+            scope = None
+            meta = row.get("metadata")
+            if isinstance(meta, dict):
+                try:
+                    scope = normalize_scope(meta)
+                except (ValueError, TypeError):
+                    # An unknown kind/visibility is data about the row, not
+                    # a crash: it counts as invalid and stays out of the
+                    # distributions.
+                    invalid += 1
+            if scope is None:
+                continue
+            values = {
+                "kind": kinds,
+                "agent": agents,
+                "project": projects,
+                "user": users,
+                "visibility": visibility,
+            }
+            present = False
+            for field, bucket in values.items():
+                value = scope.get(field)
+                if value:
+                    present = True
+                    bucket[value] = bucket.get(value, 0) + 1
+            if not present:
+                continue
+            with_scope += 1
+            agent = scope.get("agent")
+            if agent:
+                records.append(_knows_record(row, agent))
+        available = with_scope > 0
+        report: Dict[str, Any] = {
+            "available": available,
+            "reason": (
+                None
+                if available
+                else "no stored row carries agent/scope metadata; the Agent "
+                "Network readout is unavailable for this store"
+            ),
+            "rows": len(rows),
+            "rows_with_scope": with_scope,
+            "rows_with_invalid_scope": invalid,
+            "kinds": kinds,
+            "agents": agents,
+            "projects": projects,
+            "users": users,
+            "visibility": visibility,
+            "transactive": None,
+        }
+        if records:
+            index = build_index(records)
+            report["transactive"] = {
+                "owners": [
+                    {
+                        "owner": owner,
+                        "memories": sum(
+                            1 for record in records if record.owner == owner
+                        ),
+                        "topics": sorted(
+                            {
+                                topic
+                                for record in records
+                                if record.owner == owner
+                                for topic in record.topics
+                            }
+                        ),
+                        "titles": sorted(
+                            {
+                                record.title
+                                for record in records
+                                if record.owner == owner and record.title
+                            }
+                        ),
+                    }
+                    for owner in owners_for_scope_kind(index, "agent")
+                ],
+                "scope_summary": [
+                    {
+                        "scope_kind": row.scope_kind,
+                        "owners": list(row.owners),
+                        "topics": list(row.topics),
+                    }
+                    for row in scope_summary(index)
+                ],
+            }
+        return report
+
+    def system(self) -> Dict[str, Any]:
+        """The System readout: store shape, tables, backups, server facts.
+
+        Everything here is already available through the read-only store view
+        and the shipped endpoints (``stats``/``backups``) plus static facts
+        about the server itself. It never exposes environment variables,
+        credentials or raw private settings.
+        """
+        tables_fn = getattr(self._store, "tables", None)
+        tables = (
+            tables_fn()
+            if callable(tables_fn)
+            else {
+                "available": False,
+                "names": [],
+                "reason": "the store view does not expose a table listing",
+            }
+        )
+        backups_report = self.backups()
+        return {
+            "store": self.stats(),
+            "tables": tables,
+            "backups": backups_report,
+            "recovery": {
+                "bundles": len(backups_report["bundles"]),
+                "known_kinds": backups_report["known_kinds"],
+                "note": "studio lists backup bundles only; it never creates, "
+                "inspects or restores them -- restoration is ``rhiz restore``.",
+            },
+            "server": {
+                "host": DEFAULT_HOST,
+                "bind": "loopback only",
+                "methods": ["GET"],
+                "read_only": True,
+                "write_methods_refused": ["POST", "PUT", "DELETE", "PATCH"],
+                "stdlib_only": True,
+                "network": "none",
+            },
+        }
+
     # -- internals ------------------------------------------------------------
 
     def _relations(self) -> List[Dict[str, Any]]:
@@ -487,6 +670,37 @@ def _first_env(names: tuple) -> Optional[str]:
         if raw is not None and str(raw).strip():
             return str(raw).strip()
     return None
+
+
+def _knows_record(row: Dict[str, Any], owner: str) -> KnowsRecord:
+    """One agent-owned stored row as a ``KnowsRecord`` (transactive facts).
+
+    The tags double as topics; an out-of-range or missing salience is carried
+    as ``None`` so the shipped record validation never rejects a stored row.
+    """
+    tags = row.get("tags")
+    topics = (
+        tuple(tag for tag in tags if isinstance(tag, str) and tag.strip())
+        if isinstance(tags, list)
+        else ()
+    )
+    salience = row.get("salience")
+    if (
+        isinstance(salience, bool)
+        or not isinstance(salience, (int, float))
+        or not 0.0 <= salience <= 1.0
+    ):
+        salience = None
+    return KnowsRecord(
+        id=str(row.get("id")),
+        owner=owner,
+        scope_kind="agent",
+        topics=topics,
+        tags=topics,
+        title=str(row.get("title") or ""),
+        content=str(row.get("content") or ""),
+        salience=salience,
+    )
 
 
 # --- the HTTP layer ----------------------------------------------------------------------
@@ -529,6 +743,7 @@ INDEX_HTML = """<!doctype html>
 <header>
   <h1>Rhizoma Studio</h1>
   <p>read-only local view over stored memory &mdash; loopback only, offline, GET only</p>
+  <p>Studio is a read-only memory inspector: it cannot edit memories, resolve contradictions, restore backups, modify relations or agent memory.</p>
 </header>
 <nav id="nav">
   <button data-view="graph">graph</button>
@@ -539,6 +754,8 @@ INDEX_HTML = """<!doctype html>
   <button data-view="context">context</button>
   <button data-view="backups">backups</button>
   <button data-view="stats">stats</button>
+  <button data-view="agent-network">agent network</button>
+  <button data-view="system">system</button>
 </nav>
 <main id="view"><p class="muted">loading&hellip;</p></main>
 <script>
@@ -623,6 +840,7 @@ const views = {
   },
   async context() {
     return "<h2>context inspector</h2>" +
+      '<p class="muted">keyword matching over the stored text, not the full semantic pipeline: this preview may not match what build_context/smart_search would return.</p>' +
       '<div class="row"><input id="ctx-query" placeholder="query" size="40">' +
       '<input id="ctx-tokens" placeholder="max tokens" size="8" value="2000">' +
       '<button id="ctx-go">build preview</button></div><div id="ctx-result"></div>';
@@ -644,6 +862,56 @@ const views = {
       Object.entries(stats),
       (pair) => "<tr><td>" + esc(pair[0]) + "</td><td>" + esc(pair[1]) + "</td></tr>"
     );
+  },
+  async "agent-network"() {
+    const report = await api("/api/agent-network");
+    if (!report.available) {
+      return "<h2>agent network</h2><p class=\"muted\">" + esc(report.reason) + "</p>";
+    }
+    const dist = (title, mapping) => "<h3>" + title + "</h3>" + table(
+      ["value", "rows"],
+      Object.entries(mapping).map(([value, count]) => ({ value, count })),
+      (row) => "<tr><td>" + esc(row.value) + "</td><td>" + esc(row.count) + "</td></tr>"
+    );
+    let transactive = "";
+    if (report.transactive) {
+      transactive = "<h3>transactive memory (who knows what)</h3>" + table(
+        ["owner", "memories", "topics", "titles"],
+        report.transactive.owners,
+        (owner) => "<tr><td>" + esc(owner.owner) + "</td><td>" +
+          esc(owner.memories) + "</td><td>" + esc(owner.topics.join(", ")) +
+          "</td><td>" + esc(owner.titles.join(", ")) + "</td></tr>"
+      );
+    }
+    return "<h2>agent network</h2>" +
+      '<p class="muted">' + report.rows_with_scope + " of " + report.rows +
+      " stored row(s) carry scope metadata; " + report.rows_with_invalid_scope +
+      " invalid</p>" +
+      dist("kinds", report.kinds) + dist("agents", report.agents) +
+      dist("projects", report.projects) + dist("users", report.users) +
+      dist("visibility", report.visibility) + transactive;
+  },
+  async system() {
+    const report = await api("/api/system");
+    const server = report.server;
+    return "<h2>system</h2>" +
+      "<h3>store</h3>" + table(
+        ["key", "value"],
+        Object.entries(report.store),
+        (pair) => "<tr><td>" + esc(pair[0]) + "</td><td>" + esc(pair[1]) + "</td></tr>"
+      ) +
+      "<h3>tables</h3>" + (report.tables.available
+        ? '<p class="muted">' + esc(report.tables.names.join(", ")) + "</p>"
+        : '<p class="muted">' + esc(report.tables.reason) + "</p>") +
+      "<h3>backups and recovery</h3>" +
+      '<p class="muted">' + esc(report.recovery.bundles) + " bundle(s); " +
+      esc(report.recovery.note) + "</p>" +
+      "<h3>server</h3>" + table(
+        ["key", "value"],
+        Object.entries(server),
+        (pair) => "<tr><td>" + esc(pair[0]) + "</td><td>" +
+          esc(Array.isArray(pair[1]) ? pair[1].join(", ") : pair[1]) + "</td></tr>"
+      );
   },
 };
 
@@ -782,6 +1050,10 @@ def _make_handler(studio_data: Any):
                     self._send_json(studio_data.backups())
                 elif path == "/api/stats":
                     self._send_json(studio_data.stats())
+                elif path == "/api/agent-network":
+                    self._send_json(studio_data.agent_network())
+                elif path == "/api/system":
+                    self._send_json(studio_data.system())
                 else:
                     self._send_json({"error": f"no route: {path}"}, status=404)
             except (ValueError, OSError) as exc:

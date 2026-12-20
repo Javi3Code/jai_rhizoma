@@ -48,7 +48,7 @@ jai-ctx search --query "deployment"          # the same CLI under its legacy ali
 
 **4. Reach it from an agent.** The Pi / Gentle Shell extension ([pi/rhizoma/README.md](pi/rhizoma/README.md)) registers the retrieval tools natively, or the stdio MCP server ([tools/README.md](tools/README.md)) publishes the six tools (see [The six tools](#the-six-tools)) — and only the ones the resolved configuration enables for the workspace it serves: per-scope `RHIZOMA_ENABLE_*` / `enable*` switches, a `.rhizoma.json` per workspace inherited up the tree, and a per-session `RHIZOMA_TOOL_DENY` (see [Capabilities and switches](#capabilities-and-switches)).
 
-**5. Look at it.** `rhiz studio` serves a read-only local web UI over the stored data — loopback only, stdlib only, offline.
+**5. Look at it.** `rhiz studio` serves a read-only local web UI over the stored data — loopback only, stdlib only, offline. It is a read-only memory inspector: it cannot edit memories, resolve contradictions, restore backups, modify relations or agent memory, and every write method (POST/PUT/DELETE/PATCH) is refused with 405. Its Context Inspector uses keyword matching over the stored text, not the full semantic pipeline, so it may not show the same context `build_context`/`smart_search` would produce. The Agent Network and System readouts are read-only over the stored data too: the Agent Network reports an explicit unavailable state when the stored rows carry no scope metadata, and the System readout never exposes environment variables or credentials.
 
 ## Capabilities and switches
 
@@ -154,7 +154,7 @@ Nothing raises at call time: every failure mode degrades to a documented outcome
 | `rhiz doctor` | read-only local-first readiness report |
 | `rhiz init` | write a local-first settings file; `--local-only` writes the local-only guarantee into it |
 | `rhiz capabilities` | machine-readable capability catalogue for one workspace |
-| `rhiz studio` | serve the read-only local web UI over stored data (loopback only, stdlib only, offline; `--port`, default 8765) |
+| `rhiz studio` | serve the read-only local web UI over stored data (loopback only, stdlib only, offline, GET only; read-only inspector — no edits, restores or relation changes; `--port`, default 8765) |
 
 Exit codes: `0` success (JSON on stdout) · `1` runtime or validation error · `2` usage (argparse refusals).
 
