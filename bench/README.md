@@ -112,6 +112,8 @@ All offline, stdlib-only, seeded (deterministic per `--seed`, default 42; only l
 | `defect_bank.py` | ten seeded faults, each proven detected by the same invariant check on the healthy and the faulted implementation |
 | `scaling_bench.py` | the exhaustive keyword scan (candidate build + ranking) p50/p95 per corpus size — the linear-scan scaling curve |
 | `keyword_index_bench.py` | the exact keyword index (`src/keyword_index.py`) vs the exhaustive scan per size: p50/p95 both arms, build time, speedup, and exact top-k correctness against the exhaustive reference |
+| `local_perf_bench.py` | local-first performance instrument (audit-v020 S1/S8): own scenario at 10 000 / 100 000 memories — cold/warm cache p50/p95, peak RSS, CPU, Gaia consolidation time, EmbeddingStore hit/miss counters; offline keyword arm by default, optional loopback `--embed-url` / `--rerank-url` measured through the shipped provider with a strict retriever (dead endpoint exits 1, never relabelled) and a disclosed stub rerank — own-scenario numbers only; real local semantic latency stays open until a real local server is measured |
+| `gaia_eval.py` | Gaia 30-day validation instrument (audit-v020 S2): own seeded scenario over 30 memory cycles — duplicates removed, contradictions detected, obsolete retired, false positives, restores needed, important info lost (must be 0 and is reported honestly), consolidation time, footprint vs budget — own-scenario numbers only; the real 30-day production run on real memories stays open |
 
 ```bash
 env -u NAN_API_KEY python3 bench/memory_eval.py
@@ -125,6 +127,8 @@ python3 bench/stats_compare.py --a results/a.json --b results/b.json
 env -u NAN_API_KEY python3 bench/defect_bank.py
 env -u NAN_API_KEY python3 bench/scaling_bench.py
 env -u NAN_API_KEY python3 bench/keyword_index_bench.py --sizes 500,2000,8000,16000,32000,64000
+env -u NAN_API_KEY python3 bench/local_perf_bench.py
+env -u NAN_API_KEY python3 bench/gaia_eval.py
 ```
 
 **Keyword index guarantees.** The index's scores are exactly the shipped `keyword_score` (bench tokenizer and stopwords reproduced verbatim and pinned equal), so correctness is exact top-k id equality against the exhaustive reference. The index is opt-in (`SmartRetrieval(keyword_index=True)`), default off, with no persistence — it is derived state, rebuildable from the corpus. Read the bench's caveats before quoting a speedup: the two arms are not symmetric by design (the exhaustive arm times the whole per-query retrieval, the index arm times `KeywordIndex.search` only), and the end-to-end gain is diluted by the shared candidate build the index does not replace.
@@ -180,7 +184,7 @@ The measurement instruments shipped by the product-evolution wave, one line each
 - `engram_engine.py` — a standalone SQLite FTS5 replica of Engram's engine.
 - `corpus.jsonl` / `queries.jsonl` — the corpus and the queries with ground truth.
 - `judged_scenarios.jsonl` / `judged_oracle.py` — the judged oracle and its scorer.
-- `paired_eval.py`, `memory_eval.py`, `agent_sim_eval.py`, `reflection_eval.py`, `metamorphic_eval.py`, `mutation_check.py`, `stats_compare.py`, `defect_bank.py`, `scaling_bench.py`, `keyword_index_bench.py` — the evaluation tools above.
+- `paired_eval.py`, `memory_eval.py`, `agent_sim_eval.py`, `reflection_eval.py`, `metamorphic_eval.py`, `mutation_check.py`, `stats_compare.py`, `defect_bank.py`, `scaling_bench.py`, `keyword_index_bench.py`, `local_perf_bench.py`, `gaia_eval.py` — the evaluation tools above.
 - `pipeline_loss_diag.py`, `expansion_eval.py`, `parallel_scoring_bench.py`, `efficiency_bench.py --growth` — the product-evolution instruments above.
 - `aggregate_runs.py` — folds runs into a distribution (refuses throttled ones).
 - `audit_queries.py` — class audit; proves paraphrases share no content word.
