@@ -1,6 +1,6 @@
 [package]
 name = "rhizoma-view"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Embeddable GPUI memory-graph visualization: nodes, bitemporal edges, deterministic layouts, native canvas painting."
 license-file = "../LICENSE"
