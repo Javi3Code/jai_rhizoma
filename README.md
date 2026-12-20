@@ -27,7 +27,7 @@ Everything below runs with no API key and no network: the keyword path is fully 
 ./install.sh               # install / clean reinstall (idempotent)
 ```
 
-It installs the Pi / Gentle Shell extension copies, the agent skills, the `rhiz` CLI launcher and its legacy alias `jai-ctx` (both in `~/.local/bin`), and runs the local-first bootstrap: `rhiz init` when no settings file exists, then `rhiz doctor --no-probe`.
+It installs the Pi / Gentle Shell extension copies, the `rhiz` CLI launcher and its legacy alias `jai-ctx` (both in `~/.local/bin`), and runs the local-first bootstrap: `rhiz init` when no settings file exists, then `rhiz doctor --no-probe`. The agent skills are local-only material under the git-ignored `.agents/` directory, so a clone from GitHub does not ship them: the installer installs skill copies only when they are present locally, and reports `skills installed: 0` when there are none.
 
 **2. Write the local-first settings and check readiness.**
 
@@ -140,7 +140,7 @@ The primary install is one command from GitHub — clone the repo and run the id
 git clone https://github.com/Javi3Code/jai_rhizoma.git && cd jai_rhizoma && ./install.sh
 ```
 
-That installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle Shell extension, and the local-first bootstrap; the agent skills are local-only material and are not part of this distributed install. The `--dry-run` / `--uninstall` variants and the pip / library-only details are below.
+That installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle Shell extension, and the local-first bootstrap. The agent skills are local-only material under the git-ignored `.agents/` directory — a clone from GitHub does not ship them — so the installer installs skill copies only when they are present locally, and reports honestly when there are none. The `--dry-run` / `--uninstall` variants and the pip / library-only details are below.
 
 ```bash
 pip install -e .              # core library — the keyword fallback needs nothing else

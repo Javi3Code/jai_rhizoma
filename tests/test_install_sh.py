@@ -38,11 +38,19 @@ a published clone has none: the zero-skills clean-clone case is pinned
 explicitly by the fresh-install test — the installer exits 0, installs no skill
 and creates nothing under `~/.agents/skills/` — and the pins that need a skill
 source skip there instead of failing.
+
+External audit v0.2.0 S5 (`odd/tasks/audit-v020.md`) pins the honest
+skills-install contract below: a copy of the repo without the git-ignored
+`.agents/` material installs nothing, exits 0 and never claims skills were
+installed; a copy with a local skill source installs it; and the README wording
+(both spots) plus `install.sh --help` agree with that behavior — the README
+never claims the distributed install ships the agent skills.
 """
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -78,7 +86,11 @@ def repo_skill_names() -> list[str]:
 
 
 def run_install(
-    home: Path, pi_home: Path, *args: str, extra_env: dict | None = None
+    home: Path,
+    pi_home: Path,
+    *args: str,
+    extra_env: dict | None = None,
+    install_sh: Path = INSTALL_SH,
 ) -> subprocess.CompletedProcess:
     """Run install.sh against a fake home; never the real one.
 
@@ -103,12 +115,33 @@ def run_install(
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(INSTALL_SH), *args],
+        ["bash", str(install_sh), *args],
         cwd=str(home),
         env=env,
         capture_output=True,
         text=True,
     )
+
+
+def repo_copy(tmp_path: Path, *, with_skill: bool) -> Path:
+    """A minimal runnable copy of the repository for the clone-contract tests.
+
+    Mirrors what a clone from GitHub carries: no `.agents/` (git-ignored local
+    material), so the installer has no skill source unless `with_skill`
+    materialises one inside the copy. Only the pieces install.sh reads and
+    executes are copied (src, tools, pi, scripts, install.sh).
+    """
+    dst = tmp_path / "repo-copy"
+    dst.mkdir()
+    ignore = shutil.ignore_patterns("__pycache__")
+    for part in ("src", "tools", "pi", "scripts"):
+        shutil.copytree(REPO_ROOT / part, dst / part, ignore=ignore)
+    shutil.copy2(INSTALL_SH, dst / "install.sh")
+    if with_skill:
+        skill = dst / ".agents" / "skills" / "demo-skill"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# demo skill\n", encoding="utf-8")
+    return dst
 
 
 @pytest.fixture
@@ -610,6 +643,71 @@ def test_uninstall_removes_owned_copies_and_keeps_the_rest(home, pi_home):
         assert (REPO_ROOT / ".agents" / "skills" / name / "SKILL.md").is_file(), (
             f"the repository source of skill {name} is gone"
         )
+
+
+# --- audit v0.2.0 S5: the honest skills-install contract ----------------------
+
+
+def test_clone_without_repo_skills_installs_nothing_and_claims_no_skills(
+    home, pi_home, tmp_path
+):
+    """A clone from GitHub carries no `.agents/` (git-ignored local material):
+    the install still exits 0, installs no skill, and never claims skills were
+    installed — it reports honestly that there are none."""
+    repo = repo_copy(tmp_path, with_skill=False)
+    result = run_install(home, pi_home, install_sh=repo / "install.sh")
+    assert result.returncode == 0, result.stderr
+    assert "skills installed: 0" in result.stdout, result.stdout
+    assert not skills_dir(home).exists(), (
+        "a clone without repo skills created ~/.agents/skills/"
+    )
+    assert "no agent skills were installed" in result.stdout, (
+        "the installer did not report honestly that no skills were installed"
+    )
+    assert "the skills are installed" not in result.stdout, (
+        "the installer claims skills were installed when there are none"
+    )
+
+
+def test_copy_with_repo_skills_installs_them(home, pi_home, tmp_path):
+    """When a skill source is present locally, the installer copies it."""
+    repo = repo_copy(tmp_path, with_skill=True)
+    result = run_install(home, pi_home, install_sh=repo / "install.sh")
+    assert result.returncode == 0, result.stderr
+    assert (skills_dir(home) / "demo-skill" / "SKILL.md").is_file(), (
+        "the locally present skill was not installed"
+    )
+    assert "skills installed: 1" in result.stdout, result.stdout
+    assert "demo-skill" in result.stdout, result.stdout
+
+
+def test_readme_and_installer_skills_wording_agree(home, pi_home):
+    """The README never claims the distributed install ships the agent skills:
+    both wording spots (quick start and Install) carry the unified truth, and
+    the installer help agrees with it."""
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    # The unified truth appears in both README wording spots.
+    assert (
+        readme.count("local-only material under the git-ignored `.agents/`") >= 2
+    ), "both README wording spots must carry the unified skills truth"
+    assert (
+        readme.count(
+            "installs skill copies only when they are present locally"
+        )
+        >= 2
+    ), "both README wording spots must state the installer installs skills only when present"
+    # The old unconditional quick-start claim is gone.
+    assert "extension copies, the agent skills," not in readme, (
+        "the README quick start still claims the installer installs the agent "
+        "skills unconditionally"
+    )
+    # The installer help agrees: skills are installed only when present.
+    result = run_install(home, pi_home, "--help")
+    assert result.returncode == 0, result.stderr
+    assert (
+        "installs skill copies only when they are present locally"
+        in result.stdout
+    ), "install.sh --help does not carry the honest skills wording"
 
 
 # --- options and help ----------------------------------------------------------

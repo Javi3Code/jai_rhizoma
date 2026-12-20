@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # HELP_BEGIN
 # Install the Rhizoma local suite: the CLI launchers, the Pi/Gentle Shell
-# extension copies, the agent skills, and the local-first bootstrap.
+# extension copies, and the local-first bootstrap. The agent skills are
+# local-only material under the git-ignored .agents/ directory (a clone from
+# GitHub ships none): the installer installs skill copies only when they are present locally and reports honestly when there are none.
 #
 # Usage:
 #   ./install.sh               install / clean reinstall (idempotent suite
@@ -19,7 +21,9 @@
 #     never the local material under scripts/
 #   - installs the agent skills from the repository's .agents/skills/ (local,
 #     git-ignored material — not committed) into ~/.agents/skills/<name>/,
-#     replacing any previous installed copy of each skill
+#     replacing any previous installed copy of each skill; when none are
+#     present (a fresh clone ships none) the step reports
+#     "skills installed: 0" and continues
 #   - installs the CLI launchers ~/.local/bin/rhiz and the legacy alias
 #     ~/.local/bin/jai-ctx: small POSIX sh shims that exec
 #     "${RHIZOMA_PYTHON:-python3}" -m rhizoma_cli with PYTHONPATH at the
@@ -567,7 +571,11 @@ say "done."
 say ""
 say "Next: reload the Pi session (new tools appear without reinstalling). Then:"
 say "  - the tools are 'smart_search' and 'find_related' (transport=native)"
-say "  - the skills are installed under $USER_SKILLS (a session reload picks them up)"
+if [ "$installed_skills" -gt 0 ]; then
+  say "  - the skills are installed under $USER_SKILLS (a session reload picks them up)"
+else
+  say "  - no agent skills were installed: .agents/skills/ is local-only material and this copy ships none"
+fi
 say "  - the CLI is $LAUNCH_DIR/rhiz (legacy alias jai-ctx); if that dir is not on"
 say "    your PATH, add it, or set RHIZOMA_PYTHON to point the launchers at your Python"
 say "  - to switch to the MCP route, set \"transport\": \"mcp\" in $SETTINGS"
