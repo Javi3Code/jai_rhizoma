@@ -2,6 +2,8 @@
 
 *the root network that remembers* — semantic retrieval for agent memory: embeddings + rerank layered over the candidate lists you already have, with a zero-dependency keyword fallback that works with no API key.
 
+Persistent memory infrastructure for AI agents, with semantic retrieval, structured knowledge management and Local-First execution.
+
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Zero required deps](https://img.shields.io/badge/deps-zero-green.svg)](pyproject.toml)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
@@ -10,6 +12,10 @@
 - **Never fails hard** — no key, no network or a provider error degrades to keyword ranking and says so.
 - **No vector database, no ANN index, no daemon** — a linear cosine scan over tens of thousands of memories is exact and fast enough.
 - **Six tools, one contract** — retrieval, context packing and read-only memory curation, over a library, an MCP server, a Pi extension or a CLI.
+
+## Positioning
+
+Rhizoma is persistent memory infrastructure for AI agents: it keeps an agent's memories — episodes, gists, typed relations, contradictions and provenance — in a durable store, retrieves them through semantic scoring layered over keyword search, and curates them with read-only, structure-aware tools. It runs Local-First: the keyword path needs no API key and no network, embeddings and rerank can point at a loopback endpoint, and the optional local-only guard refuses anything else. It is not a vector database and never replaces your memory store; it enhances what you already have, and it says so when it degrades.
 
 ## Five-minute quick start (no API key)
 
