@@ -54,6 +54,12 @@ surfaces the repository already ships, so adoption needs no new code:
   narrowing, the contract fingerprint and the documented limits -- as stable
   JSON on stdout. Informational only: it decides what is offered and never
   grants anything, it is read-only, and it never edits a stored rule.
+* ``studio`` serves the read-only local web UI (audit backlog B4, S7): a
+  stdlib-only ``http.server`` app bound to loopback (a non-loopback host is
+  refused before a socket exists), serving one self-contained HTML page and
+  GET-only JSON views over the stored data -- memory graph, episode explorer,
+  timeline, contradictions, provenance, context inspector, backups and
+  retrieval stats. It writes nothing: every write method is refused with 405.
 
 Contract, in one paragraph: every command prints one stable JSON document on
 stdout and nothing else; errors print ``rhiz: <message>`` on stderr with an
@@ -114,7 +120,7 @@ from provider_config import (
     resolve_provider_name,
 )
 from rhizoma import ContextRetrieval, load_wiki, note_terms
-from memory_backup import BackupError, create_backup, restore_backup
+from memory_backup import BackupError, create_backup, known_kinds, restore_backup
 from memory_envelope import (
     export_envelope,
     merge_envelopes,
@@ -747,6 +753,60 @@ def _cmd_capabilities(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_studio(args: argparse.Namespace) -> int:
+    """``rhiz studio`` -- serve the read-only local web UI (audit B4, S7).
+
+    Binds loopback only (``--host`` defaults to ``127.0.0.1``; a non-loopback
+    host is a usage refusal, exit 2, before a socket exists), over the store
+    ``--db`` names (default: the documented ``LocalStore`` path). The command
+    emits its startup document -- the bound URL -- and then serves until
+    interrupted; the studio module itself is read-only and writes nothing.
+    """
+    from studio import (
+        DEFAULT_HOST,
+        DEFAULT_PORT,
+        DEFAULT_STORE_PATH,
+        StudioData,
+        StudioError,
+        make_server,
+    )
+
+    port = args.port
+    if port < 0 or port > 65535:
+        raise _Usage(f"--port must be an integer in 0..65535, got {port}")
+    host = args.host if args.host else DEFAULT_HOST
+    # The studio is inert about the backup module (the hygiene rule exempts
+    # only this CLI wrapper), so the product surface injects the registry it
+    # already imports: the backups view reports the shipped kinds, and the
+    # single source of truth stays in the backup module.
+    data = StudioData(
+        store_path=args.db or DEFAULT_STORE_PATH, backup_kinds=known_kinds()
+    )
+    try:
+        httpd = make_server(data, host=host, port=port)
+    except StudioError as exc:
+        # The loopback rule: refused before a socket exists, as a usage error.
+        raise _Usage(str(exc))
+    bound_port = httpd.server_address[1]
+    _emit(
+        {
+            "command": "studio",
+            "host": host,
+            "port": bound_port,
+            "url": f"http://{host}:{bound_port}/",
+            "pid": os.getpid(),
+        }
+    )
+    sys.stdout.flush()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return EXIT_OK
+
+
 _COMMANDS = {
     "search": _cmd_search,
     "context": _cmd_context,
@@ -758,6 +818,7 @@ _COMMANDS = {
     "doctor": _cmd_doctor,
     "init": _cmd_init,
     "capabilities": _cmd_capabilities,
+    "studio": _cmd_studio,
 }
 
 
@@ -770,8 +831,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "Rhizoma: the unified product CLI -- search, "
             "context, view export, backup/restore, cache maintenance, "
-            "envelope merge, doctor, init and the capabilities readout over "
-            "the shipped modules."
+            "envelope merge, doctor, init, the capabilities readout and the "
+            "read-only local web UI (studio) over the shipped modules."
         ),
         epilog=_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -962,6 +1023,37 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="overwrite an existing settings file",
+    )
+
+    studio = sub.add_parser(
+        "studio",
+        help=(
+            "serve the read-only local web UI over stored data "
+            "(loopback only, stdlib only, offline)"
+        ),
+    )
+    studio.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="the port to bind (default: 8765; 0 lets the OS pick one)",
+    )
+    studio.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help=(
+            "the host to bind (default: 127.0.0.1; only loopback hosts are "
+            "accepted -- 127.0.0.1, localhost, ::1 -- and a non-loopback "
+            "host is refused before a socket exists)"
+        ),
+    )
+    studio.add_argument(
+        "--db",
+        default=None,
+        help=(
+            "the local store path to read (default: "
+            "~/.local/share/rhizoma/store.sqlite3)"
+        ),
     )
 
     cap_parser = sub.add_parser(

@@ -1,0 +1,542 @@
+"""Rhizoma Studio: the read-only local web UI (audit backlog B4, S7).
+
+Spec: ``odd/tasks/audit-backlog-impl.md`` S7 -- ``rhiz studio`` serves a
+local web UI (stdlib only, loopback-bound, offline) over the existing stored
+data: memory graph, episode explorer, timeline, contradictions, provenance,
+context inspector, backups and retrieval stats. Read-only views over stored
+data; no new storage format.
+
+These tests pin the studio's contract, not the modules' (each keeps its own
+suite):
+
+* the host rule: only loopback hosts bind, non-loopback is refused before a
+  socket exists;
+* read-only methods: every endpoint answers GET, and POST/PUT/DELETE are
+  refused with 405;
+* each view's data provider through an injected fake store -- no SQLite and
+  no network in those tests;
+* the real sqlite store view against a seeded temp database;
+* the CLI registration: ``studio`` in ``rhiz --help``, its flags documented,
+  and the refusal exit codes (2 for a rejected option value, like the rest of
+  the CLI).
+
+The one end-to-end test binds an ephemeral port (0) on loopback and shuts the
+server down in teardown; no test binds a fixed port.
+"""
+
+import json
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+SRC = REPO / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+import studio  # noqa: E402
+
+import rhizoma_cli  # noqa: E402
+from memory_backup import create_backup, known_kinds  # noqa: E402
+from memory_graph import MemoryGraph  # noqa: E402
+
+# --- fixtures -----------------------------------------------------------------
+
+ROWS = [
+    {
+        "id": "ep-1",
+        "title": "Deployment",
+        "content": "the product ships as a zero-dependency wheel",
+        "source": "wiki",
+        "tags": ["deploy"],
+        "valid_from": "2026-01-01T00:00:00+00:00",
+        "salience": 0.8,
+        "valence": 0.1,
+        "metadata": {"origin": "test"},
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "has_vector": False,
+    },
+    {
+        "id": "ep-2",
+        "title": "Scaling",
+        "content": "the scaling bench measures retrieval latency at size",
+        "source": "wiki",
+        "tags": [],
+        "valid_from": None,
+        "salience": 0.5,
+        "valence": 0.0,
+        "metadata": {},
+        "created_at": "2026-02-01T00:00:00+00:00",
+        "updated_at": "2026-02-01T00:00:00+00:00",
+        "has_vector": True,
+    },
+]
+
+STATS = {
+    "path": "/fake/store.sqlite3",
+    "present": True,
+    "schema_version": 1,
+    "size_bytes": 12345,
+    "journal_mode": "wal",
+    "foreign_keys": 1,
+    "rows": 2,
+    "vector_rows": 1,
+}
+
+
+class FakeStore:
+    """The store seam's fake: the same surface ``SqliteStoreView`` ships,
+    with canned data -- no SQLite, no files."""
+
+    def __init__(self, rows=None, stats=None):
+        self._rows = list(ROWS if rows is None else rows)
+        self._stats = dict(STATS if stats is None else stats)
+
+    def stats(self):
+        return dict(self._stats)
+
+    def rows(self):
+        return [dict(row) for row in self._rows]
+
+    def row(self, id):
+        for row in self._rows:
+            if str(row["id"]) == str(id):
+                return dict(row)
+        return None
+
+
+def _data(tmp_path, **kwargs):
+    """A ``StudioData`` over the fake store, with every sidecar path pointed
+    at a missing file under ``tmp_path`` unless the test states one."""
+    return studio.StudioData(
+        store=FakeStore(),
+        store_path=tmp_path / "store.sqlite3",
+        graph_path=kwargs.get("graph_path", tmp_path / "absent-graph.sqlite3"),
+        invalidations_path=kwargs.get(
+            "invalidations_path", tmp_path / "absent-invalidations.json"
+        ),
+        provenance_path=kwargs.get(
+            "provenance_path", tmp_path / "absent-provenance.json"
+        ),
+        backups_dir=kwargs.get("backups_dir", tmp_path / "absent-backups"),
+        backup_kinds=kwargs.get("backup_kinds"),
+    )
+
+
+# --- the host rule ----------------------------------------------------------------
+
+
+def test_validate_host_accepts_loopback_variants():
+    for host in ("127.0.0.1", "localhost", "::1"):
+        assert studio.validate_host(host) == host
+
+
+@pytest.mark.parametrize(
+    "host", ["0.0.0.0", "192.168.1.10", "example.com", "", "127.0.0.2"]
+)
+def test_validate_host_refuses_non_loopback(host):
+    with pytest.raises(studio.StudioError):
+        studio.validate_host(host)
+
+
+def test_make_server_refuses_non_loopback_before_binding():
+    # The refusal happens before a socket exists: no server object, no port.
+    with pytest.raises(studio.StudioError):
+        studio.make_server(FakeStore(), host="0.0.0.0", port=0)
+
+
+# --- the data provider, through the fake store -------------------------------------
+
+
+def test_episodes_list_and_inspect(tmp_path):
+    data = _data(tmp_path)
+    episodes = data.episodes()
+    assert [row["id"] for row in episodes] == ["ep-1", "ep-2"]
+    assert episodes[0]["title"] == "Deployment"
+    # The list view carries no content; the inspector does.
+    assert "content" not in episodes[0]
+    one = data.episode("ep-1")
+    assert one["content"] == ROWS[0]["content"]
+    assert one["metadata"] == {"origin": "test"}
+    assert data.episode("nope") is None
+
+
+def test_timeline_is_chronological_by_created_at(tmp_path):
+    data = _data(tmp_path)
+    timeline = data.timeline()
+    assert [row["id"] for row in timeline] == ["ep-1", "ep-2"]
+    for row in timeline:
+        assert row["created_at"]
+        assert "content" not in row
+
+
+def test_graph_nodes_come_from_the_store_and_edges_from_the_sidecar(tmp_path):
+    graph_path = tmp_path / "memory_graph.sqlite3"
+    graph = MemoryGraph(graph_path)
+    graph.add("ep-1", "ep-2", "mentions", weight=0.9)
+    graph.close()
+    data = _data(tmp_path, graph_path=graph_path)
+    view = data.graph()
+    assert [node["id"] for node in view["nodes"]] == ["ep-1", "ep-2"]
+    assert len(view["edges"]) == 1
+    edge = view["edges"][0]
+    assert edge["src"] == "ep-1" and edge["dst"] == "ep-2"
+    assert edge["kind"] == "mentions" and edge["weight"] == 0.9
+
+
+def test_graph_without_a_sidecar_is_empty_edges_not_an_error(tmp_path):
+    data = _data(tmp_path)
+    view = data.graph()
+    assert view["edges"] == []
+    assert view["nodes"]
+
+
+def test_contradictions_read_the_invalidation_sidecar(tmp_path):
+    path = tmp_path / "invalidations.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "invalidations": [
+                    {
+                        "id": "ep-1",
+                        "kind": "temporal_change",
+                        "relation": "supersedes",
+                        "superseded_by": "ep-2",
+                        "weight": 1.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    data = _data(tmp_path, invalidations_path=path)
+    entries = data.contradictions()
+    assert len(entries) == 1
+    assert entries[0]["id"] == "ep-1"
+    assert entries[0]["kind"] == "temporal_change"
+
+
+def test_contradictions_with_a_missing_sidecar_are_empty(tmp_path):
+    assert _data(tmp_path).contradictions() == []
+
+
+def test_provenance_filters_the_ledger_by_id(tmp_path):
+    path = tmp_path / "provenance.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "provenance": [
+                    {
+                        "kind": "note",
+                        "key": "note:ep-1",
+                        "id": "ep-1",
+                        "title": "Deployment",
+                        "source": "wiki",
+                        "recorded_at": "2026-01-01T00:00:00+00:00",
+                    },
+                    {
+                        "kind": "note",
+                        "key": "note:other",
+                        "id": "other",
+                        "title": "Other",
+                        "source": "wiki",
+                        "recorded_at": "2026-01-02T00:00:00+00:00",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    data = _data(tmp_path, provenance_path=path)
+    report = data.provenance("ep-1")
+    assert report["id"] == "ep-1"
+    assert [entry["id"] for entry in report["entries"]] == ["ep-1"]
+    assert report["memory"]["title"] == "Deployment"
+    missing = data.provenance("nobody")
+    assert missing["entries"] == []
+    assert missing["memory"] is None
+
+
+def test_context_is_a_build_context_preview_over_the_stored_rows(tmp_path):
+    data = _data(tmp_path)
+    bundle = data.context("deployment wheel", max_tokens=200)
+    assert bundle["max_tokens"] == 200
+    assert bundle["tokens_used"] <= 200
+    assert bundle["text"]
+    ids = [item["id"] for item in bundle["items"]]
+    assert "ep-1" in ids  # the lexically overlapping row leads
+    assert bundle["query"] == "deployment wheel"
+
+
+def test_backups_list_bundles_and_the_registry_kinds(tmp_path):
+    backups_dir = tmp_path / "backups"
+    backups_dir.mkdir()
+    source = tmp_path / "invalidations.json"
+    source.write_text('{"version": 1, "invalidations": []}', encoding="utf-8")
+    create_backup(
+        [source], backups_dir / "bundle.zip", created_at="2026-01-01T00:00:00+00:00"
+    )
+    # The registry is injected through the seam (the product CLI passes the
+    # backup module's own kinds in); the view reports exactly what it is given.
+    data = _data(tmp_path, backups_dir=backups_dir, backup_kinds=known_kinds())
+    report = data.backups()
+    assert [bundle["name"] for bundle in report["bundles"]] == ["bundle.zip"]
+    assert report["bundles"][0]["size_bytes"] > 0
+    assert report["known_kinds"] == list(known_kinds())
+    assert "rerank" in report["known_kinds"]
+    assert "invalidations" in report["known_kinds"]
+
+
+def test_backups_without_an_injected_registry_report_none(tmp_path):
+    # The studio module stays inert about the backup module: a bare provider
+    # reports an empty registry rather than a restated copy.
+    assert _data(tmp_path).backups()["known_kinds"] == []
+
+
+def test_backups_with_a_missing_directory_are_empty(tmp_path):
+    report = _data(tmp_path).backups()
+    assert report["bundles"] == []
+
+
+def test_stats_pass_through_the_store(tmp_path):
+    assert _data(tmp_path).stats() == STATS
+
+
+# --- the real sqlite store view ------------------------------------------------------
+
+
+def _seed_store_db(path):
+    """A temp database in the store's documented shape, seeded directly."""
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE observations ("
+        " key TEXT PRIMARY KEY NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL,"
+        " content TEXT NOT NULL, source TEXT NOT NULL DEFAULT '',"
+        " tags TEXT NOT NULL, valid_from TEXT, salience REAL NOT NULL DEFAULT 0.0,"
+        " valence REAL NOT NULL DEFAULT 0.0, metadata TEXT NOT NULL DEFAULT '{}',"
+        " vector BLOB, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    conn.execute(f"PRAGMA user_version={studio.STORE_SCHEMA_VERSION}")
+    conn.execute(
+        "INSERT INTO observations (key, id, title, content, source, tags,"
+        " valid_from, salience, valence, metadata, vector, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            "ep-1", "ep-1", "Deployment", "the product ships", "wiki", '["deploy"]',
+            "2026-01-01T00:00:00+00:00", 0.8, 0.1, '{"origin": "test"}', None,
+            "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_sqlite_store_view_reads_rows_and_stats(tmp_path):
+    db = tmp_path / "store.sqlite3"
+    _seed_store_db(db)
+    view = studio.SqliteStoreView(db)
+    rows = view.rows()
+    assert len(rows) == 1
+    assert rows[0]["id"] == "ep-1"
+    assert rows[0]["content"] == "the product ships"
+    assert rows[0]["tags"] == ["deploy"]
+    assert rows[0]["has_vector"] is False
+    one = view.row("ep-1")
+    assert one["title"] == "Deployment"
+    assert view.row("nope") is None
+    stats = view.stats()
+    assert stats["present"] is True
+    assert stats["rows"] == 1
+    assert stats["schema_version"] == studio.STORE_SCHEMA_VERSION
+
+
+def test_sqlite_store_view_on_a_missing_file_is_empty_not_created(tmp_path):
+    db = tmp_path / "absent.sqlite3"
+    view = studio.SqliteStoreView(db)
+    assert view.rows() == []
+    assert view.row("ep-1") is None
+    stats = view.stats()
+    assert stats["present"] is False
+    assert stats["rows"] == 0
+    assert not db.exists()  # read-only: a missing store creates nothing
+
+
+def test_sqlite_store_view_refuses_an_unknown_schema_version(tmp_path):
+    db = tmp_path / "store.sqlite3"
+    _seed_store_db(db)
+    import sqlite3
+
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA user_version=99")
+    conn.commit()
+    conn.close()
+    view = studio.SqliteStoreView(db)
+    with pytest.raises(ValueError, match="unsupported version"):
+        view.rows()
+
+
+# --- the HTTP layer, end to end on an ephemeral port --------------------------------
+
+
+def _serve(data):
+    """Bind on loopback port 0 and serve in a daemon thread."""
+    httpd = studio.make_server(data, host="127.0.0.1", port=0)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, port
+
+
+def _get(port, path):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as resp:
+        return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+
+
+def _request_method(port, path, method):
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", method=method, data=b""
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def test_server_serves_the_page_and_the_read_only_endpoints(tmp_path):
+    data = _data(tmp_path)
+    httpd, port = _serve(data)
+    try:
+        status, content_type, body = _get(port, "/")
+        assert status == 200
+        assert "text/html" in content_type
+        assert b"<html" in body.lower()
+        # No network assets: the page is self-contained.
+        assert b"http://" not in body.replace(b"http://www.w3.org", b"")
+
+        status, _, body = _get(port, "/api/episodes")
+        assert status == 200
+        assert [row["id"] for row in json.loads(body)] == ["ep-1", "ep-2"]
+
+        status, _, body = _get(port, "/api/episodes/ep-1")
+        assert status == 200
+        assert json.loads(body)["title"] == "Deployment"
+
+        status, _, body = _get(port, "/api/graph")
+        assert status == 200
+        assert json.loads(body)["nodes"]
+
+        status, _, body = _get(port, "/api/timeline")
+        assert status == 200
+        assert json.loads(body)[0]["id"] == "ep-1"
+
+        status, _, body = _get(port, "/api/contradictions")
+        assert status == 200
+        assert json.loads(body) == []
+
+        status, _, body = _get(port, "/api/provenance/ep-1")
+        assert status == 200
+        assert json.loads(body)["id"] == "ep-1"
+
+        status, _, body = _get(port, "/api/backups")
+        assert status == 200
+        assert json.loads(body)["bundles"] == []
+
+        status, _, body = _get(port, "/api/stats")
+        assert status == 200
+        assert json.loads(body)["rows"] == 2
+
+        status, _, body = _get(port, "/api/context?query=deployment&max_tokens=100")
+        assert status == 200
+        bundle = json.loads(body)
+        assert bundle["max_tokens"] == 100
+        assert bundle["tokens_used"] <= 100
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_server_refuses_writing_methods(tmp_path):
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        for method in ("POST", "PUT", "DELETE", "PATCH"):
+            status, _body = _request_method(port, "/api/episodes", method)
+            assert status == 405, method
+            # The refusal names the one method the server answers.
+            status, _, body = _get(port, "/api/episodes")
+            assert status == 200
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_server_unknown_route_and_missing_query_are_json_errors(tmp_path):
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        try:
+            _get(port, "/api/nope")
+            assert False, "expected a 404"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 404
+            assert json.loads(exc.read())["error"]
+        try:
+            _get(port, "/api/context")
+            assert False, "expected a 400"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+            assert json.loads(exc.read())["error"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# --- the CLI registration -------------------------------------------------------------
+
+
+def _run(argv):
+    import contextlib
+    import io
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = rhizoma_cli.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_studio_is_registered_and_documented():
+    code, out, err = _run(["--help"])
+    assert code == 0
+    assert "studio" in out
+    code, out, err = _run(["studio", "--help"])
+    assert code == 0
+    for flag in ("--port", "--host", "--db"):
+        assert flag in out
+
+
+def test_studio_refuses_a_non_loopback_host_with_exit_2():
+    code, out, err = _run(["studio", "--host", "0.0.0.0"])
+    assert code == 2
+    assert out == ""
+    assert "loopback" in err.lower()
+
+
+def test_studio_refuses_an_out_of_range_port_with_exit_2():
+    code, out, err = _run(["studio", "--port", "99999"])
+    assert code == 2
+    assert out == ""
+    assert "port" in err.lower()
+
+
+def test_studio_refuses_a_non_integer_port_with_exit_2():
+    code, out, err = _run(["studio", "--port", "not-a-port"])
+    assert code == 2
+    assert out == ""
