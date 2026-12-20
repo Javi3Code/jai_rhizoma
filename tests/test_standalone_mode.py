@@ -365,3 +365,99 @@ def test_the_shipped_example_carries_the_standalone_key_as_null(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "RHIZOMA_LOCAL_STORE_PATH" not in result.stdout
+
+
+# --- durable regression pins (independent verification of b66b7b7) -----------
+
+
+def test_local_store_candidate_store_is_read_only_and_never_registered(
+    clean_env, tmp_path
+):
+    store_path = tmp_path / "store.sqlite3"
+    _seed_store(store_path)
+    before = store_path.read_bytes()
+
+    import candidate_store
+    import rhizoma_mcp as mcp
+
+    store = mcp.get_local_store_candidate_store(store_path)
+    assert store.is_available()
+
+    # Reads leave the store file's bytes untouched: no temp file, no journal,
+    # no rewrite -- the standalone store belongs to the caller.
+    results = store.search("deployment pipeline", top_k=5)
+    assert results, "the seeded rows score under the keyword policy"
+    assert store.get("deploy-1") is not None
+    assert store.get("missing-id") is None
+    assert store_path.read_bytes() == before
+
+    # Every write is refused loudly, and a refused write changes nothing.
+    candidates = [{"id": "new-1", "title": "New", "content": "new content"}]
+    for operation, call in (
+        ("add", lambda: store.add(candidates)),
+        ("upsert", lambda: store.upsert(candidates)),
+        ("delete", lambda: store.delete(["deploy-1"])),
+    ):
+        with pytest.raises(candidate_store.ReadOnlyCandidateStoreError):
+            call()
+    assert store_path.read_bytes() == before
+
+    # The shipped registry stays exactly {engram, memory, caller}: the local
+    # store is a transport built here, never a registered candidate source.
+    assert set(candidate_store.CANDIDATE_SOURCES) == {"engram", "memory", "caller"}
+    assert "local_store" not in candidate_store.CANDIDATE_SOURCES
+
+
+def test_observations_on_a_missing_file_is_empty_and_creates_nothing(tmp_path):
+    # The standalone candidate path scores the whole store, so a missing file
+    # must read as an empty list and leave the filesystem untouched: no file,
+    # no directory, nothing created by a read.
+    missing = tmp_path / "absent-store.sqlite3"
+    store = local_store.LocalStore(missing)
+    assert store.observations() == []
+    assert not missing.exists()
+
+
+def test_build_context_with_missing_engram_names_the_standalone_remedy(
+    clean_env, tmp_path
+):
+    # Standalone unconfigured and Engram missing: build_context fails loudly
+    # through the same retrieval path, and its error names the standalone
+    # remedy -- never a silent empty bundle.
+    clean_env.setenv("NAN_ENGRAM_DB", str(tmp_path / "missing-engram.db"))
+
+    import rhizoma_mcp as mcp
+
+    bundle, error = mcp.run_build_context("deployment", max_tokens=400, top_k=5)
+    assert bundle is None
+    assert error is not None, "a missing candidate source is an error, not a bundle"
+    assert "localStorePath" in error or "RHIZOMA_LOCAL_STORE_PATH" in error
+
+
+def test_plain_init_does_not_write_the_standalone_key(tmp_path, monkeypatch):
+    # Plain ``rhiz init`` (no --local-only, no RHIZOMA_LOCAL_ONLY) writes the
+    # base config only: ``localStorePath`` belongs to the standalone-capable
+    # half of the flag and is not invented for a plain deployment.
+    import io
+    import contextlib
+    import rhizoma_cli
+
+    _cli_env(monkeypatch)
+    target = tmp_path / "rhizoma.json"
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = rhizoma_cli.main(["init", "--path", str(target)])
+    assert code == 0, err.getvalue()
+
+    document = json.loads(target.read_text(encoding="utf-8"))
+    assert "localStorePath" not in document, document
+
+    # The written file is still a valid settings file for the bridge.
+    bridge = subprocess.run(
+        [sys.executable, str(BRIDGE), str(target)],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO),
+    )
+    assert bridge.returncode == 0, bridge.stderr
+    assert "Validation Error" not in bridge.stderr
