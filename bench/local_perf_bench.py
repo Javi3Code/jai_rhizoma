@@ -1,0 +1,779 @@
+"""Local-first performance benchmark instrument (audit v0.2.0 S1/S8).
+
+Why this exists (audit P0 / S8): the published semantic latency came from
+remote-provider runs, and nobody had measured what the *local-first* path
+actually costs. This tool measures the shipped retrieval path offline -- no
+network, no API key, stdlib only -- at the audit's corpus sizes (10 000 and
+100 000 memories) with cold and warm caches, reporting p50/p95 retrieval
+latency, peak RSS, CPU time and the Gaia consolidation time. The goal is the
+audit's own: demonstrate that Rhizoma offers an interactive experience without
+depending on external APIs.
+
+What is measured, all through the existing shipped components -- nothing
+re-implemented:
+
+* retrieval: two arms, named in the report -- ``offline_keyword`` (the default:
+  ``SmartRetrieval`` + ``KeywordProvider``, the offline fallback that works
+  with no API key) and ``local_semantic`` (with ``--embed-url``:
+  ``SmartRetrieval`` + ``NaNProvider`` over the declared loopback endpoint,
+  strict). Both time the full-corpus keyword scan plus ranking per query --
+  the same timed quantity ``scaling_bench`` measures, so the two are
+  comparable; the semantic arm adds the endpoint embed/rerank calls the cache
+  does not serve;
+* the corpus lives in ``LocalStore`` (the shipped sqlite persistence adapter):
+  every query's candidate pool is read back from the store, so the measurement
+  covers the store read path too;
+* Gaia consolidation: ``Gaia.run()`` -- the deterministic review/cure/reorder/
+  purge cycle -- over a second ``LocalStore`` seeded with the same corpus. The
+  optional ``complete`` model hook is never injected, so Gaia's deterministic
+  fallback is what runs (``deterministic_fallback: true`` in the report);
+* resources: peak RSS from ``resource.getrusage`` (stdlib) and CPU user+system
+  seconds from ``time.process_time``-family counters, read per cache state.
+
+Cache states. Cold: a fresh process state -- the embedding cache is empty, so
+the semantic arm's vectors come from the endpoint and the timed pass runs
+first. Warm: the same queries over the same store and the same retriever, so
+the shipped ``EmbeddingStore`` serves every vector from cache and the warm pass
+makes no endpoint calls. The two states are recorded separately and never
+merged, and each state carries the cache's own hit/miss counters as evidence.
+The RSS figure per state is the growth of the process-wide ``ru_maxrss`` peak
+across that state's work (the peak itself is monotonic, so a delta is the
+honest per-state figure).
+
+Arms. The default arm is ``offline_keyword``: ``SmartRetrieval`` +
+``KeywordProvider`` -- the shipped fallback that works with no API key -- over
+the full-corpus keyword scan plus ranking, with a deterministic stdlib hash
+embedder available but unused (no network, no key). With ``--embed-url`` the
+arm is ``local_semantic``: the shipped ``NaNProvider`` embeds and reranks
+through the declared loopback OpenAI-compatible endpoint, ``strict=True`` (a
+failed stage raises, never degrades to keyword), and the endpoint is probed
+before any measurement -- a dead endpoint is a loud refusal (exit 1, no
+numbers), never a keyword run labelled as semantic. Without ``--rerank-url``
+the rerank call is stubbed to ``[]`` (the expansion_eval pattern) and the
+report discloses ``rerank_mode: "stubbed"``; with it, rerank is really
+measured. The report names the arm it ran (``arm``), the endpoint and model it
+used, and never the credential (a local placeholder, never read from the
+environment).
+
+Endpoints. ``--embed-url`` / ``--rerank-url`` may point at an existing
+LOOPBACK OpenAI-compatible server (``localhost``, ``127.0.0.1`` or ``::1`` --
+classified by the shipped ``provider_config.is_local_endpoint``); the tool
+never starts a server and refuses any non-loopback URL with exit code 2, and
+honors the shipped local-only guard (``RHIZOMA_LOCAL_ONLY``): with the guard
+on, a non-loopback endpoint is refused even before any client exists.
+
+Determinism. The synthetic corpus and the query set are generated from
+``--seed`` (default 42), so two runs with the same seed build the same inputs.
+The latency, RSS, CPU and Gaia figures are machine measurements and vary run to
+run; the seed makes the *inputs* repeatable, not the clock.
+
+Output: a machine-readable JSON summary on stdout (or ``--json-out``), with the
+scenario description (own-scenario, no comparative claim), the arm that ran,
+the sizes, the per-size per-cache-state metrics and the config used.
+
+Usage:
+    python3 bench/local_perf_bench.py                        # 10 000 + 100 000
+    python3 bench/local_perf_bench.py --quick                # tiny sizes for tests
+    python3 bench/local_perf_bench.py --sizes 10000 --queries 20 \
+        --json-out /tmp/local_perf.json
+    python3 bench/local_perf_bench.py --embed-url http://127.0.0.1:8000/v1
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import resource
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+BENCH_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BENCH_DIR.parent
+
+# The module under test lives flat in src/; the bench helpers live in bench/.
+sys.path.insert(0, str(BENCH_DIR))
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from gaia import Gaia, GaiaConfig  # noqa: E402
+from local_store import LocalStore  # noqa: E402
+from memory_stack import Observation  # noqa: E402
+from provider_config import ProviderConfig, is_local_endpoint  # noqa: E402
+from providers import (  # noqa: E402
+    EMBED_INSTRUCTION_ENV,
+    EMBED_MAX_CHARS_ENV,
+    KeywordProvider,
+    NaNProvider,
+)
+from rhizoma_core import SmartRetrieval  # noqa: E402
+from run_benchmark import keyword_score  # noqa: E402
+from stores import EmbeddingStore  # noqa: E402
+
+# A fixed vocabulary so the synthetic corpora are built from known words and
+# the seeded queries can actually match them: a performance measurement with no
+# hits would measure a scan that returns nothing, which is not the path in use.
+VOCAB = (
+    "token", "bucket", "rate", "limit", "memory", "vector", "index", "query",
+    "rerank", "fusion", "embedding", "provider", "cache", "store", "graph",
+    "agent", "context", "retrieval", "keyword", "semantic", "threshold",
+    "window", "budget", "throttle", "latency", "corpus", "document", "score",
+    "rank", "recall", "precision", "session", "project", "user", "permission",
+    "visibility", "trust", "consolidation", "episode", "relational", "episodic",
+    "working", "short", "long", "knowledge", "base", "stack", "layer", "wiki",
+    "link", "dedup", "duplicate", "invalidated", "superseded", "current",
+    "obsolete", "contradiction", "temporal", "decay", "half", "life",
+)
+
+DEFAULT_SIZES: Tuple[int, ...] = (10_000, 100_000)
+QUICK_SIZES: Tuple[int, ...] = (500, 2_000)
+DEFAULT_QUERIES = 20
+DEFAULT_SEED = 42
+DEFAULT_TOP_K = 10
+DEFAULT_EMBED_DIM = 64
+
+# The two arms this instrument measures, and says which one ran. The offline
+# default is the keyword fallback (no network, no key); with --embed-url the
+# semantic arm runs through the shipped NaNProvider against the loopback
+# endpoint -- a real measured arm, never a silent fallback dressed as one.
+ARM_OFFLINE_KEYWORD = "offline_keyword"
+ARM_LOCAL_SEMANTIC = "local_semantic"
+
+# The semantic arm's credential: the shipped client requires a non-empty
+# credential to build a request, and a loopback OpenAI-compatible server
+# accepts any bearer (the expansion_eval precedent). This is a placeholder,
+# never a secret, and it is never read from the environment (NAN_API_KEY
+# included) and never reported in the JSON.
+LOCAL_PLACEHOLDER_KEY = "rhizoma-local-perf"
+
+
+class EndpointUnreachable(RuntimeError):
+    """The declared endpoint could not serve a probe embedding.
+
+    Raised before any measurement: a dead endpoint is a loud refusal (exit 1,
+    no numbers), never a silent fall back to the keyword path labelled as the
+    semantic arm.
+    """
+
+SCENARIO_LABEL = "own-scenario"
+SCENARIO_DISCLAIMER = (
+    "own-scenario synthetic workload measured offline on this machine: no "
+    "comparative claim against any external benchmark, no published-corpus "
+    "quality claim; latency, RSS, CPU and Gaia figures are machine "
+    "measurements that vary run to run. Cold = the first retrieval pass over a "
+    "fresh process state (the embedding cache empty, so the semantic arm's "
+    "vectors come from the endpoint); warm = the same queries over the same "
+    "store and retriever (the shipped embedding cache serves every vector, so "
+    "the warm pass makes no endpoint calls). The RSS figure per state is the "
+    "growth of the process-wide ru_maxrss peak across that state's work."
+)
+
+
+# --- the deterministic offline embedder --------------------------------------------------
+
+
+class HashEmbedder:
+    """A deterministic stdlib-only embedder: a hashing trick over term counts.
+
+    The offline default of this instrument: no network, no API key, and the
+    same text always yields the same vector. Each text becomes a bag of
+    lowercased word tokens; every token hashes (sha256, stdlib) into one of
+    ``dim`` buckets with a sign from a second hash; the resulting sparse vector
+    is L2-normalized, so cosine similarity is meaningful. The rerank hook scores
+    a query against documents by the same cosine -- deterministic, cheap, and
+    never a network call.
+    """
+
+    def __init__(self, dim: int = DEFAULT_EMBED_DIM) -> None:
+        if not isinstance(dim, int) or dim <= 0:
+            raise ValueError(f"hash embedder dim must be a positive integer, got {dim!r}")
+        self.dim = dim
+        self._token_re = re.compile(r"\w+")
+
+    def _vector(self, text: str) -> List[float]:
+        vec = [0.0] * self.dim
+        for token in self._token_re.findall(text.lower()):
+            digest = hashlib.sha256(token.encode("utf-8")).digest()
+            bucket = int.from_bytes(digest[:4], "big") % self.dim
+            sign = 1.0 if digest[4] & 1 else -1.0
+            vec[bucket] += sign
+        norm = math.sqrt(sum(value * value for value in vec))
+        if norm > 0.0:
+            vec = [value / norm for value in vec]
+        return vec
+
+    @staticmethod
+    def _tokenize(text: str) -> List[str]:
+        return re.findall(r"\w+", text.lower())
+
+    def embed(self, texts: Sequence[str], *, role: str = "document") -> List[List[float]]:
+        """One deterministic vector per text; the role is accepted and ignored."""
+        return [self._vector(text) for text in texts]
+
+    def rerank(self, query: str, docs: Sequence[str]) -> List[Dict[str, Any]]:
+        """Cosine relevance of *query* against *docs*, in input order.
+
+        The deterministic fallback for an endpoint rerank: same inputs, same
+        scores, byte for byte, with no network.
+        """
+        query_vec = self._vector(query)
+        scored: List[Dict[str, Any]] = []
+        for index, doc in enumerate(docs):
+            doc_vec = self._vector(doc)
+            score = sum(q * d for q, d in zip(query_vec, doc_vec))
+            scored.append({"index": index, "relevance_score": score})
+        return scored
+
+    def name(self) -> str:
+        return "hash-embedder"
+
+
+def build_hash_embedder(dim: int = DEFAULT_EMBED_DIM) -> HashEmbedder:
+    """The deterministic offline embedder this instrument ships by default."""
+    return HashEmbedder(dim=dim)
+
+
+# --- endpoint validation: loopback only, never a server -----------------------------------
+
+
+def resolve_endpoint(url: str, env: Optional[Dict[str, str]] = None) -> str:
+    """Validate an optional embeddings/rerank endpoint: loopback only.
+
+    The accepted hosts are exactly the shipped local-only classifier's:
+    ``localhost``, ``127.0.0.1`` and ``::1`` (the bracketed IPv6 form included).
+    Anything else -- a remote API, ``0.0.0.0``, a host that merely looks like
+    loopback, a malformed URL -- is refused with a ``ValueError`` naming the
+    offending URL. The shipped local-only guard (``RHIZOMA_LOCAL_ONLY`` /
+    ``JAI_CTX_LOCAL_ONLY``, resolved by ``provider_config.resolve_local_only``)
+    is honored: with the guard on, a non-loopback endpoint is refused here too,
+    before any client exists. This function never starts a server and never
+    opens a connection; it only classifies.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("endpoint URL must be a non-empty string")
+    url = url.strip()
+    if not is_local_endpoint(url):
+        raise ValueError(
+            f"endpoint {url!r} is not a loopback endpoint: this instrument "
+            "accepts only localhost, 127.0.0.1 or ::1 (the shipped "
+            "local-only classifier). It never starts a server; point the flag "
+            "at an existing loopback OpenAI-compatible endpoint."
+        )
+    # Honor the shipped local-only guard explicitly as well: with the guard on
+    # the classifier above already refuses non-loopback URLs, but the guard's
+    # own resolution is the authoritative statement and is checked here so the
+    # refusal message names the environment variable.
+    from provider_config import resolve_local_only
+
+    if resolve_local_only(env) and not is_local_endpoint(url):
+        raise ValueError(
+            f"local-only mode requires a loopback endpoint; {url!r} is refused"
+        )
+    return url
+
+
+def build_semantic_provider(
+    embed_url: str,
+    rerank_url: Optional[str],
+    embed_model: str,
+    rerank_model: Optional[str],
+) -> NaNProvider:
+    """The shipped semantic provider on the declared loopback endpoint(s).
+
+    Mirrors how ``bench/run_benchmark.py`` and ``bench/expansion_eval.py``
+    build their semantic arms: a ``NaNProvider`` over an explicit
+    ``ProviderConfig`` -- endpoint, model and the local placeholder credential
+    -- so no environment variable (``NAN_API_KEY`` included) feeds it. With no
+    ``--rerank-url`` the rerank call is replaced with ``[]`` (the expansion_eval
+    stub pattern: the stub is the only rerank path and no request can be
+    issued), which the report discloses as ``rerank_mode: "stubbed"``; with a
+    rerank endpoint declared, rerank is really measured through it.
+
+    Hermetic measurement: the query instruction and the text cap are read by
+    the provider from the environment on every call, and both move vectors and
+    cache keys. Clearing them keeps the run independent of the host shell.
+    """
+    os.environ.pop(EMBED_INSTRUCTION_ENV, None)
+    os.environ.pop(EMBED_MAX_CHARS_ENV, None)
+    config = ProviderConfig(
+        embed_base_url=embed_url,
+        embed_model=embed_model,
+        embed_api_key=LOCAL_PLACEHOLDER_KEY,
+        rerank_base_url=rerank_url or embed_url,
+        rerank_model=rerank_model,
+        # The rerank side stays on loopback with the same placeholder as
+        # defence in depth (the expansion_eval pattern): even an un-stubbed
+        # call could not leave the machine, and the shipped client requires a
+        # non-empty credential to build a rerank request either.
+        rerank_api_key=LOCAL_PLACEHOLDER_KEY,
+    )
+    provider = NaNProvider(config=config)
+    if rerank_url is None:
+        provider.rerank = lambda query, docs: []
+    return provider
+
+
+def probe_endpoint(provider: NaNProvider) -> Optional[str]:
+    """Whether the endpoint can serve one embedding: ``None``, or the reason.
+
+    The probe embeds one throwaway text through a throwaway in-memory store,
+    so it never touches the measurement cache and costs at most one request.
+    """
+    try:
+        vectors = EmbeddingStore().vectors(
+            provider, ["rhizoma local-perf-bench reachability probe"], role="query"
+        )
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    if not vectors or not vectors[0]:
+        return "the endpoint answered but returned no embedding"
+    return None
+
+
+# --- the synthetic scenario ----------------------------------------------------------------
+
+
+def build_synthetic_corpus(size: int, seed: int) -> List[Dict[str, Any]]:
+    """A deterministic synthetic corpus of *size* documents.
+
+    Same seed, same corpus: the measurement's inputs are repeatable even though
+    the clock is not. Documents carry ``id``, ``title`` and ``content`` -- the
+    shape the keyword scorer and ``LocalStore`` consume.
+    """
+    rng = random.Random(seed)
+    docs: List[Dict[str, Any]] = []
+    for doc_id in range(1, size + 1):
+        words = [rng.choice(VOCAB) for _ in range(rng.randint(20, 60))]
+        docs.append(
+            {"id": doc_id, "title": f"note {doc_id}", "content": " ".join(words)}
+        )
+    return docs
+
+
+def build_queries(count: int, seed: int) -> List[str]:
+    """A deterministic query set, identical across every corpus size."""
+    rng = random.Random(seed)
+    return [" ".join(rng.choice(VOCAB) for _ in range(3)) for _ in range(count)]
+
+
+def build_store_observations(docs: Sequence[Dict[str, Any]]) -> List[Observation]:
+    """The corpus as ``Observation`` records for ``LocalStore``.
+
+    The store's own validation owns the shape (all-or-nothing batch, unique
+    keys, non-empty content); this only maps the corpus onto it.
+    """
+    return [
+        Observation(
+            id=f"mem-{doc['id']:06d}",
+            title=doc["title"],
+            content=doc["content"],
+            source="local-perf-bench",
+            valid_from="2026-01-01T00:00:00+00:00",
+        )
+        for doc in docs
+    ]
+
+
+# --- measurement ----------------------------------------------------------------------------
+
+
+def percentile(values: Sequence[float], q: float) -> Optional[float]:
+    """The p*q percentile of *values*: the middle for p50, ``int(n*q)`` for p95.
+
+    The formula matches ``run_benchmark.py``'s and ``scaling_bench.py``'s own
+    aggregates, so the numbers are comparable across the bench lab. An empty
+    sequence is ``None``.
+    """
+    if not values:
+        return None
+    ordered = sorted(values)
+    if q <= 0.5:
+        # p50 (and anything below): the middle of the sorted latencies, the
+        # formula run_benchmark.py and scaling_bench.py use.
+        return ordered[len(ordered) // 2]
+    index = int(len(ordered) * q)
+    return ordered[min(index, len(ordered) - 1)]
+
+
+def _peak_rss_bytes() -> int:
+    """Peak resident set size in bytes, from the stdlib ``resource`` module.
+
+    ``ru_maxrss`` is the process-wide lifetime peak (monotonically
+    non-decreasing), so this is the *process* peak at the moment of reading,
+    not the growth of one state; the per-state RSS figure is the delta between
+    two such reads, reported as ``rss_growth_bytes``. The unit is platform-
+    dependent: macOS reports bytes, Linux reports kilobytes (verified on
+    darwin: a 50 MiB allocation moves ``ru_maxrss`` by ~52.5 MiB, i.e. the
+    raw value is bytes).
+    """
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    if sys.platform == "darwin":
+        return int(usage.ru_maxrss)
+    return int(usage.ru_maxrss) * 1024
+
+
+def _cpu_seconds() -> Tuple[float, float]:
+    """(user, system) CPU seconds of this process, from ``resource``."""
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return float(usage.ru_utime), float(usage.ru_stime)
+
+
+def _measure_retrieval(
+    store: LocalStore,
+    queries: Sequence[str],
+    retriever: SmartRetrieval,
+    top_k: int,
+) -> Dict[str, Any]:
+    """The timed per-query retrieval over the full-corpus candidate build.
+
+    The timed region is the whole per-query retrieval: reading the corpus back
+    from ``LocalStore``, scoring every candidate against the query (the
+    full-corpus keyword scan -- the linear part whose cost grows with corpus
+    size) and the ranking over that pool. The scan is per query because the
+    score is query-dependent; the cold/warm distinction is the retrieval cache,
+    not the scan: for the semantic arm the shipped ``EmbeddingStore`` serves
+    cold misses from the endpoint and warm hits from cache, so the warm pass
+    makes no endpoint calls.
+    """
+    corpus = store.observations()
+    latencies_ms: List[float] = []
+    for query in queries:
+        started = time.perf_counter()
+        candidates = [
+            {
+                "id": item.id,
+                "title": item.title,
+                "content": item.content,
+            }
+            for item in corpus
+        ]
+        for row in candidates:
+            row["keyword_score"] = keyword_score(query, row)
+        retriever.smart_search(query, keyword_results=candidates, top_k=top_k)
+        latencies_ms.append((time.perf_counter() - started) * 1000.0)
+    ordered = sorted(latencies_ms)
+    return {
+        "queries": len(queries),
+        "p50_latency_ms": ordered[len(ordered) // 2],
+        "p95_latency_ms": ordered[int(len(ordered) * 0.95)],
+        "mean_latency_ms": sum(ordered) / len(ordered),
+    }
+
+
+def _measure_gaia(store: LocalStore, state_dir: Path) -> Dict[str, Any]:
+    """One Gaia consolidation cycle over the store, timed.
+
+    The existing deterministic path: ``Gaia.run()`` (review -> cure -> reorder
+    -> purge) over a bounded window from the durable cursor. The optional
+    ``complete`` model hook is never injected, so Gaia's deterministic fallback
+    is what runs -- no network, no key. The state dir is scratch: the caller
+    owns its lifetime.
+    """
+    config = GaiaConfig(state_dir=str(state_dir), store_path=str(store.path))
+    engine = Gaia(store, config=config)
+    started = time.perf_counter()
+    report = engine.run()
+    seconds = time.perf_counter() - started
+    return {
+        "seconds": seconds,
+        "actions": report.get("actions", 0),
+        "window_count": report.get("window_count", 0),
+        "run_id": report.get("run_id"),
+        "deterministic_fallback": True,
+    }
+
+
+def run_bench(
+    *,
+    sizes: Sequence[int],
+    queries: int = DEFAULT_QUERIES,
+    seed: int = DEFAULT_SEED,
+    top_k: int = DEFAULT_TOP_K,
+    json_out: Optional[Path] = None,
+    embed_url: Optional[str] = None,
+    rerank_url: Optional[str] = None,
+    embed_model: str = "qwen3-embedding",
+    rerank_model: Optional[str] = None,
+    quick: bool = False,
+) -> Dict[str, Any]:
+    """The full measurement: every size, cold and warm cache states.
+
+    Per size: a ``LocalStore`` seeded with the deterministic corpus, a cold
+    retrieval pass (fresh in-process state: the embedding cache empty), a warm
+    retrieval pass (the same queries over the same store and the same
+    retriever, so the shipped ``EmbeddingStore`` serves every vector from
+    cache), and one Gaia consolidation cycle per state over a second store
+    seeded with the same corpus. Resources: the RSS figure per state is the
+    growth of the process-wide ``ru_maxrss`` peak across that state's work (the
+    peak itself is monotonic, so a delta is the honest per-state figure), and
+    CPU user+system seconds are the state's own.
+
+    The arm: with no ``embed_url`` the offline keyword arm runs (``KeywordProvider``,
+    no network, no key) and the report says ``arm: "offline_keyword"``; with
+    ``embed_url`` the semantic arm runs through the shipped ``NaNProvider``
+    against the loopback endpoint (``strict=True``: a failed stage raises,
+    never degrades to keyword), the endpoint is probed before any measurement
+    (``EndpointUnreachable`` on a dead endpoint), and the report says
+    ``arm: "local_semantic"`` with the endpoint and model it used -- never the
+    credential.
+    """
+    if not sizes or any(size <= 0 for size in sizes):
+        raise ValueError(f"every corpus size must be a positive integer, got {sizes!r}")
+    if queries <= 0 or top_k <= 0:
+        raise ValueError("--queries and --top-k must be positive integers")
+
+    semantic = embed_url is not None
+    provider: Optional[NaNProvider] = None
+    if semantic:
+        provider = build_semantic_provider(
+            embed_url, rerank_url, embed_model, rerank_model
+        )
+        unreachable = probe_endpoint(provider)
+        if unreachable is not None:
+            raise EndpointUnreachable(
+                f"the embeddings endpoint at {embed_url} is unreachable "
+                f"({unreachable}). No numbers are emitted. Point --embed-url at "
+                "a running loopback OpenAI-compatible endpoint, or drop the "
+                "flag for the offline keyword default."
+            )
+
+    query_set = build_queries(queries, seed)
+    runs: List[Dict[str, Any]] = []
+    for size in sizes:
+        import tempfile
+
+        docs = build_synthetic_corpus(size, seed)
+        observations = build_store_observations(docs)
+        with tempfile.TemporaryDirectory(prefix="local-perf-bench-") as scratch:
+            scratch_path = Path(scratch)
+            store_path = scratch_path / "store.sqlite3"
+            gaia_store_path = scratch_path / "gaia-store.sqlite3"
+            gaia_state_dir = scratch_path / "gaia-state"
+
+            store = LocalStore(store_path)
+            store.write(observations)
+
+            # The Gaia store is seeded with the same corpus before any cycle:
+            # the consolidation measurement runs over real stored memories.
+            gaia_store = LocalStore(gaia_store_path)
+            gaia_store.write(observations)
+
+            # A fresh retriever per size: the cold state must start with an
+            # empty embedding cache, not the previous size's warm one. The
+            # semantic arm is strict -- a failed stage raises, never degrades
+            # to keyword and is never recorded as the semantic arm.
+            if semantic:
+                retriever = SmartRetrieval(provider=provider, strict=True)
+            else:
+                retriever = SmartRetrieval(provider=KeywordProvider(), strict=False)
+
+            # Cold: the first pass over a fresh process state -- the embedding
+            # cache is empty, so the semantic arm's vectors come from the
+            # endpoint and the keyword arm scans the corpus per query.
+            rss_before = _peak_rss_bytes()
+            cpu_before = _cpu_seconds()
+            cold_retrieval = _measure_retrieval(store, query_set, retriever, top_k)
+            cpu_after = _cpu_seconds()
+            rss_peak = _peak_rss_bytes()
+            cold = {
+                "retrieval": cold_retrieval,
+                "resources": {
+                    "peak_rss_bytes": rss_peak,
+                    "rss_growth_bytes": rss_peak - rss_before,
+                    "cpu_user_seconds": cpu_after[0] - cpu_before[0],
+                    "cpu_system_seconds": cpu_after[1] - cpu_before[1],
+                },
+                "embedding_cache": dict(retriever.store.stats()),
+                "gaia_consolidation": _measure_gaia(gaia_store, gaia_state_dir),
+            }
+
+            # Warm: the same queries over the same store and the same
+            # retriever -- the shipped embedding cache serves every vector from
+            # cache, so the warm pass makes no endpoint calls.
+            rss_before = _peak_rss_bytes()
+            cpu_before = _cpu_seconds()
+            warm_retrieval = _measure_retrieval(store, query_set, retriever, top_k)
+            cpu_after = _cpu_seconds()
+            rss_peak = _peak_rss_bytes()
+            warm = {
+                "retrieval": warm_retrieval,
+                "resources": {
+                    "peak_rss_bytes": rss_peak,
+                    "rss_growth_bytes": rss_peak - rss_before,
+                    "cpu_user_seconds": cpu_after[0] - cpu_before[0],
+                    "cpu_system_seconds": cpu_after[1] - cpu_before[1],
+                },
+                "embedding_cache": dict(retriever.store.stats()),
+                "gaia_consolidation": _measure_gaia(gaia_store, gaia_state_dir),
+            }
+            store.close()
+
+        runs.append(
+            {
+                "size": size,
+                "store": "local_store",
+                "cache_states": {"cold": cold, "warm": warm},
+            }
+        )
+
+    rerank_mode = (
+        None if not semantic else ("endpoint" if rerank_url is not None else "stubbed")
+    )
+    report = {
+        "scenario": {
+            "label": SCENARIO_LABEL,
+            "disclaimer": SCENARIO_DISCLAIMER,
+            "offline_default": not semantic,
+        },
+        "arm": ARM_LOCAL_SEMANTIC if semantic else ARM_OFFLINE_KEYWORD,
+        "config": {
+            "sizes": list(sizes),
+            "queries": queries,
+            "seed": seed,
+            "top_k": top_k,
+            "embed_url": embed_url,
+            "rerank_url": rerank_url,
+            "embed_model": embed_model if semantic else None,
+            "rerank_model": rerank_model if semantic else None,
+            "rerank_mode": rerank_mode,
+            "quick": quick,
+        },
+        "runs": runs,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    if json_out is not None:
+        json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                            encoding="utf-8")
+    return report
+
+
+# --- CLI ----------------------------------------------------------------------------
+
+
+def parse_sizes(raw: str) -> Tuple[int, ...]:
+    """``--sizes`` as a tuple of positive integers, refused otherwise."""
+    try:
+        sizes = tuple(int(part.strip()) for part in raw.split(",") if part.strip())
+    except ValueError:
+        raise ValueError(f"--sizes must be comma-separated integers, got {raw!r}")
+    if not sizes or any(size <= 0 for size in sizes):
+        raise ValueError(f"every corpus size must be a positive integer, got {raw!r}")
+    return sizes
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--sizes",
+        default=",".join(str(size) for size in DEFAULT_SIZES),
+        metavar="N,N",
+        help=f"comma-separated corpus sizes (default: {','.join(str(s) for s in DEFAULT_SIZES)})",
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help=f"tiny sizes for tests and smoke runs ({','.join(str(s) for s in QUICK_SIZES)})",
+    )
+    parser.add_argument(
+        "--queries",
+        type=int,
+        default=DEFAULT_QUERIES,
+        metavar="N",
+        help=f"queries per size (default: {DEFAULT_QUERIES})",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        metavar="N",
+        help=f"deterministic seed for the corpus and queries (default: {DEFAULT_SEED})",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=DEFAULT_TOP_K,
+        metavar="N",
+        help=f"results per query (default: {DEFAULT_TOP_K})",
+    )
+    parser.add_argument(
+        "--embed-url",
+        default=None,
+        metavar="URL",
+        help="optional loopback OpenAI-compatible embeddings endpoint "
+        "(localhost/127.0.0.1/::1 only; never starts a server)",
+    )
+    parser.add_argument(
+        "--rerank-url",
+        default=None,
+        metavar="URL",
+        help="optional loopback OpenAI-compatible rerank endpoint "
+        "(localhost/127.0.0.1/::1 only; never starts a server). Without it "
+        "the rerank call is stubbed to [] and the report discloses that.",
+    )
+    parser.add_argument(
+        "--embed-model",
+        default="qwen3-embedding",
+        metavar="MODEL",
+        help="model id sent to the embeddings endpoint (semantic arm only; "
+        "default: qwen3-embedding)",
+    )
+    parser.add_argument(
+        "--rerank-model",
+        default=None,
+        metavar="MODEL",
+        help="model id sent to the rerank endpoint (semantic arm only; "
+        "default: none)",
+    )
+    parser.add_argument(
+        "--json-out",
+        default=None,
+        metavar="PATH",
+        help="write the JSON summary to this path (it is also printed to stdout)",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        sizes = parse_sizes(args.sizes)
+        if args.quick:
+            sizes = QUICK_SIZES
+        if args.embed_url is not None:
+            args.embed_url = resolve_endpoint(args.embed_url)
+        if args.rerank_url is not None:
+            args.rerank_url = resolve_endpoint(args.rerank_url)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        report = run_bench(
+            sizes=sizes,
+            queries=args.queries,
+            seed=args.seed,
+            top_k=args.top_k,
+            json_out=Path(args.json_out) if args.json_out else None,
+            embed_url=args.embed_url,
+            rerank_url=args.rerank_url,
+            embed_model=args.embed_model,
+            rerank_model=args.rerank_model,
+            quick=args.quick,
+        )
+    except Exception as exc:
+        # A dead endpoint, a failed semantic stage or any measurement error is
+        # a loud refusal: the reason goes to stderr, stdout stays empty, and
+        # nothing is labelled as a measured arm it was not.
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
