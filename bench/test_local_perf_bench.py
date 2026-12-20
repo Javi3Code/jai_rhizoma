@@ -435,6 +435,147 @@ def test_semantic_arm_never_labels_keyword_as_semantic(fake_openai_server):
     assert semantic["arm"] != offline["arm"]
 
 
+# --- the remote NaN rerank opt-in (S9/T8): explicit, key-hermetic, loud -------------------
+
+
+def test_remote_rerank_refused_without_the_flag():
+    """Without --allow-remote-rerank a non-loopback rerank URL is refused (exit 2).
+
+    The default local-first refusal is unchanged: the flag is the only thing
+    that may authorize a remote rerank endpoint.
+    """
+    result = _run_cli(
+        ["--sizes", "200", "--queries", "2",
+         "--embed-url", "http://127.0.0.1:1/v1",
+         "--rerank-url", "https://api.nan.builders/v1"]
+    )
+    assert result.returncode == 2
+    assert "loopback" in result.stderr.lower()
+
+
+def test_remote_rerank_requires_nan_api_key():
+    """The flag without NAN_API_KEY is a loud refusal (exit 2) naming the variable.
+
+    The message names the environment variable, never a value -- and with the
+    variable unset there is no value to leak.
+    """
+    result = _run_cli(
+        ["--sizes", "200", "--queries", "2",
+         "--embed-url", "http://127.0.0.1:1/v1",
+         "--rerank-url", "https://api.nan.builders/v1",
+         "--allow-remote-rerank"]
+    )
+    assert result.returncode == 2
+    assert "NAN_API_KEY" in result.stderr
+
+
+def test_allow_remote_rerank_never_relaxes_embed_loopback():
+    """The flag never authorizes a non-loopback --embed-url (exit 2).
+
+    The embeddings side stays loopback-only always: the flag is about the
+    rerank capability only.
+    """
+    result = _run_cli(
+        ["--sizes", "200", "--queries", "2",
+         "--embed-url", "https://api.nan.builders/v1",
+         "--rerank-url", "https://api.nan.builders/v1",
+         "--allow-remote-rerank"],
+        env_extra={"NAN_API_KEY": "sentinel-for-embed-refusal-test"},
+    )
+    assert result.returncode == 2
+    assert "loopback" in result.stderr.lower()
+
+
+def test_remote_rerank_without_embed_url_is_refused():
+    """Remote rerank without --embed-url is refused (exit 2): rerank is a stage
+    inside the semantic arm, so with no embeddings endpoint there is no arm to
+    measure it in -- the tool must not run the keyword arm and call it a
+    remote-rerank measurement.
+    """
+    result = _run_cli(
+        ["--sizes", "200", "--queries", "2",
+         "--rerank-url", "https://api.nan.builders/v1",
+         "--allow-remote-rerank"],
+        env_extra={"NAN_API_KEY": "sentinel-for-embed-required-test"},
+    )
+    assert result.returncode == 2
+    assert "embed" in result.stderr.lower()
+
+
+def test_remote_rerank_report_fields_and_key_absence(fake_openai_server):
+    """With flag + key the report says remote_nan and the key never appears.
+
+    The rerank is really issued through the shipped provider (the fake server
+    received rerank requests -- no stub), the report carries the explicit
+    remote labels, and the sentinel key string is absent from the whole JSON.
+    """
+    sentinel = "SENTINEL-NAN-KEY-do-not-leak-9f3a"
+    url = f"http://127.0.0.1:{fake_openai_server.server_port}/v1"
+    report = run_bench(
+        sizes=(200,), queries=3, seed=42, top_k=5,
+        json_out=None, embed_url=url, rerank_url=url,
+        allow_remote_rerank=True, rerank_api_key=sentinel,
+    )
+    assert report["config"]["rerank_mode"] == "remote_nan"
+    assert report["config"]["rerank_transport"] == "remote"
+    assert report["config"]["explicit_remote"] == ["rerank"]
+    assert report["hybrid_note"] and "remote NaN rerank" in report["hybrid_note"]
+    # The rerank was really measured through the shipped provider.
+    assert fake_openai_server.state["rerank_requests"] > 0
+    assert fake_openai_server.state["embeddings_requests"] > 0
+    # The credential never travels in the report.
+    assert sentinel not in json.dumps(report)
+
+
+def test_remote_rerank_cli_success_key_absent_from_stdout(fake_openai_server):
+    """The CLI path: exit 0, remote_nan labels, and the key absent everywhere.
+
+    A real subprocess against the loopback fake server with a sentinel key in
+    the environment: the report on stdout names the remote rerank, and the
+    sentinel appears in neither stdout nor stderr.
+    """
+    sentinel = "SENTINEL-NAN-KEY-cli-success-7b21"
+    url = f"http://127.0.0.1:{fake_openai_server.server_port}/v1"
+    result = _run_cli(
+        ["--sizes", "200", "--queries", "3",
+         "--embed-url", url, "--rerank-url", url,
+         "--allow-remote-rerank"],
+        env_extra={"NAN_API_KEY": sentinel},
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["config"]["rerank_mode"] == "remote_nan"
+    assert report["config"]["explicit_remote"] == ["rerank"]
+    assert sentinel not in result.stdout
+    assert sentinel not in result.stderr
+    assert fake_openai_server.state["rerank_requests"] > 0
+
+
+def test_remote_rerank_failure_is_loud_and_key_never_appears(fake_openai_server):
+    """A rerank failure exits 1 loudly; the key is sanitized from the errors.
+
+    The rerank endpoint is dead (connection refused, immediate -- no retry):
+    the strict semantic arm raises instead of silently degrading to the stub,
+    stdout stays empty (no numbers, never labelled as if rerank succeeded),
+    and the sentinel key appears in neither stream.
+    """
+    sentinel = "SENTINEL-NAN-KEY-failure-test-4c8d"
+    embed_url = f"http://127.0.0.1:{fake_openai_server.server_port}/v1"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        dead = f"http://127.0.0.1:{probe.getsockname()[1]}/v1"
+    result = _run_cli(
+        ["--sizes", "200", "--queries", "2",
+         "--embed-url", embed_url, "--rerank-url", dead,
+         "--allow-remote-rerank"],
+        env_extra={"NAN_API_KEY": sentinel},
+    )
+    assert result.returncode == 1
+    assert result.stdout.strip() == "", "no numbers on a failed rerank"
+    assert sentinel not in result.stderr
+    assert sentinel not in result.stdout
+
+
 # --- the JSON summary shape -------------------------------------------------------------
 
 

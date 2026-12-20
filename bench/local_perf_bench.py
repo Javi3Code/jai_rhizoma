@@ -67,6 +67,23 @@ never starts a server and refuses any non-loopback URL with exit code 2, and
 honors the shipped local-only guard (``RHIZOMA_LOCAL_ONLY``): with the guard
 on, a non-loopback endpoint is refused even before any client exists.
 
+Remote rerank opt-in (S9/T8). ``--allow-remote-rerank`` (default off) is the
+explicit opt-in to measure rerank through the NaN provider on the declared
+``--rerank-url``: only under the flag may that URL be non-loopback (e.g.
+``https://api.nan.builders/v1``, model ``rerank``), and the rerank credential
+is read from ``NAN_API_KEY`` in the environment only -- never from files,
+never hardcoded, never printed, serialized or returned (missing key: exit 2
+naming the variable, never its value). The embeddings side stays loopback-only
+regardless: the flag never authorizes a non-loopback ``--embed-url``. In this
+mode rerank is never stubbed -- a real rerank request is issued through the
+shipped provider -- and a rerank failure (HTTP error / timeout / 429) fails
+the run loudly (exit 1, sanitized output), never degrading to the stub and
+labelling it as if rerank succeeded. The report makes the remote dependency
+explicit: ``rerank_mode: "remote_nan"``, ``rerank_transport: "remote"``,
+``explicit_remote: ["rerank"]`` and a top-level ``hybrid_note`` (loopback
+embeddings + remote NaN rerank). The offline/loopback modes keep their labels
+(``stubbed``, ``endpoint``, ``offline_keyword``).
+
 Determinism. The synthetic corpus and the query set are generated from
 ``--seed`` (default 42), so two runs with the same seed build the same inputs.
 The latency, RSS, CPU and Gaia figures are machine measurements and vary run to
@@ -315,17 +332,27 @@ def build_semantic_provider(
     rerank_url: Optional[str],
     embed_model: str,
     rerank_model: Optional[str],
+    rerank_api_key: Optional[str] = None,
 ) -> NaNProvider:
-    """The shipped semantic provider on the declared loopback endpoint(s).
+    """The shipped semantic provider on the declared endpoint(s).
 
     Mirrors how ``bench/run_benchmark.py`` and ``bench/expansion_eval.py``
     build their semantic arms: a ``NaNProvider`` over an explicit
-    ``ProviderConfig`` -- endpoint, model and the local placeholder credential
-    -- so no environment variable (``NAN_API_KEY`` included) feeds it. With no
-    ``--rerank-url`` the rerank call is replaced with ``[]`` (the expansion_eval
-    stub pattern: the stub is the only rerank path and no request can be
-    issued), which the report discloses as ``rerank_mode: "stubbed"``; with a
-    rerank endpoint declared, rerank is really measured through it.
+    ``ProviderConfig`` -- endpoint, model and credential -- so no environment
+    variable feeds it implicitly. With no ``--rerank-url`` the rerank call is
+    replaced with ``[]`` (the expansion_eval stub pattern: the stub is the only
+    rerank path and no request can be issued), which the report discloses as
+    ``rerank_mode: "stubbed"``; with a loopback rerank endpoint declared,
+    rerank is really measured through it under the local placeholder
+    credential.
+
+    With *rerank_api_key* stated (the explicit ``--allow-remote-rerank``
+    opt-in, S9/T8) the rerank side runs on the declared endpoint -- typically
+    the remote NaN provider -- with that credential and is never stubbed: a
+    real rerank request is issued through the shipped provider. The key is
+    caller-supplied (read from ``NAN_API_KEY`` in the environment by the CLI
+    and nowhere else), is never serialized into the report, and the embed side
+    stays on the loopback endpoint with the placeholder credential either way.
 
     Hermetic measurement: the query instruction and the text cap are read by
     the provider from the environment on every call, and both move vectors and
@@ -339,11 +366,12 @@ def build_semantic_provider(
         embed_api_key=LOCAL_PLACEHOLDER_KEY,
         rerank_base_url=rerank_url or embed_url,
         rerank_model=rerank_model,
-        # The rerank side stays on loopback with the same placeholder as
-        # defence in depth (the expansion_eval pattern): even an un-stubbed
-        # call could not leave the machine, and the shipped client requires a
-        # non-empty credential to build a rerank request either.
-        rerank_api_key=LOCAL_PLACEHOLDER_KEY,
+        # The rerank side: the caller-supplied key under the explicit remote
+        # opt-in, otherwise the loopback placeholder as defence in depth (the
+        # expansion_eval pattern): even an un-stubbed call could not leave the
+        # machine, and the shipped client requires a non-empty credential to
+        # build a rerank request either.
+        rerank_api_key=rerank_api_key if rerank_api_key is not None else LOCAL_PLACEHOLDER_KEY,
     )
     provider = NaNProvider(config=config)
     if rerank_url is None:
@@ -548,6 +576,8 @@ def run_bench(
     rerank_url: Optional[str] = None,
     embed_model: str = "qwen3-embedding",
     rerank_model: Optional[str] = None,
+    allow_remote_rerank: bool = False,
+    rerank_api_key: Optional[str] = None,
     quick: bool = False,
 ) -> Dict[str, Any]:
     """The full measurement: every size, cold and warm cache states.
@@ -577,10 +607,19 @@ def run_bench(
         raise ValueError("--queries and --top-k must be positive integers")
 
     semantic = embed_url is not None
+    remote_rerank = semantic and rerank_url is not None and allow_remote_rerank
+    if remote_rerank and not (rerank_api_key and rerank_api_key.strip()):
+        # Library-level backstop: the CLI checks NAN_API_KEY before any
+        # measurement (exit 2); this keeps the library honest if called directly.
+        raise ValueError(
+            "remote rerank (--allow-remote-rerank) requires a rerank credential "
+            "from NAN_API_KEY in the environment"
+        )
     provider: Optional[NaNProvider] = None
     if semantic:
         provider = build_semantic_provider(
-            embed_url, rerank_url, embed_model, rerank_model
+            embed_url, rerank_url, embed_model, rerank_model,
+            rerank_api_key=rerank_api_key if remote_rerank else None,
         )
         unreachable = probe_endpoint(provider)
         if unreachable is not None:
@@ -670,8 +709,25 @@ def run_bench(
             }
         )
 
-    rerank_mode = (
-        None if not semantic else ("endpoint" if rerank_url is not None else "stubbed")
+    if not semantic:
+        rerank_mode = None
+    elif rerank_url is None:
+        rerank_mode = "stubbed"
+    elif allow_remote_rerank:
+        rerank_mode = "remote_nan"
+    else:
+        rerank_mode = "endpoint"
+    rerank_transport = (
+        "remote" if rerank_mode == "remote_nan"
+        else ("loopback" if rerank_mode == "endpoint" else None)
+    )
+    explicit_remote = ["rerank"] if rerank_mode == "remote_nan" else []
+    hybrid_note = (
+        "hybrid run: loopback embeddings + remote NaN rerank (explicit opt-in "
+        "--allow-remote-rerank; the rerank credential is read from NAN_API_KEY "
+        "in the environment and is never serialized)"
+        if rerank_mode == "remote_nan"
+        else None
     )
     report = {
         "scenario": {
@@ -680,6 +736,7 @@ def run_bench(
             "offline_default": not semantic,
         },
         "arm": ARM_LOCAL_SEMANTIC if semantic else ARM_OFFLINE_KEYWORD,
+        "hybrid_note": hybrid_note,
         "config": {
             "sizes": list(sizes),
             "queries": queries,
@@ -690,6 +747,9 @@ def run_bench(
             "embed_model": embed_model if semantic else None,
             "rerank_model": rerank_model if semantic else None,
             "rerank_mode": rerank_mode,
+            "rerank_transport": rerank_transport,
+            "explicit_remote": explicit_remote,
+            "allow_remote_rerank": allow_remote_rerank,
             "gaia_state_cap_policy": (
                 "bench-isolated GaiaConfig: max(shipped 64 MiB default, "
                 "4x the seeded store size) per size, so both measured "
@@ -785,6 +845,16 @@ def build_parser() -> argparse.ArgumentParser:
         "default: none)",
     )
     parser.add_argument(
+        "--allow-remote-rerank",
+        action="store_true",
+        help="explicit opt-in (S9/T8): measure rerank through the NaN provider "
+        "on the declared --rerank-url (a non-loopback URL is permitted only "
+        "under this flag). The rerank credential is read from NAN_API_KEY in "
+        "the environment only -- never from files, never hardcoded, never "
+        "printed or serialized. Embeddings stay loopback-only regardless. "
+        "Requires --embed-url (rerank is a stage inside the semantic arm).",
+    )
+    parser.add_argument(
         "--json-out",
         default=None,
         metavar="PATH",
@@ -795,14 +865,40 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    rerank_api_key: Optional[str] = None
     try:
         sizes = parse_sizes(args.sizes)
         if args.quick:
             sizes = QUICK_SIZES
+        # The embeddings side is loopback-only always: the remote-rerank opt-in
+        # never relaxes it.
         if args.embed_url is not None:
             args.embed_url = resolve_endpoint(args.embed_url)
         if args.rerank_url is not None:
-            args.rerank_url = resolve_endpoint(args.rerank_url)
+            if args.allow_remote_rerank:
+                # The explicit remote rerank opt-in (S9/T8): the rerank URL may
+                # be non-loopback (typically the NaN provider), and the
+                # credential is read from NAN_API_KEY in the environment only
+                # -- never from files, never hardcoded. The message names the
+                # variable, never a value.
+                if args.embed_url is None:
+                    raise ValueError(
+                        "--allow-remote-rerank requires --embed-url: rerank is "
+                        "a stage inside the semantic arm, so with no embeddings "
+                        "endpoint there is no arm to measure it in"
+                    )
+                rerank_api_key = (os.environ.get("NAN_API_KEY") or "").strip()
+                if not rerank_api_key:
+                    raise ValueError(
+                        "--allow-remote-rerank measures rerank through the NaN "
+                        "provider; set NAN_API_KEY in the environment (the "
+                        "value is never printed, serialized or returned)"
+                    )
+                # The rerank URL stays as declared (non-loopback permitted
+                # only under the flag); the provider is built with the env key.
+            else:
+                # No opt-in: the loopback-only refusal exactly as before.
+                args.rerank_url = resolve_endpoint(args.rerank_url)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -818,13 +914,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rerank_url=args.rerank_url,
             embed_model=args.embed_model,
             rerank_model=args.rerank_model,
+            allow_remote_rerank=args.allow_remote_rerank,
+            rerank_api_key=rerank_api_key,
             quick=args.quick,
         )
     except Exception as exc:
         # A dead endpoint, a failed semantic stage or any measurement error is
         # a loud refusal: the reason goes to stderr, stdout stays empty, and
-        # nothing is labelled as a measured arm it was not.
-        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        # nothing is labelled as a measured arm it was not. The rerank
+        # credential is sanitized out of the message so no key can appear.
+        message = f"{type(exc).__name__}: {exc}"
+        if rerank_api_key:
+            message = message.replace(rerank_api_key, "[redacted]")
+        print(f"error: {message}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0
