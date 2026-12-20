@@ -31,6 +31,13 @@ Rules pinned here, through the public interface only:
   never write, ``backup`` copies through the sqlite3 backup API without
   mutating the source, ``reset`` is destructive only after an explicit
   ``confirm=True``;
+* ``restore`` is the counterpart of ``backup`` (S3): it validates the backup
+  first -- exists, readable sqlite, ``SCHEMA_VERSION`` in ``PRAGMA
+  user_version``, the ``observations`` table, ``integrity_check`` -- replaces
+  the store contents atomically (temp sibling + ``os.replace``), drops the
+  stale WAL/SHM siblings, and refuses a missing, corrupt or unknown/older
+  version backup loudly, leaving the store untouched; stats/verify still
+  work after a restore;
 * two stores on different paths never interfere.
 """
 
@@ -565,6 +572,188 @@ def test_backup_requires_an_existing_source(tmp_path):
     with pytest.raises(ValueError, match=r"backup needs an existing store file"):
         store.backup(tmp_path / "copy.sqlite3")
     assert not (tmp_path / "copy.sqlite3").exists()
+
+
+# --- restore (S3: the standalone LocalStore backup/restore path) --------------
+
+
+def _make_foreign_backup(tmp_path, *, version, with_table=True, name="foreign.sqlite3"):
+    """A hand-built sqlite file standing in for an unknown-version backup."""
+    path = tmp_path / name
+    conn = sqlite3.connect(str(path))
+    conn.execute(f"PRAGMA user_version = {version}")
+    if with_table:
+        conn.execute(
+            "CREATE TABLE observations (key TEXT PRIMARY KEY, id TEXT, "
+            "title TEXT, content TEXT, source TEXT, tags TEXT, valid_from TEXT, "
+            "salience REAL, valence REAL, metadata TEXT, vector BLOB, "
+            "created_at TEXT, updated_at TEXT)"
+        )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _tamper_backup_version(backup, version):
+    conn = sqlite3.connect(str(backup))
+    conn.execute(f"PRAGMA user_version = {version}")
+    conn.commit()
+    conn.close()
+
+
+def test_restore_round_trips_write_backup_restore_verify(tmp_path):
+    """write -> backup -> restore -> verify round-trips vectors and metadata."""
+    store = LocalStore(tmp_path / "store.sqlite3")
+    batch = [
+        OBS,
+        {
+            "id": "beta",
+            "title": "Beta",
+            "content": "mapping item",
+            "source": "test",
+            "tags": ["t"],
+            "valid_from": None,
+            "salience": 0.5,
+            "valence": -0.25,
+            "vector": [0.25, -0.75, 123456.75],
+            "provenance": {"origin": "unit-test"},
+        },
+    ]
+    assert store.write(batch) == 2
+    backup = store.backup(tmp_path / "backup.sqlite3")
+    # Mutate the live store after the backup: the restore must bring the
+    # backup contents back, not the current ones.
+    store.write([{"id": "gamma", "title": "Gamma", "content": "g"}])
+    assert store.stats().rows == 3
+    report = store.restore(backup)
+    assert report.path == str(tmp_path / "store.sqlite3")
+    assert report.schema_version == SCHEMA_VERSION
+    assert report.rows == 2
+    # The data round-trips faithfully: observations, vectors, metadata.
+    assert store.read("alpha") == (OBS,)
+    assert store.read("gamma") == ()
+    expected_vector = tuple(
+        struct.unpack("<3f", struct.pack("<3f", 0.25, -0.75, 123456.75))
+    )
+    assert store.vector("beta") == expected_vector
+    assert store.metadata("beta") == {"provenance": {"origin": "unit-test"}}
+    # stats and verify still work after the restore.
+    stats = store.stats()
+    assert stats.present is True
+    assert stats.rows == 2
+    assert stats.vector_rows == 1
+    assert stats.schema_version == SCHEMA_VERSION
+    verify = store.verify()
+    assert verify.valid is True
+    assert verify.integrity == "ok"
+    assert verify.rows == 2
+    assert verify.errors == ()
+    # A fresh store on the same path reads the restored contents back.
+    reopened = LocalStore(tmp_path / "store.sqlite3")
+    assert reopened.read("alpha") == (OBS,)
+    assert reopened.vector("beta") == expected_vector
+    assert reopened.metadata("beta") == {"provenance": {"origin": "unit-test"}}
+
+
+def test_restore_replaces_the_contents_at_a_different_path(tmp_path):
+    source_store = LocalStore(tmp_path / "source.sqlite3")
+    source_store.write([OBS])
+    backup = source_store.backup(tmp_path / "backup.sqlite3")
+    target = LocalStore(tmp_path / "elsewhere" / "target.sqlite3")
+    assert not target.path.exists()
+    report = target.restore(backup)
+    assert report.rows == 1
+    assert report.schema_version == SCHEMA_VERSION
+    assert target.read("alpha") == (OBS,)
+    assert target.verify().valid is True
+    assert target.stats().rows == 1
+
+
+def test_restore_refuses_an_unknown_version_backup_loudly_and_keeps_the_store(tmp_path):
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write([OBS])
+    backup = store.backup(tmp_path / "backup.sqlite3")
+    before = _dump_rows(tmp_path / "store.sqlite3")
+    _tamper_backup_version(backup, 99)
+    expected = (
+        f"local store backup {str(backup)!r} has unsupported version 99; "
+        f"this build reads version {SCHEMA_VERSION}"
+    )
+    with pytest.raises(ValueError) as excinfo:
+        store.restore(backup)
+    assert str(excinfo.value) == expected
+    # The store is untouched: same rows, still readable.
+    assert _dump_rows(tmp_path / "store.sqlite3") == before
+    assert store.read("alpha") == (OBS,)
+
+
+def test_restore_refuses_an_older_than_supported_version_backup(tmp_path):
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write([OBS])
+    backup = store.backup(tmp_path / "backup.sqlite3")
+    _tamper_backup_version(backup, 0)
+    with pytest.raises(ValueError, match=r"unsupported version 0"):
+        store.restore(backup)
+    assert store.read("alpha") == (OBS,)
+
+
+def test_restore_refuses_a_missing_backup(tmp_path):
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write([OBS])
+    with pytest.raises(ValueError, match=r"restore needs an existing backup file"):
+        store.restore(tmp_path / "gone.sqlite3")
+    assert store.read("alpha") == (OBS,)
+
+
+def test_restore_refuses_a_non_sqlite_backup(tmp_path):
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write([OBS])
+    junk = tmp_path / "junk.sqlite3"
+    junk.write_bytes(b"this is not a sqlite database at all")
+    with pytest.raises(ValueError, match=r"not a readable local store backup"):
+        store.restore(junk)
+    assert store.read("alpha") == (OBS,)
+
+
+def test_restore_refuses_a_backup_without_the_observations_table(tmp_path):
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write([OBS])
+    foreign = _make_foreign_backup(
+        tmp_path, version=SCHEMA_VERSION, with_table=False
+    )
+    with pytest.raises(ValueError, match=r"has no 'observations' table"):
+        store.restore(foreign)
+    assert store.read("alpha") == (OBS,)
+
+
+def test_restore_refuses_a_corrupt_backup(tmp_path):
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write([OBS])
+    backup = store.backup(tmp_path / "backup.sqlite3")
+    data = backup.read_bytes()
+    backup.write_bytes(data[: max(1, len(data) // 2)])
+    with pytest.raises(ValueError, match=r"local store backup"):
+        store.restore(backup)
+    assert store.read("alpha") == (OBS,)
+
+
+def test_restore_drops_the_stale_wal_and_shm_siblings(tmp_path):
+    path = tmp_path / "store.sqlite3"
+    store = LocalStore(path)
+    store.write([OBS])
+    backup = store.backup(tmp_path / "backup.sqlite3")
+    # A live write keeps a WAL sibling next to the store.
+    store.write([{"id": "gamma", "title": "Gamma", "content": "g"}])
+    wal = path.with_name(path.name + "-wal")
+    shm = path.with_name(path.name + "-shm")
+    store.restore(backup)
+    # The old WAL/SHM siblings are gone before any new connection opens.
+    assert not wal.exists() or wal.stat().st_size == 0
+    assert not shm.exists() or shm.stat().st_size == 0
+    # The restored store is consistent and readable.
+    assert store.read("alpha") == (OBS,)
+    assert store.read("gamma") == ()
+    assert store.verify().valid is True
 
 
 # --- reset ------------------------------------------------------------------------------

@@ -897,6 +897,36 @@ def test_measured_scenario_backup_inspect_restore(tmp_path):
         assert sha256_file(target / entry.name) == entry.sha256
 
 
+# --- the S3 investigation pin: why LocalStore keeps its own restore ----------
+
+
+def test_a_local_store_file_carries_no_version_the_bundle_can_record(tmp_path):
+    """Investigation evidence for S3 (odd/tasks/audit-backlog-impl.md).
+
+    A LocalStore file is a sqlite database whose version lives in ``PRAGMA
+    user_version``, not in the ``memory_graph_meta`` table the bundle manifest
+    reads; the kind registry has no LocalStore kind and ``restore_backup``
+    version-gates only JSON kinds. So the standalone LocalStore path keeps its
+    own ``LocalStore.backup``/``LocalStore.restore`` pair instead of delegating
+    to this module: a bundle cannot carry or gate the LocalStore version.
+    """
+    from local_store import LocalStore  # local import: seeded via the owner
+
+    store_path = tmp_path / "store.sqlite3"
+    store = LocalStore(store_path)
+    store.write([obs("alpha", content="standalone local store")])
+    # The manifest-level reader cannot see LocalStore's version: no meta table.
+    assert read_sqlite_sidecar_version(store_path) is None
+    bundle = tmp_path / "bundle.zip"
+    manifest = create_backup([store_path], bundle, created_at=CREATED_AT)
+    (entry,) = manifest.entries
+    # Inferred as the memory_graph sqlite kind (sqlite magic), version None:
+    # the bundle records no LocalStore version, and restore would write the
+    # file byte-verbatim with no version gate.
+    assert entry.kind == "memory_graph"
+    assert entry.sidecar_version is None
+
+
 # --- hygiene: stdlib-only and inert ------------------------------------------
 
 

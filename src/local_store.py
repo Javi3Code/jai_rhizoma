@@ -88,7 +88,15 @@ a damaged store is never silently valid; ``compact()`` runs ``VACUUM`` and
 then checkpoints the WAL (``TRUNCATE``), so the WAL ends folded away and at
 zero bytes; ``backup(path)`` copies through the sqlite3 backup API (temp
 sibling plus ``os.replace``), never mutates the source and returns the
-destination path; ``reset()`` is the destructive purge of the derived rows
+destination path; ``restore(path)`` is its counterpart (S3, the standalone
+LocalStore backup/restore path): it validates the backup file first -- it
+must exist, be a readable sqlite database, carry ``SCHEMA_VERSION`` in
+``PRAGMA user_version`` (an unknown or older version refuses loudly, the
+shipped convention), hold the ``observations`` table and pass ``PRAGMA
+integrity_check`` -- and only then replaces the store contents atomically
+(temp sibling in the store directory plus ``os.replace``), dropping the stale
+WAL/SHM siblings of the old contents; ``reset()`` is the destructive purge of
+the derived rows
 and happens only with the explicit ``confirm=True``
 (``RESET_REFUSAL_MESSAGE`` otherwise), keeping the schema. All of them raise
 nothing on a healthy store and return deterministic structures; the read-only
@@ -123,6 +131,7 @@ __all__ = [
     "LocalStore",
     "LocalStoreCompactReport",
     "LocalStoreResetReport",
+    "LocalStoreRestoreReport",
     "LocalStoreStats",
     "LocalStoreVerifyReport",
 ]
@@ -277,6 +286,21 @@ class LocalStoreResetReport:
 
     path: str
     rows_removed: int
+    schema_version: int
+
+
+@dataclass(frozen=True)
+class LocalStoreRestoreReport:
+    """The outcome of one restore: the store contents were replaced atomically.
+
+    ``rows`` is how many observation rows the restored backup carried;
+    ``schema_version`` is the version the restore accepted -- always
+    ``SCHEMA_VERSION``, because an unknown or older version refuses loudly
+    before a single byte is written.
+    """
+
+    path: str
+    rows: int
     schema_version: int
 
 
@@ -611,6 +635,113 @@ class LocalStore:
                 pass
             raise
         return dest
+
+    def restore(self, path: Union[str, Path]) -> LocalStoreRestoreReport:
+        """Atomically replace the store contents with a backup file (S3).
+
+        The counterpart of ``backup``: *path* is a store file produced by
+        ``backup`` (a plain sqlite copy). The backup is validated before a
+        single byte is written -- it must exist, be a readable sqlite
+        database, carry ``SCHEMA_VERSION`` in ``PRAGMA user_version`` (an
+        unknown or older-than-supported version refuses loudly, the shipped
+        convention), hold the ``observations`` table and pass ``PRAGMA
+        integrity_check`` -- and only then replaces the store contents
+        atomically (temp sibling in the store directory plus ``os.replace``),
+        dropping the stale WAL and SHM siblings of the old contents. The
+        source backup is never mutated. A refused or failed restore leaves the
+        store exactly as it was; ``stats()`` and ``verify()`` work on the
+        restored store.
+        """
+        source = Path(path)
+        if not source.is_file():
+            raise ValueError(
+                f"local store restore needs an existing backup file at "
+                f"{str(source)!r}"
+            )
+        # Validate the backup read-only, before touching the store at all.
+        try:
+            source_conn = sqlite3.connect(
+                source.resolve().as_uri() + "?mode=ro", uri=True
+            )
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(
+                f"local store backup {str(source)!r} is not a readable "
+                f"local store backup: {exc}"
+            ) from exc
+        try:
+            version = source_conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != SCHEMA_VERSION:
+                raise ValueError(
+                    f"local store backup {str(source)!r} has unsupported "
+                    f"version {version!r}; this build reads version "
+                    f"{SCHEMA_VERSION}"
+                )
+            table = source_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name = ?",
+                (TABLE_NAME,),
+            ).fetchone()
+            if table is None:
+                raise ValueError(
+                    f"local store backup {str(source)!r} has no "
+                    f"{TABLE_NAME!r} table; it is not a local store backup"
+                )
+            integrity = source_conn.execute(
+                "PRAGMA integrity_check"
+            ).fetchone()[0]
+            if integrity != "ok":
+                raise ValueError(
+                    f"local store backup {str(source)!r} is damaged: "
+                    f"integrity_check: {integrity}"
+                )
+            rows = source_conn.execute(
+                f"SELECT COUNT(*) FROM {TABLE_NAME}"
+            ).fetchone()[0]
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(
+                f"local store backup {str(source)!r} is not a readable "
+                f"local store backup: {exc}"
+            ) from exc
+        finally:
+            source_conn.close()
+        # The old contents' writable connection and WAL/SHM siblings must not
+        # survive the replacement: close the connection, copy the backup into
+        # a temp sibling of the store and replace atomically.
+        self.close()
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = self._path.with_name(f".{self._path.name}.{os.getpid()}.tmp")
+        try:
+            dest_conn = sqlite3.connect(str(temp_path))
+            try:
+                copy_conn = sqlite3.connect(
+                    source.resolve().as_uri() + "?mode=ro", uri=True
+                )
+                try:
+                    copy_conn.backup(dest_conn)
+                finally:
+                    copy_conn.close()
+            finally:
+                dest_conn.close()
+            os.replace(temp_path, self._path)
+        except BaseException:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+        # The old contents' WAL/SHM siblings belong to the replaced store:
+        # dropping them keeps the restored file consistent.
+        for suffix in ("-wal", "-shm"):
+            stale = self._path.with_name(self._path.name + suffix)
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        return LocalStoreRestoreReport(
+            path=str(self._path),
+            rows=rows,
+            schema_version=SCHEMA_VERSION,
+        )
 
     def reset(self, *, confirm: bool = False) -> LocalStoreResetReport:
         """The destructive purge of the derived rows -- explicit flag only.
