@@ -665,11 +665,13 @@ def test_doctor_no_probe_reports_the_local_first_shape(isolated_env):
     # audit-v020 S4: the report carries the standalone LocalStore section
     # between the endpoint sections and the verdict.
     assert list(report) == [
-        "provider", "local_only", "settings_source", "embed", "rerank",
-        "local_store", "ok", "issues",
+        "provider", "local_only", "settings_local_only", "settings_source",
+        "embed", "rerank", "local_store", "ok", "issues",
     ]
     assert report["provider"] == "auto"
     assert report["local_only"] is False
+    # No settings file in the isolated env: nothing requested informationally.
+    assert report["settings_local_only"] is False
     # The shipped CLI never reads the settings file chain for its provider
     # configuration: the report says so honestly instead of inventing a source.
     assert report["settings_source"] == "env"

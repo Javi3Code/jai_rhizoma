@@ -638,8 +638,8 @@ def test_cli_doctor_reports_the_unconfigured_store_as_data(cli_env):
     assert code == 0
     report = json.loads(out)
     assert list(report) == [
-        "provider", "local_only", "settings_source", "embed", "rerank",
-        "local_store", "ok", "issues",
+        "provider", "local_only", "settings_local_only", "settings_source",
+        "embed", "rerank", "local_store", "ok", "issues",
     ]
     store = report["local_store"]
     assert store["configured"] is False
@@ -706,29 +706,41 @@ def test_cli_doctor_configured_but_unavailable_store_fails_loudly(cli_env, tmp_p
     assert err != ""
 
 
-def test_cli_doctor_local_only_from_the_settings_chain(cli_env, tmp_path, monkeypatch):
-    # The guard's settings key reaches the doctor report exactly as the
-    # environment variable does: one config, honestly reported.
+def test_cli_doctor_fresh_install_shape_is_informational_not_enforced(
+    cli_env, tmp_path
+):
+    # (a) The fresh-install shape: the settings chain carries the shipped
+    # preset (localOnly:true + loopback endpoints), the environment is silent.
+    # The CLI's provider resolution reads the environment only (documented
+    # design), so its guard stays OFF, the settings request is reported
+    # informatively, and a fresh install stays green (the install.sh
+    # regression this closes: a settings-carried guard must never fail doctor
+    # on the environment's endpoints).
     settings_file = _write_settings(
-        tmp_path / "rhizoma.json", {"localOnly": True}
+        tmp_path / "rhizoma.json",
+        {
+            "localOnly": True,
+            "embedBaseUrl": "http://127.0.0.1:8082/v1",
+            "rerankBaseUrl": "http://127.0.0.1:8082/v1",
+        },
     )
     cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
-    cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")
-    cli_env.setenv("RHIZOMA_RERANK_BASE_URL", "http://127.0.0.1:8082/v1")
 
     code, out, err = _run_cli(["doctor", "--no-probe"])
     assert code == 0, err
     report = json.loads(out)
-    assert report["local_only"] is True
+    assert report["local_only"] is False
+    assert report["settings_local_only"] is True
     assert report["ok"] is True
+    assert any("localOnly" in issue for issue in report["issues"])
 
 
 def test_cli_doctor_explicit_env_local_only_false_beats_the_settings_chain(
     cli_env, tmp_path
 ):
-    # B1: the environment wins both when true and when false. An explicit
+    # (b) B1: the environment wins both when true and when false. An explicit
     # RHIZOMA_LOCAL_ONLY=false plus a settings localOnly:true must stay OFF --
-    # the settings chain may only decide when the environment is silent --
+    # the settings chain may only be consulted when the environment is silent --
     # and the remote URL the environment sets is reported, never rejected.
     settings_file = _write_settings(
         tmp_path / "rhizoma.json", {"localOnly": True}
@@ -741,32 +753,37 @@ def test_cli_doctor_explicit_env_local_only_false_beats_the_settings_chain(
     assert code == 0, err
     report = json.loads(out)
     assert report["local_only"] is False
+    assert report["settings_local_only"] is True
     assert report["ok"] is True
     assert report["embed"]["base_url"] == "https://api.nan.builders/v1"
     assert report["embed"]["loopback"] is False
 
 
-def test_cli_doctor_settings_local_only_still_enforces_with_a_silent_env(
-    cli_env, tmp_path
-):
-    # The settings chain still decides when the environment carries no guard
-    # value at all: the report's own rule rejects the unconfigured non-loopback
-    # defaults, loudly, exit 1.
+def test_cli_doctor_settings_local_only_never_fails_a_silent_env(cli_env, tmp_path):
+    # A settings-carried localOnly never enforces against the environment's
+    # endpoints: with a silent env the unconfigured remote defaults are
+    # reported, not rejected -- exit 0, guard off, the settings request noted
+    # informationally.
     settings_file = _write_settings(
         tmp_path / "rhizoma.json", {"localOnly": True}
     )
     cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
 
     code, out, err = _run_cli(["doctor", "--no-probe"])
-    assert code == 1
+    assert code == 0, err
     report = json.loads(out)
-    assert report["local_only"] is True
-    assert err.startswith("local-only mode (RHIZOMA_LOCAL_ONLY)")
+    assert report["local_only"] is False
+    assert report["settings_local_only"] is True
+    assert report["ok"] is True
+    assert any("localOnly" in issue for issue in report["issues"])
 
 
-def test_cli_doctor_blank_env_guard_is_silent_so_settings_decide(cli_env, tmp_path):
+def test_cli_doctor_blank_env_guard_is_silent_and_settings_stay_informational(
+    cli_env, tmp_path
+):
     # Blank is absent, the shipped convention: an empty RHIZOMA_LOCAL_ONLY is
-    # no explicit value, so the settings chain decides.
+    # no explicit value, so the env chain stays silent and the settings
+    # request stays informational -- the guard stays off.
     settings_file = _write_settings(
         tmp_path / "rhizoma.json", {"localOnly": True}
     )
@@ -777,33 +794,44 @@ def test_cli_doctor_blank_env_guard_is_silent_so_settings_decide(cli_env, tmp_pa
 
     code, out, err = _run_cli(["doctor", "--no-probe"])
     assert code == 0, err
-    assert json.loads(out)["local_only"] is True
+    report = json.loads(out)
+    assert report["local_only"] is False
+    assert report["settings_local_only"] is True
 
 
-def test_cli_doctor_explicit_env_local_only_one_is_on_without_settings(cli_env):
-    # The explicit environment value alone turns the guard on (the pinned
-    # env-only path), no settings file involved.
+def test_cli_doctor_explicit_env_local_only_one_is_on(cli_env, tmp_path):
+    # (c) The explicit environment value decides: env 1 plus a settings true
+    # plus loopback endpoints -- the guard is on and green.
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localOnly": True}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
     cli_env.setenv("RHIZOMA_LOCAL_ONLY", "1")
     cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")
     cli_env.setenv("RHIZOMA_RERANK_BASE_URL", "http://127.0.0.1:8082/v1")
 
     code, out, err = _run_cli(["doctor", "--no-probe"])
     assert code == 0, err
-    assert json.loads(out)["local_only"] is True
+    report = json.loads(out)
+    assert report["local_only"] is True
+    assert report["settings_local_only"] is True
+    assert report["ok"] is True
 
 
-def test_cli_doctor_attributes_the_rejected_url_origin(cli_env, tmp_path):
-    # B1 attribution: a settings-carried guard over an environment-set URL --
-    # the case the resolver never saw, so the report rule owns it -- names the
-    # variable that set the URL, never "the unconfigured default". The rerank
-    # endpoint the environment left alone keeps the default attribution.
+def test_cli_doctor_env_guard_over_the_unconfigured_default_attribution(
+    cli_env, tmp_path
+):
+    # (d) The explicit env guard enforces: env 1 plus a settings true plus the
+    # unconfigured remote defaults (no URL set, no credential, so the resolver
+    # stays silent and the report rule owns the rejection) -- exit 1 with the
+    # "(the unconfigured default)" attribution, never a misattributed origin.
     from provider_config import local_only_rejection
 
     settings_file = _write_settings(
         tmp_path / "rhizoma.json", {"localOnly": True}
     )
     cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
-    cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "https://api.nan.builders/v1")
+    cli_env.setenv("RHIZOMA_LOCAL_ONLY", "1")
 
     code, out, err = _run_cli(["doctor", "--no-probe"])
     assert code == 1
@@ -811,7 +839,7 @@ def test_cli_doctor_attributes_the_rejected_url_origin(cli_env, tmp_path):
         "embed",
         "embed_base_url",
         "https://api.nan.builders/v1",
-        "set by RHIZOMA_EMBED_BASE_URL",
+        "the unconfigured default",
         "RHIZOMA_EMBED_BASE_URL",
     )
     expected_rerank = local_only_rejection(
@@ -823,12 +851,9 @@ def test_cli_doctor_attributes_the_rejected_url_origin(cli_env, tmp_path):
     )
     assert expected_embed in err
     assert expected_rerank in err
-    # The misattribution the verifier reproduced: the env-set URL must never
-    # ride the default origin.
-    assert (
-        "embed_base_url is 'https://api.nan.builders/v1' "
-        "(the unconfigured default)"
-    ) not in err
+    report = json.loads(out)
+    assert report["local_only"] is True
+    assert report["ok"] is False
 
 
 # --- durable regression pins (independent verification of b66b7b7) -----------

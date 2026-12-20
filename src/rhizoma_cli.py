@@ -52,7 +52,10 @@ surfaces the repository already ships, so adoption needs no new code:
   E2, S9): the resolved provider configuration, the local-only switch, and per
   endpoint whether the base URL is loopback and reachable -- never a
   credential, and the shipped ``local_only_rejection`` text verbatim on stderr
-  when the guard rejects a non-loopback endpoint. Standalone (audit-v020 S4):
+  when the guard rejects a non-loopback endpoint. The effective guard comes
+  from the environment chain only; a settings-chain ``localOnly`` is reported
+  informatively (``settings_local_only``), never enforced against the
+  environment's endpoints. Standalone (audit-v020 S4):
   a ``local_store`` section reports whether ``localStorePath`` is configured,
   from where (``env`` / ``settings``) and whether the store is readable -- the
   same availability check the MCP standalone route makes, reported instead of
@@ -878,19 +881,24 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     """``rhiz doctor`` -- the read-only local-first readiness report (S9).
 
     Resolves the provider configuration with the shipped
-    ``resolve_provider_config`` and the local-only switch with
-    ``resolve_local_only`` -- the environment whenever its chain carries an
-    explicit value (B1: an explicit ``false`` beats a settings ``true``), the
-    settings chain's ``localOnly`` key only when the environment is silent
-    (audit v0.2.0 S4) -- reports per endpoint whether the base URL is loopback
-    and -- unless ``--no-probe`` -- reachable, and reports the standalone
-    LocalStore section: whether ``localStorePath`` (environment or settings
-    chain) is configured, from where, and whether the store is readable -- the
-    same availability check the MCP standalone route makes, reported instead of
-    raised. The CLI reads the provider configuration from the environment
-    only; the report says so honestly (``settings_source: "env"`` plus an
-    issue naming the settings-chain keys the CLI does read) instead of
-    inventing a source.
+    ``resolve_provider_config`` and the local-only guard with
+    ``resolve_local_only`` -- the environment chain decides the effective
+    guard (B1: an explicit ``false`` wins, blank is absent), and a
+    settings-chain ``localOnly`` is reported informatively (``settings_local_only``),
+    never enforced against the environment's endpoints: the CLI's provider
+    resolution reads the environment only (documented design), so a
+    settings-carried guard must not fail doctor on endpoints it never sees --
+    a fresh install with the shipped preset stays green. The settings request
+    is noted as an issue when the environment is silent, telling the operator
+    how to make it take effect. Reports per endpoint whether the base URL is
+    loopback and -- unless ``--no-probe`` -- reachable, and reports the
+    standalone LocalStore section: whether ``localStorePath`` (environment or
+    settings chain) is configured, from where, and whether the store is
+    readable -- the same availability check the MCP standalone route makes,
+    reported instead of raised. The CLI reads the provider configuration from
+    the environment only; the report says so honestly (``settings_source:
+    "env"`` plus an issue naming the settings-chain keys the CLI does read)
+    instead of inventing a source.
 
     Exit codes: 0 when ``ok``; 1 when ``RHIZOMA_LOCAL_ONLY`` is on and any
     endpoint base URL is not loopback -- stderr then carries the exact
@@ -903,18 +911,23 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     sentence.
     """
     settings_document, _settings_path = _standalone_settings_document()
-    # audit-v020 S4 + B1: the environment decides whenever its chain carries
-    # an explicit local-only value -- ``resolve_local_only`` answers False both
-    # for an unset chain and for an explicit ``false``, so a bare OR would let
-    # the settings chain silently override an explicit RHIZOMA_LOCAL_ONLY=false.
-    # The settings chain decides only when the environment is silent, the
-    # precedence localStorePath already has (blank is absent, the shipped rule).
+    # audit-v020 S4 + B1: the environment chain decides the effective guard
+    # whenever it carries an explicit value -- an explicit ``false`` wins, blank
+    # is absent (``resolve_local_only`` answers False for both an unset chain
+    # and an explicit ``false``, so a bare OR would let the settings chain
+    # silently override an explicit RHIZOMA_LOCAL_ONLY=false).
+    # install.sh closure: the settings chain NEVER enforces. The CLI's provider
+    # resolution reads the environment only (documented design), so a
+    # settings-carried ``localOnly`` is reported informatively
+    # (``settings_local_only`` + the issue note below), never against the
+    # environment's endpoints -- a fresh install with the shipped preset
+    # (localOnly:true + loopback endpoints in the settings file, env silent)
+    # stays green.
     _guard_name, _guard_value = _first_env_value(LOCAL_ONLY_CHAIN, None)
     local_only = (
-        resolve_local_only(os.environ)
-        if _guard_name is not None
-        else _settings_local_only(settings_document)
+        resolve_local_only(os.environ) if _guard_name is not None else False
     )
+    settings_local_only = _settings_local_only(settings_document)
     provider = resolve_provider_name(os.environ)
 
     rejection: Optional[str] = None
@@ -1003,11 +1016,25 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         issues.append(rejection)
     if store_issue is not None:
         issues.append(store_issue)
+    if settings_local_only and _guard_name is None:
+        # Informational, never a failure: the settings preset requests the
+        # guard and the environment has not spoken -- say how to make it take
+        # effect on the CLI instead of silently ignoring the request.
+        issues.append(
+            "the settings file chain requests localOnly: true (the Local-First "
+            "guard); the CLI honours the guard from the environment only "
+            "(RHIZOMA_LOCAL_ONLY / JAI_CTX_LOCAL_ONLY) -- its provider "
+            "resolution never reads the settings file -- so export the "
+            "variable, or let the Pi extension / tools/settings/"
+            "settings_bridge.py translate the file into the environment of "
+            "the process it serves"
+        )
 
     _emit(
         {
             "provider": provider,
             "local_only": local_only,
+            "settings_local_only": settings_local_only,
             "settings_source": "env",
             "embed": endpoints["embed"],
             "rerank": endpoints["rerank"],
