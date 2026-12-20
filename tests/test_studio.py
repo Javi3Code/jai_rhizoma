@@ -695,6 +695,39 @@ def test_server_refuses_writing_methods(tmp_path):
         httpd.server_close()
 
 
+def test_server_refuses_writing_methods_on_every_route(tmp_path):
+    """The read-only rule is route-independent: every route -- the shipped
+    views, the new readouts, and an unknown one -- refuses POST/PUT/DELETE/
+    PATCH with 405 before routing. This pins the 405 surface so a future
+    route addition cannot quietly grow a write path (audit S5)."""
+    routes = (
+        "/",
+        "/api/graph",
+        "/api/episodes",
+        "/api/episodes/ep-1",
+        "/api/timeline",
+        "/api/contradictions",
+        "/api/provenance/ep-1",
+        "/api/context?query=deployment",
+        "/api/backups",
+        "/api/stats",
+        "/api/agent-network",
+        "/api/system",
+        "/api/nope",
+    )
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        for method in ("POST", "PUT", "DELETE", "PATCH"):
+            for path in routes:
+                status, body = _request_method(port, path, method)
+                assert status == 405, (method, path)
+                # The refusal names the read-only rule, never a route error.
+                assert json.loads(body)["error"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_server_unknown_route_and_missing_query_are_json_errors(tmp_path):
     httpd, port = _serve(_data(tmp_path))
     try:

@@ -1120,9 +1120,10 @@ def make_server(studio: Any, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT)
 def serve(studio: Any, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> int:
     """Bind, serve until interrupted, and return the exit code.
 
-    *studio* is the data provider (``StudioData`` or any object with its nine
-    read methods). The server runs until ``KeyboardInterrupt``; ``finally``
-    closes the listener, so a refused or interrupted run leaves no socket.
+    *studio* is the data provider (``StudioData`` or any object with its
+    eleven read methods). The server runs until ``KeyboardInterrupt``;
+    ``finally`` closes the listener, so a refused or interrupted run leaves
+    no socket.
     """
     httpd = make_server(studio, host=host, port=port)
     try:
