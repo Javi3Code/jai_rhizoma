@@ -292,8 +292,9 @@ export default function register(pi: any): void {
     console.info(
       `rhizoma: standalone mode — candidates read from the configured LocalStore ` +
         `(${settings.localStorePath}), not Engram; keyword fallback ranks with no ` +
-        `API key, and find_related needs a semantic ranker (empty result recorded ` +
-        `as a degradation without one).`,
+        `API key, and find_related needs a semantic ranker — without one it returns ` +
+        `an empty result carrying its documented empty reason (an explainable ` +
+        `empty, not a degradation).`,
     );
   }
 

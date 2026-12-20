@@ -723,6 +723,114 @@ def test_cli_doctor_local_only_from_the_settings_chain(cli_env, tmp_path, monkey
     assert report["ok"] is True
 
 
+def test_cli_doctor_explicit_env_local_only_false_beats_the_settings_chain(
+    cli_env, tmp_path
+):
+    # B1: the environment wins both when true and when false. An explicit
+    # RHIZOMA_LOCAL_ONLY=false plus a settings localOnly:true must stay OFF --
+    # the settings chain may only decide when the environment is silent --
+    # and the remote URL the environment sets is reported, never rejected.
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localOnly": True}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+    cli_env.setenv("RHIZOMA_LOCAL_ONLY", "false")
+    cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "https://api.nan.builders/v1")
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 0, err
+    report = json.loads(out)
+    assert report["local_only"] is False
+    assert report["ok"] is True
+    assert report["embed"]["base_url"] == "https://api.nan.builders/v1"
+    assert report["embed"]["loopback"] is False
+
+
+def test_cli_doctor_settings_local_only_still_enforces_with_a_silent_env(
+    cli_env, tmp_path
+):
+    # The settings chain still decides when the environment carries no guard
+    # value at all: the report's own rule rejects the unconfigured non-loopback
+    # defaults, loudly, exit 1.
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localOnly": True}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 1
+    report = json.loads(out)
+    assert report["local_only"] is True
+    assert err.startswith("local-only mode (RHIZOMA_LOCAL_ONLY)")
+
+
+def test_cli_doctor_blank_env_guard_is_silent_so_settings_decide(cli_env, tmp_path):
+    # Blank is absent, the shipped convention: an empty RHIZOMA_LOCAL_ONLY is
+    # no explicit value, so the settings chain decides.
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localOnly": True}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+    cli_env.setenv("RHIZOMA_LOCAL_ONLY", "")
+    cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")
+    cli_env.setenv("RHIZOMA_RERANK_BASE_URL", "http://127.0.0.1:8082/v1")
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 0, err
+    assert json.loads(out)["local_only"] is True
+
+
+def test_cli_doctor_explicit_env_local_only_one_is_on_without_settings(cli_env):
+    # The explicit environment value alone turns the guard on (the pinned
+    # env-only path), no settings file involved.
+    cli_env.setenv("RHIZOMA_LOCAL_ONLY", "1")
+    cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")
+    cli_env.setenv("RHIZOMA_RERANK_BASE_URL", "http://127.0.0.1:8082/v1")
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 0, err
+    assert json.loads(out)["local_only"] is True
+
+
+def test_cli_doctor_attributes_the_rejected_url_origin(cli_env, tmp_path):
+    # B1 attribution: a settings-carried guard over an environment-set URL --
+    # the case the resolver never saw, so the report rule owns it -- names the
+    # variable that set the URL, never "the unconfigured default". The rerank
+    # endpoint the environment left alone keeps the default attribution.
+    from provider_config import local_only_rejection
+
+    settings_file = _write_settings(
+        tmp_path / "rhizoma.json", {"localOnly": True}
+    )
+    cli_env.setenv("RHIZOMA_SETTINGS", settings_file)
+    cli_env.setenv("RHIZOMA_EMBED_BASE_URL", "https://api.nan.builders/v1")
+
+    code, out, err = _run_cli(["doctor", "--no-probe"])
+    assert code == 1
+    expected_embed = local_only_rejection(
+        "embed",
+        "embed_base_url",
+        "https://api.nan.builders/v1",
+        "set by RHIZOMA_EMBED_BASE_URL",
+        "RHIZOMA_EMBED_BASE_URL",
+    )
+    expected_rerank = local_only_rejection(
+        "rerank",
+        "rerank_base_url",
+        "https://api.nan.builders/v1",
+        "the unconfigured default",
+        "RHIZOMA_RERANK_BASE_URL",
+    )
+    assert expected_embed in err
+    assert expected_rerank in err
+    # The misattribution the verifier reproduced: the env-set URL must never
+    # ride the default origin.
+    assert (
+        "embed_base_url is 'https://api.nan.builders/v1' "
+        "(the unconfigured default)"
+    ) not in err
+
+
 # --- durable regression pins (independent verification of b66b7b7) -----------
 
 

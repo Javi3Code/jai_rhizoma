@@ -108,9 +108,11 @@ Limits, stated so they are not mistaken for coverage
 * ``search``/``context`` candidates come from the wiki notes (or the
   configured standalone LocalStore) only; a caller with its own candidate rows
   keeps using the library API, which accepts them directly.
-* The CLI reads the settings file chain only for the two standalone keys
-  (``localStorePath``, ``localOnly``): provider and endpoint configuration
-  stays environment-only, and the bundled settings example is never read.
+* The CLI reads the settings file chain for the standalone keys
+  (``localStorePath``, ``localOnly``) and the capability switches the resolver
+  governs (``candidateExpansion``, which ``search``'s expansion default honors):
+  provider and endpoint configuration stays environment-only, and the bundled
+  settings example is never read.
 * ``backup`` restores only what ``memory_backup`` registers; an unknown sidecar
   version is a loud refusal, never a silent empty.
 * This module is a seam, not a second implementation: it adds no ranking, no
@@ -146,6 +148,7 @@ from provider_config import (
     EMBED_API_KEY_CHAIN,
     EMBED_BASE_URL_CHAIN,
     EMBED_MODEL_CHAIN,
+    LOCAL_ONLY_CHAIN,
     LOCAL_ONLY_ENV,
     RERANK_API_KEY_CHAIN,
     RERANK_BASE_URL_CHAIN,
@@ -876,16 +879,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     Resolves the provider configuration with the shipped
     ``resolve_provider_config`` and the local-only switch with
-    ``resolve_local_only`` (or the settings chain's ``localOnly`` key, audit
-    v0.2.0 S4), reports per endpoint whether the base URL is loopback and --
-    unless ``--no-probe`` -- reachable, and reports the standalone LocalStore
-    section: whether ``localStorePath`` (environment or settings chain) is
-    configured, from where, and whether the store is readable -- the same
-    availability check the MCP standalone route makes, reported instead of
+    ``resolve_local_only`` -- the environment whenever its chain carries an
+    explicit value (B1: an explicit ``false`` beats a settings ``true``), the
+    settings chain's ``localOnly`` key only when the environment is silent
+    (audit v0.2.0 S4) -- reports per endpoint whether the base URL is loopback
+    and -- unless ``--no-probe`` -- reachable, and reports the standalone
+    LocalStore section: whether ``localStorePath`` (environment or settings
+    chain) is configured, from where, and whether the store is readable -- the
+    same availability check the MCP standalone route makes, reported instead of
     raised. The CLI reads the provider configuration from the environment
     only; the report says so honestly (``settings_source: "env"`` plus an
-    issue naming the two standalone keys the settings chain does feed) instead
-    of inventing a source.
+    issue naming the settings-chain keys the CLI does read) instead of
+    inventing a source.
 
     Exit codes: 0 when ``ok``; 1 when ``RHIZOMA_LOCAL_ONLY`` is on and any
     endpoint base URL is not loopback -- stderr then carries the exact
@@ -898,10 +903,17 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     sentence.
     """
     settings_document, _settings_path = _standalone_settings_document()
-    # audit-v020 S4: the guard resolves from the environment or the settings
-    # chain's localOnly key -- one config, honestly reported from both.
-    local_only = resolve_local_only(os.environ) or _settings_local_only(
-        settings_document
+    # audit-v020 S4 + B1: the environment decides whenever its chain carries
+    # an explicit local-only value -- ``resolve_local_only`` answers False both
+    # for an unset chain and for an explicit ``false``, so a bare OR would let
+    # the settings chain silently override an explicit RHIZOMA_LOCAL_ONLY=false.
+    # The settings chain decides only when the environment is silent, the
+    # precedence localStorePath already has (blank is absent, the shipped rule).
+    _guard_name, _guard_value = _first_env_value(LOCAL_ONLY_CHAIN, None)
+    local_only = (
+        resolve_local_only(os.environ)
+        if _guard_name is not None
+        else _settings_local_only(settings_document)
     )
     provider = resolve_provider_name(os.environ)
 
@@ -949,17 +961,19 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "detail": detail,
         }
         if local_only and not loopback and rejection is None:
-            # The guard above only fires for configured URLs (or a credential
-            # on the default); the report rule is wider: any non-loopback
-            # endpoint while the guard is on, including the unconfigured
-            # default. On this path a non-loopback URL can only be the default
-            # -- a configured one would have tripped the guard.
+            # The resolver's guard fires only when it sees the guard on (the
+            # environment); the report rule is wider: any non-loopback endpoint
+            # while the guard is on -- including a settings-carried guard over
+            # an environment-set URL, which the resolver never saw. Attribute
+            # the URL's origin honestly (B1): a URL some chain entry set is
+            # "set by <variable>", never "the unconfigured default".
+            _origin_name, _origin_value = _first_env_value(url_chain, None)
             violations.append(
                 local_only_rejection(
                     capability,
                     f"{capability}_base_url",
                     url,
-                    "the unconfigured default",
+                    f"set by {_origin_name}" if _origin_name else "the unconfigured default",
                     url_chain[0],
                 )
             )
@@ -979,8 +993,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "the rhiz CLI resolves provider configuration from the environment only "
         "(RHIZOMA_* > JAI_CTX_* > NAN_* > defaults); it reads the settings file "
         "chain (~/.pi/agent/rhizoma.json, RHIZOMA_SETTINGS, the legacy files) "
-        "only for the standalone keys localStorePath and localOnly -- every "
-        "other settings key reaches retrieval through the Pi extension and "
+        "for the standalone keys localStorePath and localOnly and the capability "
+        "switches the resolver governs (candidateExpansion) -- every other "
+        "settings key reaches retrieval through the Pi extension and "
         "tools/settings/settings_bridge.py, never through the CLI's provider "
         "resolution"
     ]
