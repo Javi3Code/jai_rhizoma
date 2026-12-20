@@ -21,7 +21,8 @@ default. Rules pinned here, and nothing else:
   order for ``memory``, the SQL's ``created_at`` tie-break for ``engram``;
 * the scope contract this module also owns: ``normalize_scope`` identities
   (stripped; empty or blank becomes ``None``), ``scope_matches`` exact fields
-  with wildcards, and inclusive expiry;
+  with wildcards, the ``min_trust`` floor, inclusive expiry, and
+  ``CompiledScopeFilter`` deciding the same fields with the same answers;
 * importing the module loads no optional vector dependency, no adapter is
   imported at module load, and ``dependencies`` stays empty.
 
@@ -56,6 +57,7 @@ from candidate_store import (  # noqa: E402
     EngramCandidateStore,
     InMemoryCandidateStore,
     ReadOnlyCandidateStoreError,
+    compile_scope_filter,
     normalize_scope,
     register_candidate_source,
     resolve_candidate_source,
@@ -385,6 +387,97 @@ def test_since_and_until_boundaries_are_inclusive():
     assert scope_matches(item, {"until": created}) is True
     assert scope_matches(item, {"since": created + 1}) is False
     assert scope_matches(item, {"until": created - 1}) is False
+
+
+def test_min_trust_is_a_floor_and_an_item_at_the_floor_passes():
+    """``min_trust`` is a floor, not a ceiling: trust *at* the value matches,
+    trust below it does not, and an item without trust fails the cut."""
+    floor = 0.8
+    at_floor = {"id": 1, "scope": {"trust": floor}}
+    below = {"id": 2, "scope": {"trust": 0.5}}
+    trustless = {"id": 3, "scope": {"kind": "project"}}
+    assert scope_matches(at_floor, {"min_trust": floor}) is True
+    assert scope_matches(below, {"min_trust": floor}) is False
+    assert scope_matches(trustless, {"min_trust": floor}) is False
+
+
+def test_compiled_filter_refuses_scopeless_rows_when_any_constraint_is_stated():
+    """The scope-less fast path answers with the precomputed refusal: a row
+    carrying no scope shape at all is refused by a filter stating an exact
+    field or ``min_trust`` -- exactly where ``scope_matches`` refuses it (an
+    all-``None`` scope never equals a stated value and never reaches a trust
+    floor) -- and matched by a filter that states nothing."""
+    row = {"id": 1, "content": "worktree isolation notes"}
+    for scope_filter in (
+        {"min_trust": 0.5},
+        {"kind": "project"},
+        {"project": "ai_suite"},
+    ):
+        assert scope_matches(row, scope_filter) is False
+        assert compile_scope_filter(scope_filter).matches(row) is False
+    assert scope_matches(row, {}) is True
+    assert compile_scope_filter({}).matches(row) is True
+
+
+def test_compiled_filter_exact_fields_match_and_absent_fields_are_wildcards():
+    """The compiled exact-field checks mirror ``scope_matches`` field for
+    field: a stated field the item carries matches, a stated field the item
+    does not carry is refused, and an absent field is a wildcard -- including
+    over an item that carries a value."""
+    item = {"id": 1, "scope": {"kind": "project", "project": "ai_suite"}}
+    assert scope_matches(item, {"kind": "project"}) is True
+    assert compile_scope_filter({"kind": "project"}).matches(item) is True
+    assert scope_matches(item, {"kind": "personal"}) is False
+    assert compile_scope_filter({"kind": "personal"}).matches(item) is False
+    # Wildcard: an absent kind matches an item that carries one.
+    assert scope_matches(item, {}) is True
+    assert compile_scope_filter({}).matches(item) is True
+
+
+def test_compiled_filter_refuses_a_project_mismatch():
+    """A stated ``project`` the item does not carry is refused on the compiled
+    path exactly where ``scope_matches`` refuses it -- a mismatch must never
+    come back as a match."""
+    mismatch = {"id": 1, "scope": {"project": "beta"}}
+    match = {"id": 2, "scope": {"project": "alpha"}}
+    assert scope_matches(mismatch, {"project": "alpha"}) is False
+    assert compile_scope_filter({"project": "alpha"}).matches(mismatch) is False
+    assert scope_matches(match, {"project": "alpha"}) is True
+    assert compile_scope_filter({"project": "alpha"}).matches(match) is True
+
+
+def test_compiled_filter_date_window_is_inclusive_like_scope_matches():
+    """``since``/``until`` are inclusive on the compiled path too: an item
+    created exactly at a bound matches, one second outside does not -- the
+    same decisions ``scope_matches`` makes on the same rows."""
+    created = 1_800_000_000.0
+    at_bound = {"id": 1, "scope": {"created_at": created}}
+    before = {"id": 2, "scope": {"created_at": created - 1}}
+    after = {"id": 3, "scope": {"created_at": created + 1}}
+    cases = (
+        ({"since": created}, at_bound, True),
+        ({"since": created}, before, False),
+        ({"since": created}, after, True),
+        ({"until": created}, at_bound, True),
+        ({"until": created}, after, False),
+        ({"until": created}, before, True),
+    )
+    for scope_filter, item, expected in cases:
+        assert scope_matches(item, scope_filter) is expected
+        assert compile_scope_filter(scope_filter).matches(item) is expected
+
+
+def test_compiled_filter_private_rule_matches_the_declared_identity():
+    """The compiled private rule mirrors ``scope_matches``: a private item
+    with an agent matches only the filter declaring that same agent -- never a
+    different one, and never a filter that declares none."""
+    private_agent = {"id": 1, "scope": {"visibility": "private", "agent": "coder"}}
+    assert scope_matches(private_agent, {"agent": "coder"}) is True
+    assert compile_scope_filter({"agent": "coder"}).matches(private_agent) is True
+    assert scope_matches(private_agent, {"agent": "research"}) is False
+    assert compile_scope_filter({"agent": "research"}).matches(private_agent) is False
+    assert scope_matches(private_agent, {}) is False
+    assert compile_scope_filter({}).matches(private_agent) is False
 
 
 # --- availability and last_error -----------------------------------------
