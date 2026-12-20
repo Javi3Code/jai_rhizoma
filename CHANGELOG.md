@@ -24,7 +24,7 @@ performance instruments.
 > **Highlight** — the wave closes with two reproducible instruments: a Gaia
 > maintenance validation check and a local-first performance bench.
 
-### ✨ Added
+### Added
 
 - **Standalone LocalStore mode, aligned everywhere** — the `rhiz` CLI, the Pi
   extension settings, and the MCP server now resolve the same local store path,
@@ -32,7 +32,7 @@ performance instruments.
 - **`rhiz studio --admin`** — an opt-in admin control center for the Studio web
   UI, guarded by a one-time token that is never stored and never re-served.
 
-### 🐛 Fixed
+### Fixed
 
 - **`rhiz doctor` local-only guard is environment-only** — an explicit
   environment value beats the settings chain; the settings preset is reported
@@ -40,7 +40,7 @@ performance instruments.
 - **Studio admin mode refuses a pathless caretaker store** — no silent fallback
   to a default location.
 
-### 📚 Docs
+### Docs
 
 - **Agent-skills install truth unified** across the README and the installer.
 - **README coverage extended** — Studio admin mode, the CLI standalone path, and
@@ -49,12 +49,12 @@ performance instruments.
   including the 10k hybrid measurement with explicit remote NaN rerank.
 - **Test suite count re-baselined** to 3336 after the audit-v020 merge.
 
-### ✅ Tests
+### Tests
 
 - **Gaia loss exit code and full-horizon ground truth pinned** in the bench
   suite.
 
-### 📊 Benchmarks
+### Benchmarks
 
 - **Reproducible Gaia maintenance validation instrument**
   (`bench/gaia_eval.py`) — a deterministic check of the caretaker's maintenance
@@ -76,7 +76,7 @@ The Gaia caretaker release.
 > **Highlight** — Gaia, the symbolic memory caretaker, arrives as an opt-in core
 > engine with its own `rhiz gaia` CLI.
 
-### ✨ Added
+### Added
 
 - **Gaia, the symbolic memory caretaker (G1 + G2)** — an opt-in core engine that
   tends memory over time, shipped with the `rhiz gaia` CLI (`run`, `restore`,
@@ -87,11 +87,11 @@ The Gaia caretaker release.
 - **Studio read-only readouts** — agent network and system readouts with honest
   limits disclosure.
 
-### 🔧 Changed
+### Changed
 
 - **Version bumped to 0.2.0** for this release.
 
-### 🐛 Fixed
+### Fixed
 
 - **Local-first guard shipped in the settings preset** — with the capability
   switches mapped.
@@ -99,13 +99,13 @@ The Gaia caretaker release.
   pinned across the repository.
 - **Gaia G1 verification advisories closed** with durable regression pins.
 
-### 📚 Docs
+### Docs
 
 - **GitHub install one-liner added** to the README.
 - **Repository rename propagated** — Rhizoma references updated to the renamed
   `jai_rhizoma` repository.
 
-### ✅ Tests
+### Tests
 
 - **8 post-E14 `scope_matches` survivors killed** in the candidate store.
 - **Four durable regression tests pinned** from the standalone verification.
@@ -121,7 +121,7 @@ The initial public release: the whole stack in one foundation.
 
 > **Highlight** — the full stack ships at once with zero runtime dependencies.
 
-### ✨ Added
+### Added
 
 - **Initial public release of Rhizoma** — the retrieval core, the MCP server, the
   Pi extension, the `rhiz` CLI, the `rhiz studio` local web UI, a self-contained
@@ -143,18 +143,18 @@ The initial public release: the whole stack in one foundation.
   planner with validation, fallback, and declared subsumption.
 - **MCP safety** — an opt-in stdlib output guardrail for the MCP surface.
 
-### 🔧 Changed
+### Changed
 
 - **Retrieval hot path amortized** (E14/S24) for lower per-call overhead.
 - **License settled on Apache 2.0-NC** (`LicenseRef-Apache-2.0-NC`) after an
   interim MITNC-1.0 step — source-available, not OSI open source.
 
-### 🐛 Fixed
+### Fixed
 
 - **Bearer-token redaction** — the MCP guardrail credential rule now redacts the
   whole token (R1-001).
 
-### 📚 Docs
+### Docs
 
 - **Tracked markdown rewritten for external readers** — tables and short lists
   over prose, verified links, and measured numbers kept only where they are the
@@ -162,14 +162,14 @@ The initial public release: the whole stack in one foundation.
 - **New guide material** — a five-minute quick start and switch table, product
   identity and positioning, and the local-only Engram-independence guide.
 
-### ✅ Tests
+### Tests
 
 - **Suite pinned through the release wave** — the observed baseline growing from
   3016 to 3069 tests.
 - **Agent-simulation instrument and standalone local-store lifecycle pinned**
   end-to-end.
 
-### 📊 Benchmarks
+### Benchmarks
 
 - **Product-evolution pipeline-arm loss decomposition diagnosis.**
 - **Agent-simulation evaluation instrument.**
