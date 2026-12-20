@@ -334,7 +334,7 @@ Both are own-scenario measurements with their limits recorded in the local-only 
 python -m pytest                    # full suite: tests/, tools/ and bench/; no API key needed
 ```
 
-The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run on `feat/audit-v020` (`d7b1a4b` + the docs pass): **3329 passed, 272 subtests** (`.venv/bin/python -m pytest`, exit 0); re-run it as the baseline check whenever the suite changes.
+The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run on `main` @ `2b56b37` (the audit-v020 wave fast-forward merged into `main`, 14 commits, plus this docs commit): **3336 passed, 272 subtests** (`.venv/bin/python -m pytest`, exit 0, 147.91 s); 3336 = the previous 3329 + 7 new tests from T8's `5e1c65f`. Re-run it as the baseline check whenever the suite changes.
 
 The Rust memory-view crate tests offline:
 
