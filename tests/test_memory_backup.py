@@ -955,10 +955,17 @@ def test_no_other_src_module_imports_memory_backup():
     (odd/tasks/rhizoma-rebrand.md T1), not the retrieval path -- it imports this
     module only when an operator runs `rhiz backup/restore`, so the default
     wiring stays inert.
+
+    gaia.py is exempt: it is the explicit opt-in G1 engine (odd/tasks/gaia.md),
+    never on a default retrieval path, and its only use of this module is a
+    lazy function-level fallback bundle for stores with no native backup -- the
+    import never runs on the default wiring.
     """
     offenders = []
     for name in sorted(os.listdir(SRC)):
-        if not name.endswith(".py") or name in ("memory_backup.py", "rhizoma_cli.py"):
+        if not name.endswith(".py") or name in (
+            "memory_backup.py", "rhizoma_cli.py", "gaia.py",
+        ):
             continue
         text = Path(SRC, name).read_text(encoding="utf-8")
         if "memory_backup" in text:

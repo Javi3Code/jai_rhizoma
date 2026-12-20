@@ -25,6 +25,7 @@ server down in teardown; no test binds a fixed port.
 """
 
 import json
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -789,3 +790,28 @@ def test_studio_refuses_a_non_integer_port_with_exit_2():
     code, out, err = _run(["studio", "--port", "not-a-port"])
     assert code == 2
     assert out == ""
+
+
+# --- opt-in inertness -------------------------------------------------------------------
+
+
+def test_studio_stays_off_the_default_retrieval_path():
+    """Opt-in: the default retrieval path never pulls studio in.
+
+    studio is the explicit read-only inspector (audit backlog B4/S7), and
+    rhizoma_cli imports it lazily inside `rhiz studio` only -- nothing on the
+    default path may reference it (tests/test_memory_transactive.py exempts it
+    from the memory_transactive inertness pin for exactly this reason).
+    """
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(SRC)!r})\n"
+        "import rhizoma_core\n"
+        "assert 'studio' not in sys.modules, 'studio leaked into the default path'\n"
+        "import rhizoma\n"
+        "assert 'studio' not in sys.modules, 'studio leaked into the default path'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr

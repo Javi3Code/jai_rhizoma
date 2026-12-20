@@ -323,7 +323,7 @@ Beyond retrieval over a fixed corpus, the lab ships a long-horizon instrument: [
 python -m pytest                    # full suite: tests/, tools/ and bench/; no API key needed
 ```
 
-The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at this commit: **3069 passed, 202 subtests** (`.venv/bin/python -m pytest`, exit 0); re-run it as the baseline check whenever the suite changes.
+The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at this commit: **3237 passed, 272 subtests** (`.venv/bin/python -m pytest`, exit 0); re-run it as the baseline check whenever the suite changes.
 
 The Rust memory-view crate tests offline:
 

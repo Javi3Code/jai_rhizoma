@@ -1408,6 +1408,55 @@ def test_importing_gaia_is_inert_and_pulls_no_network_modules(tmp_path):
     assert list(tmp_path.iterdir()) == []  # importing writes nothing
 
 
+def test_gaia_stays_off_the_default_retrieval_path():
+    """Opt-in (S1): the default retrieval path never pulls gaia in.
+
+    gaia loads only through the CLI entries -- rhizoma_cli imports it lazily
+    inside the gaia commands -- so nothing on the default path may reference it.
+    """
+    code = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(SRC)!r})\n"
+        "import rhizoma_core\n"
+        "assert 'gaia' not in sys.modules, 'gaia leaked into the default path'\n"
+        "import rhizoma\n"
+        "assert 'gaia' not in sys.modules, 'gaia leaked into the default path'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_gaia_imports_memory_backup_lazily_only():
+    """The memory_backup import in gaia.py stays function-level (lazy).
+
+    gaia is exempt from the memory_backup inertness pin (tests/test_memory_backup.py)
+    because it is the explicit opt-in engine whose fallback bundle path lazily
+    imports the module; a top-level import here would pull the backup/zip stack
+    into every gaia import and wire an inert module into the default graph.
+    """
+    import ast
+
+    source = (SRC / "gaia.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in tree.body:  # module top level only
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+        else:
+            continue
+        offenders = [n for n in names if n == "memory_backup" or n.startswith("memory_backup.")]
+        assert offenders == [], (
+            "gaia imports memory_backup at module top level; it must stay "
+            "a lazy opt-in fallback import"
+        )
+
+
 # --- undo semantics ------------------------------------------------------------------------------
 
 

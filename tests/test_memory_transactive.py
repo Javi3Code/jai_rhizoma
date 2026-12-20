@@ -647,9 +647,17 @@ def test_the_module_is_not_imported_by_the_default_retrieval_path():
 
 
 def test_no_other_src_module_imports_memory_transactive():
-    """Nothing on any retrieval path references the module (S2: inert)."""
+    """Nothing on any retrieval path references the module (S2: inert).
+
+    studio.py is exempt: it is the explicit opt-in read-only Agent Network
+    inspector (audit backlog B4/S7), not a default retrieval path --
+    rhizoma_cli imports it lazily inside `rhiz studio` only, so the default
+    wiring stays inert.
+    """
     for name in sorted(os.listdir(SRC)):
-        if not name.endswith(".py") or name in ("memory_transactive.py", "__init__.py"):
+        if not name.endswith(".py") or name in (
+            "memory_transactive.py", "__init__.py", "studio.py",
+        ):
             continue
         source = open(os.path.join(SRC, name), encoding="utf-8").read()
         assert "memory_transactive" not in source, (
