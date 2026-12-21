@@ -503,3 +503,236 @@ def test_remember_never_prints_a_credential(remember_env, tmp_path, monkeypatch)
     assert code == 0
     assert "sk-live-should-never-appear-0000" not in out
     assert "sk-live-should-never-appear-0000" not in err
+
+
+# --- remember --undo (T6, S3): the reversible write ---------------------------
+#
+# The undo surface replays the inverse of the most recent journaled remember:
+# an update-inverse is a write of the journaled prior row, a create-inverse is
+# a per-key LocalStore.delete (T5). The undo is itself journaled, so undoing
+# an undo restores the pre-undo state. The empty journal is an honest no-op
+# (exit 0, ``undone: false``), and --undo is mutually exclusive with every
+# write argument (exit 2).
+
+
+def _undo_argv(tmp_path, *extra):
+    return ["remember", "--store", str(_store_path(tmp_path)), "--undo", *extra]
+
+
+def test_remember_undo_help_documents_the_flag(remember_env):
+    code, out, err = _run(["remember", "--help"])
+    assert code == 0
+    assert "--undo" in out
+
+
+def test_remember_undo_of_a_create_deletes_the_key(remember_env, tmp_path):
+    code, out, err = _run(
+        _remember_argv(tmp_path, "a memory that will be undone", "--id", "mem-u1")
+    )
+    assert code == 0
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    assert err == ""
+    report = json.loads(out)
+    assert report["command"] == "remember"
+    assert report["action"] == "undo"
+    assert report["undone"] is True
+    assert report["key"] == "mem-u1"
+    assert report["inverse"] == "delete"
+    assert report["removed"] == 1
+    assert report["present_after"] is False
+    assert report["journal_seq"] == 2
+    # The key is gone through the store's own per-key delete.
+    store = LocalStore(str(_store_path(tmp_path)))
+    assert store.read("mem-u1") == ()
+    # The undo itself is journaled with the inverse payload: the same line
+    # shape, before = the state the undo replaced, after = the state it left.
+    entries = _journal_entries(tmp_path)
+    assert len(entries) == 2
+    undo_entry = entries[1]
+    assert undo_entry["seq"] == 2
+    assert undo_entry["kind"] == "remember-undo"
+    assert undo_entry["key"] == "mem-u1"
+    assert undo_entry["before"] == entries[0]["after"]
+    assert undo_entry["after"] is None
+
+
+def test_remember_undo_of_an_update_writes_the_prior_row_back(remember_env, tmp_path):
+    code, out, err = _run(_remember_argv(tmp_path, "the first version", "--id", "mem-u2"))
+    assert code == 0
+    code, out, err = _run(_remember_argv(tmp_path, "the corrected version", "--id", "mem-u2"))
+    assert code == 0
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    report = json.loads(out)
+    assert report["undone"] is True
+    assert report["key"] == "mem-u2"
+    assert report["inverse"] == "write-back"
+    assert report["written"] == 1
+    assert report["present_after"] is True
+    store = LocalStore(str(_store_path(tmp_path)))
+    assert store.read("mem-u2")[0].content == "the first version"
+    entries = _journal_entries(tmp_path)
+    assert len(entries) == 3
+    undo_entry = entries[2]
+    assert undo_entry["kind"] == "remember-undo"
+    assert undo_entry["before"]["content"] == "the corrected version"
+    assert undo_entry["after"]["content"] == "the first version"
+
+
+def test_remember_undo_is_itself_reversible_for_a_create(remember_env, tmp_path):
+    # remember (new key) -> undo (delete) -> undo (write back): the store
+    # returns to the state before the first undo.
+    code, out, err = _run(_remember_argv(tmp_path, "the original memory", "--id", "mem-u3"))
+    assert code == 0
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    assert json.loads(out)["inverse"] == "delete"
+    store = LocalStore(str(_store_path(tmp_path)))
+    assert store.read("mem-u3") == ()
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    report = json.loads(out)
+    assert report["undone"] is True
+    assert report["key"] == "mem-u3"
+    assert report["inverse"] == "write-back"
+    assert report["present_after"] is True
+    assert store.read("mem-u3")[0].content == "the original memory"
+
+
+def test_remember_undo_is_itself_reversible_for_an_update(remember_env, tmp_path):
+    # remember v1 -> remember v2 -> undo (v1) -> undo (v2): the store returns
+    # to the state before the first undo.
+    code, out, err = _run(_remember_argv(tmp_path, "version one", "--id", "mem-u4"))
+    assert code == 0
+    code, out, err = _run(_remember_argv(tmp_path, "version two", "--id", "mem-u4"))
+    assert code == 0
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    assert json.loads(out)["inverse"] == "write-back"
+    store = LocalStore(str(_store_path(tmp_path)))
+    assert store.read("mem-u4")[0].content == "version one"
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    report = json.loads(out)
+    assert report["undone"] is True
+    assert report["inverse"] == "write-back"
+    assert store.read("mem-u4")[0].content == "version two"
+
+
+def test_remember_undo_takes_the_most_recent_entry(remember_env, tmp_path):
+    code, out, err = _run(_remember_argv(tmp_path, "the first key", "--id", "mem-u5a"))
+    assert code == 0
+    code, out, err = _run(_remember_argv(tmp_path, "the second key", "--id", "mem-u5b"))
+    assert code == 0
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    report = json.loads(out)
+    # The most recent journaled write is the one undone, not the oldest.
+    assert report["key"] == "mem-u5b"
+    store = LocalStore(str(_store_path(tmp_path)))
+    assert store.read("mem-u5b") == ()
+    assert len(store.read("mem-u5a")) == 1
+
+
+def test_remember_undo_with_an_empty_journal_is_an_honest_noop(remember_env, tmp_path):
+    # The empty-journal contract (pinned here): exit 0, an explicit
+    # "nothing to undo" report, and nothing created -- no store, no journal.
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    assert err == ""
+    report = json.loads(out)
+    assert report["command"] == "remember"
+    assert report["action"] == "undo"
+    assert report["undone"] is False
+    assert report["reason"] == "nothing to undo"
+    assert not _store_path(tmp_path).exists()
+    assert not _journal_path(tmp_path).exists()
+
+
+def test_remember_undo_after_a_refused_write_has_nothing_to_undo(remember_env, tmp_path):
+    # A refused write leaves no journal entry, so there is nothing to undo.
+    code, out, err = _run(_remember_argv(tmp_path, SECRET_CORPUS[0]))
+    assert code == 1
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    assert json.loads(out)["undone"] is False
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        (["--type", "episodic"], "--type"),
+        (["--provenance", "agent-session"], "--provenance"),
+        (['--scope', '{"project": "x"}'], "--scope"),
+        (["--content", "some content"], "--content"),
+        (["--id", "mem-x"], "--id"),
+        (["positional body"], "positional"),
+    ],
+)
+def test_remember_undo_refuses_write_args(remember_env, tmp_path, extra, expected):
+    # --undo is mutually exclusive with every write argument: a usage refusal
+    # (exit 2) naming the refused argument, and nothing is written or journaled.
+    code, out, err = _run(_undo_argv(tmp_path, *extra))
+    assert code == 2
+    assert out == ""
+    assert expected in err
+    assert not _journal_path(tmp_path).exists()
+
+
+def test_remember_undo_report_never_echoes_the_content(remember_env, tmp_path):
+    content = "a memory whose content must never ride back on the streams"
+    code, out, err = _run(_remember_argv(tmp_path, content, "--id", "mem-u6"))
+    assert code == 0
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    assert content not in out
+    assert content not in err
+    # Not even a fragment of the content rides back on the streams.
+    assert "must never ride back" not in out
+    assert "must never ride back" not in err
+
+
+def test_remember_undo_requires_a_store(remember_env, tmp_path, monkeypatch):
+    monkeypatch.delenv("RHIZOMA_LOCAL_STORE_PATH", raising=False)
+    code, out, err = _run(["remember", "--undo"])
+    assert code == 2
+    assert out == ""
+    assert "localStorePath" in err or "RHIZOMA_LOCAL_STORE_PATH" in err
+
+
+def test_remember_undo_reports_a_missing_key_honestly(remember_env, tmp_path):
+    # Journal/store drift: the journal says the key was created, but the key
+    # is already absent (deleted behind the journal's back). The create-inverse
+    # is a reported no-op (removed: 0), never a crash.
+    rhizoma_cli._remember_journal_append(
+        _journal_path(tmp_path),
+        {
+            "ts": "2026-01-01T00:00:00+00:00",
+            "kind": "remember",
+            "key": "mem-drift",
+            "before": None,
+            "after": {"id": "mem-drift", "content": "a journaled record"},
+        },
+    )
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 0
+    report = json.loads(out)
+    assert report["undone"] is True
+    assert report["inverse"] == "delete"
+    assert report["removed"] == 0
+    assert report["present_after"] is False
+
+
+def test_remember_undo_refuses_a_corrupt_journal_line(remember_env, tmp_path):
+    # A corrupt journal line is a loud runtime error (exit 1) that never
+    # echoes the line content.
+    _journal_path(tmp_path).write_text(
+        '{"seq": 1, "ts": "t", "kind": "remember", "key": "k", '
+        '"before": null, "after": null}\nnot json at all\n',
+        encoding="utf-8",
+    )
+    code, out, err = _run(_undo_argv(tmp_path))
+    assert code == 1
+    assert out == ""
+    assert "not json at all" not in err

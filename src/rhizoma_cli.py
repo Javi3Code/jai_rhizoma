@@ -34,7 +34,10 @@ surfaces the repository already ships, so adoption needs no new code:
   that refuses the write before anything is written -- naming the pattern
   categories, never a matched fragment; and an append-only undo journal
   (``<store>.undo.jsonl``) carrying the full inverse payload of every
-  write, so the write is reversible through the store's own write.
+  write. ``remember --undo`` (T6) replays the inverse of the most recent
+  journaled entry -- a write of the journaled prior row for an update, a
+  per-key ``LocalStore.delete`` for a new key -- and journals the undo
+  itself, so the undo is reversible too.
 * ``export-view`` maps records/relations into the ``rhizoma-view/1``
   document through ``memory_view_export.write_graph`` (validated, atomic), or
   emits the tiny documented demo graph with ``--demo``. With ``--html PATH``
@@ -129,11 +132,12 @@ Limits, stated so they are not mistaken for coverage
 * ``backup`` restores only what ``memory_backup`` registers; an unknown sidecar
   version is a loud refusal, never a silent empty.
 * ``remember``'s undo journal records the full inverse payload of every
-  write; replaying the inverse of an update is a write of the journaled
-  prior row, but the inverse of a new key needs a per-key delete the
-  ``LocalStore`` does not ship today (only the destructive whole-store
-  ``reset``), so a new-key write is journaled for a future undo surface
-  rather than undone by one today.
+  write; ``remember --undo`` replays the inverse of the most recent entry
+  (a write of the journaled prior row for an update, a per-key
+  ``LocalStore.delete`` for a new key) and journals the undo itself, so the
+  undo is reversible. The journal assumes the CLI is the only writer of the
+  store: a key deleted behind the journal's back makes the create-inverse a
+  reported no-op (``removed: 0``), never a crash.
 * This module is a seam, not a second implementation: it adds no ranking, no
   validation and no storage of its own beyond the argument plumbing.
 """
@@ -334,7 +338,9 @@ through the caretaker's own guards.
 remember is the validated write: its content passes a stdlib secret filter
 before anything is written (a credential refuses the write, and the refusal
 never echoes it), and every write lands in an append-only undo journal
-beside the store with its full inverse payload.
+beside the store with its full inverse payload. ``remember --undo`` replays
+the inverse of the most recent journaled entry and journals the undo itself,
+so the undo is reversible too.
 """
 
 
@@ -2137,6 +2143,39 @@ def _remember_journal_append(journal_path: Path, entry: Dict[str, Any]) -> int:
     return seq
 
 
+def _remember_journal_entries(journal_path: Path) -> List[Dict[str, Any]]:
+    """The parsed journal entries, oldest first; ``[]`` when absent or empty.
+
+    The reader for the append-only journal ``_remember_journal_append``
+    writes: one JSON object per non-blank line, the same line shape. A line
+    that is not a JSON object is a corrupt journal -- a loud refusal that
+    never echoes the line (the journal carries the full inverse payload of
+    every write, so its content is never printed).
+    """
+    if not journal_path.is_file():
+        return []
+    entries: List[Dict[str, Any]] = []
+    for number, line in enumerate(
+        journal_path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            raise ValueError(
+                f"undo journal line {number} is not valid JSON; the journal "
+                "is corrupt"
+            ) from None
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"undo journal line {number} is not a JSON object; the "
+                "journal is corrupt"
+            )
+        entries.append(entry)
+    return entries
+
+
 def _cmd_remember(args: argparse.Namespace) -> int:
     """``rhiz remember`` -- the validated agent-facing memory write (T1).
 
@@ -2177,7 +2216,15 @@ def _cmd_remember(args: argparse.Namespace) -> int:
     Exit codes: 0 ok; 1 validation (unknown type, secret found, bad scope,
     store failure); 2 usage (missing content/type/store, conflicting
     content sources).
+
+    ``--undo`` (T6) is the inverse surface: it undoes the most recent
+    journaled write and is mutually exclusive with every write argument (a
+    usage refusal, never a silent ignore). See ``_cmd_remember_undo``.
     """
+    # --undo (T6): the inverse surface, mutually exclusive with the write.
+    if args.undo:
+        return _cmd_remember_undo(args)
+
     # Content: the positional argument, --content, or piped stdin -- at
     # least one source, never two.
     content = args.content
@@ -2219,6 +2266,10 @@ def _cmd_remember(args: argparse.Namespace) -> int:
         )
 
     # The type: the shipped functional memory levels, nothing else.
+    if args.type is None:
+        raise _Usage(
+            "remember needs --type, one of: " + ", ".join(MEMORY_TYPES)
+        )
     memory_type = str(args.type).strip().lower()
     if memory_type not in MEMORY_TYPES:
         raise ValueError(
@@ -2332,6 +2383,157 @@ def _cmd_remember(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_remember_undo(args: argparse.Namespace) -> int:
+    """``rhiz remember --undo`` -- undo the most recent journaled write (T6).
+
+    The inverse surface the remember journal was built for (S3): read the
+    append-only undo journal beside the store (``<store>.undo.jsonl``, the
+    Gaia undo line shape), take the most recent entry, and apply its inverse
+    through the store's own primitives --
+
+    * update-inverse (``before`` = the prior row, ``after`` = the overwrite):
+      write the journaled prior row back through ``local_store.write``, the
+      same upsert path the write itself travels.
+    * create-inverse (``before`` = ``null``, ``after`` = the new record):
+      delete the key through ``LocalStore.delete`` (T5), the per-key delete
+      that makes the create-inverse executable.
+
+    The undo is itself reversible (S3): the undo lands in the same journal
+    with the same line shape, its ``before``/``after`` swapped against the
+    entry it undoes. The undo entry's ``before`` is the state the undo
+    replaced -- the original entry's ``after``, the written record, never
+    absent -- so inverting the undo entry with the same rule (write
+    ``before`` back) returns the store to the pre-undo state: undoing an
+    undo restores exactly what the first undo changed.
+
+    The empty journal is an honest no-op: exit 0 with an explicit
+    ``undone: false`` / ``reason: "nothing to undo"`` report, and nothing is
+    created (no store, no journal). A key already absent when the
+    create-inverse runs (journal/store drift) is a reported no-op
+    (``removed: 0``), never a crash. The report never echoes memory content
+    or credentials: it names the key, the inverse kind and the outcome only.
+
+    ``--undo`` is mutually exclusive with every write argument (the
+    positional content, ``--content``, ``--type``, ``--provenance``,
+    ``--scope``, ``--id``): combining it with any of them is a usage refusal
+    (exit 2), never a silent ignore.
+
+    Exit codes: 0 ok (including the empty-journal no-op); 1 runtime or
+    validation error (corrupt journal, store failure); 2 usage (write
+    argument conflict, missing store).
+    """
+    # Mutual exclusion: every write argument is refused, never ignored.
+    conflicts: List[str] = []
+    if args.body is not None:
+        conflicts.append("the positional content argument")
+    if args.content is not None:
+        conflicts.append("--content")
+    if args.type is not None:
+        conflicts.append("--type")
+    if args.provenance is not None:
+        conflicts.append("--provenance")
+    if args.scope is not None:
+        conflicts.append("--scope")
+    if args.id is not None:
+        conflicts.append("--id")
+    if conflicts:
+        raise _Usage(
+            "remember --undo takes no write arguments; refused: "
+            + ", ".join(conflicts)
+        )
+
+    # The store: the flag, else the configured localStorePath -- the same
+    # resolution the write path uses.
+    store_path = args.store
+    if store_path:
+        store_path = os.path.expanduser(store_path)
+    else:
+        store_path, _source = _resolve_local_store_path()
+    if not store_path:
+        raise _Usage(
+            "remember --undo needs --store PATH or a configured "
+            "localStorePath (RHIZOMA_LOCAL_STORE_PATH or the settings chain)"
+        )
+
+    journal_path = Path(str(store_path) + ".undo.jsonl")
+    entries = _remember_journal_entries(journal_path)
+    if not entries:
+        # The empty-journal contract (pinned by the tests): an honest no-op,
+        # exit 0, and the report says there was nothing to undo.
+        _emit(
+            {
+                "command": "remember",
+                "action": "undo",
+                "undone": False,
+                "reason": "nothing to undo",
+                "store": str(store_path),
+                "journal": str(journal_path),
+            }
+        )
+        return EXIT_OK
+
+    entry = entries[-1]
+    key = entry.get("key")
+    if not isinstance(key, str) or not key:
+        raise ValueError(
+            "the most recent undo journal entry carries no key; the journal "
+            "is corrupt"
+        )
+    before = entry.get("before")
+    after = entry.get("after")
+
+    from local_store import LocalStore
+
+    store = LocalStore(store_path)
+    if before is None:
+        # create-inverse: the journaled write created the key, so the undo
+        # deletes it through the store's own per-key delete (T5). A missing
+        # key is a reported no-op, never a crash.
+        delete_report = store.delete(key)
+        inverse = "delete"
+        removed: Optional[int] = delete_report.removed
+        written = None
+    else:
+        # update-inverse: the journaled write overwrote the key, so the undo
+        # writes the full prior row back through the store's own upsert.
+        written = store.write([before])
+        inverse = "write-back"
+        removed = None
+    present_after = bool(store.read(key))
+
+    # The undo is itself reversible (S3): journal the inverse operation with
+    # the same line shape. The undo entry's ``before`` is the state the undo
+    # replaced (the original entry's ``after`` -- the written record, never
+    # absent), so inverting the undo entry with the same rule (write
+    # ``before`` back) returns the store to the pre-undo state.
+    undo_seq = _remember_journal_append(
+        journal_path,
+        {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "kind": "remember-undo",
+            "key": key,
+            "before": after,
+            "after": before,
+        },
+    )
+    _emit(
+        {
+            "command": "remember",
+            "action": "undo",
+            "undone": True,
+            "key": key,
+            "inverse": inverse,
+            "removed": removed,
+            "written": written,
+            "present_after": present_after,
+            "store": str(store_path),
+            "journal": str(journal_path),
+            "journal_seq": undo_seq,
+        }
+    )
+    return EXIT_OK
+
+
 _COMMANDS = {
     "search": _cmd_search,
     "context": _cmd_context,
@@ -2431,7 +2633,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "remember",
         help=(
             "write a validated memory to the local store (secret-filtered "
-            "before the write, journaled for reversibility)"
+            "before the write, journaled for reversibility); --undo undoes "
+            "the most recent journaled write"
         ),
     )
     remember.add_argument(
@@ -2450,8 +2653,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     remember.add_argument(
         "--type",
-        required=True,
-        help="the memory type, one of: " + ", ".join(MEMORY_TYPES),
+        default=None,
+        help=(
+            "the memory type, one of: " + ", ".join(MEMORY_TYPES)
+            + " (required for a write; unused with --undo)"
+        ),
     )
     remember.add_argument(
         "--provenance",
@@ -2482,6 +2688,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--id",
         default=None,
         help="the record id (default: a generated mem-<uuid4> id)",
+    )
+    remember.add_argument(
+        "--undo",
+        action="store_true",
+        help=(
+            "undo the most recent journaled remember (mutually exclusive "
+            "with every write argument; takes no content)"
+        ),
     )
 
     export_view = sub.add_parser(
