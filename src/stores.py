@@ -2,6 +2,7 @@ import hashlib
 import inspect
 import json
 import os
+import struct
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -46,6 +47,105 @@ EMBED_CACHE_JOURNAL_FROM_ENTRIES = 64
 # grows. The floor keeps a small snapshot from being rewritten every few vectors.
 EMBED_CACHE_COMPACT_ENTRIES = 256
 EMBED_CACHE_COMPACT_RATIO = 4
+
+# Opt-in binary snapshot format for the embedding cache (perf-040 S2). Off by
+# default: with no flag and no environment the snapshot stays the historical
+# JSON document, byte for byte. ``RHIZOMA_EMBEDDING_BINARY=1`` (or the
+# ``binary=True`` argument, which wins over the environment) makes new
+# snapshots a packed float32 container; the reader sniffs the magic, so a
+# legacy JSON cache keeps reading with the flag on and a binary snapshot keeps
+# reading with the flag off -- no forced migration in either direction. The
+# journal stays JSONL: it is a transient append log, and compaction folds it
+# into the snapshot in whatever format the flag asks for.
+EMBEDDING_BINARY_ENV = "RHIZOMA_EMBEDDING_BINARY"
+EMBEDDING_BINARY_MAGIC = b"RHZM"
+EMBEDDING_BINARY_VERSION = 1
+
+# The environment values that mean "on" for an opt-in flag. Anything else --
+# unset, blank, ``0``, ``off`` -- means off, matching the cache's rule that a
+# typo must not fail a search.
+ENV_FLAG_ON_VALUES = ("1", "true", "yes", "on")
+
+
+def _env_flag(value: Optional[str]) -> bool:
+    """Whether an environment value turns an opt-in flag on."""
+    return (value or "").strip().lower() in ENV_FLAG_ON_VALUES
+
+
+def _serialize_binary_cache(cache: Dict[str, Any]) -> bytes:
+    """The cache as one packed container: magic, version, count, entries.
+
+    Each entry is its key length, its UTF-8 key, its dimension and its
+    little-endian float32 values -- the same float32 precision the JSON
+    round-trip already had, at a quarter of the bytes per number. A value the
+    container cannot hold raises, which is what turns an unserialisable cache
+    into a failed write instead of a damaged file.
+    """
+    entries = list(cache.items())
+    out = bytearray()
+    out += EMBEDDING_BINARY_MAGIC
+    out += struct.pack("<II", EMBEDDING_BINARY_VERSION, len(entries))
+    for key, value in entries:
+        if not isinstance(key, str) or not key:
+            raise ValueError("binary cache keys must be non-empty strings")
+        if (
+            not isinstance(value, list)
+            or not value
+            or not all(
+                isinstance(item, (int, float)) and not isinstance(item, bool)
+                for item in value
+            )
+        ):
+            raise ValueError("binary cache values must be non-empty number lists")
+        key_bytes = key.encode("utf-8")
+        out += struct.pack("<I", len(key_bytes))
+        out += key_bytes
+        out += struct.pack("<I", len(value))
+        out += struct.pack(f"<{len(value)}f", *[float(item) for item in value])
+    return bytes(out)
+
+
+def _parse_binary_cache(raw: bytes) -> Optional[Dict[str, Any]]:
+    """A binary container as ``{key: [floats]}``, or ``None`` when unusable.
+
+    Every length is checked against the file before it is read, so a truncated
+    or forged container is an unusable snapshot -- an empty cache -- and never
+    a crash in the retrieval path. A trailing byte nobody accounted for makes
+    the whole file unusable: the container is exact, not prefix-tolerant.
+    """
+    if len(raw) < 12 or raw[: len(EMBEDDING_BINARY_MAGIC)] != EMBEDDING_BINARY_MAGIC:
+        return None
+    version, count = struct.unpack("<II", raw[4:12])
+    if version != EMBEDDING_BINARY_VERSION:
+        return None
+    position = 12
+    cache: Dict[str, Any] = {}
+    for _ in range(count):
+        if position + 4 > len(raw):
+            return None
+        (key_len,) = struct.unpack("<I", raw[position:position + 4])
+        position += 4
+        if position + key_len > len(raw):
+            return None
+        try:
+            key = raw[position:position + key_len].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        position += key_len
+        if position + 8 > len(raw):
+            return None
+        (dim,) = struct.unpack("<I", raw[position:position + 4])
+        position += 4
+        if dim == 0 or position + 4 * dim > len(raw):
+            return None
+        values = struct.unpack(f"<{dim}f", raw[position:position + 4 * dim])
+        position += 4 * dim
+        if not key:
+            return None
+        cache[key] = [float(value) for value in values]
+    if position != len(raw):
+        return None
+    return cache
 
 
 def _int_or_default(value: Any, default: int) -> int:
@@ -196,6 +296,23 @@ class _JsonFileCache:
             return loaded
         return None
 
+    def _decode(self, raw: bytes) -> Any:
+        """The file bytes as the loaded document.
+
+        The default is the historical JSON text; a subclass with another
+        container overrides this and lets a raise mean "unusable file".
+        """
+        return json.loads(raw.decode("utf-8"))
+
+    def _encode(self) -> bytes:
+        """The cache as the file bytes to write.
+
+        The default is the historical JSON document -- 2-space indent, no
+        trailing newline, exactly what ``json.dump(..., indent=2)`` wrote --
+        so an unflagged cache stays byte-identical.
+        """
+        return json.dumps(self._serialize(), indent=2).encode("utf-8")
+
     def _load_cache(self) -> None:
         """Load the cache, or start empty when it cannot be read.
 
@@ -207,11 +324,13 @@ class _JsonFileCache:
         if not self.cache_path:
             return
         try:
-            with open(self.cache_path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
+            with open(self.cache_path, "rb") as f:
+                raw = f.read()
+            loaded = self._decode(raw)
         except (OSError, ValueError):
             # OSError covers missing file, permission denied, a directory in the
-            # way; ValueError covers JSONDecodeError and undecodable bytes.
+            # way; ValueError covers JSONDecodeError, undecodable bytes and a
+            # damaged non-JSON container.
             self._cache = {}
             return
         restored = self._deserialize(loaded)
@@ -242,9 +361,10 @@ class _JsonFileCache:
         # no reader will mistake for the cache itself.
         temp_path = self.cache_path.with_name(f".{self.cache_path.name}.{os.getpid()}.tmp")
         try:
+            payload = self._encode()
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(temp_path, "w", encoding="utf-8") as f:
-                json.dump(self._serialize(), f, indent=2)
+            with open(temp_path, "wb") as f:
+                f.write(payload)
             os.replace(temp_path, self.cache_path)
         except (OSError, TypeError, ValueError):
             # Read-only volume, path blocked by a file, disk full, or a value
@@ -449,6 +569,7 @@ class EmbeddingStore(_JsonFileCache):
         *,
         compact_entries: Optional[int] = None,
         journal_from_entries: Optional[int] = None,
+        binary: Optional[bool] = None,
     ):
         """
         Args:
@@ -466,6 +587,13 @@ class EmbeddingStore(_JsonFileCache):
                 new vectors go to the journal instead of a whole-file rewrite.
                 Omitted means the module default; ``0`` journals from the first
                 vector.
+            binary: Opt-in binary snapshot format (perf-040 S2). Omitted means the
+                ``RHIZOMA_EMBEDDING_BINARY`` environment decides; an explicit
+                ``True``/``False`` wins over it. With it off -- the default -- the
+                snapshot stays the historical JSON document, byte for byte. With it
+                on, new snapshots are packed float32 containers and the reader
+                still falls back to JSON for legacy files, so neither direction
+                forces a migration.
         """
         configured = compact_entries
         if configured is None:
@@ -477,7 +605,31 @@ class EmbeddingStore(_JsonFileCache):
         self.journal_from_entries = (
             threshold if threshold >= 0 else EMBED_CACHE_JOURNAL_FROM_ENTRIES
         )
+        if binary is None:
+            binary = _env_flag(os.environ.get(EMBEDDING_BINARY_ENV))
+        self.binary_enabled = bool(binary)
         super().__init__(cache_path)
+
+    def _decode(self, raw: bytes) -> Any:
+        """The snapshot as a loaded document: binary container or legacy JSON.
+
+        The magic decides, not the flag: a file this build wrote in binary
+        reads with the flag off, and a legacy JSON file reads with it on.
+        A container whose bytes do not add up is a raise, which the loader
+        turns into an empty cache -- the cache's standing rule for damage.
+        """
+        if raw.startswith(EMBEDDING_BINARY_MAGIC):
+            parsed = _parse_binary_cache(raw)
+            if parsed is None:
+                raise ValueError("binary embedding cache snapshot is damaged")
+            return parsed
+        return super()._decode(raw)
+
+    def _encode(self) -> bytes:
+        """The snapshot bytes: the binary container when opted in, JSON otherwise."""
+        if self.binary_enabled:
+            return _serialize_binary_cache(self._cache)
+        return super()._encode()
 
     def _persist_new(self, entries: List[Tuple[str, Any]]) -> None:
         """Persist the vectors this call paid for, incrementally once it pays.

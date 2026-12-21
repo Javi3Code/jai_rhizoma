@@ -80,6 +80,19 @@ rather than JSON text, round-trips exact to float32 precision through
 ``vector(key)``, and is ``NULL`` when the record carries none. The blob is 4
 bytes per dimension, smaller than the JSON encoding of the same vector.
 
+Opt-in storage formats (perf-040 S2): ``LocalStore(path, quantize_vectors=True)``
+stores the ``vector`` blob as an int8 quantization -- one scale factor per
+vector (largest magnitude / 127), signed bytes on the grid, dequantized on
+read, worst-case error half a grid step -- and ``compress_content=True`` stores
+``content`` as a magic-prefixed zlib blob. Either flag stamps the store at
+``OPTIMIZED_SCHEMA_VERSION`` (2) in ``PRAGMA user_version``; rows carry
+per-row markers (a one-byte vector tag, the content magic) so a version-2 store
+reads with default flags too. A version-1 store opened by an
+optimization-enabled store migrates in place on a writable open (same
+transaction as the version bump); an unknown version still refuses loudly.
+With both flags off -- the default -- the store stays at ``SCHEMA_VERSION``
+(1) with the exact historical bytes and behavior.
+
 Maintenance, mirroring the shipped maintenance surfaces' conventions:
 ``stats()`` reports counts, file size, schema version and pragmas as data;
 ``verify()`` runs the SQLite integrity check plus row-count consistency
@@ -119,6 +132,7 @@ import os
 import sqlite3
 import struct
 import time
+import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -128,10 +142,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from memory_stack import Observation, _validate_affective
 
 __all__ = [
+    "CONTENT_COMPRESSION_MAGIC",
     "DEFAULT_NAME",
+    "OPTIMIZED_SCHEMA_VERSION",
     "RESET_REFUSAL_MESSAGE",
     "SCHEMA_VERSION",
+    "SUPPORTED_SCHEMA_VERSIONS",
     "TABLE_NAME",
+    "VECTOR_FORMAT_FLOAT32",
+    "VECTOR_FORMAT_INT8",
     "LocalStore",
     "LocalStoreCompactReport",
     "LocalStoreDeleteReport",
@@ -144,6 +163,29 @@ __all__ = [
 # The one documented schema version of this store. Tracked in
 # ``PRAGMA user_version``; any other stored version refuses loudly.
 SCHEMA_VERSION: int = 1
+
+# The optimized storage format (perf-040 S2): the same table, but rows carry
+# per-row format markers -- a one-byte tag on the ``vector`` blob (0 = the
+# historical float32 payload, 1 = int8 quantization with its per-vector
+# scale) and a magic prefix on compressed ``content``. A store is only stamped
+# with this version when an optimization flag is on, so the default store
+# stays at ``SCHEMA_VERSION`` with byte-identical rows; readers decode by the
+# stored version and the row markers, never by constructor flags, so a
+# version-2 store reads with default flags too.
+OPTIMIZED_SCHEMA_VERSION: int = 2
+
+# The versions this build reads. Anything else -- 0, 99, a newer one --
+# refuses loudly, the shipped convention.
+SUPPORTED_SCHEMA_VERSIONS: Tuple[int, ...] = (SCHEMA_VERSION, OPTIMIZED_SCHEMA_VERSION)
+
+# The prefix of a zlib-compressed ``content`` value. Plain text content stays
+# ``str``; a compressed row is a ``bytes`` blob carrying this magic, so the
+# two are told apart by the stored type and the prefix, never by a flag.
+CONTENT_COMPRESSION_MAGIC: bytes = b"RZC1"
+
+# The one-byte format markers of a version-2 ``vector`` blob.
+VECTOR_FORMAT_FLOAT32: int = 0
+VECTOR_FORMAT_INT8: int = 1
 
 # The single table of the store.
 TABLE_NAME: str = "observations"
@@ -360,6 +402,8 @@ class LocalStore:
         *,
         name: str = DEFAULT_NAME,
         clock: Optional[Callable[[], float]] = None,
+        quantize_vectors: bool = False,
+        compress_content: bool = False,
     ) -> None:
         if not isinstance(path, (str, Path)) or not str(path).strip():
             raise ValueError(
@@ -371,9 +415,22 @@ class LocalStore:
             )
         if clock is not None and not callable(clock):
             raise ValueError("local store clock must be a callable")
+        if not isinstance(quantize_vectors, bool) or not isinstance(
+            compress_content, bool
+        ):
+            raise ValueError(
+                "local store optimization flags must be booleans"
+            )
         self._name = name
         self._path = Path(path)
         self._clock: Callable[[], float] = clock if clock is not None else time.time
+        # Opt-in storage optimizations (perf-040 S2). They decide the write
+        # format of new rows and stamp the store at ``OPTIMIZED_SCHEMA_VERSION``;
+        # with both off -- the default -- the store is version 1 with the exact
+        # historical bytes. Reads never consult them: decoding follows the
+        # stored version and the row markers.
+        self._quantize_vectors = quantize_vectors
+        self._compress_content = compress_content
         self._conn: Optional[sqlite3.Connection] = None
 
     # --- port surface ---------------------------------------------------------
@@ -396,14 +453,14 @@ class LocalStore:
             raise ValueError("local store read needs a string key")
         if not self._path.is_file():
             return ()
-        with self._ro_connection() as conn:
+        with self._ro_connection() as (conn, version):
             row = conn.execute(
                 f"SELECT {SELECT_COLUMNS} FROM {TABLE_NAME} WHERE key = ?",
                 (key,),
             ).fetchone()
         if row is None:
             return ()
-        return (self._row_to_observation(row),)
+        return (self._row_to_observation(row, version),)
 
     def observations(self) -> List[Observation]:
         """Every stored observation, in deterministic ``key`` order. Read-only.
@@ -417,11 +474,11 @@ class LocalStore:
         """
         if not self._path.is_file():
             return []
-        with self._ro_connection() as conn:
+        with self._ro_connection() as (conn, version):
             rows = conn.execute(
                 f"SELECT {SELECT_COLUMNS} FROM {TABLE_NAME} ORDER BY key ASC"
             ).fetchall()
-        return [self._row_to_observation(row) for row in rows]
+        return [self._row_to_observation(row, version) for row in rows]
 
     def write(self, items: Iterable) -> int:
         """Store *items*; return how many were accepted.
@@ -446,8 +503,11 @@ class LocalStore:
             seen.add(row[0])
         stamp = self._iso()
         conn = self._rw_connection()
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
         for row in prepared:
-            conn.execute(UPSERT_SQL, row + (stamp, stamp))
+            conn.execute(
+                UPSERT_SQL, self._encode_row(row, version) + (stamp, stamp)
+            )
         conn.commit()
         return len(batch)
 
@@ -491,7 +551,7 @@ class LocalStore:
             raise ValueError("local store read needs a string key")
         if not self._path.is_file():
             return None
-        with self._ro_connection() as conn:
+        with self._ro_connection() as (conn, version):
             row = conn.execute(
                 f"SELECT vector FROM {TABLE_NAME} WHERE key = ?", (key,)
             ).fetchone()
@@ -500,12 +560,47 @@ class LocalStore:
         blob = row[0]
         if blob is None:
             return None
-        if not isinstance(blob, (bytes, bytearray)) or len(blob) == 0 or len(blob) % 4 != 0:
+        if not isinstance(blob, (bytes, bytearray)) or len(blob) == 0:
+            raise ValueError(
+                f"local store vector for key {key!r} is damaged"
+            )
+        blob = bytes(blob)
+        if version == OPTIMIZED_SCHEMA_VERSION:
+            return self._decode_vector_blob(blob, key)
+        if len(blob) % 4 != 0:
             raise ValueError(
                 f"local store vector for key {key!r} is damaged"
             )
         count = len(blob) // 4
-        return struct.unpack(f"<{count}f", bytes(blob))
+        return struct.unpack(f"<{count}f", blob)
+
+    @staticmethod
+    def _decode_vector_blob(blob: bytes, key: str) -> Tuple[float, ...]:
+        """A version-2 vector blob as floats, dequantized when quantized.
+
+        The one-byte marker decides: ``0`` is the historical float32 payload,
+        ``1`` is an int8 quantization whose per-vector scale multiplies the
+        signed bytes back into floats. A blob that is neither refuses loudly.
+        """
+        tag = blob[0]
+        if tag == VECTOR_FORMAT_FLOAT32:
+            payload = blob[1:]
+            if len(payload) == 0 or len(payload) % 4 != 0:
+                raise ValueError(
+                    f"local store vector for key {key!r} is damaged"
+                )
+            return struct.unpack(f"<{len(payload) // 4}f", payload)
+        if tag == VECTOR_FORMAT_INT8:
+            if len(blob) < 5:
+                raise ValueError(
+                    f"local store vector for key {key!r} is damaged"
+                )
+            (scale,) = struct.unpack("<f", blob[1:5])
+            quantized = struct.unpack(f"<{len(blob) - 5}b", blob[5:])
+            return tuple(value * scale for value in quantized)
+        raise ValueError(
+            f"local store vector for key {key!r} is damaged"
+        )
 
     def metadata(self, key: str) -> Optional[Dict[str, Any]]:
         """The stored metadata mapping for *key*, or ``None`` when absent.
@@ -517,7 +612,7 @@ class LocalStore:
             raise ValueError("local store read needs a string key")
         if not self._path.is_file():
             return None
-        with self._ro_connection() as conn:
+        with self._ro_connection() as (conn, _version):
             row = conn.execute(
                 f"SELECT metadata FROM {TABLE_NAME} WHERE key = ?", (key,)
             ).fetchone()
@@ -561,8 +656,8 @@ class LocalStore:
                 rows=0,
                 vector_rows=0,
             )
-        with self._ro_connection() as conn:
-            schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        with self._ro_connection() as (conn, version):
+            schema_version = version
             journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
             rows = conn.execute(
                 f"SELECT COUNT(*) FROM {TABLE_NAME}"
@@ -605,7 +700,7 @@ class LocalStore:
         mismatches = 0
         bad_vectors = 0
         try:
-            with self._ro_connection() as conn:
+            with self._ro_connection() as (conn, version):
                 integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
                 rows = conn.execute(
                     f"SELECT COUNT(*) FROM {TABLE_NAME}"
@@ -613,10 +708,20 @@ class LocalStore:
                 mismatches = conn.execute(
                     f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE key <> id"
                 ).fetchone()[0]
-                bad_vectors = conn.execute(
-                    f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE vector IS NOT NULL "
-                    "AND (length(vector) = 0 OR length(vector) % 4 <> 0)"
-                ).fetchone()[0]
+                if version == OPTIMIZED_SCHEMA_VERSION:
+                    bad_vectors = conn.execute(
+                        f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE vector IS NOT NULL "
+                        "AND (length(vector) = 0 "
+                        "OR substr(vector, 1, 1) NOT IN (x'00', x'01') "
+                        "OR (substr(vector, 1, 1) = x'00' "
+                        "AND (length(vector) - 1) % 4 <> 0) "
+                        "OR (substr(vector, 1, 1) = x'01' AND length(vector) < 5))"
+                    ).fetchone()[0]
+                else:
+                    bad_vectors = conn.execute(
+                        f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE vector IS NOT NULL "
+                        "AND (length(vector) = 0 OR length(vector) % 4 <> 0)"
+                    ).fetchone()[0]
         except sqlite3.Error as exc:
             errors.append(f"the store could not be read: {exc}")
         except ValueError as exc:
@@ -745,7 +850,7 @@ class LocalStore:
             ) from exc
         try:
             version = source_conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != SCHEMA_VERSION:
+            if version not in SUPPORTED_SCHEMA_VERSIONS:
                 raise ValueError(
                     f"local store backup {str(source)!r} has unsupported "
                     f"version {version!r}; this build reads version "
@@ -853,12 +958,163 @@ class LocalStore:
     def _check_version(self, conn: sqlite3.Connection) -> None:
         """The loud unknown-version gate, the shipped refusal convention."""
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version != SCHEMA_VERSION:
+        if version not in SUPPORTED_SCHEMA_VERSIONS:
             raise ValueError(
                 f"local store file {str(self._path)!r} has unsupported "
                 f"version {version!r}; this build reads version "
                 f"{SCHEMA_VERSION}"
             )
+
+    def _optimizations_enabled(self) -> bool:
+        """Whether this store writes the optimized envelope."""
+        return self._quantize_vectors or self._compress_content
+
+    def _migrate_to_optimized(self, conn: sqlite3.Connection) -> None:
+        """Rewrite a version-1 store into the optimized envelope, in place.
+
+        The migration path the version gate promises (perf-040 S2): a
+        version-1 file opened by a store with an optimization flag on is
+        re-encoded on a writable open -- vectors gain their one-byte format
+        marker (int8 with its per-vector scale when quantization is on, the
+        historical float32 payload otherwise) and content is compressed when
+        asked for -- and ``PRAGMA user_version`` moves to
+        ``OPTIMIZED_SCHEMA_VERSION`` in the same transaction, so an
+        interrupted migration leaves the store at version 1 with its old
+        bytes, never half-migrated. A damaged vector blob refuses loudly here
+        rather than being carried into the new format.
+        """
+        rows = conn.execute(
+            f"SELECT {SELECT_COLUMNS} FROM {TABLE_NAME} ORDER BY key ASC"
+        ).fetchall()
+        for row in rows:
+            key = row[0]
+            content = row[3]
+            new_content = (
+                self._encode_content(content) if self._compress_content else content
+            )
+            conn.execute(
+                f"UPDATE {TABLE_NAME} SET content = ?, vector = ? WHERE key = ?",
+                (new_content, self._migrate_vector_blob(row[10]), key),
+            )
+        conn.execute(f"PRAGMA user_version={OPTIMIZED_SCHEMA_VERSION}")
+        conn.commit()
+
+    def _migrate_vector_blob(self, blob: Optional[bytes]) -> Optional[bytes]:
+        """A version-1 float32 blob as a version-2 marked blob."""
+        if blob is None:
+            return None
+        if (
+            not isinstance(blob, (bytes, bytearray))
+            or len(blob) == 0
+            or len(blob) % 4 != 0
+        ):
+            raise ValueError(
+                "local store migration found a damaged vector blob"
+            )
+        values = struct.unpack(f"<{len(blob) // 4}f", bytes(blob))
+        return self._encode_vector(tuple(values))
+
+    def _encode_content(self, content: str) -> Union[str, bytes]:
+        """Content as stored: plain text, or a magic-prefixed zlib blob."""
+        if not self._compress_content:
+            return content
+        return CONTENT_COMPRESSION_MAGIC + zlib.compress(content.encode("utf-8"))
+
+    @staticmethod
+    def _decode_content(value: Any, version: int) -> str:
+        """A stored content value as text, decompressing when marked.
+
+        Version 1 stores plain text, as always. A version-2 row is either
+        plain text or a magic-prefixed zlib blob; anything else is damage and
+        refuses loudly.
+        """
+        if version != OPTIMIZED_SCHEMA_VERSION:
+            return value
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (bytes, bytearray)) and bytes(value).startswith(
+            CONTENT_COMPRESSION_MAGIC
+        ):
+            return zlib.decompress(
+                bytes(value)[len(CONTENT_COMPRESSION_MAGIC):]
+            ).decode("utf-8")
+        raise ValueError(
+            "local store content column is damaged: neither plain text "
+            "nor a compressed blob"
+        )
+
+    def _encode_vector(
+        self, vector: Optional[Tuple[float, ...]]
+    ) -> Optional[bytes]:
+        """A vector as its version-2 marked blob, quantized when opted in.
+
+        Quantization is per vector: the scale is the vector's largest
+        magnitude over 127, each value rounds onto the ``[-127, 127]`` grid
+        and dequantizes back through the same scale, so the worst-case error
+        is half a grid step (``scale / 2``). With the flag off the payload is
+        the historical float32 bytes behind a zero marker.
+        """
+        if vector is None:
+            return None
+        if not self._quantize_vectors:
+            return bytes([VECTOR_FORMAT_FLOAT32]) + struct.pack(
+                f"<{len(vector)}f", *vector
+            )
+        magnitude = max((abs(value) for value in vector), default=0.0)
+        scale = magnitude / 127.0 if magnitude > 0.0 else 1.0
+        quantized = [
+            max(-127, min(127, int(round(value / scale)))) for value in vector
+        ]
+        return (
+            bytes([VECTOR_FORMAT_INT8])
+            + struct.pack("<f", scale)
+            + struct.pack(f"<{len(quantized)}b", *quantized)
+        )
+
+    def _encode_row(self, row: Tuple, version: int) -> Tuple:
+        """One validated row as upsert bytes for the store's stored version.
+
+        Version 1 is the historical encoding, byte for byte: plain text
+        content and a raw little-endian float32 vector blob. Version 2 is the
+        optimized envelope: content compressed when the store opts in, and
+        vectors carrying their one-byte format marker, so a version-2 store
+        can hold either kind and a reader needs no flags to decode it.
+        """
+        (
+            key,
+            key_id,
+            title,
+            content,
+            source,
+            tags,
+            valid_from,
+            salience,
+            valence,
+            metadata_text,
+            vector,
+        ) = row
+        if version == OPTIMIZED_SCHEMA_VERSION:
+            content = self._encode_content(content)
+            vector_blob = self._encode_vector(vector)
+        else:
+            vector_blob = (
+                struct.pack(f"<{len(vector)}f", *vector)
+                if vector is not None
+                else None
+            )
+        return (
+            key,
+            key_id,
+            title,
+            content,
+            source,
+            tags,
+            valid_from,
+            salience,
+            valence,
+            metadata_text,
+            vector_blob,
+        )
 
     def _rw_connection(self) -> sqlite3.Connection:
         """The writable connection, opening (and initializing) the file on demand.
@@ -876,8 +1132,16 @@ class LocalStore:
         conn.execute("PRAGMA foreign_keys=ON")
         if existed:
             self._check_version(conn)
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION and self._optimizations_enabled():
+                self._migrate_to_optimized(conn)
         else:
-            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            stamped = (
+                OPTIMIZED_SCHEMA_VERSION
+                if self._optimizations_enabled()
+                else SCHEMA_VERSION
+            )
+            conn.execute(f"PRAGMA user_version={stamped}")
             conn.execute(SCHEMA_SQL)
             conn.commit()
         self._conn = conn
@@ -890,19 +1154,19 @@ class LocalStore:
             self._path = path
             self._conn: Optional[sqlite3.Connection] = None
 
-        def __enter__(self) -> sqlite3.Connection:
+        def __enter__(self) -> Tuple[sqlite3.Connection, int]:
             self._conn = sqlite3.connect(
                 self._path.resolve().as_uri() + "?mode=ro", uri=True
             )
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != SCHEMA_VERSION:
+            if version not in SUPPORTED_SCHEMA_VERSIONS:
                 self._conn.close()
                 raise ValueError(
                     f"local store file {str(self._path)!r} has unsupported "
                     f"version {version!r}; this build reads version "
                     f"{SCHEMA_VERSION}"
                 )
-            return self._conn
+            return self._conn, version
 
         def __exit__(self, exc_type, exc, tb) -> None:
             if self._conn is not None:
@@ -1010,9 +1274,6 @@ class LocalStore:
                 f"local store write: metadata for key {key!r} must be "
                 f"JSON-serializable: {exc}"
             ) from exc
-        vector_blob = (
-            struct.pack(f"<{len(vector)}f", *vector) if vector is not None else None
-        )
         return (
             key,
             key,
@@ -1024,15 +1285,15 @@ class LocalStore:
             salience,
             valence,
             metadata_text,
-            vector_blob,
+            vector,
         )
 
-    def _row_to_observation(self, row: Tuple) -> Observation:
+    def _row_to_observation(self, row: Tuple, version: int) -> Observation:
         """One stored row as an ``Observation``; the column mapping above is the contract."""
         return Observation(
             id=row[1],
             title=row[2],
-            content=row[3],
+            content=self._decode_content(row[3], version),
             source=row[4],
             tags=tuple(json.loads(row[5])),
             valid_from=row[6],
