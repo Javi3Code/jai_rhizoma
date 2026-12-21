@@ -31,6 +31,16 @@ Every connection sets the documented pragmas ``journal_mode=WAL`` and
 ``foreign_keys=ON``. This module never calls ``enable_load_extension``:
 sqlite-vec stays rejected as a dependency (S23(e)).
 
+Derived TAG facets (perf-040 S3): alongside ``observations`` the store keeps
+a derived table ``tags(tag, key)`` -- one row per canonical tag slug and key,
+with an index on ``tag`` -- populated and kept in sync on every observation
+write/update/delete in the same transaction, plus an in-memory inverted index
+(``keys_for_tags`` / ``tag_index``) for the standalone candidate path. It is
+derived data, rebuildable from the ``observations`` ``tags`` column at any
+time (a legacy store is backfilled on the first writable open, and a
+read-only open of a legacy store answers through the rebuild fallback), so it
+never carries the schema version and the observation bytes stay untouched.
+
 Record shape and column mapping (``observations`` table), compatible with the
 shipped observation row shape (``memory_stack._observation_to_row``):
 
@@ -137,8 +147,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
+from candidate_store import normalize_tag_slug
 from memory_stack import Observation, _validate_affective
 
 __all__ = [
@@ -149,6 +160,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "SUPPORTED_SCHEMA_VERSIONS",
     "TABLE_NAME",
+    "TAGS_TABLE_NAME",
     "VECTOR_FORMAT_FLOAT32",
     "VECTOR_FORMAT_INT8",
     "LocalStore",
@@ -189,6 +201,16 @@ VECTOR_FORMAT_INT8: int = 1
 
 # The single table of the store.
 TABLE_NAME: str = "observations"
+
+# The derived facet table (perf-040 S3): one row per (tag slug, key), the
+# inverted index of the ``tags`` column kept in sync on every observation
+# write/update/delete in the same transaction. It is derived data --
+# rebuildable from ``observations`` at any time (the source rows stay
+# authoritative, derived RNA) -- so it never carries the schema version and a
+# legacy store without it is backfilled on the first writable open. Tags are
+# stored as canonical slugs (``candidate_store.normalize_tag_slug``, the
+# shared slug precedent), so "Deploy Ops" and "#deploy-ops" are one tag.
+TAGS_TABLE_NAME: str = "tags"
 
 # The advisory default adapter name; a host registers it under any name it
 # chooses through ``memory_stack.register_adapter``.
@@ -257,6 +279,23 @@ SELECT_COLUMNS: str = (
     "key, id, title, content, source, tags, valid_from, "
     "salience, valence, metadata, vector, created_at, updated_at"
 )
+
+# The derived facet table and its index on tag, created idempotently on the
+# first writable open (a legacy store is backfilled there too).
+TAGS_SCHEMA_SQL: str = f"""
+CREATE TABLE IF NOT EXISTS {TAGS_TABLE_NAME} (
+    tag TEXT NOT NULL,
+    key TEXT NOT NULL
+)
+"""
+
+TAGS_INDEX_SQL: str = f"""
+CREATE INDEX IF NOT EXISTS tags_tag_idx ON {TAGS_TABLE_NAME}(tag)
+"""
+
+TAGS_INSERT_SQL: str = f"""
+INSERT INTO {TAGS_TABLE_NAME} (tag, key) VALUES (?, ?)
+"""
 
 
 @dataclass(frozen=True)
@@ -382,6 +421,29 @@ def _is_real_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _tag_slugs(tags_json: str) -> List[str]:
+    """The canonical slugs of one stored ``tags`` column, deduplicated in order.
+
+    The column is the canonical JSON list ``_prepare`` wrote; an unreadable
+    value yields no slugs (the facet index simply misses that row, and the
+    rebuild fallback keeps the observations themselves authoritative).
+    """
+    try:
+        tags = json.loads(tags_json)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(tags, list):
+        return []
+    slugs: List[str] = []
+    seen: Set[str] = set()
+    for tag in tags:
+        slug = normalize_tag_slug(tag)
+        if slug and slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return slugs
+
+
 class LocalStore:
     """The opt-in local persistence piece, shaped as the shipped ``MemoryPort``.
 
@@ -432,6 +494,11 @@ class LocalStore:
         self._quantize_vectors = quantize_vectors
         self._compress_content = compress_content
         self._conn: Optional[sqlite3.Connection] = None
+        # The in-memory inverted facet index (tag slug -> key set) for the
+        # standalone candidate path: derived data, built on demand from the
+        # ``tags`` table (or rebuilt from ``observations`` on a legacy store)
+        # and invalidated on every mutation.
+        self._tag_index_cache: Optional[Dict[str, Set[str]]] = None
 
     # --- port surface ---------------------------------------------------------
 
@@ -462,7 +529,7 @@ class LocalStore:
             return ()
         return (self._row_to_observation(row, version),)
 
-    def observations(self) -> List[Observation]:
+    def observations(self, keys: Optional[Iterable[str]] = None) -> List[Observation]:
         """Every stored observation, in deterministic ``key`` order. Read-only.
 
         The standalone candidate path (audit-2026-12 S4) scores the whole store,
@@ -471,14 +538,152 @@ class LocalStore:
         like ``EngramSource.corpus``'s ``ORDER BY id``. A missing file is an
         empty list and creates nothing; an unknown schema version refuses loudly
         before any read, the same gate ``read`` applies.
+
+        *keys* (perf-040 S3) restricts the read to those keys -- the tagged
+        subset the deterministic facet filter names -- still in ``key`` order,
+        skipping keys the store does not hold. ``None`` (the default) keeps the
+        historical whole-store read exactly as it was.
         """
         if not self._path.is_file():
             return []
         with self._ro_connection() as (conn, version):
-            rows = conn.execute(
-                f"SELECT {SELECT_COLUMNS} FROM {TABLE_NAME} ORDER BY key ASC"
-            ).fetchall()
+            if keys is None:
+                rows = conn.execute(
+                    f"SELECT {SELECT_COLUMNS} FROM {TABLE_NAME} ORDER BY key ASC"
+                ).fetchall()
+            else:
+                key_list = [str(key) for key in keys]
+                if not key_list:
+                    return []
+                placeholders = ", ".join("?" for _ in key_list)
+                rows = conn.execute(
+                    f"SELECT {SELECT_COLUMNS} FROM {TABLE_NAME} "
+                    f"WHERE key IN ({placeholders}) ORDER BY key ASC",
+                    key_list,
+                ).fetchall()
         return [self._row_to_observation(row, version) for row in rows]
+
+    # --- derived TAG facets (perf-040 S3) ------------------------------------
+
+    def keys_for_tags(self, tags: Iterable[str]) -> Set[str]:
+        """The keys of the observations carrying every given tag (AND).
+
+        The deterministic facet lookup the standalone candidate path uses to
+        turn a ``#tag`` query into a subset scan: each tag is normalized with
+        the canonical slug rule (``candidate_store.normalize_tag_slug``), the
+        in-memory inverted index answers each slug, and the result is the
+        intersection -- multiple tags combine with AND. An unknown tag is the
+        empty set, never an error; a missing store file answers empty and
+        creates nothing. A legacy store without the derived table is answered
+        through the rebuild fallback, so the facet works on old files too.
+        """
+        slugs: List[str] = []
+        seen: Set[str] = set()
+        for tag in tags or ():
+            slug = normalize_tag_slug(tag)
+            if slug and slug not in seen:
+                seen.add(slug)
+                slugs.append(slug)
+        if not slugs or not self._path.is_file():
+            return set()
+        index = self._tag_index()
+        result: Optional[Set[str]] = None
+        for slug in slugs:
+            keys = index.get(slug)
+            if keys is None:
+                return set()
+            result = keys if result is None else (result & keys)
+        return set(result) if result else set()
+
+    def tag_index(self) -> Dict[str, frozenset]:
+        """The in-memory inverted facet index: tag slug -> frozenset of keys.
+
+        Derived data, built on demand from the ``tags`` table (or rebuilt from
+        the ``observations`` ``tags`` column on a legacy store) and invalidated
+        on every mutation. A read-only view: mutating it does nothing.
+        """
+        return {
+            slug: frozenset(keys) for slug, keys in self._tag_index().items()
+        }
+
+    def _tag_index(self) -> Dict[str, Set[str]]:
+        if self._tag_index_cache is None:
+            self._tag_index_cache = self._build_tag_index()
+        return self._tag_index_cache
+
+    def _build_tag_index(self) -> Dict[str, Set[str]]:
+        """The inverted index, from the derived table or the rebuild fallback.
+
+        The ``tags`` table when the store carries it; otherwise (a legacy file
+        never written since the facet existed, opened read-only) the index is
+        rebuilt from the ``observations`` ``tags`` column -- the same slugs,
+        the same key sets, one scan.
+        """
+        index: Dict[str, Set[str]] = {}
+        with self._ro_connection() as (conn, _version):
+            exists = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name = ?",
+                (TAGS_TABLE_NAME,),
+            ).fetchone()
+            if exists is not None:
+                for tag, key in conn.execute(
+                    f"SELECT tag, key FROM {TAGS_TABLE_NAME}"
+                ):
+                    index.setdefault(tag, set()).add(key)
+                return index
+            rows = conn.execute(
+                f"SELECT key, tags FROM {TABLE_NAME}"
+            ).fetchall()
+        for key, tags_json in rows:
+            for slug in _tag_slugs(tags_json):
+                index.setdefault(slug, set()).add(key)
+        return index
+
+    def _ensure_tags_table(self, conn: sqlite3.Connection) -> None:
+        """Create the derived facet table when missing, and backfill it.
+
+        Idempotent and cheap when the table exists. A legacy store (written
+        before the facet existed) gets the table on its first writable open,
+        backfilled from every stored observation in the same transaction, so
+        the derived table is always complete -- never a partial index that
+        would silently drop the old rows from a ``#tag`` query.
+        """
+        exists = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name = ?",
+            (TAGS_TABLE_NAME,),
+        ).fetchone()
+        if exists is not None:
+            return
+        conn.execute(TAGS_SCHEMA_SQL)
+        conn.execute(TAGS_INDEX_SQL)
+        rows = conn.execute(f"SELECT key, tags FROM {TABLE_NAME}").fetchall()
+        conn.executemany(
+            TAGS_INSERT_SQL,
+            [
+                (slug, key)
+                for key, tags_json in rows
+                for slug in _tag_slugs(tags_json)
+            ],
+        )
+        conn.commit()
+
+    def _sync_tags(self, conn: sqlite3.Connection, key: str, tags_json: str) -> None:
+        """Keep the derived facet rows of *key* in step with its row.
+
+        The key's old tag rows go and its new ones come, in the caller's
+        transaction: after a write the table mirrors the ``tags`` column
+        exactly, and an update that drops a tag drops its facet row too.
+        """
+        conn.execute(
+            f"DELETE FROM {TAGS_TABLE_NAME} WHERE key = ?", (key,)
+        )
+        slugs = _tag_slugs(tags_json)
+        if slugs:
+            conn.executemany(
+                TAGS_INSERT_SQL, [(slug, key) for slug in slugs]
+            )
 
     def write(self, items: Iterable) -> int:
         """Store *items*; return how many were accepted.
@@ -508,7 +713,11 @@ class LocalStore:
             conn.execute(
                 UPSERT_SQL, self._encode_row(row, version) + (stamp, stamp)
             )
+            # The derived facet table follows the row in the same transaction
+            # (perf-040 S3): the key's old tag rows go, its new ones come.
+            self._sync_tags(conn, row[0], row[5])
         conn.commit()
+        self._tag_index_cache = None
         return len(batch)
 
     def delete(self, key: str) -> LocalStoreDeleteReport:
@@ -533,7 +742,13 @@ class LocalStore:
             f"DELETE FROM {TABLE_NAME} WHERE key = ?", (key,)
         )
         removed = cursor.rowcount
+        # The derived facet rows follow the observation in the same
+        # transaction (perf-040 S3).
+        conn.execute(
+            f"DELETE FROM {TAGS_TABLE_NAME} WHERE key = ?", (key,)
+        )
         conn.commit()
+        self._tag_index_cache = None
         return LocalStoreDeleteReport(
             path=str(self._path),
             key=key,
@@ -917,6 +1132,17 @@ class LocalStore:
                 stale.unlink()
             except OSError:
                 pass
+        # The derived facet table must exist and be complete for the restored
+        # contents (perf-040 S3): a backup from a pre-facet build carries no
+        # ``tags`` table, so it is created and backfilled from the restored
+        # observations here, before the report.
+        facet_conn = sqlite3.connect(str(self._path))
+        try:
+            facet_conn.execute("PRAGMA journal_mode=WAL")
+            self._ensure_tags_table(facet_conn)
+        finally:
+            facet_conn.close()
+        self._tag_index_cache = None
         return LocalStoreRestoreReport(
             path=str(self._path),
             rows=rows,
@@ -943,7 +1169,11 @@ class LocalStore:
             f"SELECT COUNT(*) FROM {TABLE_NAME}"
         ).fetchone()[0]
         conn.execute(f"DELETE FROM {TABLE_NAME}")
+        # The derived facet rows are purged with the observations they index
+        # (perf-040 S3), in the same transaction.
+        conn.execute(f"DELETE FROM {TAGS_TABLE_NAME}")
         conn.commit()
+        self._tag_index_cache = None
         return LocalStoreResetReport(
             path=str(self._path),
             rows_removed=rows_removed,
@@ -1144,6 +1374,11 @@ class LocalStore:
             conn.execute(f"PRAGMA user_version={stamped}")
             conn.execute(SCHEMA_SQL)
             conn.commit()
+        # The derived facet table (perf-040 S3) exists on every writable open:
+        # created for a new store, backfilled for a legacy one, a no-op once
+        # it is there. It is derived data, so it never moves the schema
+        # version and the observation bytes stay exactly as they were.
+        self._ensure_tags_table(conn)
         self._conn = conn
         return conn
 

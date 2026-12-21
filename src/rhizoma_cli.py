@@ -654,9 +654,18 @@ def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, A
     after the ranking stages, and a wider pool is exactly what the MCP route's
     pool-width over-fetch exists for. An unavailable store is the loud remedy,
     never an empty list.
+
+    Deterministic TAG facets (perf-040 S3): ``#tag`` tokens are parsed out of
+    the query with the core parser before any scoring runs -- the tokens never
+    reach ``query_terms`` -- and the scan is restricted to the tagged subset
+    through the store's derived facet index, so a tagged query scores the
+    subset, never the whole store. The rows carry the observations' ``tags``
+    so the core's pre-ranking filter sees the same subset the scan did. A
+    tag-free query keeps the historical whole-store read, byte for byte.
     """
     import local_store
     from candidate_store import Candidate, candidate_row, query_terms
+    from rhizoma_core import parse_query_tags
 
     store = local_store.LocalStore(store_path)
     try:
@@ -680,9 +689,16 @@ def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, A
                 f"{', '.join(str(v) for v in local_store.SUPPORTED_SCHEMA_VERSIONS)}",
             )
         )
-    terms = query_terms(query)
+    semantic_query, query_tags = parse_query_tags(query)
+    terms = query_terms(semantic_query)
     try:
-        stored = store.observations()
+        if query_tags:
+            # The deterministic facet filter (perf-040 S3): the scan is
+            # restricted to the tagged subset before any scoring runs.
+            keys = store.keys_for_tags(query_tags)
+            stored = store.observations(keys=sorted(keys))
+        else:
+            stored = store.observations()
     except Exception as exc:
         raise ValueError(
             _standalone_remedy(store_path, f"{type(exc).__name__}: {exc}")
@@ -696,7 +712,11 @@ def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, A
             (
                 candidate_row(
                     Candidate(
-                        id=obs.id, title=obs.title, content=obs.content, score=score
+                        id=obs.id,
+                        title=obs.title,
+                        content=obs.content,
+                        score=score,
+                        tags=obs.tags,
                     )
                 ),
                 position,

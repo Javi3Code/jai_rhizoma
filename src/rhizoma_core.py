@@ -9,6 +9,7 @@ module name stays importable as a re-export shim (S4).
 import heapq
 import math
 import os
+import re
 import warnings
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -16,6 +17,7 @@ from candidate_store import (
     CompiledScopeFilter,
     compile_scope_filter,
     normalize_scope,
+    normalize_tag_slug,
     scope_matches as _scope_rule,
 )
 from providers import Provider, NaNProvider, KeywordProvider, OpenAIProvider
@@ -57,6 +59,7 @@ __all__ = [
     "Provider",
     "resolve_explain",
     "resolve_scope_filter",
+    "parse_query_tags",
     "EXPLAIN_ENV",
     "SCORE_PARTS_KEY",
     "SCORE_PARTS_FIELDS",
@@ -140,6 +143,61 @@ def resolve_scope_filter(
         if key in scope:
             merged[key] = scope[key]
     return merged
+
+
+# The deterministic TAG facet syntax (perf-040 S3): a ``#tag`` token is a
+# standalone word -- the ``#`` at the start of the query or after whitespace --
+# carrying at least one non-whitespace, non-``#`` character. A lone ``#`` or an
+# attached ``#`` (``foo#bar``) is not a tag token and stays in the query text.
+_TAG_TOKEN_RE = re.compile(r"(?<!\S)#([^\s#]+)")
+
+
+def parse_query_tags(query: str) -> Tuple[str, Tuple[str, ...]]:
+    """``(semantic query, tag slugs)`` of *query*, the ``#tag`` tokens parsed out.
+
+    Every ``#tag`` token is stripped from the query text (whitespace collapsed)
+    and collected as a canonical slug -- the shared tag-slug normalization via
+    ``candidate_store.normalize_tag_slug``, so "#Deploy Ops" and "#deploy-ops"
+    are one tag -- deduplicated in order of first appearance. A query without
+    a tag token comes back as the very same string and an empty tuple: the
+    default path is byte-identical, and the caller's semantic stages see
+    exactly the text they saw before.
+    """
+    text = str(query or "")
+    tags: List[str] = []
+    seen: set = set()
+
+    def _take(match: "re.Match") -> str:
+        slug = normalize_tag_slug(match.group(1))
+        if slug and slug not in seen:
+            seen.add(slug)
+            tags.append(slug)
+        return " "
+
+    stripped = _TAG_TOKEN_RE.sub(_take, text)
+    if not tags:
+        return text, ()
+    return re.sub(r"\s+", " ", stripped).strip(), tuple(tags)
+
+
+def _row_carries_query_tags(row: Any, tags: Tuple[str, ...]) -> bool:
+    """Whether candidate *row* carries every tag in *tags* (AND).
+
+    The row's ``tags`` are normalized with the same slug rule the query parser
+    uses, so a stored "Deploy Ops" answers "#deploy-ops". A row that carries no
+    tags at all fails the filter: the tagged subset is exactly the rows whose
+    tags match, never the untagged majority -- the Engram candidate path, which
+    carries no tags, therefore answers a ``#tag`` query with the empty subset.
+    """
+    if not isinstance(row, Mapping):
+        return False
+    raw = row.get("tags")
+    if not raw:
+        return False
+    row_slugs = {
+        normalize_tag_slug(tag) for tag in raw if isinstance(tag, str)
+    }
+    return all(tag in row_slugs for tag in tags)
 
 
 # The project's one interpretation of a stored timestamp (ISO-8601 text or
@@ -615,10 +673,16 @@ class SmartRetrieval:
         flag is the only thing that may add it, so a candidate that arrives
         carrying one cannot leak it into an output whose contract is the ten
         keys. The explained paths attach it *after* this funnel, never before.
+
+        ``tags`` is dropped here for the same reason (perf-040 S3): a candidate
+        row may carry its tags for the pre-ranking facet filter, and the result
+        contract does not grow a key, so the facet key must not survive into a
+        returned dict.
         """
         new_r = {
             k: v for k, v in r.items()
             if k != SCORE_PARTS_KEY
+            and k != "tags"
             and not str(k).startswith(TEMPORAL_METADATA_PREFIX)
         }
         
@@ -839,6 +903,7 @@ class SmartRetrieval:
         scope_filter: Optional[Dict[str, Any]],
         expansion_corpus: Optional[List[Dict[str, Any]]],
         expansion_limit: Optional[int],
+        query_tags: Tuple[str, ...] = (),
     ) -> List[Dict[str, Any]]:
         """The opt-in expansion merge, or *keyword_results* untouched.
 
@@ -881,6 +946,14 @@ class SmartRetrieval:
                 corpus_rows = [
                     item for item in corpus_rows
                     if scope_matches(item, scope_filter, compiled=compiled_scope)
+                ]
+            if query_tags:
+                # The deterministic facet filter (perf-040 S3) runs on the
+                # corpus rows too: a tagged query never expands with a row the
+                # tag subset excludes, exactly like the scope filter above.
+                corpus_rows = [
+                    item for item in corpus_rows
+                    if _row_carries_query_tags(item, query_tags)
                 ]
             existing_ids = {r.get("id") for r in keyword_results}
             candidates = [
@@ -952,6 +1025,14 @@ class SmartRetrieval:
         """
         Enhanced search combining keyword + semantic results.
 
+        ``#tag`` tokens (perf-040 S3) are deterministic facets, parsed out of
+        *query* before any ranking stage runs: the tokens are stripped from the
+        semantic query text and the pool is restricted to the rows carrying
+        every named tag (multiple tags combine with AND), in the same slot as
+        the scope filter below -- a filtered-out row never reaches scoring or
+        output, and a tag that matches nothing returns ``[]`` without error.
+        A query without a ``#tag`` token is untouched, byte for byte.
+
         ``scope`` (audit S3 / T2) is the optional agent-contextual filter --
         agent, project, user, kind, date window, trust, permissions -- applied
         through ``candidate_store.scope_matches``'s compiled form
@@ -996,6 +1077,20 @@ class SmartRetrieval:
         self._total_calls += 1
         k_top = top_k or self.top_k
 
+        # The deterministic TAG facets (perf-040 S3): #tag tokens are parsed
+        # out of the query before any ranking stage runs, in the same slot as
+        # the scope filter below. The stripped query feeds every semantic
+        # stage (embed, rerank), and the key-set filter restricts the pool to
+        # the tagged subset -- multiple tags combine with AND -- so a tagged
+        # query scans the subset, never the whole pool. A tag-free query comes
+        # back as the very same string and this step moves nothing.
+        query, query_tags = parse_query_tags(query)
+        if query_tags:
+            keyword_results = [
+                item for item in (keyword_results or ())
+                if _row_carries_query_tags(item, query_tags)
+            ]
+
         # The scope filter runs before the empty check and before every
         # ranking stage: whatever it excludes never reaches scoring, on any
         # branch (keyword fallback, semantic, degraded).
@@ -1017,9 +1112,12 @@ class SmartRetrieval:
         # Opt-in semantic candidate expansion (E3 / S13). With the corpus
         # absent the helper returns the list untouched, so the default path is
         # byte-identical; with it present the merged pool feeds the shipped
-        # ranking stages below, which stay unchanged.
+        # ranking stages below, which stay unchanged. The parsed #tag slugs
+        # travel with it: a tagged query never expands with an untagged corpus
+        # row (perf-040 S3).
         keyword_results = self._expand_candidate_pool(
-            query, keyword_results, scope_filter, expansion_corpus, expansion_limit
+            query, keyword_results, scope_filter, expansion_corpus,
+            expansion_limit, query_tags
         )
 
         # If provider is KeywordProvider, we just rank the results (already keyword-scored)

@@ -47,6 +47,7 @@ that says no.
 """
 
 import os
+import re
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -91,6 +92,25 @@ MAX_TERMS: int = 8
 # wrapping it as a string would be a lie about the store's own identity.
 CandidateId = Union[int, str]
 
+# The canonical tag slug (perf-040 S3): the slug normalization shared by the
+# transactive tag surface and the deterministic #tag query facets: lowercased,
+# every run of non-alphanumeric characters collapsed to a single dash and
+# trimmed, so "Deploy Ops", "deploy ops" and "deploy-ops" share one slug. One
+# interpretation for the query parser (``rhizoma_core.parse_query_tags``) and
+# the derived facet index (``local_store``): if the two drifted, a #tag query
+# would silently stop matching the tags it names.
+_TAG_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def normalize_tag_slug(value: Any) -> str:
+    """The canonical slug of one tag: the shared tag-slug normalization.
+
+    Lowercased with every run of non-alphanumeric characters collapsed to a
+    single dash and trimmed. A tag that slugs to the empty string (punctuation
+    only) is not a tag; callers skip it.
+    """
+    return _TAG_SLUG_RE.sub("-", str(value or "").lower()).strip("-")
+
 
 class CandidateStoreError(Exception):
     """Base of the errors a store raises. Reads never raise; writes may."""
@@ -123,6 +143,14 @@ class Candidate:
     back into the row dict it came from (``candidate_row``) reproduces the
     source's own output byte for byte instead of quietly rewriting a ``NULL``
     into an empty string.
+
+    ``tags`` (perf-040 S3) is the additive deterministic-facet field: the
+    canonical tags the store knows for this candidate, defaulting to the empty
+    tuple so every existing construction stays valid. The standalone
+    LocalStore candidate path maps ``Observation.tags`` through it; the Engram
+    candidate store path leaves it empty -- the Engram read carries no tag
+    column -- and ``candidate_row`` surfaces the field on the row only when
+    non-empty, so the default path's rows keep their exact historical shape.
     """
 
     id: CandidateId
@@ -130,6 +158,7 @@ class Candidate:
     content: Optional[str] = ""
     score: float = 0.0
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    tags: Tuple[str, ...] = ()
 
 
 @runtime_checkable
@@ -506,7 +535,11 @@ def candidate_row(candidate: Candidate) -> Dict[str, Any]:
     metadata (the Engram adapter's ``_temporal`` view). Key order is part of the
     contract -- the pipeline copies a row's keys into the result dict, so the
     order here is the order a caller sees -- which is why a default-path run
-    through the store is byte-identical to the same run without it.
+    through the store is byte-identical to the same run without it. The one
+    additive exception (perf-040 S3): a candidate carrying tags surfaces them
+    as ``tags`` right after ``keyword_score``; a candidate without tags -- the
+    Engram path and every default construction -- produces the exact
+    historical row, key for key.
     """
     row: Dict[str, Any] = {
         "id": candidate.id,
@@ -514,6 +547,8 @@ def candidate_row(candidate: Candidate) -> Dict[str, Any]:
         "content": candidate.content,
         "keyword_score": float(candidate.score),
     }
+    if candidate.tags:
+        row["tags"] = list(candidate.tags)
     row.update(candidate.metadata)
     return row
 
@@ -972,6 +1007,7 @@ __all__ = [
     "compile_scope_filter",
     "keyword_score",
     "normalize_scope",
+    "normalize_tag_slug",
     "query_terms",
     "register_candidate_source",
     "resolve_candidate_source",
