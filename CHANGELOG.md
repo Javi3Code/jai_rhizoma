@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | Two untagged waves: the audit-v020 instruments and the agent-facing write path (`rhiz remember`, `--undo`, `search --batch`) |
+| [0.3.0](#030---2026-12-21) | 2026-12-21 | The agent-facing write path (`rhiz remember`, `--undo`, `search --batch`) and the audit-v020 instruments |
 | [0.2.0](#020---2026-12-20) | 2026-12-20 | The Gaia caretaker release |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
@@ -16,11 +16,11 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ---
 
-## [Unreleased]
+## [0.3.0] - 2026-12-21
 
-Two waves merged but not yet tagged: the audit-v020 wave — Gaia validation,
-standalone alignment, Studio admin, performance instruments — and the
-agent-facing write-path wave — `rhiz remember`, `rhiz search --batch`,
+The agent-facing write-path release: the audit-v020 instruments — Gaia
+validation, standalone alignment, Studio admin, performance benches — and the
+first `rhiz` CLI write path — `rhiz remember`, `rhiz search --batch`,
 `LocalStore.delete`, and `rhiz remember --undo`.
 
 > **Highlight** — the `rhiz` CLI gains its first write path: `rhiz remember`
@@ -67,6 +67,9 @@ agent-facing write-path wave — `rhiz remember`, `rhiz search --batch`,
   including the 10k hybrid measurement with explicit remote NaN rerank.
 - **Test suite count re-baselined** — 3336 after the audit-v020 merge, then
   3406 and 3431 as the write-path wave added 95 tests.
+- **Changelog introduced** — versioned release entries up to v0.2.0 with plain
+  Keep a Changelog group headers.
+- **README trimmed** — removed the duplicated capabilities cross-reference.
 
 ### Tests
 

@@ -144,7 +144,7 @@ The primary install is one command from GitHub — clone the repo and run the id
 git clone https://github.com/Javi3Code/jai_rhizoma.git && cd jai_rhizoma && ./install.sh
 ```
 
-That installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle Shell extension, and the local-first bootstrap. The agent skills are local-only material under the git-ignored `.agents/` directory — a clone from GitHub does not ship them — so the installer installs skill copies only when they are present locally, and reports honestly when there are none. The `--dry-run` / `--uninstall` variants and the pip / library-only details are below.
+That installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle Shell extension, and the local-first bootstrap. The agent skills are local-only material under the git-ignored `.agents/` directory — a GitHub clone does not ship them (see [the quick start](#five-minute-quick-start-no-api-key)). The `--dry-run` / `--uninstall` variants and the pip / library-only details are below.
 
 ```bash
 pip install -e .              # core library — the keyword fallback needs nothing else
@@ -152,7 +152,7 @@ pip install -e ".[nan]"       # optional: the openai SDK, only for OpenAIProvide
 pip install -e ".[dev]"       # optional: pytest, to run the suite
 ```
 
-For the Pi / Gentle Shell hosts, `./install.sh` is the idempotent installer (extension + settings + an offline smoke test):
+`./install.sh` variants:
 
 ```bash
 ./install.sh               # install / clean reinstall
@@ -263,7 +263,7 @@ Five shipped pieces that are inert by default — a host that never configures t
 
 **MCP output guardrail.** `src/mcp_guardrail.py` is a stdlib regex guardrail over the MCP surface's untrusted text: six rules (`instruction_override`, `role_marker`, `exfiltration`, `control_chars`, `credential`, `fence_breakout`), three sanitize modes (`flag` / `wrap` / `strip`), fenced in the documented delimiters `<<RHIZOMA-UNTRUSTED>> … <<RHIZOMA-UNTRUSTED-END>>`. Opt-in via `RHIZOMA_OUTPUT_GUARDRAIL` / `outputGuardrail`; with the capability off the MCP tool output is byte-identical to before.
 
-**Memory caretaker (`gaia`).** `src/gaia.py` is the opt-in symbolic caretaker (Mother Earth): review / cure / reorder / purge / restore over the building blocks above, bounded incremental cycles with a durable cursor, its own ephemeral scratch and bounded long-term trace, hard disk caps on every artifact, a single-flight lock, and an optional injected model hook with a deterministic fallback that respects `localOnly`. It is explicit maintenance only: nothing on a default path imports or runs it, and `rhiz gaia` (CLI) is its only surface. See [Gaia — the memory caretaker](#gaia-the-memory-caretaker).
+**Memory caretaker (`gaia`).** `src/gaia.py` is the opt-in symbolic caretaker (Mother Earth): review / cure / reorder / purge / restore over the building blocks above, bounded incremental cycles with a durable cursor, its own ephemeral scratch and bounded long-term trace, hard disk caps on every artifact, a single-flight lock, and an optional injected model hook with a deterministic fallback that respects `localOnly`. It is explicit maintenance only: nothing on a default path imports or runs it; `rhiz gaia` (CLI) is its operational surface and Studio's opt-in admin mode its approval view. See [Gaia — the memory caretaker](#gaia-the-memory-caretaker).
 
 ## Configuration
 
@@ -340,7 +340,7 @@ Both are own-scenario measurements with their limits recorded in the local-only 
 python -m pytest                    # full suite: tests/, tools/ and bench/; no API key needed
 ```
 
-The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run on `feat/p0-cli-integration` @ `95aed9b` (the remember-undo wave: `LocalStore.delete` + `rhiz remember --undo`): **3431 passed, 272 subtests** (`.venv/bin/python -m pytest`, exit 0); 3431 = the previous 3406 + 25 new tests (7 from `LocalStore.delete`'s `ba9d8c3` + 18 from `rhiz remember --undo`'s `95aed9b`). Re-run it as the baseline check whenever the suite changes.
+The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run of the remember-undo wave (`LocalStore.delete` + `rhiz remember --undo`): **3431 passed, 272 subtests** (`.venv/bin/python -m pytest`, exit 0); 3431 = the previous 3406 + 25 new tests (7 from `LocalStore.delete` + 18 from `rhiz remember --undo`). Re-run it as the baseline check whenever the suite changes.
 
 The Rust memory-view crate tests offline:
 
@@ -364,9 +364,9 @@ install.sh            the Pi / Gentle Shell installer
 
 Legacy import paths (`smart_retrieval`, `jai_context_retrieval`, `jai_cli`) and the CLI alias `jai-ctx` stay as compatibility shims; the tool names never moved.
 
-## Fuente única de verdad
+## Single source of truth
 
-El repositorio es la fuente única de verdad: `pi/rhizoma/` es el código fuente versionado y las copias instaladas en los hosts son artefactos generados. Para refrescar la copia instalada desde el repositorio:
+The repository is the single source of truth: `pi/rhizoma/` is the versioned source code and the copies installed on the hosts are generated artifacts. To refresh an installed copy from the repository:
 
 ```bash
 python3 tools/settings/sync_installed_extension.py
