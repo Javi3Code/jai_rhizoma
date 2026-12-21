@@ -575,7 +575,8 @@ def _standalone_remedy(path: str, reason: str) -> str:
     return (
         f"standalone local store is unavailable: {reason}. Seed the local "
         f"store at {path}, or point localStorePath / "
-        f"RHIZOMA_LOCAL_STORE_PATH at a readable version-1 store, or unset it "
+        f"RHIZOMA_LOCAL_STORE_PATH at a readable version-1 or version-2 "
+        f"store, or unset it "
         "to fall back to the wiki notes (CLI) / Engram (MCP)."
     )
 
@@ -625,10 +626,11 @@ def _local_store_report(store_path: Optional[str], store_source: Optional[str]) 
         return _unavailable(f"{type(exc).__name__}: {exc}")
     if not stats.present:
         return _unavailable(f"no store file at {store_path}")
-    if stats.schema_version != local_store.SCHEMA_VERSION:
+    if stats.schema_version not in local_store.SUPPORTED_SCHEMA_VERSIONS:
         return _unavailable(
             f"unsupported version {stats.schema_version!r}; this build reads "
-            f"version {local_store.SCHEMA_VERSION}"
+            f"versions "
+            f"{', '.join(str(v) for v in local_store.SUPPORTED_SCHEMA_VERSIONS)}"
         )
     return {
         "configured": True,
@@ -669,12 +671,13 @@ def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, A
         raise ValueError(
             _standalone_remedy(store_path, f"no store file at {store_path}")
         )
-    if stats.schema_version != local_store.SCHEMA_VERSION:
+    if stats.schema_version not in local_store.SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(
             _standalone_remedy(
                 store_path,
                 f"unsupported version {stats.schema_version!r}; this build "
-                f"reads version {local_store.SCHEMA_VERSION}",
+                f"reads versions "
+                f"{', '.join(str(v) for v in local_store.SUPPORTED_SCHEMA_VERSIONS)}",
             )
         )
     terms = query_terms(query)

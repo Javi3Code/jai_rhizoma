@@ -103,7 +103,11 @@ from candidate_store import keyword_score, normalize_scope
 from contradiction import load_invalidations, resolve_invalidations_path
 from context_builder import build_context
 from gaia import GaiaError, GaiaLockError
-from local_store import SCHEMA_VERSION as STORE_SCHEMA_VERSION, TABLE_NAME
+from local_store import (
+    SCHEMA_VERSION as STORE_SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_VERSIONS,
+    TABLE_NAME,
+)
 from memory_graph import MEMORY_GRAPH_FILENAME, resolve_memory_graph_path
 from memory_transactive import (
     KnowsRecord,
@@ -222,10 +226,12 @@ class SqliteStoreView:
 
     ``LocalStore`` ships no list API, so the studio reads the same file the
     store writes, ``mode=ro``, and reuses the store's own schema constants
-    (``local_store.TABLE_NAME`` / ``SCHEMA_VERSION``) instead of restating
-    them. An unknown schema version refuses loudly -- the shipped convention,
-    never a silent empty. A missing file is empty and creates nothing: every
-    operation opens the file read-only per call and never writes.
+    (``local_store.TABLE_NAME`` / ``SUPPORTED_SCHEMA_VERSIONS``) instead of
+    restating them. Any version the store build supports (``SCHEMA_VERSION``
+    and ``OPTIMIZED_SCHEMA_VERSION``) reads; an unknown schema version refuses
+    loudly -- the shipped convention, never a silent empty. A missing file is
+    empty and creates nothing: every operation opens the file read-only per
+    call and never writes.
     """
 
     def __init__(self, path: Any) -> None:
@@ -243,12 +249,12 @@ class SqliteStoreView:
             f"file:{self._path.resolve()}?mode=ro", uri=True
         )
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version != STORE_SCHEMA_VERSION:
+        if version not in SUPPORTED_SCHEMA_VERSIONS:
             conn.close()
             raise ValueError(
                 f"local store file {str(self._path)!r} has unsupported "
-                f"version {version!r}; this build reads version "
-                f"{STORE_SCHEMA_VERSION}"
+                f"version {version!r}; this build reads versions "
+                f"{', '.join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)}"
             )
         return conn
 
