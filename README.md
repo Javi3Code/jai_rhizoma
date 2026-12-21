@@ -295,7 +295,7 @@ export RHIZOMA_EMBED_API_KEY="<whatever key your local server expects>"
 
 Tool loading and context mode (settings file `~/.pi/agent/rhizoma.json`, env override `RHIZOMA_SETTINGS`): the per-tool `enable*` switches are declared in [Capabilities and switches](#capabilities-and-switches); `rhizomaMode` (`RHIZOMA_MODE`, default `read`) decides writes — `read` writes nothing, `full` writes only its own wiki and provenance sidecars.
 
-The full variable list, the plugin settings schema and the validation rules are in [tools/README.md](tools/README.md) and [pi/rhizoma/README.md](pi/rhizoma/README.md); the per-tool and per-capability switches are in [Capabilities and switches](#capabilities-and-switches).
+The full variable list, the plugin settings schema and the validation rules are in [tools/README.md](tools/README.md) and [pi/rhizoma/README.md](pi/rhizoma/README.md).
 
 ## Graceful degradation
 
