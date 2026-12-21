@@ -58,7 +58,10 @@ Determinism. The scenario is built from ``random.Random(seed)`` in a fixed
 order, so the same seed builds the same notes, queries and expected verdicts
 byte for byte. The latency numbers are machine measurements and vary; every
 other number in the report is a function of the scenario, so a second run of
-the same seed reproduces them exactly.
+the same seed reproduces them exactly. The verdict string is computed from
+those deterministic numbers only -- the hop latency stays in the table and
+the metrics, where the determinism check strips it, and never enters the
+verdict text -- so the verdict reproduces byte for byte too.
 
 Output: a human-readable table on stdout (plus ``--out`` for the JSON report).
 
@@ -622,10 +625,14 @@ def _aggregate(
 def _verdict(base: Dict[str, Any], grap: Dict[str, Any], deltas: Dict[str, float]) -> str:
     """The plain-language verdict, computed from the measured numbers."""
     hop = grap["hop"]
+    # The verdict is computed from the deterministic numbers only: the hop's
+    # latency is a machine measurement, so it stays in the table and the
+    # metrics (where the determinism check strips it) and never enters the
+    # verdict string -- a second run of the same seed must reproduce every
+    # non-stripped field byte for byte, the verdict included.
     cost = (
         f" at a cost of {hop['additions_total']} hop additions "
-        f"({hop['added_tokens_total']} tokens, hop p50 "
-        f"{hop['latency_ms']['p50']:.2f} ms/query)"
+        f"({hop['added_tokens_total']} tokens)"
     )
     if (
         deltas["old_info_recovery"] > 0
