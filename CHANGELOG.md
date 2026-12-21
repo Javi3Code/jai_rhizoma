@@ -8,11 +8,75 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | — | The perf-040 optimization wave: hot-path norms, opt-in binary cache and int8/zlib storage, `#tag` facets, opt-in IVF ANN |
 | [0.3.0](#030---2026-12-21) | 2026-12-21 | The agent-facing write path (`rhiz remember`, `--undo`, `search --batch`) and the audit-v020 instruments |
 | [0.2.0](#020---2026-12-20) | 2026-12-20 | The Gaia caretaker release |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [Unreleased]
+
+The perf-040 optimization wave: the retrieval hot path gets faster and the
+store smaller behind opt-in flags, with every default path byte-identical.
+
+> **Highlight** — opt-in storage and retrieval upgrades land together: a binary
+> embedding cache, int8/zlib LocalStore storage with schema v2, and an IVF ANN
+> index with measured parity — while every default path stays byte-identical.
+
+### Added
+
+- **Hoisted norms in the pairwise cosine hot path** — the query norm is computed
+  once per query and each document norm once per pool, so the per-pair work is a
+  dot product plus one division; scores are byte-identical, pinned by
+  differential tests.
+- **Opt-in binary embedding cache** — `RHIZOMA_EMBEDDING_BINARY=1` writes
+  embeddings as a packed binary snapshot instead of JSON; the reader sniffs the
+  format, so legacy and binary caches read in both directions with no forced
+  migration.
+- **Opt-in int8 quantization and zlib content compression for LocalStore** —
+  per-vector int8 scale and compressed content shrink the store; either flag
+  stamps schema version 2, a version-1 store migrates in place, and the default
+  stays version 1 with byte-identical rows.
+- **Version-2 stores accepted and decoded across surfaces** — the Studio and CLI
+  gates accept any supported schema version, and Studio serves decoded content
+  and dequantized vectors.
+- **Deterministic `#tag` facets filter** — a query carrying `#tag` tokens
+  restricts the scan and ranking to the tagged subset before every ranking
+  stage, via a derived facet table and an in-memory inverted index; tag-free
+  queries are byte-identical.
+- **Tags carried through the MCP candidate store** — `#tag` queries through the
+  MCP tool surface now return the tagged subset instead of the empty subset.
+- **Opt-in pure-Python IVF ANN index** — behind `RHIZOMA_ANN` (default off),
+  with measured parity: at 16k memories, nprobe=8 gives 16.77x p50 latency at
+  recall 1.0000, with the build cost disclosed.
+
+### Changed
+
+- **CLI and MCP tag canonicalization unified** — the CLI now maps observation
+  tags through the same canonical slug normalizer as MCP, so both transports
+  carry canonical slugs; output stays byte-identical.
+
+### Fixed
+
+- **Wiki-value verdict determinism** — the verdict string no longer embeds the
+  hop's p50 latency, so same-seed runs produce identical verdicts; accuracy
+  numbers unchanged.
+
+### Benchmarks
+
+- **Wiki/graph layer value measured** — on a link-required scenario, one-hop
+  wikilink expansion recovers old information (1.000 vs 0.000 baseline) with no
+  regression on current retrieval; caveats recorded (own-scenario, keyword-path,
+  no intent awareness). Adoption remains a user decision.
+
+### Docs
+
+- **README wording contracts restored** — the installer-skills clause and the
+  Spanish "Fuente única de verdad" section, both pinned by tests, restored
+  verbatim.
 
 ---
 
