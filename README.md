@@ -144,7 +144,7 @@ The primary install is one command from GitHub — clone the repo and run the id
 git clone https://github.com/Javi3Code/jai_rhizoma.git && cd jai_rhizoma && ./install.sh
 ```
 
-That installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle Shell extension, and the local-first bootstrap. The agent skills are local-only material under the git-ignored `.agents/` directory — a GitHub clone does not ship them (see [the quick start](#five-minute-quick-start-no-api-key)). The `--dry-run` / `--uninstall` variants and the pip / library-only details are below.
+That installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle Shell extension, and the local-first bootstrap. The agent skills are local-only material under the git-ignored `.agents/` directory — a GitHub clone does not ship them (see [the quick start](#five-minute-quick-start-no-api-key)) — so the installer installs skill copies only when they are present locally, and reports honestly when there are none. The `--dry-run` / `--uninstall` variants and the pip / library-only details are below.
 
 ```bash
 pip install -e .              # core library — the keyword fallback needs nothing else
@@ -364,9 +364,9 @@ install.sh            the Pi / Gentle Shell installer
 
 Legacy import paths (`smart_retrieval`, `jai_context_retrieval`, `jai_cli`) and the CLI alias `jai-ctx` stay as compatibility shims; the tool names never moved.
 
-## Single source of truth
+## Fuente única de verdad
 
-The repository is the single source of truth: `pi/rhizoma/` is the versioned source code and the copies installed on the hosts are generated artifacts. To refresh an installed copy from the repository:
+El repositorio es la fuente única de verdad: `pi/rhizoma/` es el código fuente versionado y las copias instaladas en los hosts son artefactos generados. Para refrescar la copia instalada desde el repositorio:
 
 ```bash
 python3 tools/settings/sync_installed_extension.py
