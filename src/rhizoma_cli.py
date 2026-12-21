@@ -108,7 +108,8 @@ surfaces the repository already ships, so adoption needs no new code:
   every other write stays refused (405/403).
 
 Contract, in one paragraph: every command prints one stable JSON document on
-stdout and nothing else; errors print ``rhiz: <message>`` on stderr with an
+stdout and nothing else (``search --batch`` prints one JSONL line per request
+instead); errors print ``rhiz: <message>`` on stderr with an
 empty stdout; exit codes are 0 (success), 1 (runtime or validation error) and
 2 (usage). The CLI never prints a credential and starts no network of its own:
 the semantic provider exists only when the caller's environment configures
@@ -312,6 +313,13 @@ wiki notes (RHIZOMA_WIKI_PATH, the shipped default otherwise) -- semantic when
 the environment configures a provider, keyword fallback with no API key and
 no network. Every write validates before it writes and never partial-writes.
 
+search --batch is the batch read (p0-cli-integration T2/S5): one JSON request
+per line on stdin, one JSONL result line per request on stdout -- the same
+result shape as a single query -- with per-line error isolation (a bad line is
+an error object for that line, never an abort) and the facade and candidate
+source resolved once for the whole batch. It is mutually exclusive with
+--query and exits 0 when the batch ran, 2 on a usage error.
+
 The gaia caretaker is opt-in: its operations that write require the
 gaiaEnabled approval ('rhiz gaia provision' or RHIZOMA_GAIA_ENABLED=1), its
 agent hook is refused under localOnly when the endpoint is not loopback, and
@@ -369,6 +377,17 @@ def _keyword_candidates(query: str):
     offline ranking is the shipped ranking, not a second one.
     """
     facade = ContextRetrieval()
+    return facade, _keyword_rows(facade, query)
+
+
+def _keyword_rows(facade: Any, query: str) -> List[Any]:
+    """The wiki's notes scored as keyword candidates for *query*.
+
+    The rows carry the four keys ``smart_search``'s keyword branch reads --
+    ``id``, ``title``, ``content``, ``keyword_score`` -- scored with the same
+    ``candidate_store.keyword_score`` the SQL adapters reproduce, so the CLI's
+    offline ranking is the shipped ranking, not a second one.
+    """
     notes = load_wiki(facade.wiki_path)
     terms = note_terms(query)
     rows: List[Any] = []
@@ -383,7 +402,7 @@ def _keyword_candidates(query: str):
                 "keyword_score": keyword_score(terms, title, content),
             }
         )
-    return facade, rows
+    return rows
 
 
 def _candidate_rows(query: str):
@@ -681,49 +700,206 @@ def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, A
 # --- the commands --------------------------------------------------------------------
 
 
+def _resolve_expansion(expand_flag: bool) -> Tuple[Optional[Any], Optional[int]]:
+    """The opt-in expansion corpus for one invocation, or ``(None, None)``.
+
+    Product-evolution E3b, S13/S15: the capability switch governs the default
+    (off: the corpus is never read and the ranking is exactly the plain one);
+    ``--expand`` enables the same expansion for this invocation only and never
+    edits any stored rule. The corpus is the shipped read-only Engram store's
+    bounded slice; a store that is not available costs the expansion, never
+    the query.
+    """
+    expand = bool(expand_flag) or capabilities.is_candidate_expansion_enabled(
+        env=os.environ
+    )
+    if not expand:
+        return None, None
+    from sources import (
+        EngramSource,
+        resolve_expansion_limit,
+        resolve_expansion_pool,
+    )
+
+    source = EngramSource(db_path=os.environ.get("NAN_ENGRAM_DB") or None)
+    if not source.is_available():
+        return None, None
+    return (
+        source.corpus(resolve_expansion_pool(os.environ)),
+        resolve_expansion_limit(os.environ),
+    )
+
+
+def _execute_search(
+    facade: Any,
+    rows: List[Any],
+    query: str,
+    top_k: Optional[int],
+    scope: Optional[Any],
+    expansion: Tuple[Optional[Any], Optional[int]],
+) -> Any:
+    """The ranked results for one query: the one shape ``search`` emits.
+
+    The expansion arguments travel to the shipped retriever directly: the
+    facade's ``search`` seam does not carry them, and it delegates
+    ``smart_search`` verbatim anyway.
+    """
+    expansion_corpus, expansion_limit = expansion
+    if expansion_corpus is None:
+        return facade.search(
+            query, keyword_results=rows, top_k=top_k, scope=scope
+        )
+    return facade.retrieval.smart_search(
+        query,
+        keyword_results=rows,
+        top_k=top_k,
+        scope=scope,
+        expansion_corpus=expansion_corpus,
+        expansion_limit=expansion_limit,
+    )
+
+
 def _cmd_search(args: argparse.Namespace) -> int:
+    if args.batch:
+        return _cmd_search_batch(args)
+    if not args.query:
+        raise _Usage(
+            "search requires --query (or --batch to read JSONL queries from "
+            "stdin)"
+        )
     scope = _parse_scope(args.scope)
     top_k = _positive_int(args.top_k, "top-k")
     facade, rows = _candidate_rows(args.query)
-    # Opt-in semantic candidate expansion (product-evolution E3b, S13/S15):
-    # the capability switch governs the default (off: the call below is exactly
-    # what it was, byte-identical); ``--expand`` enables the same expansion for
-    # this invocation only and never edits any stored rule. The corpus is the
-    # shipped read-only Engram store's bounded slice; a store that is not
-    # available costs the expansion, never the query.
-    expand = bool(args.expand) or capabilities.is_candidate_expansion_enabled(
-        env=os.environ
+    results = _execute_search(
+        facade, rows, args.query, top_k, scope, _resolve_expansion(args.expand)
     )
-    expansion_corpus = None
-    expansion_limit = None
-    if expand:
-        from sources import (
-            EngramSource,
-            resolve_expansion_limit,
-            resolve_expansion_pool,
-        )
-
-        source = EngramSource(db_path=os.environ.get("NAN_ENGRAM_DB") or None)
-        if source.is_available():
-            expansion_corpus = source.corpus(resolve_expansion_pool(os.environ))
-            expansion_limit = resolve_expansion_limit(os.environ)
-    if expansion_corpus is None:
-        results = facade.search(
-            args.query, keyword_results=rows, top_k=top_k, scope=scope
-        )
-    else:
-        # The expansion arguments travel to the shipped retriever directly:
-        # the facade's ``search`` seam does not carry them, and it delegates
-        # ``smart_search`` verbatim anyway.
-        results = facade.retrieval.smart_search(
-            args.query,
-            keyword_results=rows,
-            top_k=top_k,
-            scope=scope,
-            expansion_corpus=expansion_corpus,
-            expansion_limit=expansion_limit,
-        )
     _emit(results)
+    return EXIT_OK
+
+
+def _redact_env_secrets(text: str) -> str:
+    """*text* with every credential value the environment carries masked.
+
+    Batch error isolation must never echo a secret: an exception message can
+    quote the environment, so every non-blank value of a credential-shaped
+    variable (``*API_KEY*``, ``*TOKEN*``, ``*SECRET*``, ``*PASSWORD*``, at
+    least six characters -- shorter values are not credentials to mask) is
+    replaced with ``[redacted]`` before it reaches stdout.
+    """
+    for name, value in os.environ.items():
+        if len(value) < 6:
+            continue
+        if not any(
+            hint in name.upper()
+            for hint in ("API_KEY", "TOKEN", "SECRET", "PASSWORD")
+        ):
+            continue
+        text = text.replace(value, "[redacted]")
+    return text
+
+
+def _batch_search_line(
+    lineno: int,
+    line: str,
+    facade: Any,
+    store_path: Optional[str],
+    expansion: Tuple[Optional[Any], Optional[int]],
+    default_top_k: Optional[int],
+    default_scope: Optional[Any],
+) -> Dict[str, Any]:
+    """One stdin line as one JSONL result: ``{"query", "results"}`` or an error.
+
+    The result list is the exact shape the single-query ``search`` emits, so a
+    batch line and a single-query response are interchangeable. A malformed
+    line, a request without a usable query, or a failing query is an error
+    object for that line -- ``{"line": n, "error": "..."}`` with the message
+    credential-redacted -- and the batch continues; the line number is the
+    input line, so a caller can map every output line back to its request.
+    """
+    try:
+        request = json.loads(line)
+    except ValueError as exc:
+        return {
+            "line": lineno,
+            "error": _redact_env_secrets(f"invalid JSON: {exc}"),
+        }
+    if not isinstance(request, dict):
+        return {"line": lineno, "error": "each line must be a JSON object"}
+    query = request.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return {
+            "line": lineno,
+            "error": "each request needs a non-empty string 'query'",
+        }
+    raw_top_k = request.get("top_k")
+    try:
+        top_k = (
+            default_top_k if raw_top_k is None else _positive_int(raw_top_k, "top_k")
+        )
+    except _Usage as exc:
+        return {"line": lineno, "error": str(exc)}
+    scope = request.get("scope")
+    if scope is None:
+        scope = default_scope
+    if scope is not None and not isinstance(scope, dict):
+        return {"line": lineno, "error": "'scope' must be a JSON object"}
+    try:
+        rows = (
+            _local_store_candidate_rows(query, store_path)
+            if store_path is not None
+            else _keyword_rows(facade, query)
+        )
+        results = _execute_search(facade, rows, query, top_k, scope, expansion)
+    except Exception as exc:  # per-line isolation: a failing query is data
+        return {
+            "line": lineno,
+            "error": _redact_env_secrets(f"{type(exc).__name__}: {exc}"),
+        }
+    return {"query": query, "results": results}
+
+
+def _cmd_search_batch(args: argparse.Namespace) -> int:
+    """``search --batch``: JSONL requests on stdin, JSONL results on stdout.
+
+    The batch read mode (p0-cli-integration T2, S5): one process for many
+    queries, so an unattended agent never pays a process startup per query.
+    The candidate source and the facade resolve once, the expansion corpus
+    (when enabled) resolves once, and every non-blank stdin line is one
+    request -- ``{"query": "...", optional "top_k" and "scope"}``, with the
+    command's ``--top-k``/``--scope`` as the defaults for lines that omit
+    them. Per-line failures are error objects for that line and the batch
+    continues; the batch exits 0 when it ran, whatever the lines reported,
+    and 2 on a usage error (``--batch`` with ``--query``, or no stdin).
+    """
+    if args.query:
+        raise _Usage(
+            "--batch reads queries from stdin and cannot be combined with "
+            "--query"
+        )
+    isatty = getattr(sys.stdin, "isatty", None)
+    if callable(isatty) and isatty():
+        raise _Usage(
+            "--batch reads JSONL queries from stdin; no stdin was provided"
+        )
+    raw = sys.stdin.read()
+    default_top_k = _positive_int(args.top_k, "top-k")
+    default_scope = _parse_scope(args.scope)
+    store_path, _source = _resolve_local_store_path()
+    facade = ContextRetrieval()
+    expansion = _resolve_expansion(args.expand)
+    for lineno, line in enumerate(raw.splitlines(), start=1):
+        if not line.strip():
+            continue
+        payload = _batch_search_line(
+            lineno,
+            line,
+            facade,
+            store_path,
+            expansion,
+            default_top_k,
+            default_scope,
+        )
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     return EXIT_OK
 
 
@@ -2196,9 +2372,28 @@ def _build_parser() -> argparse.ArgumentParser:
         "search",
         help="rank the wiki's notes for a query (semantic when configured, keyword offline)",
     )
-    search.add_argument("--query", required=True, help="the query text")
-    search.add_argument("--top-k", type=int, default=None, help="maximum results (default: the facade's)")
-    search.add_argument("--scope", default=None, help="a JSON scope filter object")
+    search.add_argument(
+        "--query",
+        default=None,
+        help="the query text (required unless --batch)",
+    )
+    search.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help=(
+            "maximum results (default: the facade's; in --batch mode, the "
+            "default for lines that omit top_k)"
+        ),
+    )
+    search.add_argument(
+        "--scope",
+        default=None,
+        help=(
+            "a JSON scope filter object (in --batch mode, the default for "
+            "lines that omit scope)"
+        ),
+    )
     search.add_argument(
         "--expand",
         action="store_true",
@@ -2208,6 +2403,18 @@ def _build_parser() -> argparse.ArgumentParser:
             "default): a bounded corpus slice from the Engram store merges "
             "through the retriever when a semantic provider is configured; "
             "byte-identical output otherwise"
+        ),
+    )
+    search.add_argument(
+        "--batch",
+        action="store_true",
+        help=(
+            "batch mode: read one JSON request per line from stdin "
+            '({"query": "...", optional "top_k" and "scope"}) and write one '
+            "JSONL line per request to stdout -- the same result shape as a "
+            "single query, with per-line error isolation; the facade and the "
+            "candidate source resolve once for the whole batch; mutually "
+            "exclusive with --query"
         ),
     )
 

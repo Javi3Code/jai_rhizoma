@@ -1662,3 +1662,254 @@ def test_studio_refuses_a_blank_gaia_state_dir_with_exit_2(isolated_env):
     assert code == 2
     assert out == ""
     assert "gaia-state-dir" in err
+
+
+# --- search --batch: JSONL stdin/stdout batch mode (p0-cli-integration T2/S5) -----
+#
+# The batch contract: one process for many queries. JSONL requests on stdin,
+# JSONL results on stdout in input order, each line carrying the query plus
+# the exact result list the single-query ``search`` emits (the two are
+# interchangeable); per-line failures are error objects for that line and the
+# batch continues; the facade and the candidate source resolve once, never
+# per line; the batch exits 0 when it ran and 2 on a usage error.
+
+
+def _run_batch(argv, stdin_text):
+    """``main(argv)`` with *stdin_text* on stdin, as ``(code, out, err)``."""
+    import io
+    import contextlib
+
+    out, err = io.StringIO(), io.StringIO()
+    real_stdin = sys.stdin
+    sys.stdin = io.StringIO(stdin_text)
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rhizoma_cli.main(list(argv))
+    finally:
+        sys.stdin = real_stdin
+    return code, out.getvalue(), err.getvalue()
+
+
+def _batch_lines(out):
+    return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+
+def test_search_batch_round_trip_matches_single_query(isolated_env):
+    """Every line carries the query plus the results; the results are the
+    single-query response for the same query, so the two are interchangeable."""
+    queries = ["deployment", "scaling", "zzzqqqq"]
+    stdin_text = "\n".join(json.dumps({"query": q}) for q in queries) + "\n"
+    code, out, err = _run_batch(["search", "--batch"], stdin_text)
+    assert code == 0
+    assert err == ""
+    lines = _batch_lines(out)
+    assert len(lines) == 3
+    for line, query in zip(lines, queries):
+        assert line["query"] == query
+        single_code, single_out, _ = _run(["search", "--query", query])
+        assert single_code == 0
+        assert line["results"] == json.loads(single_out)
+    # The deployment note leads its query; the zero-overlap query abstains.
+    assert lines[0]["results"][0]["id"] == 1
+    assert lines[2]["results"] == []
+
+
+def test_search_batch_honors_top_k_and_scope(isolated_env):
+    """Per-request ``top_k`` and ``scope`` behave as the single-query flags do."""
+    stdin_text = "\n".join(
+        [
+            json.dumps({"query": "deployment", "top_k": 1}),
+            json.dumps({"query": "deployment", "scope": {}}),
+        ]
+    )
+    code, out, err = _run_batch(["search", "--batch"], stdin_text)
+    assert code == 0
+    lines = _batch_lines(out)
+    assert len(lines[0]["results"]) == 1
+    assert lines[0]["results"][0]["id"] == 1
+    # An empty scope matches the plain items: the unscoped ranking.
+    plain_code, plain_out, _ = _run(["search", "--query", "deployment"])
+    assert lines[1]["results"] == json.loads(plain_out)
+
+
+def test_search_batch_cli_flags_default_the_lines_that_omit_them(isolated_env):
+    """``--top-k``/``--scope`` are batch-wide defaults; a line that names its
+    own wins over the default."""
+    stdin_text = "\n".join(
+        [
+            json.dumps({"query": "deployment"}),
+            json.dumps({"query": "deployment", "top_k": 1}),
+        ]
+    )
+    code, out, err = _run_batch(["search", "--batch", "--top-k", "2"], stdin_text)
+    assert code == 0
+    lines = _batch_lines(out)
+    assert len(lines[0]["results"]) <= 2
+    assert len(lines[1]["results"]) == 1
+
+
+def test_search_batch_malformed_line_is_isolated(isolated_env):
+    """A malformed line is an error object for that line; the batch continues
+    and still exits 0."""
+    stdin_text = "\n".join(
+        [
+            json.dumps({"query": "deployment"}),
+            "not json at all",
+            json.dumps({"query": "scaling"}),
+        ]
+    )
+    code, out, err = _run_batch(["search", "--batch"], stdin_text)
+    assert code == 0
+    lines = _batch_lines(out)
+    assert len(lines) == 3
+    assert lines[0]["query"] == "deployment"
+    assert lines[1]["line"] == 2
+    assert "error" in lines[1]
+    assert lines[2]["query"] == "scaling"
+
+
+def test_search_batch_blank_lines_are_skipped_and_line_numbers_are_input_ones(
+    isolated_env,
+):
+    stdin_text = '{"query": "deployment"}\n\nnot-json\n'
+    code, out, err = _run_batch(["search", "--batch"], stdin_text)
+    assert code == 0
+    lines = _batch_lines(out)
+    assert len(lines) == 2
+    assert lines[0]["query"] == "deployment"
+    # The error names the input line (3), not the output position.
+    assert lines[1]["line"] == 3
+
+
+def test_search_batch_bad_requests_are_per_line_errors(isolated_env):
+    """Requests the contract refuses are error objects, one per line, and the
+    batch keeps going: a non-object line, a missing/empty query, a non-positive
+    top_k and a non-object scope each fail only their own line."""
+    stdin_text = "\n".join(
+        [
+            json.dumps(["deployment"]),
+            json.dumps({"top_k": 2}),
+            json.dumps({"query": "   "}),
+            json.dumps({"query": "deployment", "top_k": 0}),
+            json.dumps({"query": "deployment", "scope": "not-a-dict"}),
+            json.dumps({"query": "deployment"}),
+        ]
+    )
+    code, out, err = _run_batch(["search", "--batch"], stdin_text)
+    assert code == 0
+    lines = _batch_lines(out)
+    assert len(lines) == 6
+    for line, lineno in zip(lines[:5], range(1, 6)):
+        assert line["line"] == lineno
+        assert line["error"]
+        assert "results" not in line
+    assert lines[5]["query"] == "deployment"
+    assert lines[5]["results"]
+
+
+def test_search_batch_refuses_query_combination(isolated_env):
+    code, out, err = _run(["search", "--batch", "--query", "deployment"])
+    assert code == 2
+    assert out == ""
+    assert "rhiz" in err
+
+
+def test_search_without_query_is_a_usage_error(isolated_env):
+    """``--query`` stays required outside batch mode: the refusal is a usage
+    error (exit 2), as argparse's own refusal was."""
+    code, out, err = _run(["search"])
+    assert code == 2
+    assert out == ""
+    assert "query" in err.lower()
+
+
+def test_search_batch_empty_stdin_is_an_empty_batch(isolated_env):
+    code, out, err = _run_batch(["search", "--batch"], "")
+    assert code == 0
+    assert out == ""
+    assert err == ""
+
+
+def test_search_batch_resolves_the_facade_and_store_once(isolated_env, monkeypatch):
+    """One process, many queries: the facade and the standalone-store
+    resolution happen once for the whole batch, never per line."""
+    facade_calls = {"n": 0}
+    store_calls = {"n": 0}
+    real_facade = rhizoma_cli.ContextRetrieval
+    real_store_path = rhizoma_cli._resolve_local_store_path
+
+    class _CountingFacade(real_facade):
+        def __init__(self, *args, **kwargs):
+            facade_calls["n"] += 1
+            super().__init__(*args, **kwargs)
+
+    def _counting_store_path():
+        store_calls["n"] += 1
+        return real_store_path()
+
+    monkeypatch.setattr(rhizoma_cli, "ContextRetrieval", _CountingFacade)
+    monkeypatch.setattr(
+        rhizoma_cli, "_resolve_local_store_path", _counting_store_path
+    )
+    stdin_text = "\n".join(
+        json.dumps({"query": q}) for q in ("deployment", "scaling", "zzzqqqq")
+    )
+    code, out, err = _run_batch(["search", "--batch"], stdin_text)
+    assert code == 0
+    assert len(_batch_lines(out)) == 3
+    assert facade_calls["n"] == 1
+    assert store_calls["n"] == 1
+
+
+def test_search_batch_error_lines_never_print_a_credential(isolated_env, monkeypatch):
+    """A failing query is an error object for its line, and the message is
+    credential-redacted: the environment's key never reaches stdout."""
+    sentinel = "sentinel-key-never-echoed-1234"
+    monkeypatch.setenv("NAN_API_KEY", sentinel)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError(f"provider failed for {sentinel}")
+
+    monkeypatch.setattr(rhizoma_cli, "_execute_search", _boom)
+    stdin_text = json.dumps({"query": "deployment"}) + "\n" + json.dumps(
+        {"query": "scaling"}
+    )
+    code, out, err = _run_batch(["search", "--batch"], stdin_text)
+    assert code == 0
+    lines = _batch_lines(out)
+    assert len(lines) == 2
+    assert lines[0]["line"] == 1
+    assert "error" in lines[0]
+    assert sentinel not in out
+    assert sentinel not in err
+
+
+def test_search_batch_failing_query_does_not_abort_the_batch(isolated_env, monkeypatch):
+    """A query that raises fails its own line; the next line still runs and
+    the batch exits 0."""
+    real_execute = rhizoma_cli._execute_search
+    state = {"fail": True}
+
+    def _flaky(facade, rows, query, top_k, scope, expansion):
+        if state["fail"]:
+            state["fail"] = False
+            raise ValueError("transient provider failure")
+        return real_execute(facade, rows, query, top_k, scope, expansion)
+
+    monkeypatch.setattr(rhizoma_cli, "_execute_search", _flaky)
+    stdin_text = "\n".join(
+        json.dumps({"query": q}) for q in ("deployment", "scaling")
+    )
+    code, out, err = _run_batch(["search", "--batch"], stdin_text)
+    assert code == 0
+    lines = _batch_lines(out)
+    assert lines[0]["line"] == 1
+    assert "transient provider failure" in lines[0]["error"]
+    assert lines[1]["query"] == "scaling"
+    assert lines[1]["results"]
+
+
+def test_search_batch_help_documents_the_flag(isolated_env):
+    code, out, err = _run(["search", "--help"])
+    assert code == 0
+    assert "--batch" in out
