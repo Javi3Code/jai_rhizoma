@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The audit-v020 wave: Gaia validation, standalone alignment, Studio admin, performance instruments |
+| [Unreleased](#unreleased) | — | Two untagged waves: the audit-v020 instruments and the agent-facing write path (`rhiz remember`, `--undo`, `search --batch`) |
 | [0.2.0](#020---2026-12-20) | 2026-12-20 | The Gaia caretaker release |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
@@ -18,14 +18,30 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## [Unreleased]
 
-The audit-v020 wave: Gaia validation, standalone alignment, Studio admin, and
-performance instruments.
+Two waves merged but not yet tagged: the audit-v020 wave — Gaia validation,
+standalone alignment, Studio admin, performance instruments — and the
+agent-facing write-path wave — `rhiz remember`, `rhiz search --batch`,
+`LocalStore.delete`, and `rhiz remember --undo`.
 
-> **Highlight** — the wave closes with two reproducible instruments: a Gaia
-> maintenance validation check and a local-first performance bench.
+> **Highlight** — the `rhiz` CLI gains its first write path: `rhiz remember`
+> writes a validated, secret-filtered memory offline, and `rhiz remember --undo`
+> reverses the most recent journaled write — agent writes are now reversible.
 
 ### Added
 
+- **`rhiz remember` — the agent-facing write** — the first write path in the
+  `rhiz` CLI: a validated, offline memory write for unattended agents, secret-
+  filtered before the write and journaled for reversibility.
+- **`rhiz search --batch` — the JSONL batch read** — one process for many
+  queries: JSON requests on stdin, JSONL results on stdout in input order, with
+  per-line error isolation and `--top-k`/`--scope` as batch-wide defaults.
+- **`LocalStore.delete` — the per-key delete primitive** — physical per-key
+  deletion in the local store; by owner decision, Gaia's purge now physically
+  deletes LocalStore rows instead of marking them archived.
+- **`rhiz remember --undo` — reversible writes** — undoes the most recent
+  journaled write: an update writes the journaled prior row back, a new key is
+  deleted via `LocalStore.delete`; the undo is itself journaled, so it is
+  reversible too.
 - **Standalone LocalStore mode, aligned everywhere** — the `rhiz` CLI, the Pi
   extension settings, and the MCP server now resolve the same local store path,
   so the Engram-free mode behaves uniformly across every surface.
@@ -45,14 +61,20 @@ performance instruments.
 - **Agent-skills install truth unified** across the README and the installer.
 - **README coverage extended** — Studio admin mode, the CLI standalone path, and
   the audit-v020 bench instruments.
+- **README documents the write path** — `rhiz remember` (secret filter, undo
+  journal, env defaults), `rhiz search --batch`, and `rhiz remember --undo`.
 - **Real local-semantic measurements recorded** for the local performance bench,
   including the 10k hybrid measurement with explicit remote NaN rerank.
-- **Test suite count re-baselined** to 3336 after the audit-v020 merge.
+- **Test suite count re-baselined** — 3336 after the audit-v020 merge, then
+  3406 and 3431 as the write-path wave added 95 tests.
 
 ### Tests
 
 - **Gaia loss exit code and full-horizon ground truth pinned** in the bench
   suite.
+- **Gaia purge re-pinned to physical deletion** — the four tests that pinned the
+  mark-archived fallback now assert rows are physically absent, with the deleted
+  flags and the restore round-trip.
 
 ### Benchmarks
 
