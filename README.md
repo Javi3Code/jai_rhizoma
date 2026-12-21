@@ -10,7 +10,7 @@ Persistent memory infrastructure for AI agents, with semantic retrieval, structu
 
 - **Zero required dependencies** — `dependencies = []`; the keyword fallback is pure standard library.
 - **Never fails hard** — no key, no network or a provider error degrades to keyword ranking and says so.
-- **No vector database, no ANN index, no daemon** — a linear cosine scan over tens of thousands of memories is exact and fast enough.
+- **No vector database, no ANN index by default, no daemon** — the default path is a linear cosine scan over tens of thousands of memories, exact and fast enough; an opt-in pure-Python IVF ANN (`RHIZOMA_ANN=1`) ships with measured parity (see [Benchmarks](#benchmarks)).
 - **Six tools, one contract** — retrieval, context packing and read-only memory curation, over a library, an MCP server, a Pi extension or a CLI.
 
 ## Positioning
@@ -255,7 +255,7 @@ Opt-in, stdlib-only extensions sit on the same seams and are inert by default: s
 
 Five shipped pieces that are inert by default — a host that never configures them keeps today's behaviour byte for byte:
 
-**Local persistence (`LocalStore`).** `src/local_store.py` is an opt-in local `MemoryPort` persistence adapter on stdlib `sqlite3`, no dependency: `LocalStore(path, *, name="local", clock=None)` with `read` / `write` / `vector` / `metadata` / `stats` / `verify` / `compact` / `backup` / `restore` / `reset` / `close`. The store file is versioned (`PRAGMA user_version` 1; an unknown version refuses loudly before any report), vectors are float32 little-endian blobs, and the store is registered only through `memory_stack.register_adapter("local", store)` — never by default. Engram stays the system of record for every non-opting host.
+**Local persistence (`LocalStore`).** `src/local_store.py` is an opt-in local `MemoryPort` persistence adapter on stdlib `sqlite3`, no dependency: `LocalStore(path, *, name="local", clock=None)` with `read` / `write` / `vector` / `metadata` / `stats` / `verify` / `compact` / `backup` / `restore` / `reset` / `close`. The store file is versioned (`PRAGMA user_version`; supported versions {1, 2} — an unknown version refuses loudly before any report), vectors are float32 little-endian blobs by default, and the store is registered only through `memory_stack.register_adapter("local", store)` — never by default. The opt-in `quantize_vectors` / `compress_content` storage formats and the v2 migration are in [Performance surfaces](#performance-surfaces-perf-040-wave). Engram stays the system of record for every non-opting host.
 
 **Structure-aware compaction (`compact_context`).** `src/context_compaction.py` ships two documented modes: `mode="deterministic"` is the shipped budget packing (byte-identical to `build_context`'s packing), and `mode="structure_aware"` compacts only the declared compactable kinds (episodes → gists through the shipped `memory_schema.derive_schemas`), never touches pinned or canonical records, and records what it dropped, summarised or retracted with its provenance. Intelligence (a model) stays optional; the structure standard is the default path.
 
@@ -264,6 +264,22 @@ Five shipped pieces that are inert by default — a host that never configures t
 **MCP output guardrail.** `src/mcp_guardrail.py` is a stdlib regex guardrail over the MCP surface's untrusted text: six rules (`instruction_override`, `role_marker`, `exfiltration`, `control_chars`, `credential`, `fence_breakout`), three sanitize modes (`flag` / `wrap` / `strip`), fenced in the documented delimiters `<<RHIZOMA-UNTRUSTED>> … <<RHIZOMA-UNTRUSTED-END>>`. Opt-in via `RHIZOMA_OUTPUT_GUARDRAIL` / `outputGuardrail`; with the capability off the MCP tool output is byte-identical to before.
 
 **Memory caretaker (`gaia`).** `src/gaia.py` is the opt-in symbolic caretaker (Mother Earth): review / cure / reorder / purge / restore over the building blocks above, bounded incremental cycles with a durable cursor, its own ephemeral scratch and bounded long-term trace, hard disk caps on every artifact, a single-flight lock, and an optional injected model hook with a deterministic fallback that respects `localOnly`. It is explicit maintenance only: nothing on a default path imports or runs it; `rhiz gaia` (CLI) is its operational surface and Studio's opt-in admin mode its approval view. See [Gaia — the memory caretaker](#gaia-the-memory-caretaker).
+
+## Performance surfaces (perf-040 wave)
+
+The perf-040 wave shipped four optimization surfaces and two measured opt-in layers. Every default stays byte-identical: a host that never opts in keeps today's behaviour byte for byte.
+
+**Hot-loop norm hoisting (default-on, no flag).** The cosine hot loop pre-normalizes vectors at insert and caches the query norm once per query instead of recomputing norms per pair; scores are byte-identical to the per-pair recomputation it replaced, pinned by a differential test.
+
+**Binary embedding cache (opt-in).** `RHIZOMA_EMBEDDING_BINARY=1` (or `binary=True` on the store) writes the embedding cache as binary float32 (magic `RHZM`) instead of JSON; the shipped JSON reader keeps reading old caches, and the binary round-trip is float32-exact.
+
+**LocalStore storage formats (opt-in).** `LocalStore(path, quantize_vectors=True)` stores vectors as int8 (worst-case error half a grid step) and `compress_content=True` compresses content with zlib (magic `RZC1`); either flag stamps the store at `OPTIMIZED_SCHEMA_VERSION = 2` (supported versions {1, 2}), migrated in place on a writable open. The studio and CLI version gates accept both supported versions, and studio decodes v2 content and vectors.
+
+**Deterministic `#tag` query facets.** A `#tag` token is a single whitespace-delimited word, slug-normalized, and several tokens AND-combine; the filter runs against the derived `tags(tag, key)` facet table before ranking, so the semantic scan only touches the tagged subset. It works in the core, the CLI standalone route and the MCP standalone route.
+
+**Opt-in ANN index.** `RHIZOMA_ANN=1` — only the literal `1` turns it on — swaps the exact scan for a pure-Python IVF index; `RHIZOMA_ANN_NPROBE`, `RHIZOMA_ANN_K` and `RHIZOMA_ANN_MIN_POOL` (default 64) tune the probe. Default OFF is byte-identical; the measured parity (nprobe=8: 5.9–16.8× at recall 1.0000, own-scenario) is in [Benchmarks](#benchmarks) and the local-only record `docs/benchmark.md` §40.
+
+**Wiki/graph layer (opt-in).** The `[[wikilinks]]`/backlinks layer stays opt-in through the graph/relationships surface; its measured own-scenario value (old-info recovery 1.000 vs 0.000) and honest caveats (no query-intent awareness, keyword path only) are in [Benchmarks](#benchmarks) and the local-only record `docs/benchmark.md` §39.
 
 ## Configuration
 
@@ -281,6 +297,8 @@ Provider-neutral names are `RHIZOMA_*`; the legacy `JAI_CTX_*` and `NAN_*` names
 | fusion strategy | `NAN_STRATEGY` | `weighted` (`weighted` / `rrf` / `gated` / `keyword`) |
 | timeout / retries | `RHIZOMA_TIMEOUT` / `RHIZOMA_MAX_RETRIES` | `30` s / `2` |
 | embedding cache | `NAN_CACHE_PATH` | `~/.engram/smart-retrieval/embeddings.json` (`-`/`off` = memory only) |
+| embedding cache format | `RHIZOMA_EMBEDDING_BINARY` | off; `1` stores binary float32 (magic `RHZM`) instead of JSON |
+| ANN index | `RHIZOMA_ANN` (+ `RHIZOMA_ANN_NPROBE` / `RHIZOMA_ANN_K` / `RHIZOMA_ANN_MIN_POOL`) | off; only the literal `1` turns it on; min pool defaults to 64 |
 | memory store | `NAN_ENGRAM_DB` | `~/.engram/engram.db` (always read-only) |
 | local-only guard | `RHIZOMA_LOCAL_ONLY` | off; truthy values require loopback endpoints |
 | gaia caretaker | `RHIZOMA_GAIA_*` (settings keys `gaia*`) | off; opt-in via `rhiz gaia provision` (see [Gaia — the memory caretaker](#gaia-the-memory-caretaker)) |
@@ -332,6 +350,11 @@ The audit-v020 wave adds two more own-scenario instruments:
 
 Both are own-scenario measurements with their limits recorded in the local-only (git-ignored) `docs/benchmark.md` §38; neither moves a published corpus figure.
 
+The perf-040 wave adds two more own-scenario measurements, recorded in the local-only (git-ignored) `docs/benchmark.md` §39–§40; neither moves a published corpus figure:
+
+- Opt-in IVF ANN parity ([`bench/ann_parity_bench.py`](bench/ann_parity_bench.py)): at nprobe=8 the ANN path is 5.9–16.8× faster than the exact scan at recall@10 1.0000 across 2k–16k memories (own-scenario clustered synthetic workload, dim 64, seed 20250401); nprobe=1 trades up to 1.3% recall@10 at 8k for 44–60×; the cold-pool build cost is disclosed (1.8 / 22.6 / 79.7 s at 2k / 8k / 16k). Every speedup is paired with its recall; no quality claim beyond these measured numbers.
+- Wiki/graph-layer value ([`bench/wiki_value_eval.py`](bench/wiki_value_eval.py)): the graph hop recovers 1.000 of the old-information queries the baseline recovers 0.000 of, with no regression on current retrieval and ~0.02 ms p50 hop cost. Honest caveats: own-scenario keyword-path measurement only, and the hop has no query-intent awareness — it appends superseded notes to current queries (12/12 observed) — which is why the layer stays opt-in.
+
 ![Retrieval ablation](bench/results/ablation.svg)
 
 ## Tests
@@ -340,7 +363,7 @@ Both are own-scenario measurements with their limits recorded in the local-only 
 python -m pytest                    # full suite: tests/, tools/ and bench/; no API key needed
 ```
 
-The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run of the remember-undo wave (`LocalStore.delete` + `rhiz remember --undo`): **3431 passed, 272 subtests** (`.venv/bin/python -m pytest`, exit 0); 3431 = the previous 3406 + 25 new tests (7 from `LocalStore.delete` + 18 from `rhiz remember --undo`). Re-run it as the baseline check whenever the suite changes.
+The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run of the perf-040 wave (merged to main @ `5178145`): **3513 passed, 272 subtests** (`.venv/bin/python -m pytest -o addopts= -q`, exit 0); 3513 = the previous 3431 + 82 new tests (8 perf norm-cache + 17 perf storage + 8 schema-version gate + 5 studio v2 decode + 21 perf tags, incl. the canonical-tag pin + 5 mcp tags + 12 ann index + 6 wiki value eval). Re-run it as the baseline check whenever the suite changes.
 
 The Rust memory-view crate tests offline:
 
