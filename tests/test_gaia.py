@@ -1332,14 +1332,23 @@ def test_local_store_integration_end_to_end(tmp_path, state_dir):
 
     purge = engine.purge()
     assert purge["backup"]["created"] is True
-    assert any(
-        memory_placement.ARCHIVED_TAG in item.tags for item in store.observations()
-    )
-    assert len(store.observations()) == 12  # LocalStore offers no delete
+    # LocalStore offers delete: purge physically removes the quarantined rows
+    # (owner decision, remember-undo wave). The quarantine record carries the
+    # full payload, so restore can rewrite them.
+    quarantined_keys = [entry["key"] for entry in purge["quarantined"]]
+    assert quarantined_keys, "the seed carries purge candidates"
+    assert all(entry["deleted"] is True for entry in purge["quarantined"])
+    remaining_ids = {item.id for item in store.observations()}
+    for key in quarantined_keys:
+        assert store.read(key) == ()
+        assert key not in remaining_ids
+    assert len(store.observations()) == 12 - len(quarantined_keys)
 
     restore = engine.restore(keys=["old-fact"])
     assert restore["restored"] == ["old-fact"]
     assert store.read("old-fact")[0].content == fake_content("old-fact")
+    # The restored row is physically back in the store.
+    assert len(store.observations()) == 12 - len(quarantined_keys) + 1
 
     report = engine.run()
     assert report["op"] == "run"

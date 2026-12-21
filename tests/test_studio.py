@@ -1219,11 +1219,11 @@ def test_admin_apply_plan_through_http_validates_strictly(tmp_path):
 
 
 def test_admin_restore_through_http_restores_and_records_the_decision(tmp_path):
-    from memory_placement import ARCHIVED_TAG
-
     store, engine, data = _real_provider(tmp_path)
-    engine.purge()  # ep-old quarantined, row archived-marked
-    assert store.read("ep-old") and ARCHIVED_TAG in store.read("ep-old")[0].tags
+    purge_report = engine.purge()  # ep-old quarantined
+    # LocalStore offers delete: purge physically removes the quarantined row.
+    assert [entry["deleted"] for entry in purge_report["quarantined"]] == [True]
+    assert store.read("ep-old") == ()
 
     httpd, port = _serve_admin(data)
     token = httpd.admin.token
@@ -1238,10 +1238,9 @@ def test_admin_restore_through_http_restores_and_records_the_decision(tmp_path):
         )
         assert status == 200
         assert payload["restored"] == ["ep-old"]
-        # The row is really back through gaia: the archive mark is gone and the
-        # pre-purge observation is stored again.
+        # The row is really back through gaia: the quarantine payload was
+        # rewritten and the pre-purge observation is stored again.
         row = store.read("ep-old")[0]
-        assert ARCHIVED_TAG not in row.tags
         assert row.content == "an obsolete note from long ago that retention no longer keeps"
         # The decision is recorded: the quarantine record and the trace.
         records = engine._quarantine_records()
@@ -1293,7 +1292,10 @@ def test_admin_without_gaia_refuses_mutations(tmp_path):
 
 def test_gaia_and_explain_endpoints_over_http(tmp_path):
     store, engine, data = _real_provider(tmp_path)
-    engine.purge()
+    purge_report = engine.purge()
+    # LocalStore offers delete: the quarantined row is physically removed.
+    assert [entry["deleted"] for entry in purge_report["quarantined"]] == [True]
+    assert store.read("ep-old") == ()
     httpd, port = _serve(data)
     try:
         status, payload = _raw_request(port, "GET", "/api/gaia/status")
@@ -1332,7 +1334,9 @@ def test_gaia_and_explain_endpoints_over_http(tmp_path):
         status, payload = _raw_request(port, "GET", "/api/retrieval-explain?query=obsolete")
         assert status == 200
         assert payload["path"] == "keyword-only"
-        assert payload["items"]
+        # ep-old -- the only "obsolete" content -- was physically purged, so
+        # the keyword search honestly finds nothing.
+        assert payload["items"] == []
         assert "smart_search" in payload["disclosure"]
 
         status, _payload = _raw_request(port, "GET", "/api/retrieval-explain")

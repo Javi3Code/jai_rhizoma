@@ -38,6 +38,10 @@ Rules pinned here, through the public interface only:
   stale WAL/SHM siblings, and refuses a missing, corrupt or unknown/older
   version backup loudly, leaving the store untouched; stats/verify still
   work after a restore;
+* ``delete(key)`` is the per-key mutator (S2, the remember-undo primitive):
+  it removes the row(s) stored under one key, a missing key is a safe no-op
+  (``removed=0``, never a raise), a missing store file creates nothing, and
+  the loud version gate applies like every other mutator;
 * two stores on different paths never interfere.
 """
 
@@ -754,6 +758,110 @@ def test_restore_drops_the_stale_wal_and_shm_siblings(tmp_path):
     assert store.read("alpha") == (OBS,)
     assert store.read("gamma") == ()
     assert store.verify().valid is True
+
+
+# --- delete (S2: the per-key delete primitive, remember-undo) -------------------
+
+
+def test_delete_removes_an_existing_key_and_reports_it(tmp_path):
+    path = tmp_path / "store.sqlite3"
+    store = LocalStore(path)
+    store.write([OBS, {"id": "beta", "title": "Beta", "content": "b"}])
+    report = store.delete("alpha")
+    assert report.path == str(path)
+    assert report.key == "alpha"
+    assert report.removed == 1
+    assert report.schema_version == SCHEMA_VERSION
+    # Honest truthiness for duck-typed callers (gaia does bool(deleter(key))).
+    assert bool(report) is True
+    # The delete is reflected in every read surface.
+    assert store.read("alpha") == ()
+    assert [obs.id for obs in store.observations()] == ["beta"]
+    assert store.stats().rows == 1
+    # The other key is untouched.
+    (beta,) = store.read("beta")
+    assert beta.id == "beta"
+    # A fresh store on the same path agrees.
+    reopened = LocalStore(path)
+    assert reopened.read("alpha") == ()
+    assert reopened.read("beta") == (beta,)
+
+
+def test_delete_of_a_missing_key_is_a_safe_noop(tmp_path):
+    path = tmp_path / "store.sqlite3"
+    store = LocalStore(path)
+    store.write([OBS])
+    report = store.delete("ghost")
+    assert report.removed == 0
+    assert bool(report) is False  # a no-op delete is falsy, never a silent True
+    assert report.key == "ghost"
+    assert report.schema_version == SCHEMA_VERSION
+    # Nothing changed: the store is exactly as it was.
+    assert store.stats().rows == 1
+    assert store.read("alpha") == (OBS,)
+
+
+def test_delete_on_a_missing_store_is_a_noop_and_creates_nothing(tmp_path):
+    target = tmp_path / "missing.sqlite3"
+    store = LocalStore(target)
+    report = store.delete("alpha")
+    assert report.removed == 0
+    assert report.key == "alpha"
+    assert report.schema_version is None
+    assert not target.exists()
+
+
+def test_delete_respects_the_version_gate(tmp_path):
+    path = tmp_path / "store.sqlite3"
+    conn = sqlite3.connect(str(path))
+    conn.execute("PRAGMA user_version = 99")
+    conn.execute("CREATE TABLE observations (key TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    store = LocalStore(path)
+    expected = (
+        f"local store file {str(path)!r} has unsupported version 99; "
+        f"this build reads version {SCHEMA_VERSION}"
+    )
+    with pytest.raises(ValueError) as excinfo:
+        store.delete("k")
+    assert str(excinfo.value) == expected
+    # The refusal happened before any mutation: the foreign file is untouched.
+    conn = sqlite3.connect(str(path))
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 99
+    conn.close()
+
+
+def test_delete_needs_a_string_key(tmp_path):
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write([OBS])
+    with pytest.raises(ValueError, match=r"delete needs a string key"):
+        store.delete(5)
+    assert store.read("alpha") == (OBS,)
+
+
+def test_delete_then_rewrite_starts_a_fresh_row(tmp_path):
+    clock = FakeClock(1000.0)
+    path = tmp_path / "store.sqlite3"
+    store = LocalStore(path, clock=clock)
+    store.write([OBS])
+    first_created = _column(path, "alpha", "created_at")
+    store.delete("alpha")
+    clock.advance(60.0)
+    assert store.write([OBS]) == 1
+    # The re-write is a fresh insert, not an update of a deleted row.
+    assert _column(path, "alpha", "created_at") != first_created
+    assert store.read("alpha") == (OBS,)
+
+
+def test_delete_works_after_close(tmp_path):
+    path = tmp_path / "store.sqlite3"
+    store = LocalStore(path)
+    store.write([OBS])
+    store.close()
+    report = store.delete("alpha")
+    assert report.removed == 1
+    assert store.read("alpha") == ()
 
 
 # --- reset ------------------------------------------------------------------------------

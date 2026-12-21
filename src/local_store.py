@@ -98,7 +98,11 @@ integrity_check`` -- and only then replaces the store contents atomically
 WAL/SHM siblings of the old contents; ``reset()`` is the destructive purge of
 the derived rows
 and happens only with the explicit ``confirm=True``
-(``RESET_REFUSAL_MESSAGE`` otherwise), keeping the schema. All of them raise
+(``RESET_REFUSAL_MESSAGE`` otherwise), keeping the schema; ``delete(key)`` is
+the per-key counterpart (S2, the remember-undo primitive): it removes the
+row(s) stored under one key, a missing key is a safe no-op and never raises,
+a missing store file creates nothing, and it goes through the same writable
+connection and version gate as every other mutator. All of them raise
 nothing on a healthy store and return deterministic structures; the read-only
 operations never write.
 
@@ -130,6 +134,7 @@ __all__ = [
     "TABLE_NAME",
     "LocalStore",
     "LocalStoreCompactReport",
+    "LocalStoreDeleteReport",
     "LocalStoreResetReport",
     "LocalStoreRestoreReport",
     "LocalStoreStats",
@@ -290,6 +295,28 @@ class LocalStoreResetReport:
 
 
 @dataclass(frozen=True)
+class LocalStoreDeleteReport:
+    """The outcome of one per-key delete (S2, the remember-undo primitive).
+
+    ``removed`` is 1 when the key's row was deleted and 0 when the key was
+    absent -- a missing key is a safe no-op, never a raise. ``schema_version``
+    is the version the delete accepted: always ``SCHEMA_VERSION`` on an
+    existing store, because an unknown version refuses loudly before any
+    mutation, and ``None`` when the store file is missing and the delete had
+    nothing to do.
+    """
+
+    path: str
+    key: str
+    removed: int
+    schema_version: Optional[int]
+
+    def __bool__(self) -> bool:
+        """Honest truthiness for duck-typed callers: True iff a row was removed."""
+        return self.removed > 0
+
+
+@dataclass(frozen=True)
 class LocalStoreRestoreReport:
     """The outcome of one restore: the store contents were replaced atomically.
 
@@ -423,6 +450,36 @@ class LocalStore:
             conn.execute(UPSERT_SQL, row + (stamp, stamp))
         conn.commit()
         return len(batch)
+
+    def delete(self, key: str) -> LocalStoreDeleteReport:
+        """Delete the observation row(s) stored under *key*; report the outcome.
+
+        A missing key is a safe no-op (``removed=0``), never a raise, and a
+        missing store file creates nothing. An existing store goes through the
+        same writable connection and loud version gate as every other mutator
+        (``_rw_connection``); the delete is committed before the report.
+        """
+        if not isinstance(key, str):
+            raise ValueError("local store delete needs a string key")
+        if not self._path.is_file():
+            return LocalStoreDeleteReport(
+                path=str(self._path),
+                key=key,
+                removed=0,
+                schema_version=None,
+            )
+        conn = self._rw_connection()
+        cursor = conn.execute(
+            f"DELETE FROM {TABLE_NAME} WHERE key = ?", (key,)
+        )
+        removed = cursor.rowcount
+        conn.commit()
+        return LocalStoreDeleteReport(
+            path=str(self._path),
+            key=key,
+            removed=removed,
+            schema_version=SCHEMA_VERSION,
+        )
 
     def vector(self, key: str) -> Optional[Tuple[float, ...]]:
         """The stored vector for *key*, exact to float32, or ``None``.

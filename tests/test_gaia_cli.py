@@ -361,6 +361,9 @@ def test_status_and_trace_are_readouts(gaia_env, monkeypatch):
     _seed_store(gaia_env / "store.sqlite3")
     run_code, run_out, run_err = _run(_gaia_run_args(gaia_env))
     assert run_code == 0, run_err
+    run_report = json.loads(run_out)
+    purged = run_report["ops"]["purge"]["counts"]["quarantined"]
+    assert purged >= 1, "the run's purge has candidates in the seed"
 
     status_code, status_out, status_err = _run(
         [
@@ -377,7 +380,9 @@ def test_status_and_trace_are_readouts(gaia_env, monkeypatch):
     assert status["counters"]["runs"] >= 1
     assert status["footprint"]["total_bytes"] > 0
     assert status["caps"]["max_state_bytes"] > 0
-    assert status["store_rows"] == 5
+    # LocalStore offers delete: the run's purge physically removes the
+    # quarantined rows, so the store lost exactly that many.
+    assert status["store_rows"] == 5 - purged
 
     trace_code, trace_out, trace_err = _run(
         [
