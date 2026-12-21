@@ -581,6 +581,31 @@ def resolve_local_store_path(env: Optional[Mapping[str, str]] = None) -> Optiona
     return sources.resolve_local_store_path(env=env)
 
 
+def _canonical_observation_tags(obs) -> Tuple[str, ...]:
+    """The canonical tag slugs of one stored observation, in store order.
+
+    perf-040 S3 follow-up: the standalone candidate path maps
+    ``Observation.tags`` through the shared slug normalization
+    (``candidate_store.normalize_tag_slug``, imported, never restated), so a
+    ``#tag`` query through the MCP surface meets the same canonical slugs the
+    facet index and the query parser use. Empty slugs (punctuation-only tags)
+    are not tags and are skipped, duplicates collapse in order -- the same
+    canonicalization the store's facet index applies -- and an observation
+    without tags maps to the empty tuple, so its rows keep the exact
+    historical shape.
+    """
+    import candidate_store
+
+    slugs: List[str] = []
+    seen: set = set()
+    for tag in obs.tags or ():
+        slug = candidate_store.normalize_tag_slug(tag)
+        if slug and slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return tuple(slugs)
+
+
 class LocalStoreCandidateStore:
     """Read-only keyword candidate store over a standalone ``LocalStore``.
 
@@ -594,7 +619,12 @@ class LocalStoreCandidateStore:
     ``search`` scores every stored row with the same term policy and
     ``keyword_score`` the SQL adapters reproduce (``candidate_store.query_terms``
     / ``keyword_score``), so a standalone pool ranks exactly like the Engram pool
-    on the same rows. ``get`` resolves one observation by id, the row-store
+    on the same rows. The rows carry the observations' canonical tag slugs
+    (perf-040 S3 follow-up), mapped through the shared
+    ``candidate_store.normalize_tag_slug``, so the core's pre-ranking ``#tag``
+    filter sees the same subset the CLI's standalone path scans; the additive
+    field never reaches the tool's result contract -- the core's contract
+    funnel drops it. ``get`` resolves one observation by id, the row-store
     lookup ``find_related`` needs. Writes are refused: the standalone store is
     the caller's, and this transport never writes to it.
     """
@@ -663,6 +693,7 @@ class LocalStoreCandidateStore:
                         title=obs.title,
                         content=obs.content,
                         score=score,
+                        tags=_canonical_observation_tags(obs),
                     ),
                     position,
                 )
