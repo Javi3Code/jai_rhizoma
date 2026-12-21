@@ -59,8 +59,10 @@ __all__ = [
     "Provider",
     "resolve_explain",
     "resolve_scope_filter",
+    "resolve_ann_settings",
     "parse_query_tags",
     "EXPLAIN_ENV",
+    "ANN_ENV",
     "SCORE_PARTS_KEY",
     "SCORE_PARTS_FIELDS",
 ]
@@ -104,6 +106,68 @@ def resolve_explain(
         return bool(explicit)
     source = os.environ if env is None else env
     return str(source.get(EXPLAIN_ENV, "")).strip() == "1"
+
+
+# The opt-in IVF approximate nearest-neighbor switch (perf-040 T4 / S4). Same
+# knob rule as ``NAN_EXPLAIN``: only the literal ``1`` turns it on, and an
+# explicit constructor argument wins over the environment. The overrides tune
+# the approximation itself; junk values warn on stderr and fall back to the
+# defaults (the ``RHIZOMA_PARALLEL_SCORING`` rule), never raise.
+ANN_ENV: str = "RHIZOMA_ANN"
+ANN_NPROBE_ENV: str = "RHIZOMA_ANN_NPROBE"
+ANN_K_ENV: str = "RHIZOMA_ANN_K"
+ANN_MIN_POOL_ENV: str = "RHIZOMA_ANN_MIN_POOL"
+
+# The pool size the ANN path engages above: at or below it the exact scan is
+# cheaper than building the index, so the switch stays out of the way.
+ANN_DEFAULT_MIN_POOL: int = 64
+
+
+def _resolve_ann_int(
+    env: Dict[str, str], name: str, default: Optional[int]
+) -> Optional[int]:
+    raw = str(env.get(name, "")).strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = None
+    if value is None or value <= 0:
+        warnings.warn(
+            f"{name}={raw!r} is not a positive integer; the default "
+            f"({default!r}) stays in place.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return default
+    return value
+
+
+def resolve_ann_settings(
+    env: Optional[Dict[str, str]] = None,
+    explicit: Optional[bool] = None,
+) -> Tuple[bool, Optional[int], Optional[int], int]:
+    """Resolve the opt-in ANN settings: ``(enabled, nprobe, k, min_pool)``.
+
+    ``enabled`` follows the knob rule -- only the literal ``1`` (whitespace
+    ignored) in ``RHIZOMA_ANN`` turns it on, and an explicit argument wins.
+    ``nprobe`` and ``k`` stay ``None`` when unset, meaning the index picks
+    its own default (sqrt of the cell count, and sqrt of the pool clamped).
+    ``min_pool`` is the pool size the ANN path engages above, default
+    ``ANN_DEFAULT_MIN_POOL``. A malformed override warns and keeps the
+    default instead of raising: like ``NAN_EXPLAIN``, a mistyped diagnostic
+    must not cost a query.
+    """
+    source = os.environ if env is None else env
+    if explicit is not None:
+        enabled = bool(explicit)
+    else:
+        enabled = str(source.get(ANN_ENV, "")).strip() == "1"
+    nprobe = _resolve_ann_int(source, ANN_NPROBE_ENV, None)
+    k = _resolve_ann_int(source, ANN_K_ENV, None)
+    min_pool = _resolve_ann_int(source, ANN_MIN_POOL_ENV, ANN_DEFAULT_MIN_POOL)
+    return enabled, nprobe, k, min_pool
 
 
 # The filter-only keys an S3 scope filter may carry beside the eight normalized
@@ -311,7 +375,8 @@ class SmartRetrieval:
         smart_threshold: float = 0.6,
         soft_threshold: float = 0.3,
         strict: Optional[bool] = None,
-        keyword_index: bool = False
+        keyword_index: bool = False,
+        ann: Optional[bool] = None
     ):
         """
         Args:
@@ -460,6 +525,30 @@ class SmartRetrieval:
                 replaces the cache entry. The index is derived data: it is never
                 persisted, and a stale entry is impossible because the key is
                 recomputed from the current pool on every search.
+            ann: Whether the semantic stage may rank through the opt-in IVF
+                approximate nearest-neighbor index (``ann_index.py``,
+                perf-040 T4 / S4) instead of the exact cosine scan.
+                ``None`` (the default) resolves ``RHIZOMA_ANN``, and only the
+                literal ``1`` turns it on; an explicit argument wins over the
+                environment. Off -- the shipped default -- the exact scan is
+                byte-identical to what it was before this parameter existed.
+                On, and only when the pool exceeds ``RHIZOMA_ANN_MIN_POOL``
+                (64 by default), the semantic stage scores through
+                ``IvfAnnIndex``: the ``nprobe`` cells nearest the query are
+                scanned exactly and every other row keeps ``0.0`` -- an
+                unmeasured score, disclosed, never hidden. The overrides
+                ``RHIZOMA_ANN_NPROBE`` and ``RHIZOMA_ANN_K`` tune the probe
+                width and the cell count; unset, the index picks sqrt of the
+                cell count and sqrt of the pool respectively. The final
+                ranking contract is unchanged -- same keys, same order
+                semantics, same fusion/rerank/tier stages -- and
+                ``ann_last_diagnostics`` states what the last ANN search
+                scanned (cells, scored count, pool size). The index is
+                cached on the retriever keyed by the pool's content
+                fingerprint, so repeated searches over one pool build it
+                once; it is derived data and is never persisted. The recall
+                cost of the approximation is measured, not assumed: see
+                ``bench/ann_parity_bench.py``.
         """
         # Whether a lost semantic provider is an error (T1). Resolved before the
         # provider so auto-selection can honour it.
@@ -545,6 +634,21 @@ class SmartRetrieval:
         # can only ever match a pool whose postings are identical -- there is no
         # invalidation path, because nothing about the index outlives its key.
         self._keyword_index_cache: Optional[Tuple[Any, Any]] = None
+        # The opt-in IVF ANN (perf-040 T4 / S4). Off by default: the exact
+        # cosine scan is then exactly what it was. On, the semantic stage
+        # scores through ``ann_index.IvfAnnIndex`` above the pool threshold;
+        # ``ann_last_diagnostics`` discloses what the last ANN search scanned.
+        (
+            self.ann,
+            self.ann_nprobe,
+            self.ann_k,
+            self.ann_min_pool,
+        ) = resolve_ann_settings(explicit=ann)
+        self.ann_last_diagnostics: Optional[Dict[str, Any]] = None
+        # Single-slot cache of the ANN index: ``(pool_fingerprint, IvfAnnIndex)``.
+        # The key is recomputed from the current pool every search, so an entry
+        # can only ever match a pool whose vectors are identical.
+        self._ann_cache: Optional[Tuple[Any, Any]] = None
         
         # Stats for degradation tracking
         self._degraded_count = 0
@@ -657,6 +761,53 @@ class SmartRetrieval:
         if workers > 1 and n >= MIN_PARALLEL_ITEMS:
             return parallel_map_chunks(range(n), score_pair, workers=workers)
         return [score_pair(i) for i in range(n)]
+
+    def _semantic_pool_scores(
+        self, query_vec: List[float], doc_vecs: List[List[float]], n: int
+    ) -> List[float]:
+        """Semantic scores of the candidate pool: exact scan, or opt-in IVF ANN.
+
+        perf-040 T4 / S4. With ``self.ann`` off -- the shipped default -- or the
+        pool at or below ``self.ann_min_pool``, this is
+        ``_score_candidate_pool`` and nothing else: the shipped path, byte for
+        byte. On and above the threshold, the semantic stage scores through
+        ``ann_index.IvfAnnIndex``: only the ``nprobe`` cells nearest the query
+        are scanned exactly (the same hoisted-norm expression, so a scanned
+        vector's score is the exact scan's score bit for bit), and every other
+        row keeps ``0.0`` -- an unmeasured score, disclosed through
+        ``ann_last_diagnostics``, never hidden. The final ranking contract is
+        unchanged: the same keys, the same order semantics, and the same
+        fusion/rerank/tier stages downstream. The index is cached on the
+        retriever keyed by the pool's float64 content fingerprint, so repeated
+        searches over one pool build it once; a new pool replaces the entry.
+        It is derived data: never persisted.
+        """
+        if not self.ann or n <= self.ann_min_pool:
+            return self._score_candidate_pool(query_vec, doc_vecs, n)
+        from ann_index import IvfAnnIndex, pool_fingerprint
+
+        vecs = doc_vecs[:n]
+        key = pool_fingerprint(vecs)
+        if self._ann_cache is None or self._ann_cache[0] != key:
+            self._ann_cache = (key, IvfAnnIndex(vecs, k=self.ann_k))
+        index = self._ann_cache[1]
+        nprobe = self.ann_nprobe
+        if nprobe is None:
+            # Unset: probe sqrt of the cell count, clamped to the pool.
+            nprobe = max(1, min(index.k, int(math.isqrt(index.k))))
+        result = index.query(query_vec, nprobe=nprobe)
+        scores = [0.0] * n
+        for idx, score in zip(result.indices, result.scores):
+            scores[idx] = score
+        self.ann_last_diagnostics = {
+            "nprobe": nprobe,
+            "n_cells": index.k,
+            "cells_scanned": list(result.scanned_cells),
+            "n_scored": result.n_scored,
+            "n_pool": n,
+            "k": index.k,
+        }
+        return scores
 
     def _apply_contract_keys(self, r: Dict[str, Any]) -> Dict[str, Any]:
         """Ensures every result dict carries all required keys.
@@ -1260,7 +1411,11 @@ class SmartRetrieval:
             # The semantic scoring loop (E15/S25): the same per-pool cosine
             # scan the shipped path ran, behind the ``RHIZOMA_PARALLEL_SCORING``
             # switch -- sequential and byte-identical unless asked otherwise.
-            semantic_scores = self._score_candidate_pool(
+            # The opt-in IVF ANN (perf-040 T4 / S4) sits in front of it: with
+            # the flag off (the default) this is the shipped call, byte for
+            # byte; on and above the pool threshold it scores through the
+            # index, disclosing what it scanned in ``ann_last_diagnostics``.
+            semantic_scores = self._semantic_pool_scores(
                 query_vec, doc_vecs, len(keyword_results)
             )
             prelim = [0.5 * k + 0.5 * s for k, s in zip(keyword_scores, semantic_scores)]

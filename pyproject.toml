@@ -84,6 +84,7 @@ py-modules = [
   "context_builder",
   "context_compaction",
   "keyword_index",
+  "ann_index",
   "jai_cli",
   "capabilities",
   "local_store",
