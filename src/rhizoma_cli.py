@@ -26,6 +26,15 @@ surfaces the repository already ships, so adoption needs no new code:
   it, with the expansion limit, to the retriever when a semantic provider is
   configured; without a semantic provider or without an available store the
   output is byte-identical, and no stored rule is ever edited.
+* ``remember`` is the validated agent-facing write (p0-cli-integration T1,
+  S2-S4): the memory body from a positional argument, ``--content`` or
+  piped stdin; ``--type`` one of the shipped functional memory levels;
+  ``--provenance`` and ``--scope`` (the same JSON scope shape ``search``
+  filters with) with environment-derived defaults; a stdlib secret filter
+  that refuses the write before anything is written -- naming the pattern
+  categories, never a matched fragment; and an append-only undo journal
+  (``<store>.undo.jsonl``) carrying the full inverse payload of every
+  write, so the write is reversible through the store's own write.
 * ``export-view`` maps records/relations into the ``rhizoma-view/1``
   document through ``memory_view_export.write_graph`` (validated, atomic), or
   emits the tiny documented demo graph with ``--demo``. With ``--html PATH``
@@ -118,6 +127,12 @@ Limits, stated so they are not mistaken for coverage
   settings example is never read.
 * ``backup`` restores only what ``memory_backup`` registers; an unknown sidecar
   version is a loud refusal, never a silent empty.
+* ``remember``'s undo journal records the full inverse payload of every
+  write; replaying the inverse of an update is a write of the journaled
+  prior row, but the inverse of a new key needs a per-key delete the
+  ``LocalStore`` does not ship today (only the destructive whole-store
+  ``reset``), so a new-key write is journaled for a future undo surface
+  rather than undone by one today.
 * This module is a seam, not a second implementation: it adds no ranking, no
   validation and no storage of its own beyond the argument plumbing.
 """
@@ -125,10 +140,12 @@ Limits, stated so they are not mistaken for coverage
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -143,6 +160,7 @@ from cache_maintenance import (
     verify_cache,
 )
 from context_builder import build_context
+from memory_stack import FUNCTIONAL_LEVELS
 import capabilities
 from provider_config import (
     DEFAULT_BASE_URL,
@@ -304,6 +322,11 @@ opt-in per session: the CLI prints a random token to the local console --
 never stored, never logged, never re-served by any endpoint -- and only the
 allowlisted Gaia mutations (plan apply, quarantine restore) run with it,
 through the caretaker's own guards.
+
+remember is the validated write: its content passes a stdlib secret filter
+before anything is written (a credential refuses the write, and the refusal
+never echoes it), and every write lands in an append-only undo journal
+beside the store with its full inverse payload.
 """
 
 
@@ -1811,9 +1834,332 @@ def _cmd_gaia(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# --- remember: the validated agent-facing write (p0-cli-integration T1) -----
+
+# The memory types ``rhiz remember`` accepts: the shipped functional memory
+# levels (L0-L5) -- the one closed vocabulary the repository already uses
+# for memory types (``memory_manager`` saves records to them, and the CLI's
+# own demo graph labels its nodes with the same episodic/semantic family).
+# Never a second vocabulary.
+MEMORY_TYPES: Tuple[str, ...] = FUNCTIONAL_LEVELS
+
+# The secret filter (S3): the credential shapes the write path refuses before
+# anything is written. Stdlib regex only -- the zero-dependency contract.
+# The filter fails closed: any match refuses the whole write, and the refusal
+# names the pattern categories only, never a matched fragment (the CLI never
+# prints a credential). Known limits, stated so they are not mistaken for
+# coverage: a high-entropy string that is not a known credential shape (a
+# commit sha, a content hash) passes -- hashes are legitimate memory content
+# -- and a code-like assignment (``API_KEY = os.environ[...]``) is refused as
+# a credential assignment: the guard errs towards refusing.
+_SECRET_PATTERNS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
+    ("private-key-block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("openai-style-key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}")),
+    ("github-token", re.compile(
+        r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+    )),
+    ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}")),
+    ("aws-access-key-id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+    ("google-oauth-token", re.compile(r"\bya29\.[A-Za-z0-9_-]{10,}")),
+    ("gitlab-token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("huggingface-token", re.compile(r"\bhf_[A-Za-z0-9]{20,}")),
+    ("npm-token", re.compile(r"\bnpm_[A-Za-z0-9]{20,}")),
+    ("pypi-token", re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}")),
+    ("stripe-live-key", re.compile(r"\b(?:rk|sk)_(?:live|test)_[A-Za-z0-9]{10,}")),
+    ("sendgrid-key", re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}")),
+    ("jwt", re.compile(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
+    )),
+    ("credential-assignment", re.compile(
+        r"(?i)\b(?:api[_-]?key|apikey|secret(?:[_-]?key)?|access[_-]?token"
+        r"|auth[_-]?token|token|password|passwd|pwd|private[_-]?key"
+        r"|client[_-]?secret|session[_-]?key)\b\s*[:=]\s*[\"']?[A-Za-z0-9_\-./+=]{6,}"
+    )),
+    ("credential-url", re.compile(r"[a-z][a-z0-9+.\-]*://[^/\s:@\"']+:[^/\s:@\"']+@")),
+)
+
+
+def _secret_categories(text: str) -> List[str]:
+    """The secret-pattern categories *text* matches -- labels only.
+
+    The filter fails closed and never returns a matched fragment: the CLI
+    never prints a credential, so the refusal names the categories and the
+    caller removes the credential by hand.
+    """
+    return [label for label, pattern in _SECRET_PATTERNS if pattern.search(text)]
+
+
+def _remember_project() -> Optional[str]:
+    """The project identity the environment names, or ``None``.
+
+    ``RHIZOMA_WORKSPACE`` first (the workspace variable the repository
+    already reads), else the working directory's name -- the project an
+    agent session runs in. No new environment variable is invented: both
+    sources are the repository's own.
+    """
+    raw = os.environ.get("RHIZOMA_WORKSPACE")
+    if raw is not None and str(raw).strip():
+        name = Path(str(raw).strip()).expanduser().name
+        if name:
+            return name
+    return Path.cwd().name or None
+
+
+def _remember_prior_row(store: Any, key: str) -> Optional[Dict[str, Any]]:
+    """The full stored row for *key* as a write item, or ``None``.
+
+    The journal's inverse payload: every shipped field plus the stored
+    metadata and vector, in the exact mapping shape ``local_store.write``
+    accepts, so writing it back restores the prior row exactly.
+    """
+    rows = store.read(key)
+    if not rows:
+        return None
+    row = rows[0]
+    prior: Dict[str, Any] = {
+        "id": row.id,
+        "title": row.title,
+        "content": row.content,
+        "source": row.source,
+        "tags": list(row.tags),
+        "valid_from": row.valid_from,
+        "salience": row.salience,
+        "valence": row.valence,
+    }
+    metadata = store.metadata(key)
+    if metadata:
+        prior.update(metadata)
+    vector = store.vector(key)
+    if vector is not None:
+        prior["vector"] = list(vector)
+    return prior
+
+
+def _remember_journal_append(journal_path: Path, entry: Dict[str, Any]) -> int:
+    """Append one journal entry; return its ``seq``.
+
+    Append-only JSONL beside the store (``<store>.undo.jsonl``), one entry
+    per line, the same line shape the Gaia undo journal uses (``seq``,
+    ``ts``, ``kind``, ``key``, ``before``, ``after``) -- the shipped format,
+    not a second one. The sequence number counts the existing lines, so the
+    journal stays a deterministic log of every write.
+    """
+    existing: List[str] = []
+    if journal_path.is_file():
+        existing = [
+            line
+            for line in journal_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    seq = len(existing) + 1
+    record = dict(entry)
+    record["seq"] = seq
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(journal_path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n")
+    return seq
+
+
+def _cmd_remember(args: argparse.Namespace) -> int:
+    """``rhiz remember`` -- the validated agent-facing memory write (T1).
+
+    The write path the external assessment identified as the main P0 gap
+    (S2, S3, S4): a validated memory write that refuses before it writes.
+
+    * Content: the positional argument, ``--content`` or piped stdin -- at
+      least one source, never two (a usage refusal).
+    * ``--type``: one of the shipped functional memory levels
+      (``memory_stack.FUNCTIONAL_LEVELS``); an unknown type is a loud
+      refusal naming the allowed values, and nothing is written.
+    * ``--provenance`` / ``--scope``: environment-derived defaults (S4) --
+      the project from ``RHIZOMA_WORKSPACE`` or the working directory --
+      so an agent need not pass them by hand; a default that cannot be
+      derived makes the field required. The scope is the same JSON shape
+      ``search --scope`` filters with, validated by the shipped
+      ``candidate_store.normalize_scope`` (an unknown kind or visibility is
+      a loud refusal).
+    * Secret filter (S3): the content, the provenance and the scope
+      document pass a stdlib credential-pattern scan before anything is
+      written; any match refuses the write with a loud error naming the
+      pattern categories only -- never a matched fragment.
+    * Journal (S2): every write lands in an append-only undo journal beside
+      the store (``<store>.undo.jsonl``, the Gaia undo line shape) carrying
+      the full inverse payload -- the prior row (or ``null`` for a new key)
+      and the written record -- so the write is reversible through the
+      store's own write. The journal is appended before the store write:
+      a failed write leaves an entry whose inverse is a no-op, while a
+      journaled write is always reversible.
+
+    The write travels the store's own validated, all-or-nothing upsert
+    (``local_store.write``) at the path the CLI already resolves (``--store``,
+    else ``RHIZOMA_LOCAL_STORE_PATH`` / the settings chain's
+    ``localStorePath``); the record's type and scope ride the store's
+    metadata column. Offline by construction: no provider, no key, no
+    network.
+
+    Exit codes: 0 ok; 1 validation (unknown type, secret found, bad scope,
+    store failure); 2 usage (missing content/type/store, conflicting
+    content sources).
+    """
+    # Content: the positional argument, --content, or piped stdin -- at
+    # least one source, never two.
+    content = args.content
+    if args.body is not None and content is not None:
+        raise _Usage(
+            "remember takes the content once: a positional argument or "
+            "--content, not both"
+        )
+    if args.body is not None:
+        content = args.body
+    if content is None:
+        stdin = sys.stdin
+        if stdin is not None:
+            try:
+                if not stdin.isatty():
+                    content = stdin.read()
+            except (OSError, ValueError):
+                # A captured or closed stdin reads as no content, never a
+                # crash: the usage refusal below names the three sources.
+                content = None
+    if content is None or not content.strip():
+        raise _Usage(
+            "remember needs content: a positional argument, --content, or "
+            "piped stdin"
+        )
+
+    # The store: the flag, else the configured localStorePath -- the same
+    # resolution search/backup/restore use. A write has no wiki fallback:
+    # with no store configured the command refuses with the remedy.
+    store_path = args.store
+    if store_path:
+        store_path = os.path.expanduser(store_path)
+    else:
+        store_path, _source = _resolve_local_store_path()
+    if not store_path:
+        raise _Usage(
+            "remember needs --store PATH or a configured localStorePath "
+            "(RHIZOMA_LOCAL_STORE_PATH or the settings chain)"
+        )
+
+    # The type: the shipped functional memory levels, nothing else.
+    memory_type = str(args.type).strip().lower()
+    if memory_type not in MEMORY_TYPES:
+        raise ValueError(
+            f"unknown memory type {args.type!r}; expected one of "
+            + ", ".join(repr(name) for name in MEMORY_TYPES)
+        )
+
+    # Provenance and scope: the flags, else the environment-derived
+    # defaults (S4). A default that cannot be derived makes the field
+    # required -- the refusal names what to pass.
+    project = _remember_project()
+    provenance = args.provenance
+    provenance_source = "flag"
+    if provenance is None:
+        provenance = "rhiz-cli" + (f":{project}" if project else "")
+        provenance_source = "env"
+    provenance = str(provenance).strip()
+    if not provenance:
+        raise _Usage("--provenance must be a non-empty string")
+
+    scope = _parse_scope(args.scope)
+    scope_source = "flag"
+    if scope is None:
+        if project is None:
+            raise _Usage(
+                "--scope is required: no project could be derived from the "
+                "environment (RHIZOMA_WORKSPACE or the working directory)"
+            )
+        scope = {"project": project}
+        scope_source = "env"
+    else:
+        # The shipped scope validation: an unknown kind or visibility is a
+        # loud refusal naming the allowed values (candidate_store).
+        from candidate_store import normalize_scope
+
+        normalize_scope(scope)
+
+    # The secret filter (S3): fail closed, before anything is written. The
+    # scan covers every free-text field the write carries -- the content,
+    # the provenance and the scope document -- and the refusal names the
+    # pattern categories only, never a matched fragment.
+    scope_text = json.dumps(scope, sort_keys=True, ensure_ascii=False)
+    categories = sorted(
+        set(
+            _secret_categories(content)
+            + _secret_categories(provenance)
+            + _secret_categories(scope_text)
+        )
+    )
+    if categories:
+        raise ValueError(
+            "remember refused: the memory matches secret patterns ("
+            + ", ".join(categories)
+            + "); nothing was written -- remove the credential and retry"
+        )
+
+    record_id = args.id
+    if record_id is not None:
+        record_id = str(record_id).strip()
+        if not record_id:
+            raise _Usage("--id must be a non-empty string")
+    else:
+        record_id = f"mem-{uuid.uuid4().hex}"
+
+    record: Dict[str, Any] = {
+        "id": record_id,
+        "content": content,
+        "source": provenance,
+        "tags": [],
+        # The record's own type and scope ride the store's metadata column
+        # (the shipped mapping-item path): every key beyond the record
+        # fields is stored as canonical-JSON metadata.
+        "type": memory_type,
+        "scope": scope,
+    }
+
+    from local_store import LocalStore
+
+    store = LocalStore(store_path)
+    journal_path = Path(str(store_path) + ".undo.jsonl")
+    prior = _remember_prior_row(store, record_id)
+    # Journal first, then the write: a failed write leaves a journal entry
+    # whose inverse is a no-op, while a journaled write is always reversible.
+    seq = _remember_journal_append(
+        journal_path,
+        {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "kind": "remember",
+            "key": record_id,
+            "before": prior,
+            "after": record,
+        },
+    )
+    written = store.write([record])
+    _emit(
+        {
+            "command": "remember",
+            "id": record_id,
+            "store": str(store_path),
+            "type": memory_type,
+            "provenance": provenance,
+            "scope": scope,
+            "provenance_source": provenance_source,
+            "scope_source": scope_source,
+            "created": prior is None,
+            "written": written,
+            "journal": str(journal_path),
+            "journal_seq": seq,
+        }
+    )
+    return EXIT_OK
+
+
 _COMMANDS = {
     "search": _cmd_search,
     "context": _cmd_context,
+    "remember": _cmd_remember,
     "export-view": _cmd_export_view,
     "backup": _cmd_backup,
     "restore": _cmd_restore,
@@ -1835,7 +2181,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="rhiz",
         description=(
             "Rhizoma: the unified product CLI -- search, "
-            "context, view export, backup/restore, cache maintenance, "
+            "context, remember, view export, backup/restore, cache "
+            "maintenance, "
             "envelope merge, doctor, init, the capabilities readout, the "
             "opt-in gaia caretaker and the read-only local web UI (studio) "
             "over the shipped modules."
@@ -1872,6 +2219,63 @@ def _build_parser() -> argparse.ArgumentParser:
     context.add_argument("--max-tokens", type=int, required=True, help="the strict token budget")
     context.add_argument("--top-k", type=int, default=None, help="maximum candidates (default: the facade's)")
     context.add_argument("--scope", default=None, help="a JSON scope filter object")
+
+    remember = sub.add_parser(
+        "remember",
+        help=(
+            "write a validated memory to the local store (secret-filtered "
+            "before the write, journaled for reversibility)"
+        ),
+    )
+    remember.add_argument(
+        "body",
+        nargs="?",
+        default=None,
+        help=(
+            "the memory body (positional; or --content, or piped stdin -- "
+            "at least one source is required)"
+        ),
+    )
+    remember.add_argument(
+        "--content",
+        default=None,
+        help="the memory body (mutually exclusive with the positional argument)",
+    )
+    remember.add_argument(
+        "--type",
+        required=True,
+        help="the memory type, one of: " + ", ".join(MEMORY_TYPES),
+    )
+    remember.add_argument(
+        "--provenance",
+        default=None,
+        help=(
+            "where the memory came from (default: derived from the "
+            "environment -- rhiz-cli:<project>, the project from "
+            "RHIZOMA_WORKSPACE or the working directory)"
+        ),
+    )
+    remember.add_argument(
+        "--scope",
+        default=None,
+        help=(
+            'a JSON scope filter object, the same shape as search --scope '
+            '(default: derived from the environment -- {"project": <project>})'
+        ),
+    )
+    remember.add_argument(
+        "--store",
+        default=None,
+        help=(
+            "the LocalStore to write (default: the configured localStorePath "
+            "-- RHIZOMA_LOCAL_STORE_PATH or the settings chain)"
+        ),
+    )
+    remember.add_argument(
+        "--id",
+        default=None,
+        help="the record id (default: a generated mem-<uuid4> id)",
+    )
 
     export_view = sub.add_parser(
         "export-view",

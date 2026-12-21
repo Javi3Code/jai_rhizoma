@@ -172,7 +172,7 @@ def test_help_documents_every_command_and_exit_codes(isolated_env):
     assert code == 0
     assert err == ""
     for command in (
-        "search", "context", "export-view", "backup", "restore",
+        "search", "context", "remember", "export-view", "backup", "restore",
         "cache", "envelope", "doctor", "init", "capabilities",
     ):
         assert command in out
