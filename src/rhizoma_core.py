@@ -559,26 +559,46 @@ class SmartRetrieval:
         candidate pool. Accepted values: an unset/blank environment, ``1``, or
         a positive integer worker count; any other value is a ``RuntimeWarning``
         on stderr and stays sequential (the shipped knob rule). Default
-        unset/``1`` is the shipped path byte for byte: the same
-        ``_cosine_similarity`` calls on the same operands in declaration order,
-        so the numbers and the tie-breaks do not move when the switch is on.
+        unset/``1`` is the shipped path byte for byte: the same cosine values
+        on the same operands in declaration order, so the numbers and the
+        tie-breaks do not move when the switch is on.
         Pools below ``MIN_PARALLEL_ITEMS`` stay sequential even with the switch
         on -- the thread handoff does not pay below one default chunk. The
         process executor is never enabled here; the measured verdict on threads
         versus processes for this loop lives in ``bench/parallel_scoring_bench.py``
         and ``docs/benchmark.md`` §34.
+
+        perf-040 T1 / S1: the norms are hoisted out of the per-pair loop.
+        The shipped ``_cosine_similarity`` recomputed BOTH norms for every
+        (query, doc) pair -- the query norm n times for a pool of n. Here the
+        query norm is computed once per query and each document norm once per
+        pool, and the per-pair work is a dot product plus one division by the
+        precomputed norms. The float expression is exactly the one in
+        ``_cosine_similarity`` -- same sum order, same ``sqrt``, same division
+        and clamp -- so every score stays byte-identical to the shipped loop;
+        the differential pin lives in ``tests/test_perf_norm_cache.py``.
         """
         workers = resolve_parallel_workers()
-        if workers > 1 and n >= MIN_PARALLEL_ITEMS:
-            return parallel_map_chunks(
-                range(n),
-                lambda i: self._cosine_similarity(query_vec, doc_vecs[i]),
-                workers=workers,
-            )
-        return [
-            self._cosine_similarity(query_vec, doc_vecs[i])
-            for i in range(n)
+        # Hoisted norms (perf-040 T1 / S1): identical expressions to
+        # ``_cosine_similarity``'s, so the bits are identical too.
+        query_norm = math.sqrt(sum(a * a for a in query_vec))
+        doc_norms = [
+            math.sqrt(sum(b * b for b in vec)) for vec in doc_vecs[:n]
         ]
+
+        def score_pair(i: int) -> float:
+            vec = doc_vecs[i]
+            if len(vec) != len(query_vec) or not query_vec:
+                return 0.0
+            doc_norm = doc_norms[i]
+            if query_norm == 0 or doc_norm == 0:
+                return 0.0
+            dot_product = sum(a * b for a, b in zip(query_vec, vec))
+            return max(0.0, min(1.0, dot_product / (query_norm * doc_norm)))
+
+        if workers > 1 and n >= MIN_PARALLEL_ITEMS:
+            return parallel_map_chunks(range(n), score_pair, workers=workers)
+        return [score_pair(i) for i in range(n)]
 
     def _apply_contract_keys(self, r: Dict[str, Any]) -> Dict[str, Any]:
         """Ensures every result dict carries all required keys.
