@@ -643,6 +643,31 @@ def _local_store_report(store_path: Optional[str], store_source: Optional[str]) 
     }
 
 
+def _canonical_observation_tags(obs) -> Tuple[str, ...]:
+    """The canonical tag slugs of one stored observation, in store order.
+
+    perf-040 S3 follow-up: the standalone candidate path maps
+    ``Observation.tags`` through the shared slug normalization
+    (``candidate_store.normalize_tag_slug``, imported, never restated), so
+    both transports -- this CLI path and the MCP standalone route -- carry
+    canonical slugs on the ``Candidate``, the same canonicalization the
+    store's facet index applies. Empty slugs (punctuation-only tags) are not
+    tags and are skipped, duplicates collapse in order, and an observation
+    without tags maps to the empty tuple, so its rows keep the exact
+    historical shape.
+    """
+    import candidate_store
+
+    slugs: List[str] = []
+    seen: set = set()
+    for tag in obs.tags or ():
+        slug = candidate_store.normalize_tag_slug(tag)
+        if slug and slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return tuple(slugs)
+
+
 def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, Any]]:
     """The standalone candidate rows for *query*, with the MCP route's policy.
 
@@ -659,8 +684,10 @@ def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, A
     the query with the core parser before any scoring runs -- the tokens never
     reach ``query_terms`` -- and the scan is restricted to the tagged subset
     through the store's derived facet index, so a tagged query scores the
-    subset, never the whole store. The rows carry the observations' ``tags``
-    so the core's pre-ranking filter sees the same subset the scan did. A
+    subset, never the whole store. The rows carry the observations' canonical
+    tag slugs (perf-040 S3 follow-up), mapped through the shared
+    ``candidate_store.normalize_tag_slug`` like the MCP standalone route, so
+    the core's pre-ranking filter sees the same subset the scan did. A
     tag-free query keeps the historical whole-store read, byte for byte.
     """
     import local_store
@@ -716,7 +743,7 @@ def _local_store_candidate_rows(query: str, store_path: str) -> List[Dict[str, A
                         title=obs.title,
                         content=obs.content,
                         score=score,
-                        tags=obs.tags,
+                        tags=_canonical_observation_tags(obs),
                     )
                 ),
                 position,

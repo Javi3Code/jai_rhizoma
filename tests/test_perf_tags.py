@@ -520,6 +520,28 @@ def test_standalone_candidate_rows_carry_the_observation_tags(tmp_path):
     assert by_id["deploy-2"]["tags"] == ["ops"]
 
 
+def test_standalone_candidate_rows_carry_canonical_slug_tags(tmp_path):
+    # perf-040 S3 follow-up: the CLI standalone path maps the observation
+    # tags through the shared slug normalization AT MAPPING TIME, like the
+    # MCP standalone route -- a stored "Deploy Ops" reaches the Candidate as
+    # the canonical slug "deploy-ops", never the raw tag. Empty slugs
+    # (punctuation-only) are not tags and duplicates collapse in order, the
+    # same canonicalization the store's facet index applies.
+    store_path = tmp_path / "store.sqlite3"
+    store = LocalStore(store_path)
+    store.write([
+        {"id": "deploy-1", "title": "Deployment pipeline",
+         "content": "the deployment pipeline runs a config check before release",
+         "tags": ["Deploy Ops", "release", "!!", "Deploy Ops"]},
+    ])
+    store.close()
+    rows = rhizoma_cli._local_store_candidate_rows(
+        "#deploy-ops deployment pipeline config", str(store_path)
+    )
+    assert [row["id"] for row in rows] == ["deploy-1"]
+    assert rows[0]["tags"] == ["deploy-ops", "release"]
+
+
 # --------------------------------------------------------------------------
 # (g) The CLI end-to-end: ``rhiz search "#tag rest"`` on a temp store.
 # --------------------------------------------------------------------------

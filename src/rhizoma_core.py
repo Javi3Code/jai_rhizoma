@@ -221,11 +221,13 @@ def parse_query_tags(query: str) -> Tuple[str, Tuple[str, ...]]:
 
     Every ``#tag`` token is stripped from the query text (whitespace collapsed)
     and collected as a canonical slug -- the shared tag-slug normalization via
-    ``candidate_store.normalize_tag_slug``, so "#Deploy Ops" and "#deploy-ops"
-    are one tag -- deduplicated in order of first appearance. A query without
-    a tag token comes back as the very same string and an empty tuple: the
-    default path is byte-identical, and the caller's semantic stages see
-    exactly the text they saw before.
+    ``candidate_store.normalize_tag_slug``, so "#Deploy-Ops" and "#deploy-ops"
+    are one tag (both slug to "deploy-ops") -- deduplicated in order of first
+    appearance. A ``#tag`` token is one whitespace-delimited word: "#Deploy
+    Ops" is the tag "#Deploy" (slug "deploy") plus the plain query word "Ops".
+    A query without a tag token comes back as the very same string and an
+    empty tuple: the default path is byte-identical, and the caller's semantic
+    stages see exactly the text they saw before.
     """
     text = str(query or "")
     tags: List[str] = []
