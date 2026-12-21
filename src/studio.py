@@ -104,9 +104,11 @@ from contradiction import load_invalidations, resolve_invalidations_path
 from context_builder import build_context
 from gaia import GaiaError, GaiaLockError
 from local_store import (
+    OPTIMIZED_SCHEMA_VERSION,
     SCHEMA_VERSION as STORE_SCHEMA_VERSION,
     SUPPORTED_SCHEMA_VERSIONS,
     TABLE_NAME,
+    LocalStore,
 )
 from memory_graph import MEMORY_GRAPH_FILENAME, resolve_memory_graph_path
 from memory_transactive import (
@@ -197,12 +199,18 @@ def validate_host(host: Any) -> str:
 # --- the store view ------------------------------------------------------------------
 
 
-def _row_to_dict(row: tuple) -> Dict[str, Any]:
-    """One ``observations`` row as the JSON shape the views serve."""
+def _row_to_dict(row: tuple, version: int) -> Dict[str, Any]:
+    """One ``observations`` row as the JSON shape the views serve.
+
+    The content goes through the store's own decode logic, so a version-2
+    row whose content is a magic-prefixed zlib blob is served as text while
+    a version-1 row passes through byte-identically (the historical plain
+    text); the row markers, never a constructor flag, decide the decode.
+    """
     return {
         "id": row[1],
         "title": row[2],
-        "content": row[3],
+        "content": LocalStore._decode_content(row[3], version),
         "source": row[4],
         "tags": json.loads(row[5]),
         "valid_from": row[6],
@@ -232,6 +240,12 @@ class SqliteStoreView:
     loudly -- the shipped convention, never a silent empty. A missing file is
     empty and creates nothing: every operation opens the file read-only per
     call and never writes.
+
+    Version-2 rows are decoded, not served raw: content goes through the
+    store's own ``LocalStore._decode_content`` (a compressed blob becomes
+    text) and ``vector`` through ``LocalStore.vector`` (int8 dequantization
+    included), so the views serve the same values the CLI's search path
+    does. Version-1 rows keep their byte-identical historical behavior.
     """
 
     def __init__(self, path: Any) -> None:
@@ -241,8 +255,12 @@ class SqliteStoreView:
     def path(self) -> Path:
         return self._path
 
-    def _connect(self) -> Optional[sqlite3.Connection]:
-        """The read-only connection, or ``None`` when the file is missing."""
+    def _connect(self) -> Optional[Tuple[sqlite3.Connection, int]]:
+        """The read-only connection and the stored version, or ``None``.
+
+        ``None`` when the file is missing; an unknown schema version refuses
+        loudly before the connection is handed out.
+        """
         if not self._path.is_file():
             return None
         conn = sqlite3.connect(
@@ -256,43 +274,57 @@ class SqliteStoreView:
                 f"version {version!r}; this build reads versions "
                 f"{', '.join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)}"
             )
-        return conn
+        return conn, version
 
     def rows(self) -> List[Dict[str, Any]]:
         """Every stored row, chronological by ``created_at`` then ``id``."""
-        conn = self._connect()
-        if conn is None:
+        opened = self._connect()
+        if opened is None:
             return []
+        conn, version = opened
         try:
             cursor = conn.execute(
                 f"SELECT {_ROW_COLUMNS} FROM {TABLE_NAME}"
                 " ORDER BY created_at, key"
             )
-            return [_row_to_dict(row) for row in cursor.fetchall()]
+            return [_row_to_dict(row, version) for row in cursor.fetchall()]
         finally:
             conn.close()
 
     def row(self, id: Any) -> Optional[Dict[str, Any]]:
         """The row stored under *id*, or ``None``."""
-        conn = self._connect()
-        if conn is None:
+        opened = self._connect()
+        if opened is None:
             return None
+        conn, version = opened
         try:
             cursor = conn.execute(
                 f"SELECT {_ROW_COLUMNS} FROM {TABLE_NAME} WHERE key = ?",
                 (str(id),),
             )
             row = cursor.fetchone()
-            return _row_to_dict(row) if row is not None else None
+            return _row_to_dict(row, version) if row is not None else None
         finally:
             conn.close()
+
+    def vector(self, id: Any) -> Optional[Tuple[float, ...]]:
+        """The stored vector for *id*, decoded, or ``None`` when absent.
+
+        The decode goes through the store's own read path, so a version-2
+        blob dequantizes by its stored marker (int8 included, within the
+        quantization grid half-step) and a version-1 blob is the historical
+        raw float32 payload -- the same floats the CLI's search path serves.
+        A missing file or key is ``None`` and creates nothing; an unknown
+        schema version refuses loudly, the shipped gate.
+        """
+        return LocalStore(self._path).vector(str(id))
 
     def tables(self) -> Dict[str, Any]:
         """The table names in the store file, read-only; a missing file is
         ``{"available": False, "names": []}`` and creates nothing."""
         if not self._path.is_file():
             return {"available": False, "names": []}
-        conn = self._connect()
+        conn, _version = self._connect()
         assert conn is not None
         try:
             names = [
@@ -319,7 +351,7 @@ class SqliteStoreView:
                 "rows": 0,
                 "vector_rows": 0,
             }
-        conn = self._connect()
+        conn, _version = self._connect()
         assert conn is not None
         try:
             schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
