@@ -290,19 +290,20 @@ SCHEMA = {
     # keeps the defaults under `~/.engram/smart-retrieval/jai-context/`.
     "jaiWikiPath": {"type": "string", "nullable": True},
     "jaiSidecarPath": {"type": "string", "nullable": True},
-    # The keyword-index opt-in (P3b): a nullable boolean like `jaiStrict`,
-    # and it joins `jaiStrict` in STRICT_SETTINGS because the resolver reads
-    # the literal `1` and nothing else -- the printed `1`/`0` are exactly the
-    # spellings src/rhizoma_core.resolve_keyword_index honours. `null` and an
-    # absent key both mean the documented default (off), so a settings file
-    # that never mentions it emits no line.
-    "keywordIndex": {"type": "boolean", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},
     # Plugin-level switches: they decide HOW the capability is registered, so
     # they intentionally have no environment mapping.
     "enabled": {"type": "boolean"},
     "repoRoot": {"type": "string", "nullable": True},
     "transport": {"type": "string", "enum": ["native", "mcp"]},
+    # The keyword-index opt-in (P3b): a nullable boolean like `jaiStrict`,
+    # and it joins `jaiStrict` in STRICT_SETTINGS because the resolver reads
+    # the literal `1` and nothing else -- the printed `1`/`0` are exactly the
+    # spellings src/rhizoma_core.resolve_keyword_index honours. `null` and an
+    # absent key both mean the documented default (off), so a settings file
+    # that never mentions it emits no line. Appended last, matching the
+    # append-last discipline of the MAPPING family above.
+    "keywordIndex": {"type": "boolean", "nullable": True},
 }
 
 # A key belongs in the environment, never in a repo-adjacent settings file.
