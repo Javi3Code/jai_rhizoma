@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.6.4](#064---2026-12-22) | 2026-12-22 | The natural-corpus validation: the Engram bound's decline gate is now O(1), full-set equality 79/79 stable, whole-token queries stay ~31.9x faster |
 | [0.6.3](#063---2026-12-22) | 2026-12-22 | The external-audit response: the Engram bound made substring-safe and WAL-aware (p50 24.74x), and the suite baseline unified to 3656/273 |
 | [0.6.2](#062---2026-12-22) | 2026-12-22 | The S3 follow-up wave: facade `RHIZOMA_KEYWORD_INDEX` parity, test hygiene, and the opt-in EngramSource indexed bound (p50 33.1x at N=20000, byte-identical default) |
 | [0.6.1](#061---2026-12-22) | 2026-12-22 | The keyword-index opt-in reaches the shipped transports — `RHIZOMA_KEYWORD_INDEX` / `keywordIndex` through MCP and settings — plus the review's advisory docs cleanups |
@@ -19,6 +20,35 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.6.4] - 2026-12-22
+
+The natural-corpus validation wave: a new bench measures the Engram bound
+over the shipped natural corpus, and the decline gate it exposed as a
+natural-query regression becomes O(1) — the bound no longer regresses.
+
+> **Highlight** — the natural-corpus validation: the Engram bound's decline
+> gate is now O(1) (precomputed ambiguity set) so it no longer regresses on
+> natural queries (on p50 10.045ms <= off 10.431ms, 79/79 full-set equality
+> stable across 4 runs) while whole-token queries stay ~31.9x faster; suite
+> 3664/273/0.
+
+### Fixed
+
+- **O(1) substring-decline gate (S4 T4)** — the decline check is a single
+  O(1) set-membership test against a build-time ambiguity set.
+
+### Benchmarks
+
+- **Natural-corpus bound bench (S4 T3)** — offline instrument: full-set
+  equality over 679 natural observations, cold build, amortization.
+
+### Docs
+
+- **README suite count re-baselined** — the observed baseline is 3663 passed
+  / 273 subtests at `main` @ `38579cf`.
 
 ---
 
