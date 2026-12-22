@@ -349,6 +349,74 @@ def test_indexed_selection_at_the_top_k_boundary_matches_the_full_sort():
     assert [c.id for c in indexed.search("worktree isolation", top_k=1)] == [1]
 
 
+def test_postings_walk_selection_is_byte_identical_to_per_term_search(monkeypatch):
+    """S5 T3 (S3): the opt-in indexed bound collects its candidate ids by
+    walking the index's postings directly, instead of running a full ranked
+    ``search`` per term and discarding the ranking. On a seeded corpus with
+    multi-term queries, score ties and top-k cuts, the walk must return
+    byte-identical selection results to the per-term search it replaced: the
+    same ids in the same order with the same scores, element for element,
+    against the untouched default scan as the reference. The bound must also
+    actually walk: with ``KeywordIndex.search`` poisoned, the indexed path
+    still answers identically."""
+    import random
+
+    from keyword_index import KeywordIndex
+
+    rng = random.Random(20261223)
+    vocabulary = ["worktree", "isolation", "notes", "dataset", "jargon", "deploy"]
+    rows = [
+        Candidate(
+            id=i,
+            title=" ".join(rng.choice(vocabulary) for _ in range(rng.randint(0, 3))),
+            content=" ".join(rng.choice(vocabulary) for _ in range(rng.randint(0, 6))),
+        )
+        for i in range(64)
+    ]
+    indexed = InMemoryCandidateStore(rows, keyword_index=True)
+    scanned = InMemoryCandidateStore(rows)
+
+    queries = [
+        ("worktree", 10),
+        ("isolation notes", 3),
+        ("dataset jargon deploy", 2),
+        ("worktree isolation", 64),
+        ("missingterm", 5),
+    ]
+
+    def shape(candidates):
+        return [(c.id, c.title, c.content, c.score) for c in candidates]
+
+    # 1) The selection itself: byte-identical to the untouched default scan.
+    for query, top_k in queries:
+        assert shape(indexed.search(query, top_k=top_k)) == shape(
+            scanned.search(query, top_k=top_k)
+        ), f"indexed and scanned paths diverge on {query!r} top_k={top_k}"
+    assert indexed._keyword_index_cache is not None, "the indexed bound must have run"
+
+    # 2) The accessor: the terms' postings are exactly the per-term search's
+    #    hit ids -- the set the walk replaces -- as an immutable copy.
+    index = indexed._keyword_index_cache[1]
+    assert isinstance(index, KeywordIndex)
+    for term in ("worktree", "isolation", "notes", "missingterm"):
+        walked = index.postings(term)
+        searched = {hit.id for hit in index.search(term, top_k=None)}
+        assert walked == searched, f"postings({term!r}) diverges from per-term search"
+        with pytest.raises(AttributeError):
+            walked.add(-1)  # a frozenset copy: mutating it cannot corrupt the index
+
+    # 3) The bound walks the postings, it does not search: with ``search``
+    #    poisoned the indexed path still answers identically.
+    def poisoned_search(self, query, **kwargs):
+        raise AssertionError("the indexed bound must not call search() per term")
+
+    monkeypatch.setattr(KeywordIndex, "search", poisoned_search)
+    for query, top_k in queries:
+        assert shape(indexed.search(query, top_k=top_k)) == shape(
+            scanned.search(query, top_k=top_k)
+        ), f"postings walk diverges on {query!r} top_k={top_k}"
+
+
 # --- the scope contract: identities, exact fields and expiry --------------
 
 SCOPE_KEYS = {

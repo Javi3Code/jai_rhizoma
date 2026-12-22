@@ -409,11 +409,17 @@ def _indexed_selection(
             return None, cache
         cache = (validity_key, index, payload)
     # The candidate set: the union of the query terms' postings -- never the
-    # full corpus. Each hit's id is read back to its (position, row, texts).
+    # full corpus. The walk reads the postings directly (S5 T3 / S3): the
+    # per-term ``search`` ranked every term's hits only for this set to
+    # discard the ranking, so the accessor replaces it with an
+    # O(sum of the postings) walk. The term gate above guarantees each term
+    # is a single index token, so the union is exactly the set of ids the
+    # per-term search returned -- the scoring and ranking below are
+    # untouched and the selection stays byte-identical. Each id is read back
+    # to its (position, row, texts).
     candidate_ids: set = set()
     for term in terms:
-        for hit in index.search(term, top_k=None):
-            candidate_ids.add(hit.id)
+        candidate_ids.update(index.postings(term))
     scored: List[Tuple[float, int, Any]] = []
     for row_id in candidate_ids:
         position, row, score_title, score_content = payload[row_id]

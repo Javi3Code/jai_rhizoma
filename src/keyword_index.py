@@ -318,6 +318,25 @@ class KeywordIndex:
 
     # --- querying --------------------------------------------------------------
 
+    def postings(self, term: str) -> frozenset:
+        """The ids holding *term*, as a fresh frozenset; empty when unknown.
+
+        The raw postings accessor: a direct lookup of the index's own
+        token-to-ids map, with no tokenization, no scoring and no ranking --
+        the O(|postings|) walk a caller that only needs the candidate set
+        (e.g. ``candidate_store._indexed_selection``) pays instead of a full
+        ranked ``search`` per term. *term* must be the exact indexed token
+        (what ``tokenize`` produces); a term the index does not hold simply
+        names no postings. The internal posting set is never exposed: the
+        returned frozenset is a copy, so a caller mutating it cannot corrupt
+        the index.
+        """
+        if not isinstance(term, str):
+            raise TypeError(
+                f"keyword_index term must be a string, got {type(term).__name__}"
+            )
+        return frozenset(self._postings.get(term, ()))
+
     def search(self, query: str, *, top_k: Optional[int] = None) -> list[SearchHit]:
         """Exact overlap-coefficient hits for *query*, abstaining when there are none.
 
