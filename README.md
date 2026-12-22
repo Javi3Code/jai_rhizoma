@@ -1,5 +1,7 @@
 # Rhizoma
 
+![Rhizoma](assets/rhizoma-logo-banner.png)
+
 *the root network that remembers* — semantic retrieval for agent memory: embeddings + rerank layered over the candidate lists you already have, with a zero-dependency keyword fallback that works with no API key.
 
 - **Zero required dependencies** — `dependencies = []`; the keyword fallback is pure standard library.
