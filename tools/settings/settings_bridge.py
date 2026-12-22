@@ -156,6 +156,15 @@ MAPPING = {
     # `null` (what the shipped example holds) emits nothing.
     "jaiWikiPath": "RHIZOMA_WIKI_PATH",
     "jaiSidecarPath": "RHIZOMA_SIDECAR_PATH",
+    # The keyword-index opt-in (P3b) as a shipped-transport surface, on the
+    # RHIZOMA_ANN pattern: the resolver (src/rhizoma_core.py,
+    # resolve_keyword_index) reads the literal `1` and nothing else, so this
+    # key joins `jaiStrict` in STRICT_SETTINGS and prints `1`/`0` -- a
+    # `true`/`false` spelling would be a silent no-op. Appended last for the
+    # same reason as the families above: a settings file that never mentions
+    # it emits exactly the lines it emitted before, and `null` (what the
+    # shipped example holds) emits nothing.
+    "keywordIndex": "RHIZOMA_KEYWORD_INDEX",
 }
 
 # Schema for validation
@@ -281,6 +290,13 @@ SCHEMA = {
     # keeps the defaults under `~/.engram/smart-retrieval/jai-context/`.
     "jaiWikiPath": {"type": "string", "nullable": True},
     "jaiSidecarPath": {"type": "string", "nullable": True},
+    # The keyword-index opt-in (P3b): a nullable boolean like `jaiStrict`,
+    # and it joins `jaiStrict` in STRICT_SETTINGS because the resolver reads
+    # the literal `1` and nothing else -- the printed `1`/`0` are exactly the
+    # spellings src/rhizoma_core.resolve_keyword_index honours. `null` and an
+    # absent key both mean the documented default (off), so a settings file
+    # that never mentions it emits no line.
+    "keywordIndex": {"type": "boolean", "nullable": True},
     "reviewMode": {"type": "boolean", "nullable": True},
     # Plugin-level switches: they decide HOW the capability is registered, so
     # they intentionally have no environment mapping.
@@ -457,17 +473,19 @@ def validate_setting(key: str, value: Any) -> None:
     if spec.get("format") == "url":
         validate_url(key, value)
 
-# The settings whose printed text is not a plain `str(value)`: strict mode is
-# read as the literal `1`, never as `true`.
-STRICT_SETTINGS = frozenset({"jaiStrict"})
+# The settings whose printed text is not a plain `str(value)`: strict mode and
+# the keyword-index opt-in are read as the literal `1`, never as `true`.
+STRICT_SETTINGS = frozenset({"jaiStrict", "keywordIndex"})
 
 
 def env_value(key: str, value: Any) -> str:
     """The exact text a setting becomes in the environment.
 
     A boolean is `true`/`false`, the spelling every existing switch already
-    prints, with one documented exception: ``RHIZOMA_STRICT`` is read as the
-    literal ``1`` (``provider_config.resolve_strict_mode``), so printing `true`
+    prints, with documented exceptions (``STRICT_SETTINGS``): ``RHIZOMA_STRICT``
+    is read as the literal ``1`` (``provider_config.resolve_strict_mode``) and
+    ``RHIZOMA_KEYWORD_INDEX`` as the literal ``1`` too
+    (``rhizoma_core.resolve_keyword_index``), so printing `true` for either
     would be a silent no-op -- a switch that looks set and does nothing. One
     function so the print path and `_apply_env` cannot disagree.
     """

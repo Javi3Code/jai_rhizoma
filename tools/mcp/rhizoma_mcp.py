@@ -447,11 +447,12 @@ def _retriever_cache_key(plan: Optional["gating.RetrievalPlan"]):
 
     The key is ``(plan, sorted environment items)``: every variable the
     construction reads -- provider, strategy, fusion, top_k, rerank depth,
-    cache paths, strict, reranker, explain, the ANN knobs -- travels in the
-    environment snapshot, so any environment change is a miss and a fresh
-    build. A plan this mapping cannot hash (not a ``RetrievalPlan``) disables
-    caching for the call instead of failing: the pre-cache transport accepted
-    any plan object, and the cache must not narrow that.
+    cache paths, strict, reranker, explain, the ANN knobs, the keyword-index
+    knob -- travels in the environment snapshot, so any environment change is
+    a miss and a fresh build. A plan this mapping cannot hash (not a
+    ``RetrievalPlan``) disables caching for the call instead of failing: the
+    pre-cache transport accepted any plan object, and the cache must not
+    narrow that.
     """
     try:
         key = (plan, tuple(sorted(os.environ.items())))
@@ -561,7 +562,12 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
         store=store,
         rerank_depth=rerank_depth,
         top_k=top_k,
-        memory_factors=memory_factors
+        memory_factors=memory_factors,
+        # The keyword-index opt-in (P3b) as a shipped-transport surface, on
+        # the RHIZOMA_ANN pattern: the resolved knob travels to the
+        # constructor, so the transport engages the KeywordIndex bound when
+        # the environment says so and the default off stays byte-identical.
+        keyword_index=rhizoma_core.resolve_keyword_index(),
     )
     # The plan the retriever was built from travels with it. Telemetry reads the
     # decision from here instead of recomputing it, so a logged strategy can

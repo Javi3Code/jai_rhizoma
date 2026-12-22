@@ -690,9 +690,10 @@ def test_the_context_mode_is_mapped_and_keeps_its_line_order():
     sys.path.insert(0, str(REPO / "tools" / "settings"))
     import settings_bridge
 
-    # T4 appends the two write locations after it, so the mode is now the third
-    # from last and every line it printed for T2/T3 keeps its position.
-    assert list(settings_bridge.MAPPING)[-3] == "jaiContextMode"
+    # T4 appends the two write locations after it, and the keyword-index opt-in
+    # (P3b) appends after those, so the mode is now the fourth from last and
+    # every line it printed for T2/T3 keeps its position.
+    assert list(settings_bridge.MAPPING)[-4] == "jaiContextMode"
     assert settings_bridge.MAPPING["jaiContextMode"] == MODE_ENV
     assert settings_bridge.SCHEMA["jaiContextMode"]["enum"] == list(MODES)
 
@@ -1272,7 +1273,11 @@ def test_the_wiki_and_sidecar_paths_are_appended_last():
     sys.path.insert(0, str(REPO / "tools" / "settings"))
     import settings_bridge
 
-    assert list(settings_bridge.MAPPING)[-2:] == ["jaiWikiPath", "jaiSidecarPath"]
+    # The two write paths stay the last two of the older families; the
+    # keyword-index opt-in (P3b) is appended after them, last of all.
+    assert list(settings_bridge.MAPPING)[-3:] == [
+        "jaiWikiPath", "jaiSidecarPath", "keywordIndex",
+    ]
     assert settings_bridge.MAPPING["jaiWikiPath"] == WIKI_PATH_ENV
     assert settings_bridge.MAPPING["jaiSidecarPath"] == SIDECAR_PATH_ENV
     for key in ("jaiWikiPath", "jaiSidecarPath"):

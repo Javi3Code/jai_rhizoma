@@ -1235,9 +1235,12 @@ def test_the_bridge_maps_the_four_new_keys_beside_the_switch_family():
     # position-pinned tail of older installs still cannot move.
     assert mapping[anchor + 5] == "candidateExpansion"
     assert mapping[anchor + 6] == "rhizomaMode"
-    # The pinned tail is intact: mode, legacy mode, then the two write paths.
-    assert mapping[-4:] == [
+    # The pinned tail is intact: mode, legacy mode, then the two write paths,
+    # with the keyword-index opt-in (P3b) appended last of all -- the
+    # appended-last family the bridge's MAPPING comment documents.
+    assert mapping[-5:] == [
         "rhizomaMode", "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",
+        "keywordIndex",
     ]
     for key, tool in zip(new_keys, NEW_TOOLS):
         assert settings_bridge.MAPPING[key] == capabilities.TOOL_SWITCHES[tool]

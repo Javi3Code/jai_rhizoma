@@ -734,12 +734,12 @@ class TestContextModeSetting(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(settings_bridge.MAPPING[key], variable)
                 self.assertFalse(settings_bridge.is_forbidden_key(key))
-        # The legacy key keeps its pinned position -- third from last -- so the
-        # line-order guards of older installs do not move. The rebrand key sits
-        # immediately before it: an append at the end would shift `jaiContextMode`
-        # off that pinned position.
+        # The legacy key keeps its pinned position -- fourth from last, the
+        # keyword-index opt-in (P3b) being appended after the two write paths --
+        # so the line-order guards of older installs do not move. The rebrand
+        # key sits immediately before it.
         mapping = list(settings_bridge.MAPPING)
-        self.assertEqual(mapping[-3], "jaiContextMode")
+        self.assertEqual(mapping[-4], "jaiContextMode")
         self.assertEqual(mapping[mapping.index("jaiContextMode") - 1], "rhizomaMode")
 
     def test_shipped_example_ships_both_keys_as_null_and_emits_nothing_new(self):
@@ -829,11 +829,14 @@ class TestContextPathSettings(unittest.TestCase):
                 self.assertEqual(
                     settings_bridge.SCHEMA[key], {"type": "string", "nullable": True}
                 )
-        # The two write locations stay the last two, and both mode keys sit
-        # before them: the line order of a settings file that never mentions
-        # the new keys cannot move.
+        # The two write locations stay the last two of the older families (the
+        # keyword-index opt-in is appended after them, last of all), and both
+        # mode keys sit before them: the line order of a settings file that
+        # never mentions the new keys cannot move.
         mapping = list(settings_bridge.MAPPING)
-        self.assertEqual(mapping[-2:], ["jaiWikiPath", "jaiSidecarPath"])
+        self.assertEqual(
+            mapping[-3:], ["jaiWikiPath", "jaiSidecarPath", "keywordIndex"]
+        )
         self.assertLess(mapping.index("rhizomaMode"), mapping.index("jaiWikiPath"))
         self.assertLess(mapping.index("jaiContextMode"), mapping.index("jaiWikiPath"))
 
@@ -1456,6 +1459,11 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         # stdout below cannot move.
         "modelPlacement": None,
         "outputGuardrail": None,
+        # The keyword-index opt-in (P3b), null for the same reason: an
+        # untouched install keeps the shipped default (off) and emits no line,
+        # so the golden stdout above cannot move. It is appended last of all in
+        # MAPPING, the appended-last family the bridge's comment documents.
+        "keywordIndex": None,
     }
 
     EXPECTED_STDOUT = (

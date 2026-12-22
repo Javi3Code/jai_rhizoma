@@ -25,6 +25,7 @@
   "timeoutSeconds": 30,
   "maxRetries": 2,
   "localOnly": true,
+  "keywordIndex": null,
   "embedBaseUrl": "http://127.0.0.1:8082/v1",
   "embedModel": "Qwen3-Embedding-8B-4bit-DWQ",
   "embedInstruction": "Given a search query, retrieve relevant passages that answer the query",

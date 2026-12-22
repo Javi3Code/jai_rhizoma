@@ -60,9 +60,11 @@ __all__ = [
     "resolve_explain",
     "resolve_scope_filter",
     "resolve_ann_settings",
+    "resolve_keyword_index",
     "parse_query_tags",
     "EXPLAIN_ENV",
     "ANN_ENV",
+    "KEYWORD_INDEX_ENV",
     "SCORE_PARTS_KEY",
     "SCORE_PARTS_FIELDS",
 ]
@@ -168,6 +170,32 @@ def resolve_ann_settings(
     k = _resolve_ann_int(source, ANN_K_ENV, None)
     min_pool = _resolve_ann_int(source, ANN_MIN_POOL_ENV, ANN_DEFAULT_MIN_POOL)
     return enabled, nprobe, k, min_pool
+
+
+# The opt-in exact-index ranking of the keyword branch (P3b), exposed as a
+# shipped-transport surface on the ``RHIZOMA_ANN`` pattern, field for field:
+# only the literal ``1`` (surrounding whitespace ignored) turns it on, and an
+# explicit constructor argument wins over the environment. No legacy alias:
+# the knob is new, and the default (off) is the shipped path, byte for byte.
+KEYWORD_INDEX_ENV: str = "RHIZOMA_KEYWORD_INDEX"
+
+
+def resolve_keyword_index(
+    env: Optional[Dict[str, str]] = None, explicit: Optional[bool] = None
+) -> bool:
+    """Whether the keyword branch may rank through the exact inverted index.
+
+    The knob rule of ``RHIZOMA_ANN`` field for field: only the literal ``1``
+    (whitespace ignored) in ``RHIZOMA_KEYWORD_INDEX`` turns it on, and an
+    explicit argument wins over the environment. Every other value -- unset,
+    blank, ``0``, ``true``, ``yes``, a typo -- leaves it off instead of
+    raising: the shipped exhaustive loop is the default path, and a mistyped
+    diagnostic must not cost a query.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    source = os.environ if env is None else env
+    return str(source.get(KEYWORD_INDEX_ENV, "")).strip() == "1"
 
 
 # The filter-only keys an S3 scope filter may carry beside the eight normalized
@@ -377,7 +405,7 @@ class SmartRetrieval:
         smart_threshold: float = 0.6,
         soft_threshold: float = 0.3,
         strict: Optional[bool] = None,
-        keyword_index: bool = False,
+        keyword_index: Optional[bool] = None,
         ann: Optional[bool] = None
     ):
         """
@@ -503,9 +531,13 @@ class SmartRetrieval:
                 which is an answer, not a ranking.
             keyword_index: Whether the keyword branch may rank through the
                 exact inverted index (``keyword_index.py``, P3b) instead of the
-                exhaustive per-row loop. ``False`` (the default) is the shipped
-                path, byte for byte: nothing imports the index unless this is
-                on and the keyword branch runs. On, the branch builds (or
+                exhaustive per-row loop. ``None`` (the default) resolves
+                ``RHIZOMA_KEYWORD_INDEX`` -- the same knob rule as ``ann`` and
+                ``RHIZOMA_ANN``: only the literal ``1`` turns it on, and an
+                explicit argument wins over the environment. Off -- the shipped
+                default -- the exhaustive loop is the shipped path, byte for
+                byte: nothing imports the index unless this is on and the
+                keyword branch runs. On, the branch builds (or
                 reuses a content-keyed cache of) a ``KeywordIndex`` over the
                 eligible candidate rows and takes the ``k_top``-th best overlap
                 score from it as the selection boundary -- every output value
@@ -630,12 +662,14 @@ class SmartRetrieval:
         self.explain = resolve_explain(explicit=explain)
         self.smart_threshold = smart_threshold
         self.soft_threshold = soft_threshold
-        # The opt-in exact-index ranking of the keyword branch (P3b). Off by
+        # The opt-in exact-index ranking of the keyword branch (P3b), resolved
+        # from ``RHIZOMA_KEYWORD_INDEX`` when the argument is ``None`` -- the
+        # ``ann``/``RHIZOMA_ANN`` shape, knob rule field for field. Off by
         # default: the shipped exhaustive loop is then exactly what it was.
         # On, the branch ranks through ``keyword_index.KeywordIndex`` whenever
         # the pool verifies as exact-index-shaped, and declines to the default
         # loop otherwise (see ``_indexed_keyword_selection``).
-        self.keyword_index = bool(keyword_index)
+        self.keyword_index = resolve_keyword_index(explicit=keyword_index)
         # Single-slot cache of the pool index: ``(content_key, KeywordIndex)``.
         # The key is recomputed from the current pool every search, so an entry
         # can only ever match a pool whose postings are identical -- there is no

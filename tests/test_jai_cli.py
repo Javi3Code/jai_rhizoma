@@ -651,6 +651,9 @@ EXAMPLE_KEY_ORDER = [
     "gaiaMaxStateBytes", "gaiaAgentModel", "gaiaAgentBaseUrl",
     "telemetryPath",
     "telemetryMaxBytes", "timeoutSeconds", "maxRetries", "localOnly",
+    # The keyword-index opt-in (P3b), null: the shipped default is off and
+    # `null` emits nothing.
+    "keywordIndex",
     "embedBaseUrl", "embedModel", "embedInstruction", "embedMaxChars",
     "rerankBaseUrl", "rerankModel", "reviewMode", "rhizomaMode",
     "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",
