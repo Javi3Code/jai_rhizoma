@@ -314,6 +314,41 @@ def test_memory_is_always_available_and_never_reports_an_error():
     assert store.last_error is None
 
 
+# --- the opt-in indexed bound at its top-k boundary -----------------------
+
+
+def test_indexed_selection_at_the_top_k_boundary_matches_the_full_sort():
+    """The ``len(scored) > top_k`` boundary of the opt-in indexed bound,
+    pinned. With exactly ``top_k`` scored rows the bounded selection and the
+    full sort must agree element for element: ``heapq.nsmallest(top_k, ...)``
+    over exactly ``top_k`` rows takes the stdlib's ``n >= size`` shortcut and
+    returns ``sorted(...)`` under the same total order ``(-score, position)``
+    -- the stable sort itself -- so the branch choice (``>`` vs ``>=``) cannot
+    move the output. The equivalence is documented and pinned here, not
+    assumed. The indexed path must actually have run: a populated index cache
+    proves the bound was taken rather than the fallback scan."""
+    rows = [
+        Candidate(id=1, content="worktree isolation notes"),
+        Candidate(id=2, content="worktree isolation"),
+        Candidate(id=3, content="isolation"),
+    ]
+    indexed = InMemoryCandidateStore(rows, keyword_index=True)
+    scanned = InMemoryCandidateStore(rows)
+    # top_k == the number of scored rows: the boundary itself, not a cut.
+    got = indexed.search("worktree isolation", top_k=3)
+    assert indexed._keyword_index_cache is not None, "the indexed bound must have run"
+    expected = scanned.search("worktree isolation", top_k=3)
+    assert [(c.id, c.score) for c in got] == [(c.id, c.score) for c in expected]
+    # Score descending, position ascending: the 2.0/2.0 tie keeps insertion
+    # order and the 1.0 row follows.
+    assert [c.id for c in got] == [1, 2, 3]
+    assert [c.score for c in got] == [2.0, 2.0, 1.0]
+    # One over the boundary: the cut takes the top two, same order.
+    assert [c.id for c in indexed.search("worktree isolation", top_k=2)] == [1, 2]
+    # One under: only the rows that score, same order.
+    assert [c.id for c in indexed.search("worktree isolation", top_k=1)] == [1]
+
+
 # --- the scope contract: identities, exact fields and expiry --------------
 
 SCOPE_KEYS = {
@@ -480,6 +515,43 @@ def test_compiled_filter_private_rule_matches_the_declared_identity():
     assert compile_scope_filter({}).matches(private_agent) is False
 
 
+def test_compiled_filter_min_trust_is_a_floor_and_an_item_at_the_floor_passes():
+    """The compiled ``min_trust`` mirrors ``scope_matches``: trust *at* the
+    floor matches, trust below it does not, and an item without trust fails
+    the cut. The boundary is the point of the compiled form: a floor that cut
+    *at* the value (``<=``) would refuse the at-floor item the public contract
+    keeps."""
+    floor = 0.8
+    at_floor = {"id": 1, "scope": {"trust": floor}}
+    below = {"id": 2, "scope": {"trust": 0.5}}
+    trustless = {"id": 3, "scope": {"kind": "project"}}
+    compiled = compile_scope_filter({"min_trust": floor})
+    assert scope_matches(at_floor, {"min_trust": floor}) is True
+    assert compiled.matches(at_floor) is True
+    assert scope_matches(below, {"min_trust": floor}) is False
+    assert compiled.matches(below) is False
+    assert scope_matches(trustless, {"min_trust": floor}) is False
+    assert compiled.matches(trustless) is False
+    # No floor stated: the field is a wildcard, even over a trust-less row.
+    assert compile_scope_filter({}).matches(trustless) is True
+
+
+def test_compiled_filter_visibility_is_an_exact_field_with_a_wildcard():
+    """The compiled visibility check mirrors ``scope_matches``: a stated
+    visibility keeps the matching item and drops the non-matching one, and a
+    filter that states none keeps every visibility -- including over items
+    that carry one."""
+    shared = {"id": 1, "scope": {"visibility": "shared"}}
+    public = {"id": 2, "scope": {"visibility": "public"}}
+    assert scope_matches(shared, {"visibility": "shared"}) is True
+    assert compile_scope_filter({"visibility": "shared"}).matches(shared) is True
+    assert scope_matches(shared, {"visibility": "public"}) is False
+    assert compile_scope_filter({"visibility": "public"}).matches(shared) is False
+    # None visibility is a wildcard: every item passes, whatever it carries.
+    assert compile_scope_filter({}).matches(shared) is True
+    assert compile_scope_filter({}).matches(public) is True
+
+
 # --- availability and last_error -----------------------------------------
 
 
@@ -503,6 +575,38 @@ def test_engram_availability_is_offline_and_never_raises(tmp_path, monkeypatch):
     assert no_schema.is_available() is False
     assert no_schema.search("worktree") == []
     assert no_schema.last_error.startswith("engram_read_failed")
+
+
+class _StubAvailabilitySource:
+    """A minimal source for the wrapper's availability contract: whatever the
+    stub is told to answer -- or to raise -- the store must pass it through or
+    absorb it. Only ``is_available`` is exercised here."""
+
+    def __init__(self, answer):
+        self._answer = answer
+        self.db_path = None
+
+    def is_available(self):
+        if isinstance(self._answer, BaseException):
+            raise self._answer
+        return self._answer
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_engram_store_passes_source_availability_through(answer):
+    """The wrapper is a passthrough: the source's own offline answer, unchanged
+    in both directions -- available stays ``True``, unavailable stays ``False``."""
+    store = EngramCandidateStore(source=_StubAvailabilitySource(answer))
+    assert store.is_available() is answer
+
+
+def test_engram_store_availability_absorbs_a_raising_source():
+    """A source that explodes on the availability check must not explode the
+    store: the wrapper answers ``False`` -- the same answer an unreadable store
+    gives -- instead of propagating the raise. A store asking "can I read?"
+    must never be the thing that raises."""
+    store = EngramCandidateStore(source=_StubAvailabilitySource(RuntimeError("boom")))
+    assert store.is_available() is False
 
 
 def test_engram_last_error_survives_a_failed_read_and_clears_on_success(engram_db, tmp_path):
