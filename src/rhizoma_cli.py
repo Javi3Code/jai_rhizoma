@@ -38,6 +38,15 @@ surfaces the repository already ships, so adoption needs no new code:
   journaled entry -- a write of the journaled prior row for an update, a
   per-key ``LocalStore.delete`` for a new key -- and journals the undo
   itself, so the undo is reversible too.
+* ``migrate`` (memory-migration T2, S1) imports external memory exports --
+  a JSON array of records, JSONL, or Markdown ``## `` sections -- through the
+  deterministic adapter (``memory_migration.adapt_batch``) and writes every
+  kept record via the remember validation/journal path (secret filter, undo
+  journal, the version-1 store's own upsert), so migrated memories are
+  indistinguishable from natively remembered ones and undoable. A blank
+  record is counted and skipped; a secret-matching record refuses the whole
+  migration before anything is written. The run records an import manifest
+  as the versioned ``import_manifest`` sidecar kind (``memory_backup``).
 * ``export-view`` maps records/relations into the ``rhizoma-view/1``
   document through ``memory_view_export.write_graph`` (validated, atomic), or
   emits the tiny documented demo graph with ``--demo``. With ``--html PATH``
@@ -2584,10 +2593,308 @@ def _cmd_remember_undo(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# --- migrate: import external memory exports (memory-migration T2, S1) --------
+
+# The export formats ``rhiz migrate`` reads, tried in this order: a JSON array
+# (or a single JSON object) of records; JSONL, one JSON object per non-blank
+# line; Markdown, where each ``## ``-headed block is one record whose body is
+# its content (blocks before the first heading are ignored -- there is no
+# title to name them). The order is the contract: a file that parses as JSON
+# is never re-read as Markdown.
+
+
+def _migrate_markdown_records(text: str) -> List[Dict[str, Any]]:
+    """Each ``## ``-headed block as one record: title = heading, body = content.
+
+    The minimal Markdown reading the migration contract names: a block's body
+    is every line up to the next heading, stripped; text before the first
+    heading names no record and is ignored. A heading with an empty body still
+    yields a record -- the blank-content refusal downstream counts it, never
+    this parser.
+    """
+    records: List[Dict[str, Any]] = []
+    title: Optional[str] = None
+    body: List[str] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if title is not None:
+                records.append({"title": title, "content": "\n".join(body).strip()})
+            title = line[3:].strip()
+            body = []
+        elif title is not None:
+            body.append(line)
+    if title is not None:
+        records.append({"title": title, "content": "\n".join(body).strip()})
+    return records
+
+
+def _migrate_parse_export(text: str) -> List[Dict[str, Any]]:
+    """The export file's text as raw records, or a loud refusal.
+
+    JSON array/object first, then strict JSONL, then Markdown (see the format
+    note above). A non-object element, a non-object JSONL line or a file that
+    is none of the three is a refusal naming the shape -- never a silent skip.
+    """
+    if not text.strip():
+        raise _Usage("migrate: the export file carries no records")
+    try:
+        loaded = json.loads(text)
+    except ValueError:
+        loaded = None
+    if loaded is not None:
+        if isinstance(loaded, dict):
+            return [loaded]
+        if isinstance(loaded, list):
+            records: List[Dict[str, Any]] = []
+            for index, item in enumerate(loaded):
+                if not isinstance(item, dict):
+                    raise ValueError(
+                        f"migrate: export record {index} must be a JSON object, "
+                        f"got {type(item).__name__}"
+                    )
+                records.append(item)
+            return records
+        raise ValueError(
+            "migrate: the export file must be a JSON array of records, a JSON "
+            "object, JSONL, or Markdown with ## sections"
+        )
+    # JSONL: every non-blank line must be a JSON object; one bad line is a
+    # refusal naming the line, never a partial read.
+    jsonl_records: List[Dict[str, Any]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            jsonl_records = []
+            break
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"migrate: JSONL line {number} must be a JSON object, got "
+                f"{type(item).__name__}"
+            )
+        jsonl_records.append(item)
+    if jsonl_records:
+        return jsonl_records
+    # Markdown: the last reading. A file that is none of the three refuses.
+    records = _migrate_markdown_records(text)
+    if not records:
+        raise ValueError(
+            "migrate: the export file is not a JSON array, JSONL, or Markdown "
+            "with ## sections"
+        )
+    return records
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    """``rhiz migrate`` -- import external memory exports (memory-migration T2).
+
+    The deterministic migration layer's CLI surface (S1): read an external
+    export file (``--from``: a JSON array of records, JSONL, or Markdown with
+    ``## `` sections), run every record through the T1 adapter
+    (``memory_migration.adapt_batch``), and write each kept record through the
+    existing remember validation/journal path -- the secret filter, the
+    append-only undo journal beside the store, and the store's own validated
+    all-or-nothing upsert (``local_store.write``) -- so migrated memories are
+    indistinguishable from natively remembered ones and are undoable with
+    ``remember --undo``.
+
+    Fail-closed semantics, stated so they are not mistaken for leniency:
+
+    * A record with no content is refused by the adapter
+      (``MissingContentError``); the run counts it (``skipped_blank``) and
+      migrates the rest -- the batch never crashes on one blank record.
+    * A record that matches a secret pattern refuses the whole migration
+      before anything is written: the scan covers every kept record's content,
+      title and source plus the command-level provenance and scope, and the
+      refusal names the pattern categories only, never a matched fragment.
+    * The store is the same resolution remember uses (``--store``, else the
+      configured ``localStorePath``); the write travels the version-1 store's
+      own upsert -- no second store format is ever created.
+
+    The run records an import manifest (source, store, counts, kept ids,
+    timestamp) as the versioned ``import_manifest`` sidecar kind
+    (``memory_backup.IMPORT_MANIFEST_VERSION``) at ``<store>.import-
+    manifest.json``, so backup/restore validates it like every other kind.
+
+    Exit codes: 0 ok; 1 validation (secret refusal, bad export shape, store
+    failure); 2 usage (missing --from/--store, unknown type).
+    """
+    from local_store import LocalStore
+    from memory_backup import IMPORT_MANIFEST_VERSION
+    from memory_migration import MissingContentError, adapt_batch, adapt_record
+
+    # The store: the flag, else the configured localStorePath -- the same
+    # resolution remember uses.
+    store_path = args.store
+    if store_path:
+        store_path = os.path.expanduser(store_path)
+    else:
+        store_path, _source = _resolve_local_store_path()
+    if not store_path:
+        raise _Usage(
+            "migrate needs --store PATH or a configured localStorePath "
+            "(RHIZOMA_LOCAL_STORE_PATH or the settings chain)"
+        )
+
+    # The export file.
+    source_path = os.path.expanduser(args.source)
+    try:
+        export_text = Path(source_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"migrate: cannot read the export file {source_path}: {exc}")
+    records = _migrate_parse_export(export_text)
+
+    # The blank-content prefilter: the adapter is the only content validator
+    # (no duplicated alias logic); a record it refuses for missing content is
+    # counted and skipped, the rest of the batch migrates.
+    eligible: List[Dict[str, Any]] = []
+    skipped_blank = 0
+    for raw in records:
+        try:
+            adapt_record(raw)
+        except MissingContentError:
+            skipped_blank += 1
+            continue
+        eligible.append(raw)
+    kept, invalidated = adapt_batch(eligible)
+
+    # The type: the shipped functional memory levels, nothing else (the same
+    # vocabulary remember accepts).
+    memory_type = str(args.type).strip().lower()
+    if memory_type not in MEMORY_TYPES:
+        raise ValueError(
+            f"unknown memory type {args.type!r}; expected one of "
+            + ", ".join(repr(name) for name in MEMORY_TYPES)
+        )
+
+    # Provenance and scope: the same environment-derived defaults remember
+    # uses; the provenance is the source of a record that carries none.
+    project = _remember_project()
+    provenance = args.provenance
+    if provenance is None:
+        provenance = "rhiz-cli" + (f":{project}" if project else "")
+    provenance = str(provenance).strip()
+    if not provenance:
+        raise _Usage("--provenance must be a non-empty string")
+
+    scope = _parse_scope(args.scope)
+    if scope is None:
+        if project is None:
+            raise _Usage(
+                "--scope is required: no project could be derived from the "
+                "environment (RHIZOMA_WORKSPACE or the working directory)"
+            )
+        scope = {"project": project}
+    else:
+        from candidate_store import normalize_scope
+
+        normalize_scope(scope)
+
+    # The secret filter (S3), fail closed BEFORE anything is written: every
+    # kept record's free text plus the command-level provenance and scope.
+    # The refusal names the pattern categories only, never a fragment.
+    scope_text = json.dumps(scope, sort_keys=True, ensure_ascii=False)
+    categories = set(_secret_categories(provenance) + _secret_categories(scope_text))
+    matched_records = 0
+    for record in kept:
+        record_categories = _secret_categories(
+            str(record.get("content", ""))
+            + "\n"
+            + str(record.get("title", ""))
+            + "\n"
+            + str(record.get("source", ""))
+        )
+        if record_categories:
+            matched_records += 1
+            categories.update(record_categories)
+    if categories:
+        raise ValueError(
+            "migrate refused: "
+            + (
+                f"{matched_records} record(s) and/or the command provenance/scope "
+                "match secret patterns ("
+            )
+            + ", ".join(sorted(categories))
+            + "); nothing was written -- remove the credential(s) and retry"
+        )
+
+    # The writes: the remember validation/journal path, record by record.
+    # Journal first, then the store write -- the same order remember uses, so
+    # every migrated write is reversible through ``remember --undo``.
+    store = LocalStore(store_path)
+    journal_path = Path(str(store_path) + ".undo.jsonl")
+    for record in kept:
+        record_id = str(record["id"])
+        payload: Dict[str, Any] = {
+            "id": record_id,
+            "title": record["title"],
+            "content": record["content"],
+            # The record's own source when it carries one, else the command
+            # provenance.
+            "source": record["source"] or provenance,
+            "tags": list(record["tags"]),
+            "valid_from": record["valid_from"],
+            "salience": record["salience"],
+            "valence": record["valence"],
+        }
+        # The external record's unknown keys ride the metadata column; the
+        # command's type and scope win over same-named external keys.
+        payload.update(record["metadata"])
+        payload["type"] = memory_type
+        payload["scope"] = scope
+        prior = _remember_prior_row(store, record_id)
+        _remember_journal_append(
+            journal_path,
+            {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "kind": "remember",
+                "key": record_id,
+                "before": prior,
+                "after": payload,
+            },
+        )
+        store.write([payload])
+
+    # The import manifest: a versioned sidecar kind, so backup/restore
+    # validates it like every other kind.
+    manifest = {
+        "version": IMPORT_MANIFEST_VERSION,
+        "source": str(source_path),
+        "store": str(store_path),
+        "kept": len(kept),
+        "invalidated": len(invalidated),
+        "skipped_blank": skipped_blank,
+        "records": [str(record["id"]) for record in kept],
+        "migrated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    manifest_path = Path(str(store_path) + ".import-manifest.json")
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    _emit(
+        {
+            "command": "migrate",
+            "source": str(source_path),
+            "store": str(store_path),
+            "kept": len(kept),
+            "invalidated": len(invalidated),
+            "skipped_blank": skipped_blank,
+            "manifest": str(manifest_path),
+            "journal": str(journal_path),
+        }
+    )
+    return EXIT_OK
+
+
 _COMMANDS = {
     "search": _cmd_search,
     "context": _cmd_context,
     "remember": _cmd_remember,
+    "migrate": _cmd_migrate,
     "export-view": _cmd_export_view,
     "backup": _cmd_backup,
     "restore": _cmd_restore,
@@ -2609,7 +2916,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="rhiz",
         description=(
             "Rhizoma: the unified product CLI -- search, "
-            "context, remember, view export, backup/restore, cache "
+            "context, remember, migrate, view export, backup/restore, cache "
             "maintenance, "
             "envelope merge, doctor, init, the capabilities readout, the "
             "opt-in gaia caretaker and the read-only local web UI (studio) "
@@ -2745,6 +3052,58 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "undo the most recent journaled remember (mutually exclusive "
             "with every write argument; takes no content)"
+        ),
+    )
+
+    migrate = sub.add_parser(
+        "migrate",
+        help=(
+            "import external memory exports (JSON array, JSONL or Markdown "
+            "## sections) through the deterministic adapter into the local "
+            "store, via the remember validation/journal path; records an "
+            "import manifest sidecar"
+        ),
+    )
+    migrate.add_argument(
+        "--from",
+        dest="source",
+        required=True,
+        help=(
+            "the external export file: a JSON array of records, JSONL, or "
+            "Markdown whose ## sections are records"
+        ),
+    )
+    migrate.add_argument(
+        "--store",
+        default=None,
+        help=(
+            "the LocalStore to write (default: the configured localStorePath "
+            "-- RHIZOMA_LOCAL_STORE_PATH or the settings chain)"
+        ),
+    )
+    migrate.add_argument(
+        "--type",
+        default="long_term",
+        help=(
+            "the memory type for migrated records, one of: "
+            + ", ".join(MEMORY_TYPES)
+            + " (default: long_term)"
+        ),
+    )
+    migrate.add_argument(
+        "--provenance",
+        default=None,
+        help=(
+            "the provenance for records that carry none (default: derived "
+            "from the environment -- rhiz-cli:<project>)"
+        ),
+    )
+    migrate.add_argument(
+        "--scope",
+        default=None,
+        help=(
+            'a JSON scope filter object, the same shape as search --scope '
+            '(default: derived from the environment -- {"project": <project>})'
         ),
     )
 

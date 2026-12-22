@@ -55,6 +55,11 @@ kind                 owner                       shape                         k
                      (``links.json``)             "links": [...]}``
 ``envelope``         T49 portable envelope       ``{"envelope_version": 1,   1 (``ENVELOPE_VERSION``)
                      (T49 portable envelope)      ...}``
+``import_manifest``  ``rhizoma_cli`` migrate      ``{"version": 1,            1 (``IMPORT_MANIFEST_VERSION``)
+                     (``<store>.import-           "source", "store", "kept",
+                      manifest.json``)             "invalidated",
+                                                  "skipped_blank", "records",
+                                                  "migrated_at"}``
 ``embedding``        ``stores.EmbeddingStore``   flat ``{hash: vector}``     unversioned (no marker
                      (cache snapshot)             snapshot, no marker
 ``long_term``        ``memory_stack``            flat ``{id: row}``          unversioned (no marker
@@ -108,6 +113,13 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 # The manifest schema of every bundle this module writes. An unknown value on
 # read is a loud error, never a best-effort interpretation.
 BACKUP_BUNDLE_VERSION = 1
+
+# The version marker of the import manifest sidecar ``rhiz migrate`` writes
+# beside the store (``<store>.import-manifest.json``): the source export, the
+# target store, the kept/invalidated/skipped counts, the kept ids and the run
+# timestamp. Registered as a versioned sidecar kind below so backup/restore
+# validates it like every other kind.
+IMPORT_MANIFEST_VERSION = 1
 
 # The version marker of the kinds that carry none. Reported as-is so a caller
 # can tell "no marker by design" from "no marker: damaged".
@@ -164,6 +176,9 @@ SIDECAR_KINDS: Dict[str, SidecarKind] = {
     "links": SidecarKind("version", (1,), "json"),
     # The T49 portable envelope: ENVELOPE_VERSION = 1 under "envelope_version".
     "envelope": SidecarKind("envelope_version", (1,), "json"),
+    # rhizoma_cli migrate import manifest (memory-migration T2):
+    # IMPORT_MANIFEST_VERSION = 1 under "version".
+    "import_manifest": SidecarKind("version", (1,), "json"),
     # stores.EmbeddingStore snapshot: a flat {hash: vector} dict, no marker.
     "embedding": SidecarKind(None, (), "json"),
     # memory_stack.LongTermMemoryAdapter: a flat {id: row} dict, no marker.
