@@ -297,6 +297,35 @@ TAGS_INSERT_SQL: str = f"""
 INSERT INTO {TAGS_TABLE_NAME} (tag, key) VALUES (?, ?)
 """
 
+# The derived write-counter table (ontological-perf T1b): a single row whose
+# ``counter`` increments on every committed content mutation -- ``write`` /
+# ``write_batch``, a real ``delete``, a non-empty ``reset``. It is the O(1)
+# invalidation signal the opt-in candidate bound reads through
+# ``content_fingerprint()``, so a search over an unchanged store never re-reads
+# the rows. Like the facet table it is derived data: it never moves the schema
+# version, and a store written before it existed simply reports no fingerprint
+# (its first writable open creates the table at zero).
+META_TABLE_NAME: str = "meta"
+
+META_SCHEMA_SQL: str = f"""
+CREATE TABLE IF NOT EXISTS {META_TABLE_NAME} (
+    id INTEGER PRIMARY KEY,
+    counter INTEGER NOT NULL
+)
+"""
+
+META_INSERT_SQL: str = f"""
+INSERT INTO {META_TABLE_NAME} (id, counter) VALUES (1, 0)
+"""
+
+META_BUMP_SQL: str = f"""
+UPDATE {META_TABLE_NAME} SET counter = counter + 1 WHERE id = 1
+"""
+
+META_READ_SQL: str = f"""
+SELECT counter FROM {META_TABLE_NAME} WHERE id = 1
+"""
+
 
 @dataclass(frozen=True)
 class LocalStoreStats:
@@ -563,6 +592,36 @@ class LocalStore:
                 ).fetchall()
         return [self._row_to_observation(row, version) for row in rows]
 
+    def content_fingerprint(self) -> Optional[int]:
+        """The O(1) change signal for the store's scoring content (T1b).
+
+        A single-row write counter (the derived ``meta`` table) that increments
+        on every committed mutation -- ``write`` / ``write_batch``, a real
+        ``delete``, a non-empty ``reset`` -- and is stable while the store is
+        unchanged. The opt-in candidate bound reads it to decide whether its
+        cached index is still valid, so a search over an unchanged store answers
+        from the cache and never re-reads the rows.
+
+        ``None`` when there is nothing to fingerprint: a missing store file, or
+        a legacy store written before the counter table existed (its first
+        writable open creates the table at zero). Never raises -- a best-effort
+        signal whose failure degrades the opt-in to a rebuild, where the real
+        read surfaces any error.
+
+        The counter tracks one store's own write history, so it is the exact
+        invalidation signal for that store's own cached indexes; ``restore``
+        adopts the restored backup's counter, keeping the signal consistent with
+        the contents it replaces.
+        """
+        if not self._path.is_file():
+            return None
+        try:
+            with self._ro_connection() as (conn, _version):
+                row = conn.execute(META_READ_SQL).fetchone()
+        except (sqlite3.Error, ValueError, OSError):
+            return None
+        return row[0] if row is not None else None
+
     # --- derived TAG facets (perf-040 S3) ------------------------------------
 
     def keys_for_tags(self, tags: Iterable[str]) -> Set[str]:
@@ -669,6 +728,19 @@ class LocalStore:
         )
         conn.commit()
 
+    def _ensure_meta_table(self, conn: sqlite3.Connection) -> None:
+        """Create the derived write-counter table when missing, with its one row.
+
+        Idempotent and cheap once the table exists. A legacy store (written
+        before the counter existed) gets the table on its first writable open,
+        seeded at zero; the counter then tracks every mutation from there on.
+        It is derived data, so it never moves the schema version.
+        """
+        conn.execute(META_SCHEMA_SQL)
+        if conn.execute(META_READ_SQL).fetchone() is None:
+            conn.execute(META_INSERT_SQL)
+            conn.commit()
+
     def _sync_tags(self, conn: sqlite3.Connection, key: str, tags_json: str) -> None:
         """Keep the derived facet rows of *key* in step with its row.
 
@@ -737,6 +809,10 @@ class LocalStore:
             # The derived facet table follows the row in the same transaction
             # (perf-040 S3): the key's old tag rows go, its new ones come.
             self._sync_tags(conn, row[0], row[5])
+        # The write counter follows the rows in the same transaction
+        # (ontological-perf T1b): the opt-in candidate bound's O(1) fingerprint
+        # changes exactly when the stored content does.
+        conn.execute(META_BUMP_SQL)
         conn.commit()
         self._tag_index_cache = None
         return len(batch)
@@ -768,6 +844,10 @@ class LocalStore:
         conn.execute(
             f"DELETE FROM {TAGS_TABLE_NAME} WHERE key = ?", (key,)
         )
+        if removed > 0:
+            # The write counter follows a real deletion in the same transaction
+            # (ontological-perf T1b); a no-op delete leaves it untouched.
+            conn.execute(META_BUMP_SQL)
         conn.commit()
         self._tag_index_cache = None
         return LocalStoreDeleteReport(
@@ -1161,6 +1241,7 @@ class LocalStore:
         try:
             facet_conn.execute("PRAGMA journal_mode=WAL")
             self._ensure_tags_table(facet_conn)
+            self._ensure_meta_table(facet_conn)
         finally:
             facet_conn.close()
         self._tag_index_cache = None
@@ -1193,6 +1274,10 @@ class LocalStore:
         # The derived facet rows are purged with the observations they index
         # (perf-040 S3), in the same transaction.
         conn.execute(f"DELETE FROM {TAGS_TABLE_NAME}")
+        if rows_removed > 0:
+            # The write counter follows a real purge in the same transaction
+            # (ontological-perf T1b); an empty store is left untouched.
+            conn.execute(META_BUMP_SQL)
         conn.commit()
         self._tag_index_cache = None
         return LocalStoreResetReport(
@@ -1400,6 +1485,7 @@ class LocalStore:
         # it is there. It is derived data, so it never moves the schema
         # version and the observation bytes stay exactly as they were.
         self._ensure_tags_table(conn)
+        self._ensure_meta_table(conn)
         self._conn = conn
         return conn
 

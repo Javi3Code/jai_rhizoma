@@ -544,11 +544,15 @@ def test_keyword_index_is_referenced_only_by_its_opt_in_host():
     (``rhizoma_core.py``, the sanctioned host that imports it lazily behind
     the ``keyword_index`` flag -- the runtime test above pins that importing
     the retrieval path never loads the index unless the flag routes a search
-    through it) and the facade (``rhizoma.py``, which only
-    forwards the constructor flag and imports nothing). No other module may
-    touch it, so the index stays a construct-the-index tool everywhere else."""
+    through it), the facade (``rhizoma.py``, which only
+    forwards the constructor flag and imports nothing), and the candidate
+    store adapters (``candidate_store.py``, the second sanctioned host: the
+    store-level opt-in flag imports it lazily inside the opt-in branch, so
+    the default candidate path never loads it either -- ontological-perf T1).
+    No other module may touch it, so the index stays a construct-the-index
+    tool everywhere else."""
     src_dir = os.path.join(REPO, "src")
-    sanctioned = {"rhizoma_core.py", "rhizoma.py"}
+    sanctioned = {"rhizoma_core.py", "rhizoma.py", "candidate_store.py"}
     referencing = []
     for name in sorted(os.listdir(src_dir)):
         if not name.endswith(".py") or name == "keyword_index.py":

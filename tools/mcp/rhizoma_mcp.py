@@ -632,10 +632,22 @@ class LocalStoreCandidateStore:
 
     name = "local_store"
 
-    def __init__(self, store, path):
+    def __init__(self, store, path, *, keyword_index: bool = False):
         self._store = store
         self._path = path
         self.last_error: Optional[str] = None
+        # The opt-in indexed bound (ontological-perf T1, S1): off by default,
+        # the shipped per-row scan is exactly what it was; on, the build bounds
+        # the scored rows through ``keyword_index.KeywordIndex`` (the postings
+        # union per query term) and scores/ranks them with the default's own
+        # rules. The index is imported lazily inside the opt-in branch.
+        self.keyword_index = bool(keyword_index)
+        # Single-slot cache of the pool index: ``(validity_key, index, payload)``,
+        # keyed by the store's O(1) write-counter ``content_fingerprint()``.
+        # A fingerprint hit reuses the cached index and its scoring payload and
+        # never re-reads the store; only a committed mutation rebuilds. See
+        # ``_indexed_search`` and ``candidate_store._indexed_selection``.
+        self._keyword_index_cache = None
 
     def is_available(self) -> bool:
         """The store file exists and is a readable version-1 store. Never raises."""
@@ -669,6 +681,18 @@ class LocalStoreCandidateStore:
         self.last_error = None
         if top_k is None or top_k <= 0:
             return []
+        # The opt-in indexed bound (ontological-perf T1b): it may answer entirely
+        # from a cached index -- skipping the ``observations()`` read on a
+        # fingerprint hit -- or decline to the untouched default path below. A
+        # decline (``None``) falls through; the default is then exactly what it
+        # was. A store read failure inside the opt-in is returned with
+        # ``last_error`` set, exactly as the default path would.
+        if self.keyword_index:
+            indexed = self._indexed_search(query, top_k)
+            if indexed is not None:
+                return indexed
+        # Default path (memory-migration T4): the pre-opt-in shape, byte-identical
+        # -- read the whole store first, then the terms, then the score-only pass.
         try:
             stored = self._store.observations()
         except ValueError as exc:
@@ -709,6 +733,66 @@ class LocalStoreCandidateStore:
                 tags=_canonical_observation_tags(obs),
             )
             for score, _position, obs in scored
+        ]
+
+    def _indexed_search(self, query: str, top_k: int):
+        """The opt-in indexed search; ``None`` means decline (run the default).
+
+        Returns the ranked ``Candidate`` list -- or ``[]`` on a store read
+        failure, with ``last_error`` set exactly as the default path would -- or
+        ``None`` when the bound declines and ``search`` should run the untouched
+        default instead.
+
+        The O(1) invalidation (ontological-perf T1b): the store's write-counter
+        ``content_fingerprint()`` is the validity key. A fingerprint hit reuses
+        the cached index and its scoring payload and never calls
+        ``observations()``; only a committed mutation changes the fingerprint and
+        rebuilds. A legacy store (no counter table) reports ``None`` -- decline,
+        so the opt-in never runs slower than the default on a store it cannot be
+        invalidated cheaply. The bound itself (postings union, the default
+        scorer's arithmetic, the ``(-score, position)`` ranking) lives in
+        ``candidate_store._indexed_selection``.
+        """
+        import candidate_store
+
+        terms = candidate_store.query_terms(query)
+        if not terms:
+            # Degenerate query: decline, let the default answer byte-identically.
+            return None
+        fingerprint = self._store.content_fingerprint()
+        if fingerprint is None:
+            # A legacy or unreadable store: no cheap invalidation, decline.
+            return None
+        try:
+            selected, self._keyword_index_cache = candidate_store._indexed_selection(
+                terms, top_k,
+                validity_key=fingerprint,
+                cache=self._keyword_index_cache,
+                get_rows=self._store.observations,
+                get_id=lambda obs: obs.id,
+                get_texts=lambda obs: (obs.title, obs.content),
+            )
+        except ValueError as exc:
+            # A read failure during the rebuild: the default path would fail the
+            # same way, so report it the same way.
+            self.last_error = f"local_store_read_failed: {exc}"
+            return []
+        except Exception as exc:
+            self.last_error = f"local_store_read_failed: {type(exc).__name__}: {exc}"
+            return []
+        if selected is None:
+            # Declined: incompatible terms, an unimportable index, or a build
+            # refusal. Run the default path.
+            return None
+        return [
+            candidate_store.Candidate(
+                id=obs.id,
+                title=obs.title,
+                content=obs.content,
+                score=score,
+                tags=_canonical_observation_tags(obs),
+            )
+            for score, _position, obs in selected
         ]
 
     def get(self, obs_id):

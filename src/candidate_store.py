@@ -302,12 +302,170 @@ def _selection_key(row: Tuple[float, int, Any]) -> Tuple[float, int]:
     return (-row[0], row[1])
 
 
+def _row_id(item: Any) -> CandidateId:
+    """The id of a scored row: a ``Candidate``'s own, or a mapping's ``id``."""
+    return item.id if isinstance(item, Candidate) else item["id"]
+
+
+def _indexed_selection(
+    terms: Tuple[str, ...],
+    top_k: int,
+    *,
+    validity_key: Any,
+    cache: Optional[Tuple[Any, Any, Any]],
+    get_rows: Callable[[], Iterable[Any]],
+    get_id: Callable[[Any], CandidateId],
+    get_texts: Callable[[Any], Tuple[Any, Any]],
+    validate: Optional[Callable[[Any], None]] = None,
+) -> Tuple[Optional[List[Tuple[float, int, Any]]], Optional[Tuple[Any, Any, Any]]]:
+    """The opt-in indexed bound of the store-level candidate build, or a decline.
+
+    Returns ``(selected, cache)``. ``selected`` is ``None`` when the path
+    declines -- the caller then runs the untouched default loop, so every
+    decline below is an exactness guarantee, not a failure path -- and
+    otherwise the ``(score, position, row)`` triples the default path would
+    return for these *terms* and *top_k*, in the default path's order. *cache*
+    is the caller's single-slot index cache to store back: ``None`` or
+    ``(validity_key, index, payload)``.
+
+    The bound. The index's postings name the rows whose token set holds a
+    query term; only those rows are scored -- with the default scorer's own
+    arithmetic -- and ranked with the default's own ``(-score, position)`` key,
+    zero-score drop and top-k slice, so the output is byte-identical to the
+    default path wherever the bound covers every match. The bound is token-exact,
+    like the core's ``_indexed_keyword_selection``: a row whose match is a proper
+    substring of a document token (query "deploy" vs document "deployment") is
+    outside the postings and the opt-in path does not return it. The default path
+    is unaffected.
+
+    The O(1) invalidation (ontological-perf T1b). The caller supplies a
+    *validity_key* -- an O(1) signal of the source's content (a write counter and
+    the pool size for the in-memory adapters, the store's write-counter
+    fingerprint for ``LocalStore``). When the cached entry's key matches, the
+    index and its scoring payload are reused and *get_rows* is never called, so a
+    search over an unchanged source costs the postings union plus scoring the
+    hits -- never a pass over the whole pool. A ``None`` *validity_key* (a source
+    with no fingerprint, e.g. a legacy store) is never trusted: the cache is
+    rebuilt every call, which is correct, if slower.
+
+    The payload. On a rebuild, one pass over *get_rows()* builds the index and a
+    per-id payload ``(position, row, score_title, score_content)`` whose two
+    texts are the default scorer's own lowercased columns -- so scoring a hit is
+    a substring check on the cached text, bit-for-bit the ``keyword_score`` the
+    default path computes. The payload is derived data and is never persisted.
+
+    Decline rules, each returning ``(None, cache)`` unchanged: the index module
+    being unimportable; a query term the index tokenizer cannot represent as a
+    single token (``tokenize(term) != [term]`` -- an index stopword, non-ASCII,
+    a punctuation-fused term); a row with an unhashable id; a pool with
+    duplicate ids (the index is keyed by id and cannot represent both); the
+    index build refusing a row (``TypeError``/``ValueError``).
+    """
+    try:
+        from keyword_index import KeywordIndex, tokenize
+    except ImportError:
+        return None, cache
+    # The term gate: every term must be a single index token, or the bound
+    # cannot represent the query and the default path runs instead.
+    for term in terms:
+        if tokenize(term) != [term]:
+            return None, cache
+    if validity_key is not None and cache is not None and cache[0] == validity_key:
+        # O(1) hit: reuse the cached index and payload; never touch the source.
+        index, payload = cache[1], cache[2]
+    else:
+        # Rebuild: one pass over the source (O(N), only on a key change). Shape
+        # (the default's own per-row checks, in the default's order), id, and
+        # the scorer's lowercased columns, kept as the id -> payload map the
+        # candidate walk reads back.
+        payload: Dict[Any, Tuple[int, Any, str, str]] = {}
+        for position, row in enumerate(get_rows()):
+            if validate is not None:
+                validate(row)
+            row_id = get_id(row)
+            try:
+                hash(row_id)
+            except TypeError:
+                return None, cache
+            if row_id in payload:
+                # The index is keyed by id; a duplicate id cannot be represented,
+                # and the default path scores both rows independently.
+                return None, cache
+            title, content = get_texts(row)
+            payload[row_id] = (
+                position,
+                row,
+                str(title or "").lower(),
+                str(content or "").lower(),
+            )
+        try:
+            index = KeywordIndex(
+                {"id": row_id, "title": score_title, "content": score_content}
+                for row_id, (_position, _row, score_title, score_content) in (
+                    payload.items()
+                )
+            )
+        except (TypeError, ValueError):
+            return None, cache
+        cache = (validity_key, index, payload)
+    # The candidate set: the union of the query terms' postings -- never the
+    # full corpus. Each hit's id is read back to its (position, row, texts).
+    candidate_ids: set = set()
+    for term in terms:
+        for hit in index.search(term, top_k=None):
+            candidate_ids.add(hit.id)
+    scored: List[Tuple[float, int, Any]] = []
+    for row_id in candidate_ids:
+        position, row, score_title, score_content = payload[row_id]
+        # The default scorer's arithmetic on the cached lowercased columns: one
+        # point per (term, column) substring hit, exactly ``keyword_score``.
+        score = 0
+        for term in terms:
+            if term in score_title:
+                score += 1
+            if term in score_content:
+                score += 1
+        score = float(score)
+        if score <= 0.0:
+            continue
+        scored.append((score, position, row))
+    if not scored:
+        return [], cache
+    if len(scored) > top_k:
+        scored = heapq.nsmallest(top_k, scored, key=_selection_key)
+    else:
+        scored.sort(key=_selection_key)
+    return scored, cache
+
+
 class _ScoredMixin:
     """The scoring half the two list-backed adapters share.
 
     Kept as a mixin rather than a base class so neither adapter inherits a
     constructor, a registry entry or a write policy it did not ask for.
     """
+
+    # The opt-in indexed bound (ontological-perf T1, S1). Off by default: the
+    # shipped per-row scan is then exactly what it was. On, the build bounds
+    # the scored rows through ``keyword_index.KeywordIndex`` -- the postings
+    # union per query term names the rows to score, never the whole corpus --
+    # and scores/ranks them with the default's own rules, so the output is
+    # byte-identical wherever the bound covers every match. The index is
+    # imported lazily inside the opt-in branch, so the default path stays
+    # stdlib-only and never loads the index.
+    keyword_index: bool = False
+    # Single-slot cache of the pool index: ``(validity_key, index, payload)``.
+    # The validity key is an O(1) signal of the pool's content (the write
+    # counter below plus the pool size); an entry is reused only while the key
+    # matches, so a search over an unchanged pool never re-enumerates the rows.
+    # See ``_indexed_selection`` for the bound and the payload it caches.
+    _keyword_index_cache: Optional[Tuple[Any, Any, Any]] = None
+    # The write-time mutation counter (ontological-perf T1b): the writable
+    # adapter bumps it on every committed add / upsert / delete, and the opt-in
+    # validity key reads it, so the cached index is rebuilt exactly when the
+    # pool changes. The read-only caller adapter never bumps it (its validity
+    # key rides the pool size instead).
+    _mutation_count: int = 0
 
     def _scored_rows(self) -> Tuple[Any, ...]:
         """The rows to score, in the store's own tie-break order.
@@ -319,10 +477,41 @@ class _ScoredMixin:
         """
         raise NotImplementedError
 
+    def _pool_size(self) -> int:
+        """The number of scored rows, in O(1) -- the opt-in validity signal.
+
+        A cheap size read (the in-memory dict's length, the caller pool's
+        length) that changes when the pool grows or shrinks, so the opt-in
+        validity key can detect a pool change without enumerating the rows.
+        """
+        raise NotImplementedError
+
     def _search_list(self, query: str, top_k: int) -> List[Candidate]:
         terms = query_terms(query)
         if not terms or top_k is None or top_k <= 0:
             return []
+        if self.keyword_index:
+            # The opt-in indexed bound (ontological-perf T1b): the postings
+            # union names the rows to score, never the whole corpus; the
+            # scoring and ranking are the default's own, so the output is
+            # byte-identical wherever the bound covers every match. The
+            # validity key is the O(1) write counter plus pool size, so an
+            # unchanged pool reuses the cached index without re-enumerating the
+            # rows. A decline (``selected is None``) runs the loop below
+            # untouched.
+            selected, self._keyword_index_cache = _indexed_selection(
+                terms, top_k,
+                validity_key=(self._mutation_count, self._pool_size()),
+                cache=self._keyword_index_cache,
+                get_rows=self._scored_rows,
+                get_id=_row_id, get_texts=_item_texts,
+                validate=_candidate_item_shape,
+            )
+            if selected is not None:
+                return [
+                    replace(_as_candidate(item), score=score)
+                    for score, _position, item in selected
+                ]
         # Score-only pass: the per-row work is the term scan plus the shape
         # checks (in the same order ``_as_candidate`` raises them), and a
         # ``Candidate`` is built only for the rows the selection keeps.
@@ -451,8 +640,15 @@ class InMemoryCandidateStore(_ScoredMixin):
 
     name: str = "memory"
 
-    def __init__(self, candidates: Iterable[Union[Candidate, Mapping[str, Any]]] = ()) -> None:
+    def __init__(
+        self,
+        candidates: Iterable[Union[Candidate, Mapping[str, Any]]] = (),
+        *,
+        keyword_index: bool = False,
+    ) -> None:
         self.last_error: Optional[str] = None
+        self.keyword_index = bool(keyword_index)
+        self._keyword_index_cache: Optional[Tuple[Any, Any]] = None
         self._items: Dict[CandidateId, Candidate] = {}
         if candidates:
             self.add(candidates)
@@ -462,6 +658,9 @@ class InMemoryCandidateStore(_ScoredMixin):
 
     def _scored_rows(self) -> Tuple[Candidate, ...]:
         return tuple(self._items.values())
+
+    def _pool_size(self) -> int:
+        return len(self._items)
 
     @property
     def candidates(self) -> Tuple[Candidate, ...]:
@@ -486,6 +685,9 @@ class InMemoryCandidateStore(_ScoredMixin):
         # not leave its first ids behind.
         for candidate in batch:
             self._items[candidate.id] = candidate
+        # The write counter follows the applied rows (ontological-perf T1b):
+        # the opt-in validity key changes exactly when the pool does.
+        self._mutation_count += len(batch)
         return len(batch)
 
     def upsert(self, candidates: Iterable[Candidate]) -> int:
@@ -494,6 +696,9 @@ class InMemoryCandidateStore(_ScoredMixin):
             # A dict keeps the original position on re-assignment, so an
             # updated candidate keeps its place in the tie-break.
             self._items[candidate.id] = candidate
+        # The write counter follows the written rows (ontological-perf T1b);
+        # an in-place update changes the content, so it counts as a mutation.
+        self._mutation_count += len(batch)
         return len(batch)
 
     def delete(self, ids: Iterable[CandidateId]) -> int:
@@ -501,6 +706,9 @@ class InMemoryCandidateStore(_ScoredMixin):
         for candidate_id in ids:
             if self._items.pop(candidate_id, None) is not None:
                 removed += 1
+        # The write counter follows the removed rows (ontological-perf T1b);
+        # a no-op delete (nothing removed) leaves it untouched.
+        self._mutation_count += removed
         return removed
 
 
@@ -515,8 +723,15 @@ class CallerCandidateStore(_ScoredMixin):
 
     name: str = "caller"
 
-    def __init__(self, candidates: Iterable[Union[Candidate, Mapping[str, Any]]] = ()) -> None:
+    def __init__(
+        self,
+        candidates: Iterable[Union[Candidate, Mapping[str, Any]]] = (),
+        *,
+        keyword_index: bool = False,
+    ) -> None:
         self.last_error: Optional[str] = None
+        self.keyword_index = bool(keyword_index)
+        self._keyword_index_cache: Optional[Tuple[Any, Any]] = None
         self._candidates = (
             candidates
             if isinstance(candidates, Sequence) and not isinstance(candidates, (str, bytes))
@@ -534,6 +749,12 @@ class CallerCandidateStore(_ScoredMixin):
         # large caller pool never pays a per-row conversion it discards
         # (memory-migration T4).
         return tuple(self._candidates)
+
+    def _pool_size(self) -> int:
+        # The caller pool's length: the O(1) validity signal. The pool is
+        # read-only by contract, so an append between searches is the change
+        # this detects (an in-place edit that keeps the size is out of contract).
+        return len(self._candidates)
 
     def search(self, query: str, top_k: int = 10) -> List[Candidate]:
         return self._search_list(query, top_k)
