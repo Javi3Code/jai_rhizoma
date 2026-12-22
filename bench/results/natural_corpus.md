@@ -1,13 +1,13 @@
 # Natural-corpus bound bench — measured report
 
-Generated 2026-12-22T14:45:09+0100 · Python 3.12.16 · macOS-27.2-arm64-arm-64bit
+Generated 2026-12-22T15:48:43+0100 · Python 3.12.16 · macOS-27.2-arm64-arm-64bit
 
 Instrument: `bench/natural_corpus_bench.py`. Both arms run the same public `EngramSource.candidates` over the same corpus with `top_k=10000` (above the corpus size, so the compared lists are the FULL match sets, not just the top 10). The bound's cold build is timed and tracemalloc-measured on a fresh source, outside the timed loop. Offline, stdlib only, fixed seed (42).
 
 ## Corpus
 
 - Source: **engram_store_snapshot** — shipped Engram store /Users/javitxy/.engram/engram.db, snapshotted through SQLite's backup API into a temp file before measuring (a live writer cannot mutate it mid-run)
-- Observations: **679**
+- Observations: **682**
 - Queries: **79** (`bench/queries.jsonl`, the published natural set)
 
 ## Equivalence (full result sets)
@@ -40,23 +40,23 @@ Instrument: `bench/natural_corpus_bench.py`. Both arms run the same public `Engr
 
 | Arm | p50 | p95 | mean | min | max |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| bound OFF (LIKE OR-join) | 10.421 ms | 18.088 ms | 10.963 ms | 4.209 ms | 19.470 ms |
-| bound ON (indexed) | 11.118 ms | 18.550 ms | 11.098 ms | 0.999 ms | 20.139 ms |
+| bound OFF (LIKE OR-join) | 10.431 ms | 17.364 ms | 10.662 ms | 3.479 ms | 18.740 ms |
+| bound ON (indexed) | 10.045 ms | 17.511 ms | 10.256 ms | 0.052 ms | 18.777 ms |
 
-Engaged queries only (n=4): off p50 6.327 ms / p95 15.710 ms · on p50 2.445 ms / p95 5.576 ms
+Engaged queries only (n=4): off p50 6.069 ms / p95 15.101 ms · on p50 0.837 ms / p95 3.038 ms
 
-Speedup (off/on): p50 0.94x · p95 0.98x
+Speedup (off/on): p50 1.04x · p95 0.99x
 
 ## Build and memory
 
-- Cold index build: **322.525 ms** (fresh source, first build, never mixed into per-query latency)
-- Peak memory during build (tracemalloc): **23.87 MiB** (retained after build: 23.87 MiB)
-- Index: 679 rows, 20252 distinct tokens, 20252 postings lists
+- Cold index build: **985.137 ms** (fresh source, first build, never mixed into per-query latency)
+- Peak memory during build (tracemalloc): **63.20 MiB** (retained after build: 57.76 MiB)
+- Index: 682 rows, 20348 distinct tokens, 20348 postings lists
 
 ## Amortization
 
-- One-time build cost: **322.525 ms**
-- Total measured saving over 79 queries: **-10.721 ms** (mean -0.136 ms/query)
+- One-time build cost: **985.137 ms**
+- Total measured saving over 79 queries: **32.026 ms** (mean 0.405 ms/query)
 - Amortization point: **not reached within 79 queries** — the cumulative saving never recoups the one-time build cost on this corpus/query mix
 
 ## Correctness

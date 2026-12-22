@@ -194,24 +194,31 @@ class _EngramBound:
     index's own token-exact pattern (the ``candidate_store`` bound's); the
     bound keeps its index local to this module because the shipped index's
     import hygiene pins it to the sanctioned opt-in hosts. ``tokens`` is the
-    set of distinct indexed tokens: the audit S1 (odd/tasks/s4-a.md) decline
-    rule asks whether a query term is a proper substring of some indexed
-    token, and this is the set it asks against. ``payload`` maps
-    each row id to ``(row, score_title, score_content)``, the row as the store
-    returned it plus the scorer's own lowercased columns, so scoring a hit is
-    the substring check the SQL ``LIKE`` performs. Derived data: never
-    persisted, rebuilt whenever the store's fingerprint changes.
+    set of distinct indexed tokens. ``ambiguous`` is the precomputed
+    substring-ambiguity set (T4, odd/tasks/s4-audit.md): every string of
+    length >= 3 that is a *proper* substring of some indexed token -- the exact
+    set of query terms the audit S1 decline rule must decline, because the
+    bound is token-exact while the SQL path is a substring scan. The decline
+    gate is a single O(1) membership test per term against this set instead of
+    an O(vocabulary) substring scan per term (the measured natural-corpus
+    regression, 0.94x). ``payload`` maps each row id to ``(row, score_title,
+    score_content)``, the row as the store returned it plus the scorer's own
+    lowercased columns, so scoring a hit is the substring check the SQL
+    ``LIKE`` performs. Derived data: never persisted, rebuilt whenever the
+    store's fingerprint changes.
     """
 
-    __slots__ = ("postings", "payload", "tokens", "has_updated_at")
+    __slots__ = ("postings", "payload", "tokens", "ambiguous", "has_updated_at")
 
     def __init__(self, postings: Dict[str, set],
                  payload: Dict[Any, Tuple[Any, str, str]],
                  tokens: set,
+                 ambiguous: set,
                  has_updated_at: bool):
         self.postings = postings
         self.payload = payload
         self.tokens = tokens
+        self.ambiguous = ambiguous
         self.has_updated_at = has_updated_at
 
 
@@ -547,8 +554,29 @@ class EngramSource:
                 postings.setdefault(token, set()).add(row_id)
             for token in _bound_doc_tokens(content_norm):
                 postings.setdefault(token, set()).add(row_id)
+        # The substring-ambiguity set (T4, odd/tasks/s4-audit.md): every
+        # string of length >= 3 that is a *proper* substring of some indexed
+        # token. This is the exact set of query terms the audit S1 decline
+        # rule must decline (the bound is token-exact, the SQL path is a
+        # substring scan), precomputed once here so the per-query decline gate
+        # is an O(1) membership test instead of an O(vocabulary) substring
+        # scan -- the natural-corpus regression the bound must not have.
+        # Length >= 3 because ``candidates`` drops every term shorter than 3,
+        # so a shorter string can never be a query term; a token shorter than
+        # 4 has no proper substring of length >= 3 and contributes nothing.
+        ambiguous: set = set()
+        for token in postings:
+            length = len(token)
+            if length < 4:
+                continue
+            for i in range(length):
+                for j in range(i + 3, length + 1):
+                    substring = token[i:j]
+                    if substring != token:
+                        ambiguous.add(substring)
         return _EngramBound(postings=postings, payload=payload,
-                            tokens=set(postings), has_updated_at=has_updated_at)
+                            tokens=set(postings), ambiguous=ambiguous,
+                            has_updated_at=has_updated_at)
 
     def _bound_candidates(
         self, terms: List[str], top_k: int
@@ -573,12 +601,14 @@ class EngramSource:
         token-exact while the SQL path is a substring scan (``title LIKE
         '%term%'``), so "deploy" matches "deployment" in SQL but not in the
         index. The bound therefore declines whenever a query term is a proper
-        substring of some indexed token (asked against the index's own token
-        set, O(vocabulary) per query): substring semantics always fall back
+        substring of some indexed token: substring semantics always fall back
         to the untouched LIKE OR-join, and the bound never silently narrows
-        the search to win speed. Whole-token queries -- the common case, and
-        the one the bench measures -- keep the speedup: the decline check is
-        a set of substring tests against the vocabulary, not a corpus scan.
+        the search to win speed. The check is an O(1) membership test per term
+        against the bound's precomputed ambiguity set (T4) -- the set of every
+        proper substring (length >= 3) of every indexed token, built once with
+        the index -- so a declining natural query pays the LIKE OR-join and
+        nothing more (no regression), and whole-token queries -- the common
+        case, and the one the bench measures -- keep the speedup.
 
         The O(1) invalidation (the ``LocalStore.content_fingerprint`` posture).
         Engram is the system of record and writes out of process, so the bound
@@ -627,16 +657,18 @@ class EngramSource:
             if bound is None:
                 return None
             self._bound_cache = (fingerprint, bound)
-        # The substring gate (audit S1): the bound is token-exact, the SQL
+        # The substring gate (audit S1, T4): the bound is token-exact, the SQL
         # path is a substring scan. A term that is a proper substring of some
         # indexed token ("deploy" vs "deployment") would silently drop the
         # substring matches, so the bound declines and the LIKE OR-join runs.
-        # Checked against the index's own token set -- O(vocabulary) substring
-        # tests, not a corpus scan -- so whole-token queries keep the speedup.
+        # The check is an O(1) membership test per term against the precomputed
+        # ambiguity set -- every proper substring (length >= 3) of every indexed
+        # token, built once with the index -- so a declining natural query pays
+        # the LIKE OR-join and nothing more (no regression), and whole-token
+        # queries keep the speedup.
         for term in terms:
-            for token in bound.tokens:
-                if term != token and term in token:
-                    return None
+            if term in bound.ambiguous:
+                return None
         # The candidate set: the union of the query terms' postings -- never
         # the full corpus. Sorted by id so a tie keeps a deterministic order.
         candidate_ids: set = set()

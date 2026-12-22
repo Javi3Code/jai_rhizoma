@@ -472,6 +472,91 @@ def test_whole_token_queries_still_engage_the_bound(tmp_path, monkeypatch):
         assert bound._bound_last_used is True, f"the bound must engage for {query!r}"
 
 
+# --- the O(1) decline gate (T4, s4-audit): the precomputed ambiguity set
+
+
+def test_bound_precomputes_an_exact_ambiguity_set_for_the_o1_decline_gate(
+    tmp_path, monkeypatch
+):
+    """T4 (odd/tasks/s4-audit.md): the natural-corpus bench measured the
+    opt-in bound REGRESSING on natural queries (on-arm p50 11.1ms vs off
+    10.4ms, 0.94x) because 75/79 queries decline and each paid an
+    O(vocabulary) substring scan -- a term tested against every indexed
+    token -- on top of the LIKE OR-join it then runs.
+
+    The fix is a precomputed *ambiguity set*: the exact set of query terms
+    that are a proper substring of some indexed token, built once with the
+    index. The per-query decline gate is then a single O(1) set membership
+    test per term, so a declining natural query costs the LIKE OR-join and
+    nothing more -- no regression -- while the audit S1 guarantee is
+    untouched: a term that is a proper substring of a token still declines
+    to the LIKE OR-join, and the bound never drops a LIKE match.
+
+    The set must be exact in BOTH directions, and this test pins it against
+    the bound's own token set and through the public decline/engage behavior:
+
+    * it may not MISS a proper substring -- the bound would engage and
+      silently drop the LIKE substring matches (an audit S1 violation);
+    * it may not INCLUDE a term that is not a proper substring -- the bound
+      would decline a query it could answer exactly, which is the regression
+      this task exists to remove.
+
+    A term is in the set exactly when it is a proper substring (length >= 3,
+    the shortest term ``candidates`` keeps) of some indexed token; a whole
+    token that no other token contains is not in the set and engages.
+    """
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(tmp_path, substring_rows())
+    bound = EngramSource(db_path=db)
+    # Build the bound through the public read, then read its derived data.
+    bound.candidates("deployment", top_k=10)
+    cached = bound._bound_cache
+    assert cached is not None, "the bound must be cached after a query"
+    ambiguous = cached[1].ambiguous
+    tokens = cached[1].tokens
+
+    # The set is exactly the proper substrings (length >= 3) of the indexed
+    # tokens -- recomputed here from the bound's own token set, the same
+    # definition the gate relies on.
+    expected = set()
+    for token in tokens:
+        length = len(token)
+        for i in range(length):
+            for j in range(i + 3, length + 1):
+                substring = token[i:j]
+                if substring != token:
+                    expected.add(substring)
+    assert isinstance(ambiguous, set)
+    assert ambiguous == expected, (
+        "the ambiguity set must be exactly the proper substrings (length>=3) "
+        "of the indexed tokens"
+    )
+
+    # Through the public interface: a term IN the set declines (byte-equal to
+    # the LIKE OR-join, never a narrowed result); a whole token OUTSIDE the
+    # set engages (byte-equal). The fixture's proper substrings and whole
+    # tokens are checked in both directions.
+    default = EngramSource(db_path=db)
+    for term in ("deploy", "ploy", "ployment", "deplo", "ployi"):
+        assert term in ambiguous, f"{term!r} is a proper substring, must be in the set"
+        expected_rows = default.candidates(term, top_k=10)
+        assert expected_rows, f"the fixture must give the LIKE OR-join a match for {term!r}"
+        assert bound.candidates(term, top_k=10) == expected_rows, (
+            f"a declining bound changed the output for {term!r}"
+        )
+        assert bound._bound_last_used is False, f"{term!r} must decline"
+    for term in ("deployment", "unrelated", "nothing", "ships", "redeploy"):
+        assert term not in ambiguous, (
+            f"{term!r} is not a proper substring of any token, must be outside the set"
+        )
+        expected_rows = default.candidates(term, top_k=10)
+        assert expected_rows, f"the fixture must give the LIKE OR-join a match for {term!r}"
+        assert bound.candidates(term, top_k=10) == expected_rows, (
+            f"the bound changed the output for {term!r}"
+        )
+        assert bound._bound_last_used is True, f"{term!r} must engage"
+
+
 # --- WAL invalidation (audit S2): the fingerprint covers the -wal file
 
 
