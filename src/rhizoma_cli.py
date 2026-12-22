@@ -2693,10 +2693,12 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     The deterministic migration layer's CLI surface (S1): read an external
     export file (``--from``: a JSON array of records, JSONL, or Markdown with
     ``## `` sections), run every record through the T1 adapter
-    (``memory_migration.adapt_batch``), and write each kept record through the
-    existing remember validation/journal path -- the secret filter, the
-    append-only undo journal beside the store, and the store's own validated
-    all-or-nothing upsert (``local_store.write``) -- so migrated memories are
+    (``memory_migration.adapt_batch``), and write every kept record through
+    the existing remember validation/journal path -- the secret filter and
+    the append-only undo journal beside the store -- with the store writes
+    batched into ONE transaction (``local_store.write_batch``, memory-
+    migration T5) instead of N per-record writes, so «migrar con
+    performance» holds for large exports. Migrated memories are
     indistinguishable from natively remembered ones and are undoable with
     ``remember --undo``.
 
@@ -2820,11 +2822,16 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
             + "); nothing was written -- remove the credential(s) and retry"
         )
 
-    # The writes: the remember validation/journal path, record by record.
-    # Journal first, then the store write -- the same order remember uses, so
-    # every migrated write is reversible through ``remember --undo``.
+    # The writes: the remember validation/journal path, journal first, then
+    # ONE batched store write (memory-migration T5). Every kept record's undo
+    # entry is appended before any store write -- the same order remember
+    # uses, so every migrated write is reversible through ``remember --undo``
+    # -- and the store writes travel as a single transaction
+    # (``LocalStore.write_batch``), so a large migration is one commit
+    # instead of N per-record writes.
     store = LocalStore(store_path)
     journal_path = Path(str(store_path) + ".undo.jsonl")
+    payloads: List[Dict[str, Any]] = []
     for record in kept:
         record_id = str(record["id"])
         payload: Dict[str, Any] = {
@@ -2855,7 +2862,9 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
                 "after": payload,
             },
         )
-        store.write([payload])
+        payloads.append(payload)
+    if payloads:
+        store.write_batch(payloads)
 
     # The import manifest: a versioned sidecar kind, so backup/restore
     # validates it like every other kind.

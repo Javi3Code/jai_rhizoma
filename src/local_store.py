@@ -694,6 +694,27 @@ class LocalStore:
         ``created_at`` is preserved and ``updated_at`` comes from the
         injectable clock, so re-writing identical items is idempotent. An
         empty batch writes nothing and creates nothing.
+
+        The single-call surface; the batch body lives in ``write_batch``
+        (memory-migration T5), so both travel the one validated upsert path
+        and the one commit.
+        """
+        return self.write_batch(items)
+
+    def write_batch(self, items: Iterable) -> int:
+        """Store *items* as ONE transaction; return how many were accepted.
+
+        The batch-write capability the migration ingest needs
+        (memory-migration T5): the same validated all-or-nothing upsert
+        ``write`` performs -- every item validated before the first write, no
+        duplicate keys, inputs never mutated, the derived facet table kept in
+        step in the same transaction -- named for the batch case, so a caller
+        ingesting a large batch states the intent and the whole batch lands
+        as ONE commit instead of N per-record writes. One invalid row refuses
+        the whole batch: nothing is written, exactly like ``write``. An empty
+        batch writes nothing and creates nothing. The version gate is
+        unchanged: the writable connection comes from ``_rw_connection`` like
+        every other mutator.
         """
         batch = tuple(items)
         if not batch:
