@@ -201,17 +201,19 @@ class _EngramBound:
     bound is token-exact while the SQL path is a substring scan. The decline
     gate is a single O(1) membership test per term against this set instead of
     an O(vocabulary) substring scan per term (the measured natural-corpus
-    regression, 0.94x). ``payload`` maps each row id to ``(row, score_title,
-    score_content)``, the row as the store returned it plus the scorer's own
-    lowercased columns, so scoring a hit is the substring check the SQL
-    ``LIKE`` performs. Derived data: never persisted, rebuilt whenever the
-    store's fingerprint changes.
+    regression, 0.94x). ``payload`` maps each row id to ``(row, title_tokens,
+    content_tokens)``, the row as the store returned it plus the scorer's own
+    column token sets (the lowercase alphanumeric runs of each column), so
+    scoring a hit is a whole-token membership test -- exact for every accepted
+    term, because the decline gate sends every term that is a proper substring
+    of an indexed token to the SQL path (S2, odd/tasks/s5-big-o.md). Derived
+    data: never persisted, rebuilt whenever the store's fingerprint changes.
     """
 
     __slots__ = ("postings", "payload", "tokens", "ambiguous", "has_updated_at")
 
     def __init__(self, postings: Dict[str, set],
-                 payload: Dict[Any, Tuple[Any, str, str]],
+                 payload: Dict[Any, Tuple[Any, frozenset, frozenset]],
                  tokens: set,
                  ambiguous: set,
                  has_updated_at: bool):
@@ -549,10 +551,18 @@ class EngramSource:
             # the empty text the scorer reads, never to a value.
             title_norm = title if isinstance(title, str) else ""
             content_norm = content if isinstance(content, str) else ""
-            payload[row_id] = (row, title_norm.lower(), content_norm.lower())
-            for token in _bound_doc_tokens(title_norm):
+            # The scorer's own column token sets (S2, odd/tasks/s5-big-o.md):
+            # the bound scores an accepted term with a whole-token membership
+            # test -- O(h·T) instead of the O(h·T·L) per-(hit, term, column)
+            # substring checks -- which is exact because the decline gate
+            # sends every term that is a proper substring of an indexed token
+            # to the LIKE OR-join.
+            title_tokens = frozenset(_bound_doc_tokens(title_norm))
+            content_tokens = frozenset(_bound_doc_tokens(content_norm))
+            payload[row_id] = (row, title_tokens, content_tokens)
+            for token in title_tokens:
                 postings.setdefault(token, set()).add(row_id)
-            for token in _bound_doc_tokens(content_norm):
+            for token in content_tokens:
                 postings.setdefault(token, set()).add(row_id)
         # The substring-ambiguity set (T4, odd/tasks/s4-audit.md): every
         # string of length >= 3 that is a *proper* substring of some indexed
@@ -591,11 +601,21 @@ class EngramSource:
         The bound (the ``candidate_store._indexed_selection`` pattern, for the
         Engram read). One pass over the non-deleted rows builds the inverted
         index (token -> row ids) plus a per-id payload of the scorer's own
-        lowercased columns; a query's candidate set is the union of its terms'
+        column token sets; a query's candidate set is the union of its terms'
         postings -- never the full corpus -- each hit is scored with the SQL's
-        own arithmetic (one point per ``title``/``content`` substring hit), and
-        the hits are ranked with the SQL's own ``ORDER BY keyword_score DESC,
+        own arithmetic (one point per ``title``/``content`` hit), and the hits
+        are ranked with the SQL's own ``ORDER BY keyword_score DESC,
         created_at DESC`` reading.
+
+        Whole-token scoring (S2, odd/tasks/s5-big-o.md): the bound scores a
+        hit with a whole-token set membership test, O(h·T), instead of the
+        per-(hit, term, column) substring checks, O(h·T·L). The two agree
+        exactly on every accepted query: an accepted term is never a proper
+        substring of any indexed token (the decline gate below sends those to
+        the LIKE OR-join), so for an accepted term ``term in column`` (the
+        SQL's substring reading) is exactly ``term in column_tokens`` (the
+        bound's membership reading). The scoring arithmetic -- one point per
+        (term, column) hit -- and the ``ORDER BY`` reading are unchanged.
 
         Substring equivalence (audit S1, odd/tasks/s4-a.md): the bound is
         token-exact while the SQL path is a substring scan (``title LIKE
@@ -677,15 +697,17 @@ class EngramSource:
         scored: List[Tuple[float, Dict[str, Any]]] = []
         try:
             for row_id in sorted(candidate_ids):
-                row, score_title, score_content = bound.payload[row_id]
-                # The SQL's own arithmetic: one point per (term, column)
-                # substring hit, exactly the ``keyword_score`` the LIKE OR-join
-                # computes.
+                row, title_tokens, content_tokens = bound.payload[row_id]
+                # The SQL's own arithmetic: one point per (term, column) hit,
+                # exactly the ``keyword_score`` the LIKE OR-join computes.
+                # Whole-token membership is exact for every accepted term:
+                # the decline gate above sent every term that is a proper
+                # substring of an indexed token to the LIKE OR-join (S2).
                 score = 0
                 for term in terms:
-                    if term in score_title:
+                    if term in title_tokens:
                         score += 1
-                    if term in score_content:
+                    if term in content_tokens:
                         score += 1
                 if score <= 0:
                     continue

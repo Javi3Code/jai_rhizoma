@@ -33,13 +33,19 @@ What these tests pin:
   committed write sitting in the WAL (main file stat unchanged) rebuilds the
   index and the next query sees the new row immediately;
 * the bound never raises: a missing store records the same ``last_error`` the
-  default path records.
+  default path records;
+* S2 (odd/tasks/s5-big-o.md): the bound's scoring is a whole-token set
+  membership test -- the payload carries each hit's column token sets, not the
+  lowercased columns -- and is byte-identical to the per-(hit, term, column)
+  substring scoring it replaces on every accepted (whole-token) query, while
+  substring queries still decline to the LIKE OR-join.
 
 Nothing here reads ``~/.engram``: every database is a synthetic SQLite file
 built inside ``tmp_path``.
 """
 
 import os
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -654,3 +660,127 @@ def test_wal_checkpoint_invalidates_the_cached_index(tmp_path, monkeypatch):
         "a checkpoint must invalidate the cached index"
     assert any(r["id"] == 50 for r in after)
     assert not os.path.exists(wal_path) or os.path.getsize(wal_path) == 0
+
+
+# --- S2 (odd/tasks/s5-big-o.md): token-set scoring, O(h·T) ------------------
+
+# The bound's token space, recomputed here independently of the implementation:
+# lowercase alphanumeric runs, the same shape ``candidates`` extracts from a
+# query.
+_TOKEN_RUN_RE = re.compile(r"[a-z0-9]+")
+
+
+def reference_substring_results(rows, terms, top_k):
+    """The pre-S2 scoring arithmetic, verbatim: one point per (term, column)
+    substring hit over the lowercased columns, hits ranked by
+    ``(score, created_at)`` descending, truncated to *top_k*.
+
+    This is the per-(hit, term, column) substring scoring the bound used
+    before S2 replaced it with whole-token set lookups. Every accepted query
+    term is provably never a proper substring of any indexed token (the
+    decline gate sends those to the LIKE OR-join), so the two scorings must
+    agree byte for byte on every query the bound accepts.
+    """
+    scored = []
+    for row in rows:
+        if row.get("deleted_at") is not None:
+            continue
+        title = (row.get("title") or "").lower()
+        content = (row.get("content") or "").lower()
+        score = 0
+        for term in terms:
+            if term in title:
+                score += 1
+            if term in content:
+                score += 1
+        if score <= 0:
+            continue
+        scored.append((float(score), row))
+    scored.sort(key=lambda item: (item[0], item[1].get("created_at")),
+                reverse=True)
+    return scored[:top_k]
+
+
+def test_token_set_scoring_is_byte_identical_to_substring_scoring(
+    tmp_path, monkeypatch
+):
+    """S2 (odd/tasks/s5-big-o.md): the bound scores a hit with whole-token
+    set membership instead of per-(hit, term, column) substring checks --
+    O(h·T) instead of O(h·T·L) -- and the result is byte-identical to the
+    substring scoring it replaces on every accepted (whole-token) query: same
+    ids, same scores, same order, same truncation, and byte-identical to the
+    LIKE OR-join arm. The payload must carry each hit's column token SETS
+    (the mechanism the O(h·T) scoring rests on), and substring queries must
+    still decline to the LIKE OR-join -- the exactness guarantee the
+    equivalence rests on."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    # The substring fixture's ids (1..5) collide with the fair fixture's, so
+    # shift them above every fair id: the combined pool keeps a unique id and
+    # the list order stays id-ascending (the bound's tie order).
+    rows = fair_rows() + [
+        {**row, "id": row["id"] + 1000} for row in substring_rows()
+    ]
+    db = make_db(tmp_path, rows)
+    default = EngramSource(db_path=db)
+    bound = EngramSource(db_path=db)
+
+    # (query, terms, top_k): the accepted whole-token queries -- single and
+    # multi-term, both scorer columns, a no-match term, top_k truncation.
+    cases = [
+        ("q0000", ["q0000"], 10),
+        ("q0000 q0001", ["q0000", "q0001"], 10),
+        ("q0000", ["q0000"], 2),  # top_k truncation
+        ("deployment", ["deployment"], 10),
+        ("redeploy ships", ["redeploy", "ships"], 10),
+        ("ftok003", ["ftok003"], 10),
+        ("zzznomatch", ["zzznomatch"], 10),  # accepted, zero overlap
+    ]
+    for query, terms, top_k in cases:
+        expected = reference_substring_results(rows, terms, top_k)
+        actual = bound.candidates(query, top_k=top_k)
+        assert bound._bound_last_used is True, \
+            f"the bound must engage for {query!r}"
+        assert [r["id"] for r in actual] == [row["id"] for _, row in expected], \
+            f"token-set scoring changed the result set for {query!r}"
+        assert [r["keyword_score"] for r in actual] == \
+            [score for score, _ in expected], \
+            f"token-set scoring changed the scores for {query!r}"
+        # Byte-identical to the LIKE OR-join arm as well: the flag is invisible.
+        assert actual == default.candidates(query, top_k=top_k), \
+            f"the bound changed the output for {query!r}"
+
+    # The mechanism: the payload carries each hit's column token SETS -- the
+    # data the O(h·T) membership scoring reads -- not the lowercased columns.
+    bound.candidates("deployment", top_k=10)
+    payload = bound._bound_cache[1].payload
+    assert payload, "the fixture must populate the payload"
+    for row_id, entry in payload.items():
+        assert len(entry) == 3, f"payload entry for id {row_id!r} must be a 3-tuple"
+        row, title_tokens, content_tokens = entry
+        assert isinstance(title_tokens, (set, frozenset)), (
+            "S2: the payload must carry the hit's column token SETS, not the "
+            "lowercased columns -- scoring is a membership test"
+        )
+        assert isinstance(content_tokens, (set, frozenset)), (
+            "S2: the payload must carry the hit's column token SETS, not the "
+            "lowercased columns -- scoring is a membership test"
+        )
+        assert title_tokens == frozenset(
+            _TOKEN_RUN_RE.findall((row.get("title") or "").lower())
+        ), f"title token set for id {row_id!r} must be the column's tokens"
+        assert content_tokens == frozenset(
+            _TOKEN_RUN_RE.findall((row.get("content") or "").lower())
+        ), f"content token set for id {row_id!r} must be the column's tokens"
+
+    # Substring queries still decline: the exactness guarantee the equivalence
+    # rests on. The LIKE OR-join answers them, byte-identically.
+    for query, terms in [("deploy", ["deploy"]),
+                         ("ploy", ["ploy"]),
+                         ("ployment", ["ployment"])]:
+        expected = reference_substring_results(rows, terms, 10)
+        assert expected, \
+            f"the fixture must give the substring scorer something to find for {query!r}"
+        actual = bound.candidates(query, top_k=10)
+        assert bound._bound_last_used is False, f"{query!r} must decline"
+        assert actual == default.candidates(query, top_k=10), \
+            f"a declining bound changed the output for {query!r}"
