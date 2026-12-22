@@ -59,7 +59,7 @@ Every capability is declared once (`src/capabilities.py`) and resolved once: env
 | Capability | Env variable | Settings key | Default | Turning it on |
 | :--- | :--- | :--- | :--- | :--- |
 | Candidate expansion | `RHIZOMA_CANDIDATE_EXPANSION` | `candidateExpansion` | **off** | `smart_search` and `rhiz search` merge a bounded corpus slice into the candidate pool before ranking; `rhiz search --expand` enables it for one invocation |
-| Keyword index | — (constructor flag) | — | **off** | `SmartRetrieval(keyword_index=True)` ranks the keyword branch through the exact inverted index; derived state, rebuildable from the corpus |
+| Keyword index | — (constructor flag) | — | **off** | `SmartRetrieval(keyword_index=True)` ranks the keyword branch through the exact inverted index; the store-level candidate adapters (`InMemoryCandidateStore`, `CallerCandidateStore`, `LocalStoreCandidateStore`) take the same flag to bound candidate selection through the index (see [Performance surfaces](#performance-surfaces-ontological-perf-wave)); derived state, rebuildable from the corpus |
 | Parallel scoring | `RHIZOMA_PARALLEL_SCORING` (worker count) | — | **off** (sequential) | large candidate pools score through dynamically claimed chunks. Honest note: threads do not scale under the GIL (measured 1.00–1.11× at every pool size in `bench/parallel_scoring_bench.py`); the process arm crosses over at ~5 000 docs (2.6–2.7× at 60 000), and the core never wires the process executor |
 | Model-backed placement planner | `RHIZOMA_MODEL_PLACEMENT` | `modelPlacement` | **off** | the optional small-model planner proposes placement plans; invalid, unavailable or slow output falls back to the deterministic planner |
 | Output guardrail | `RHIZOMA_OUTPUT_GUARDRAIL` | `outputGuardrail` | **off** | the MCP server fences untrusted result text and records `guardrail` metadata; off keeps tool output byte-identical |
@@ -272,7 +272,7 @@ Five shipped pieces that are inert by default — a host that never configures t
 
 The perf-040 wave shipped four optimization surfaces and two measured opt-in layers. Every default stays byte-identical: a host that never opts in keeps today's behaviour byte for byte.
 
-**Hot-loop norm hoisting (default-on, no flag).** The cosine hot loop pre-normalizes vectors at insert and caches the query norm once per query instead of recomputing norms per pair; scores are byte-identical to the per-pair recomputation it replaced, pinned by a differential test.
+**Hot-loop norm hoisting (default-on, no flag).** The cosine hot loop pre-normalizes vectors at insert and caches the query norm once per query instead of recomputing norms per pair; scores are byte-identical to the per-pair recomputation it replaced, pinned by a differential test. The ontological-perf wave extended the same hoisted expression to `find_related` and `_expand_candidate_pool` through a shared `_hoisted_cosine_pair`, byte-identical and pinned by differential tests.
 
 **Binary embedding cache (opt-in).** `RHIZOMA_EMBEDDING_BINARY=1` (or `binary=True` on the store) writes the embedding cache as binary float32 (magic `RHZM`) instead of JSON; the shipped JSON reader keeps reading old caches, and the binary round-trip is float32-exact.
 
@@ -280,9 +280,19 @@ The perf-040 wave shipped four optimization surfaces and two measured opt-in lay
 
 **Deterministic `#tag` query facets.** A `#tag` token is a single whitespace-delimited word, slug-normalized, and several tokens AND-combine; the filter runs against the derived `tags(tag, key)` facet table before ranking, so the semantic scan only touches the tagged subset. It works in the core, the CLI standalone route and the MCP standalone route.
 
-**Opt-in ANN index.** `RHIZOMA_ANN=1` — only the literal `1` turns it on — swaps the exact scan for a pure-Python IVF index; `RHIZOMA_ANN_NPROBE`, `RHIZOMA_ANN_K` and `RHIZOMA_ANN_MIN_POOL` (default 64) tune the probe. Default OFF is byte-identical; the measured parity (nprobe=8: 5.9–16.8× at recall 1.0000, own-scenario) is in [Benchmarks](#benchmarks) and the local-only record `docs/benchmark.md` §40.
+**Opt-in ANN index.** `RHIZOMA_ANN=1` — only the literal `1` turns it on — swaps the exact scan for a pure-Python IVF index; `RHIZOMA_ANN_NPROBE`, `RHIZOMA_ANN_K` and `RHIZOMA_ANN_MIN_POOL` (default 64) tune the probe. The gate now also covers the `find_related` corpus scan, with the same disclose-unmeasured-rows contract. Default OFF is byte-identical; the measured parity (nprobe=8: 5.9–16.8× at recall 1.0000, own-scenario) is in [Benchmarks](#benchmarks) and the local-only record `docs/benchmark.md` §40.
 
 **Wiki/graph layer (opt-in).** The `[[wikilinks]]`/backlinks layer stays opt-in through the graph/relationships surface; its measured own-scenario value (old-info recovery 1.000 vs 0.000) and honest caveats (no query-intent awareness, keyword path only) are in [Benchmarks](#benchmarks) and the local-only record `docs/benchmark.md` §39.
+
+## Performance surfaces (ontological-perf wave)
+
+The ontological-perf wave added three surfaces on the same seams; every default stays byte-identical: a host that never opts in keeps today's behaviour byte for byte.
+
+**Opt-in KeywordIndex candidate bound (constructor flag).** The store-level candidate adapters (`InMemoryCandidateStore`, `CallerCandidateStore`, `LocalStoreCandidateStore`) take `keyword_index=True`: the build bounds which rows get scored through the exact inverted index — the postings union per query term names the rows, the default scorer ranks them — and O(1) invalidation (a write-time mutation counter; `LocalStore.content_fingerprint` for the standalone store) means a search over an unchanged pool never re-enumerates the rows. Measured 44–95x faster than the default scan on both arms at N=20000 (`bench/candidate_bound_bench.py`), with byte-identical output wherever the bound covers every match.
+
+**`EmbeddingStore.prewarm` (explicit call).** Evaluates the embedding cache for a caller's texts ahead of any query, paying the cold cost early (measured find_related cold-start of 6.6–18.9 s for a 20-document corpus); it is `vectors()` and nothing else — same content-hash keys, batched provider call and persist path, no new state — and nothing in the retrieval path calls it. Offline stdlib-only bench slice: [`bench/prewarm_bench.py`](bench/prewarm_bench.py).
+
+**Process-level MCP retriever cache (automatic, no flag).** The MCP server built a fresh retriever per call, re-paying index builds and disk cache loads; a process-level cache keyed on (plan, environment snapshot), bounded FIFO at 4 entries, amortizes them with a written invalidation story — index builds 10 → 1 and ~5–10x on repeated queries.
 
 ## Configuration
 
@@ -366,7 +376,7 @@ The perf-040 wave adds two more own-scenario measurements, recorded in the local
 python -m pytest                    # full suite: tests/, tools/ and bench/; no API key needed
 ```
 
-The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run of the perf-040 wave (merged to main @ `5178145`): **3513 passed, 272 subtests** (`.venv/bin/python -m pytest -o addopts= -q`, exit 0); 3513 = the previous 3431 + 82 new tests (8 perf norm-cache + 17 perf storage + 8 schema-version gate + 5 studio v2 decode + 21 perf tags, incl. the canonical-tag pin + 5 mcp tags + 12 ann index + 6 wiki value eval). Re-run it as the baseline check whenever the suite changes.
+The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run of the perf-040 wave (merged to main @ `5178145`): **3513 passed, 272 subtests** (`.venv/bin/python -m pytest -o addopts= -q`, exit 0); 3513 = the previous 3431 + 82 new tests (8 perf norm-cache + 17 perf storage + 8 schema-version gate + 5 studio v2 decode + 21 perf tags, incl. the canonical-tag pin + 5 mcp tags + 12 ann index + 6 wiki value eval). The ontological-perf wave head (`feat/ontological-perf` @ `993de1a`) observed **3596 passed, 272 subtests** (exit 0). Re-run it as the baseline check whenever the suite changes.
 
 The Rust memory-view crate tests offline:
 

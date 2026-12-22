@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.6.0](#060---2026-12-23) | 2026-12-23 | The ontological-perf wave: the opt-in KeywordIndex candidate bound (44–95x measured), hoisted norms in `find_related`/`_expand_candidate_pool`, `EmbeddingStore.prewarm` and a process-level MCP retriever cache |
 | [0.5.0](#050---2026-12-23) | 2026-12-23 | The memory-migration wave: the deterministic migration layer, `rhiz migrate`, the migration skill, the score-only candidate pool and single-transaction migration writes |
 | [0.4.0](#040---2026-12-22) | 2026-12-22 | The perf-040 optimization wave: hot-path norms, opt-in binary cache and int8/zlib storage, `#tag` facets, opt-in IVF ANN |
 | [0.3.0](#030---2026-12-21) | 2026-12-21 | The agent-facing write path (`rhiz remember`, `--undo`, `search --batch`) and the audit-v020 instruments |
@@ -15,6 +16,77 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.6.0] - 2026-12-23
+
+The ontological-perf wave: the retrieval hot path keeps shrinking behind
+opt-in flags — a bounded store-level candidate build, hoisted norms in the
+remaining cosine loops, an explicit embedding-cache prewarm and an amortized
+MCP retriever cache — every default path byte-identical.
+
+> **Highlight** — the store-level candidate build gets an opt-in KeywordIndex
+> bound with O(1) invalidation — measured 44–95x faster than the default scan
+> at N=20000 with byte-identical output — and the MCP server stops re-paying
+> index builds per call behind a process-level retriever cache.
+
+### Added
+
+- **Opt-in KeywordIndex bound for store-level candidate selection** — behind
+  an opt-in `keyword_index` flag the candidate build bounds which rows get
+  scored through the exact inverted index: the postings union per query term
+  names the rows and the default scorer ranks them, byte-identical wherever
+  the bound covers every match. O(1) invalidation — a write-time mutation
+  counter for the in-memory adapters, a single-row write counter via
+  `LocalStore.content_fingerprint` for the standalone store — so a search
+  over an unchanged pool never re-enumerates or re-reads the rows.
+- **`EmbeddingStore.prewarm` — the explicit cold-start prewarm** — evaluates
+  the embedding cache for a caller's texts ahead of any query, paying the
+  cold cost early; it is `vectors()` and nothing else (same content-hash
+  keys, batched provider call and persist path), adds no state, and nothing
+  in the retrieval path calls it.
+- **Process-level MCP retriever cache** — the MCP transport built a fresh
+  retriever per call, re-paying index builds and disk cache loads; a
+  process-level cache keyed on (plan, environment snapshot), bounded FIFO at
+  4 entries, amortizes them with a written invalidation story. No flag: the
+  cache is automatic and the default path stays byte-identical.
+
+### Changed
+
+- **Hoisted norms in `find_related` and `_expand_candidate_pool`** — the
+  cosine loops no longer recompute both norms per pair; a shared
+  `_hoisted_cosine_pair` keeps the hoisted expression in one place and
+  `find_related` scores through `_semantic_pool_scores`, byte-identical to
+  the exact scan it replaced.
+- **Opt-in ANN gate extended to `find_related`** — `RHIZOMA_ANN` now also
+  covers the `find_related` corpus scan, with the same disclose-unmeasured-
+  rows contract; default off stays byte-identical.
+
+### Tests
+
+- **Wave test coverage** — 19 differential and correctness tests for the
+  candidate bound, 7 for the norm hoist and ANN extension, 6 for `prewarm`
+  and 11 for the retriever cache; the full suite observed 3596 passed /
+  272 subtests / 0 failed at the wave head.
+- **Survivor coverage for the candidate store** — 6 tests pinning the
+  availability passthrough, the compiled `min_trust` floor boundary and the
+  indexed top-k boundary; the mutation score re-measured 9/12 -> 11/12
+  (0.917, Wilson 0.646–0.985), with 434:7 documented as a genuine
+  equivalent mutant (the `heapq.nsmallest` `n >= size` shortcut is the same
+  stable sort as the else branch).
+
+### Benchmarks
+
+- **Candidate-bound bench** (`bench/candidate_bound_bench.py`) — durable
+  instrument measuring the opt-in bound against the default scan: 44–95x
+  faster on both arms (in-memory 44.7–51.0x, LocalStore 87.7–94.8x) at
+  N=20000, with byte-equality on every query.
+- **Prewarm bench slice** (`bench/prewarm_bench.py`) — offline stdlib-only
+  slice for `EmbeddingStore.prewarm`; with a stub embedder the latency shape
+  is cold ≈ prewarm ≫ warm (latency shape only).
+- **Retriever-cache instrument** — index builds 10 -> 1 and ~5–10x on
+  repeated queries after the process-level cache.
 
 ---
 
