@@ -294,6 +294,38 @@ def _row_carries_query_tags(row: Any, tags: Tuple[str, ...]) -> bool:
     return all(tag in row_slugs for tag in tags)
 
 
+def _filter_pool_by_query_tags(
+    rows: Any, tags: Tuple[str, ...]
+) -> List[Any]:
+    """The deterministic facet filter (perf-040 S3) over one pool (S5/S4).
+
+    Same decisions as applying ``_row_carries_query_tags`` row by row --
+    byte-identical, including the untagged-row rejection and the AND
+    combination of the query tags -- but the query tag set is precomputed
+    once per pool and each row's slug set is normalized once per pool,
+    instead of re-normalizing the row's tags on every per-row check.
+    An empty tag tuple is the call sites' "no #tag in this query" case:
+    the pool comes back unchanged, the fast path the ``if query_tags:``
+    guards already took.
+    """
+    if not tags:
+        return list(rows)
+    required = frozenset(tags)
+    kept: List[Any] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        raw = row.get("tags")
+        if not raw:
+            continue
+        row_slugs = {
+            normalize_tag_slug(tag) for tag in raw if isinstance(tag, str)
+        }
+        if required <= row_slugs:
+            kept.append(row)
+    return kept
+
+
 # The project's one interpretation of a stored timestamp (ISO-8601 text or
 # numeric epoch), reused from the recency factor instead of re-implemented --
 # the same reuse ``contradiction`` makes for its own date reading.
@@ -1165,10 +1197,9 @@ class SmartRetrieval:
                 # The deterministic facet filter (perf-040 S3) runs on the
                 # corpus rows too: a tagged query never expands with a row the
                 # tag subset excludes, exactly like the scope filter above.
-                corpus_rows = [
-                    item for item in corpus_rows
-                    if _row_carries_query_tags(item, query_tags)
-                ]
+                # S5/S4: one precomputed slug pass per pool, byte-identical
+                # to the per-row predicate.
+                corpus_rows = _filter_pool_by_query_tags(corpus_rows, query_tags)
             existing_ids = {r.get("id") for r in keyword_results}
             candidates = [
                 row for row in corpus_rows if row.get("id") not in existing_ids
@@ -1205,8 +1236,16 @@ class SmartRetrieval:
                     (row, self._hoisted_cosine_pair(query_vec, query_norm, vec, corpus_norms[i]))
                 )
             # Cosine descending, id ascending on ties: one deterministic
-            # order for equal scores (see _expansion_id_key).
-            scored.sort(key=lambda pair: (-pair[1], self._expansion_id_key(pair[0])))
+            # order for equal scores (see _expansion_id_key). Partial
+            # selection (S5/S1): ``heapq.nsmallest`` is documented
+            # equivalent to ``sorted(..., key=...)[:limit]`` -- the same
+            # key and the same stable order for equal keys -- at
+            # O(N log limit) instead of a full O(N log N) sort.
+            selected = heapq.nsmallest(
+                limit,
+                scored,
+                key=lambda pair: (-pair[1], self._expansion_id_key(pair[0])),
+            )
 
             merged = [
                 {
@@ -1214,7 +1253,7 @@ class SmartRetrieval:
                     "title": row.get("title", ""),
                     "content": row.get("content", ""),
                 }
-                for row, _ in scored[:limit]
+                for row, _ in selected
             ]
             return list(keyword_results) + merged
         except Exception:
@@ -1312,10 +1351,12 @@ class SmartRetrieval:
         # back as the very same string and this step moves nothing.
         query, query_tags = parse_query_tags(query)
         if query_tags:
-            keyword_results = [
-                item for item in (keyword_results or ())
-                if _row_carries_query_tags(item, query_tags)
-            ]
+            # S5/S4: one precomputed slug pass per pool instead of a per-row
+            # re-normalization; same decisions as the per-row predicate,
+            # byte-identical.
+            keyword_results = _filter_pool_by_query_tags(
+                keyword_results or (), query_tags
+            )
 
         # The scope filter runs before the empty check and before every
         # ranking stage: whatever it excludes never reaches scoring, on any
@@ -1806,8 +1847,16 @@ class SmartRetrieval:
                 # Every candidate was the observation itself.
                 return self._empty("only_self")
 
-            related.sort(key=lambda x: x["similarity"], reverse=True)
-            direct = related[:top_k]
+            # Partial selection (S5/S1): ``heapq.nlargest`` is documented
+            # equivalent to ``sorted(..., key=..., reverse=True)[:top_k]``
+            # -- the same key and the same stable order for equal
+            # similarities -- at O(N log top_k) instead of a full
+            # O(N log N) sort. The pool the relationship hop reads stays
+            # the full candidate list, so its by-id lookup sees exactly
+            # the rows it saw before.
+            direct = heapq.nlargest(
+                top_k, related, key=lambda x: x["similarity"]
+            )
             # One budgeted hop from the direct neighbours (T17 / P2-15). With
             # ``relationships=None`` this returns [] and the result is exactly
             # the direct neighbourhood, key for key.
