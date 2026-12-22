@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.6.5](#065---2026-12-22) | 2026-12-22 | The Big-O perf wave: heapq partial selection instead of full sorts, direct keyword-index postings walks, and O(h·T) token-set scoring in the opt-in Engram bound — default paths byte-identical |
 | [0.6.4](#064---2026-12-22) | 2026-12-22 | The natural-corpus validation: the Engram bound's decline gate is now O(1), full-set equality 79/79 stable, whole-token queries stay ~31.9x faster |
 | [0.6.3](#063---2026-12-22) | 2026-12-22 | The external-audit response: the Engram bound made substring-safe and WAL-aware (p50 24.74x), and the suite baseline unified to 3656/273 |
 | [0.6.2](#062---2026-12-22) | 2026-12-22 | The S3 follow-up wave: facade `RHIZOMA_KEYWORD_INDEX` parity, test hygiene, and the opt-in EngramSource indexed bound (p50 33.1x at N=20000, byte-identical default) |
@@ -20,6 +21,30 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.6.5] - 2026-12-22
+
+The Big-O perf wave: the hot path stops doing full sorts and substring
+scans — heapq partial selection, per-pool tag-slug precomputation, direct
+keyword-index postings walks and O(h·T) whole-token set scoring in the
+opt-in Engram bound — every default path byte-identical.
+
+> **Highlight** — the Big-O wave: `find_related`/`_expand_candidate_pool`
+> pick their top-k with `heapq` partial selection instead of full sorts,
+> the opt-in indexed bound walks keyword-index postings directly, and the
+> Engram bound scores with O(h·T) whole-token set lookups (45x scoring
+> win); default paths byte-identical; suite 3672/273/0.
+
+### Changed
+
+- **heapq partial selection (S5 T1)** — top-k via `heapq.nlargest`/`nsmallest` with identical keys and tie-breaks
+  (O(N log k) not O(N log N)), byte-identical.
+- **O(h·T) token-set scoring in the Engram bound (S5 T2)** — set membership on precomputed token frozensets; arithmetic and
+  ORDER BY unchanged; 45x win, byte-identical.
+- **Direct keyword-index postings walk (S5 T3)** — walks the postings union (O(sum|postings|)) instead of a full ranked
+  `index.search` per term (O(T·h log h)); byte-identical.
 
 ---
 
