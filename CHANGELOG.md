@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.6.6](#066---2026-12-22) | 2026-12-22 | The S6 wave: the Engram bound knob reaches the settings bridge, the ANN pool fingerprint drops to O(N) (21x measured), and the README is synthesized from 413 lines to 54 |
 | [0.6.5](#065---2026-12-22) | 2026-12-22 | The Big-O perf wave: heapq partial selection instead of full sorts, direct keyword-index postings walks, and O(h·T) token-set scoring in the opt-in Engram bound — default paths byte-identical |
 | [0.6.4](#064---2026-12-22) | 2026-12-22 | The natural-corpus validation: the Engram bound's decline gate is now O(1), full-set equality 79/79 stable, whole-token queries stay ~31.9x faster |
 | [0.6.3](#063---2026-12-22) | 2026-12-22 | The external-audit response: the Engram bound made substring-safe and WAL-aware (p50 24.74x), and the suite baseline unified to 3656/273 |
@@ -21,6 +22,66 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.6.6] - 2026-12-22
+
+The S6 wave: the Engram bound knob reaches the settings bridge, the ANN
+pool fingerprint drops from O(N*d) to O(N) (21x measured on a 5000x64
+pool), and the README is synthesized from 413 lines to 54.
+
+> **Highlight** — the S6 wave: `RHIZOMA_ENGRAM_BOUND` is mapped into the
+> settings bridge as `engramBound` (the example ships `null`, the opt-in
+> off unless set), the ANN pool fingerprint derives its signal from
+> `(n, dim, per-row (id(v), len(v)))` — 8.91 ms cold vs 0.43 ms on a cache
+> hit, about 21x — and the README is synthesized from 413 lines to 54;
+> suite 3684/283/0.
+
+### Added
+
+- **`RHIZOMA_ENGRAM_BOUND` / `engramBound` — the Engram bound knob reaches
+  the settings bridge (S6 T1, S6 T4)** — the opt-in env knob is mapped into
+  the settings bridge and appears as `engramBound` in
+  `pi/rhizoma/settings.example.json` with the value `null`: the opt-in is
+  off unless explicitly set, and `null` or an absent key emits nothing.
+
+### Changed
+
+- **ANN pool fingerprint drops to O(N) (S6 T2)** — the fingerprint used to
+  pack every row's vector to build its signal, O(N*d) per call; it now
+  derives the signal from `(n, dim, per-row (id(v), len(v)))`, O(N), and
+  caches one slot. Measured on a 5000x64 pool: 8.91 ms cold vs 0.43 ms on a
+  cache hit, about 21x. Strong references to the vectors are held, so
+  `id()` cannot be recycled while the cache lives.
+- **The MCP transport resolves the keyword-index knob once (S6 T3)** — the
+  transport resolved the knob in two places; it now resolves once, at the
+  retriever.
+- **README synthesized from 413 lines to 54** — 53 264 bytes to 5 028 bytes
+  (about 90% by bytes). It keeps the install path, quick start, the six
+  tools, the CLI surface, configuration pointers, two benchmark numbers
+  with their provenance, tests and license. The mermaid diagram, the
+  repository layout, the per-command deep dives, the capability table and
+  the performance-surface sections were removed; each removed topic has an
+  authoritative home elsewhere (`src/capabilities.py`,
+  `tools/settings/settings_bridge.py`, `src/rhizoma_cli.py`, `bench/`). One
+  inherited inaccuracy was corrected in the same change: the README used to
+  say semantic ranking ranks "the whole corpus", but the benchmark reorders
+  the same candidate pool in every arm; it now says semantic re-ranking of
+  the same candidate pool.
+
+### Fixed
+
+- **Standalone test holds and closes its seeding connection (S6 T6)** — the
+  test seeded its store through a `LocalStore` it did not keep a reference
+  to, so the garbage collector could finalize and close the connection
+  between the baseline snapshot and the assertion, bumping the SQLite
+  header change counter. It failed in isolation and passed inside the
+  suite; it was pre-existing at v0.6.5. The test now holds and closes the
+  seed explicitly.
+- **Keyword-index transport docstrings corrected (S6 T5, S6 T7)** — the MCP
+  transport bullet in the keyword-index transport docstring is corrected,
+  and the stale keyword-index transport strings are fixed.
 
 ---
 
