@@ -95,7 +95,7 @@ from contradiction import (
 from context_builder import build_context
 from dedup import normalize_tokens
 from memory_graph import MemoryGraph, resolve_memory_graph_path
-from rhizoma_core import SmartRetrieval
+from rhizoma_core import SmartRetrieval, resolve_keyword_index
 
 __all__ = [
     "ContextRetrieval",
@@ -668,11 +668,16 @@ class ContextRetrieval:
             so the reader and this writer cannot land in two different files.
         keyword_index: Whether the ``SmartRetrieval`` this facade constructs
             when no retriever is passed opts into the exact inverted index for
-            the keyword branch (P3b). ``False`` (the default) is inert: the
-            retriever is exactly what it was. Like every other option here it
-            reaches only the default-constructed retriever -- a caller that
-            passes its own ``retrieval`` keeps full control and the facade adds
-            nothing between the caller and it.
+            the keyword branch (P3b). ``None`` (the default) resolves the
+            shipped knob ``RHIZOMA_KEYWORD_INDEX`` through
+            ``rhizoma_core.resolve_keyword_index`` -- the ``RHIZOMA_ANN``
+            literal-1 rule, so only the literal ``1`` (surrounding whitespace
+            ignored) turns it on and unset stays off, byte-identical to the
+            shipped path; an explicit ``True``/``False`` wins over the
+            environment. Like every other option here it reaches only the
+            default-constructed retriever -- a caller that passes its own
+            ``retrieval`` keeps full control and the facade adds nothing
+            between the caller and it.
 
     The facade is a seam, not a second retriever: it holds no cache, no corpus
     and no state of its own beyond the sidecars full mode owns.
@@ -687,7 +692,7 @@ class ContextRetrieval:
         sidecar_path: Optional[Any] = None,
         links_path: Optional[Any] = None,
         invalidation_path: Optional[Any] = None,
-        keyword_index: bool = False,
+        keyword_index: Optional[bool] = None,
     ):
         self.env: Mapping[str, str] = (
             os.environ if env is None else env
@@ -740,6 +745,13 @@ class ContextRetrieval:
                 if resolved_graph and Path(str(resolved_graph)).is_file()
                 else None
             )
+            # The shipped knob (P3b), on the RHIZOMA_ANN pattern: the facade
+            # resolves RHIZOMA_KEYWORD_INDEX through the same literal-1 rule
+            # the MCP transport uses, so the knob reaches the default
+            # retriever and the unset default stays byte-identical (False).
+            resolved_keyword_index = resolve_keyword_index(
+                self.env, explicit=keyword_index
+            )
             self.retrieval: SmartRetrieval = SmartRetrieval(
                 invalidations=(
                     InvalidationStage(path=self.invalidations_path)
@@ -749,7 +761,7 @@ class ContextRetrieval:
                 relationships=(
                     MemoryGraph(graph_path, read_only=True) if graph_path else None
                 ),
-                keyword_index=keyword_index,
+                keyword_index=resolved_keyword_index,
             )
 
     # -- the two tools, delegated verbatim --------------------------------
