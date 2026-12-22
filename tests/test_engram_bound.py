@@ -1,0 +1,380 @@
+"""The opt-in indexed bound of ``EngramSource.candidates`` (T3 / S3).
+
+Spec: `odd/tasks/s3-followups.md`, S3 -- «EngramSource.candidates hace un LIKE
+OR-join sin FTS; darle su propio bound opt-in medido (mismo patrón que
+KeywordIndex), con bench y byte-equality.»
+
+What these tests pin:
+
+* the knob ``RHIZOMA_ENGRAM_BOUND`` follows the ``RHIZOMA_ANN`` /
+  ``RHIZOMA_KEYWORD_INDEX`` literal-1 rule field for field: only the literal
+  ``1`` (surrounding whitespace ignored) turns it on, an explicit constructor
+  argument wins over the environment, and every other value leaves the shipped
+  LIKE OR-join as the default path;
+* with the knob unset the bound never engages -- the LIKE OR-join path runs
+  unchanged and its output is byte-identical;
+* with the bound on, the indexed path engages on representable queries and its
+  output is byte-identical to the LIKE OR-join on a fair like-for-like corpus
+  (whole-token queries, distinct recency, no ties): same ids, same scores,
+  same order, same temporal view;
+* the bound declines the queries it cannot represent exactly (an index
+  stopword, a non-ASCII term, a non-positive ``top_k``, a schema without
+  ``created_at``) and the LIKE OR-join answers them, recording the same
+  ``last_error``;
+* O(1) invalidation: an unchanged store reuses the cached index (no rebuild,
+  and the cached payload is never mutated by a result), a store mutation
+  rebuilds exactly once, and the rebuilt index sees the new row;
+* the bound never raises: a missing store records the same ``last_error`` the
+  default path records.
+
+Nothing here reads ``~/.engram``: every database is a synthetic SQLite file
+built inside ``tmp_path``.
+"""
+
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.append(str(REPO / "src"))
+
+from rhizoma_core import resolve_keyword_index  # noqa: E402
+from sources import (  # noqa: E402
+    ENGRAM_BOUND_ENV,
+    EngramSource,
+    resolve_engram_bound,
+)
+
+# The literal-1 rule, case for case: only ``1`` (whitespace ignored) is on.
+# The same table ``tests/test_knob_parity.py`` pins for the keyword knob.
+KNOB_VALUES = [
+    (None, False),  # unset
+    ("", False),  # blank
+    ("0", False),
+    ("true", False),  # a spelling that looks set and is not
+    ("yes", False),
+    ("on", False),
+    ("1", True),
+    (" 1 ", True),  # surrounding whitespace ignored
+    ("1\n", True),
+    ("01", False),  # not the literal 1
+    ("2", False),
+    ("11", False),
+]
+
+
+def iso(seconds: int) -> str:
+    """The ISO-8601 text form Engram stores, one second apart per call."""
+    moment = datetime.fromtimestamp(1_700_000_000 + seconds, tz=timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def make_db(tmp_path, rows, *, with_created_at=True, with_updated_at=False):
+    """Build a synthetic ``observations`` table and return its path.
+
+    The same shape ``tests/test_temporal_relevance.py`` builds: the real
+    Engram schema is not ours, and ``updated_at`` may not exist at all.
+    """
+    path = tmp_path / "engram.db"
+    conn = sqlite3.connect(str(path))
+    try:
+        column_sql = ["id INTEGER PRIMARY KEY", "title TEXT", "content TEXT"]
+        if with_created_at:
+            column_sql.append("created_at TEXT")
+        if with_updated_at:
+            column_sql.append("updated_at TEXT")
+        column_sql.append("deleted_at TEXT")
+        conn.execute(f"CREATE TABLE observations ({', '.join(column_sql)})")
+
+        names = ["id", "title", "content"]
+        if with_created_at:
+            names.append("created_at")
+        if with_updated_at:
+            names.append("updated_at")
+        names.append("deleted_at")
+        placeholders = ", ".join("?" for _ in names)
+        for row in rows:
+            conn.execute(
+                f"INSERT INTO observations ({', '.join(names)}) VALUES ({placeholders})",
+                [row.get(name) for name in names],
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return str(path)
+
+
+def fair_rows():
+    """A fair like-for-like pool: whole-token queries, distinct recency, no ties.
+
+    Three query tokens (``q0000``..``q0002``), each naming exactly four rows;
+    half of each block carries the token in both title and content (a
+    two-point score), the rest title-only (one point). The filler vocabulary
+    (``ftok000``..``ftok009``) is fixed-width and shares no characters with
+    the query tokens, so no filler word contains a query token as a substring:
+    the token-exact bound and the LIKE OR-join name exactly the same rows.
+    Every ``created_at`` is distinct, so the ordering has no ties. One
+    soft-deleted row carries a query token: both arms must exclude it.
+    """
+    rows = []
+    for i in range(12):
+        token = f"q{i // 4:04d}"
+        title = f"{token} ftok{i % 10:03d}"
+        if i % 2 == 0:
+            content = f"{token} ftok{(i + 1) % 10:03d}"
+        else:
+            content = f"ftok{(i + 2) % 10:03d} ftok{(i + 3) % 10:03d}"
+        rows.append({
+            "id": i + 1,
+            "title": title,
+            "content": content,
+            "created_at": iso(i),
+        })
+    rows.append({
+        "id": 100,
+        "title": "q0000 deleted",
+        "content": "q0000 gone",
+        "created_at": iso(500),
+        "deleted_at": iso(400),
+    })
+    return rows
+
+
+# --- the knob: the literal-1 rule, field for field --------------------------
+
+
+@pytest.mark.parametrize("value,expected", KNOB_VALUES)
+def test_knob_follows_the_ann_literal_1_rule(value, expected):
+    """Only the literal ``1`` (whitespace ignored) in ``RHIZOMA_ENGRAM_BOUND``
+    turns the bound on; every other value leaves it off instead of raising."""
+    env = {} if value is None else {ENGRAM_BOUND_ENV: value}
+    assert resolve_engram_bound(env=env) is expected
+
+
+@pytest.mark.parametrize("value,expected", KNOB_VALUES)
+def test_knob_parity_with_the_keyword_index_resolver(value, expected):
+    """The bound's knob agrees with ``resolve_keyword_index`` on the same
+    value: the same rule, field for field, each on its own variable."""
+    bound_env = {} if value is None else {ENGRAM_BOUND_ENV: value}
+    keyword_env = {} if value is None else {"RHIZOMA_KEYWORD_INDEX": value}
+    assert resolve_engram_bound(env=bound_env) is resolve_keyword_index(env=keyword_env)
+    assert resolve_engram_bound(env=bound_env) is expected
+
+
+def test_explicit_argument_wins_over_the_environment():
+    """An explicit ``bound`` argument wins over the environment, both ways --
+    the rule ``resolve_keyword_index`` and ``resolve_ann_settings`` follow."""
+    assert resolve_engram_bound(env={ENGRAM_BOUND_ENV: "1"}, explicit=False) is False
+    assert resolve_engram_bound(env={}, explicit=True) is True
+
+
+# --- the default path: off, byte-identical ----------------------------------
+
+
+def test_default_path_is_off_and_never_touches_the_bound(tmp_path, monkeypatch):
+    """With the knob unset the bound is off: the LIKE OR-join runs unchanged,
+    its output is the shipped one, and no bound state is ever created."""
+    monkeypatch.delenv(ENGRAM_BOUND_ENV, raising=False)
+    db = make_db(tmp_path, fair_rows())
+    source = EngramSource(db_path=db)
+    assert source.bound is False
+    rows = source.candidates("q0000", top_k=10)
+    assert source._bound_last_used is False
+    assert source._bound_cache is None
+    # The shipped LIKE OR-join order: score desc, created_at desc.
+    assert [r["id"] for r in rows] == [3, 1, 4, 2]
+    assert [r["keyword_score"] for r in rows] == [2.0, 2.0, 1.0, 1.0]
+
+
+# --- the bound: engaged, byte-identical -------------------------------------
+
+
+def test_bound_engages_and_is_byte_identical_to_the_like_or_join(
+    tmp_path, monkeypatch
+):
+    """With the knob on, the indexed path answers representable queries and
+    its output is byte-identical to the LIKE OR-join: same ids, same scores,
+    same order, same temporal view -- on every shape of query."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(tmp_path, fair_rows())
+    default = EngramSource(db_path=db)
+    bound = EngramSource(db_path=db)
+    assert bound.bound is True
+
+    # (query, top_k, engaged): the representable queries engage the bound;
+    # the stopword-only query has no terms and the non-positive top_k declines.
+    cases = [
+        ("q0000", 10, True),
+        ("q0000 q0001", 10, True),
+        ("q0002", 2, True),
+        ("zzznomatch", 10, True),  # a term the gate accepts, zero overlap
+        ("the of", 10, False),  # no surviving term: no read at all
+        ("q0000", 0, False),  # the LIMIT semantics stay the default's
+    ]
+    for query, top_k, engaged in cases:
+        expected = default.candidates(query, top_k=top_k)
+        actual = bound.candidates(query, top_k=top_k)
+        assert actual == expected, f"bound output differs for {query!r}"
+        assert bound._bound_last_used is engaged
+
+
+def test_bound_declines_queries_it_cannot_represent(tmp_path, monkeypatch):
+    """A term the bound's token space cannot represent (non-ASCII) declines
+    the bound, and the LIKE OR-join answers it -- with the LIKE OR-join's own
+    result, not an empty one. A plain alphanumeric term the bound can represent
+    ("por", which the shipped index's stopword list would decline) engages
+    instead and stays byte-identical."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    rows = fair_rows() + [
+        {
+            "id": 200,
+            "title": "por ftok000",
+            "content": "porque ftok001",
+            "created_at": iso(600),
+        },
+        {
+            "id": 201,
+            "title": "café ftok002",
+            "content": "mañana ftok003",
+            "created_at": iso(700),
+        },
+    ]
+    db = make_db(tmp_path, rows)
+    default = EngramSource(db_path=db)
+    bound = EngramSource(db_path=db)
+    # "café" keeps its non-ASCII core, which the bound's token space cannot
+    # represent: the bound declines and the LIKE OR-join answers.
+    query = "café latte"
+    expected = default.candidates(query, top_k=10)
+    assert expected, "the fixture must give the LIKE OR-join something to find"
+    actual = bound.candidates(query, top_k=10)
+    assert actual == expected, f"declined bound changed the output for {query!r}"
+    assert bound._bound_last_used is False
+    # "por" is a plain alphanumeric token: the bound engages and is
+    # byte-identical to the LIKE OR-join's own result.
+    query = "por"
+    expected = default.candidates(query, top_k=10)
+    assert expected, "the fixture must give the LIKE OR-join something to find"
+    actual = bound.candidates(query, top_k=10)
+    assert actual == expected, f"bound changed the output for {query!r}"
+    assert bound._bound_last_used is True
+
+
+def test_null_title_and_content_are_scored_identically(tmp_path, monkeypatch):
+    """A NULL column matches no LIKE and no substring: both arms score the
+    row identically, and the bound's normalized index agrees with the SQL."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    rows = [
+        {"id": 1, "title": None, "content": "q0000 solo content", "created_at": iso(0)},
+        {"id": 2, "title": "q0000 solo title", "content": None, "created_at": iso(1)},
+        {"id": 3, "title": None, "content": None, "created_at": iso(2)},
+    ]
+    db = make_db(tmp_path, rows)
+    default = EngramSource(db_path=db)
+    bound = EngramSource(db_path=db)
+    for query in ["q0000", "q0000 solo"]:
+        assert bound.candidates(query, top_k=10) == default.candidates(query, top_k=10)
+
+
+def test_bound_declines_when_the_schema_lacks_created_at(tmp_path, monkeypatch):
+    """A store without the documented ``created_at`` column: the bound declines
+    (its build read fails like the default's) and the LIKE OR-join records the
+    same ``last_error`` it always did."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(
+        tmp_path,
+        [{"id": 1, "title": "q0000", "content": "q0000"}],
+        with_created_at=False,
+    )
+    default = EngramSource(db_path=db)
+    bound = EngramSource(db_path=db)
+    expected = default.candidates("q0000", top_k=10)
+    actual = bound.candidates("q0000", top_k=10)
+    assert actual == expected == []
+    assert bound._bound_last_used is False
+    assert bound.last_error is not None
+    assert bound.last_error.startswith("engram_read_failed")
+    assert bound.last_error == default.last_error
+
+
+def test_bound_on_a_missing_store_records_the_same_error(tmp_path, monkeypatch):
+    """The bound never raises: a missing store records the same
+    ``engram_unavailable`` the default path records."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    missing = str(tmp_path / "absent.db")
+    default = EngramSource(db_path=missing)
+    bound = EngramSource(db_path=missing)
+    assert bound.candidates("q0000", top_k=10) == []
+    assert default.candidates("q0000", top_k=10) == []
+    assert bound.last_error == default.last_error
+    assert bound.last_error is not None
+    assert bound.last_error.startswith("engram_unavailable")
+    assert bound._bound_last_used is False
+
+
+# --- O(1) invalidation -------------------------------------------------------
+
+
+def test_invalidation_reuses_the_cache_on_an_unchanged_store(tmp_path, monkeypatch):
+    """An unchanged store answers from the cached index: the same cache object
+    survives the next query (no rebuild), and the cached payload is never
+    mutated by a result -- the second call is byte-identical to the first."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(tmp_path, fair_rows())
+    bound = EngramSource(db_path=db)
+    first = bound.candidates("q0000", top_k=10)
+    assert bound._bound_last_used is True
+    cached = bound._bound_cache
+    assert cached is not None
+
+    second = bound.candidates("q0001", top_k=10)
+    assert bound._bound_last_used is True
+    # The O(1) hit: the same cached entry, never re-enumerated.
+    assert bound._bound_cache is cached
+    # The default path agrees on the same query.
+    assert second == EngramSource(db_path=db).candidates("q0001", top_k=10)
+
+    # The cached payload survives a result: the temporal view is a copy, so
+    # repeating the query is byte-identical (a mutated payload would return
+    # an empty temporal view the second time).
+    again = bound.candidates("q0000", top_k=10)
+    assert again == first
+
+
+def test_invalidation_rebuilds_after_a_store_mutation(tmp_path, monkeypatch):
+    """Engram is the system of record and writes out of process: a mutation
+    changes the store's fingerprint, the bound rebuilds exactly once, and the
+    rebuilt index sees the new row -- byte-identically to the default path."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(tmp_path, fair_rows())
+    bound = EngramSource(db_path=db)
+    bound.candidates("q0000", top_k=10)
+    cached = bound._bound_cache
+    assert cached is not None
+
+    # An external writer inserts a newer two-point row.
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO observations (id, title, content, created_at) VALUES (?, ?, ?, ?)",
+        (50, "q0000 nuevo", "q0000 nuevo", iso(900)),
+    )
+    conn.commit()
+    conn.close()
+
+    after = bound.candidates("q0000", top_k=10)
+    assert bound._bound_last_used is True
+    # The fingerprint changed: the index was rebuilt, not reused.
+    assert bound._bound_cache is not cached
+    # The new row leads (score 2, newest), then the old two-point rows by
+    # created_at desc, then the one-point rows.
+    assert [r["id"] for r in after] == [50, 3, 1, 4, 2]
+    # The default path, reading the same store, agrees byte for byte.
+    assert after == EngramSource(db_path=db).candidates("q0000", top_k=10)
+
+    # The rebuild happened once: the next query reuses the new entry.
+    rebuilt = bound._bound_cache
+    bound.candidates("q0001", top_k=10)
+    assert bound._bound_cache is rebuilt

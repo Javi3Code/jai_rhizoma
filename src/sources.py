@@ -1,7 +1,8 @@
 import sqlite3
 import os
+import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 
 # The one prefix that owns recency metadata on a candidate. The view is projected
@@ -121,16 +122,120 @@ def resolve_local_store_path(env=None) -> Optional[str]:
     return os.path.expanduser(value)
 
 
+# The opt-in indexed bound of ``EngramSource.candidates`` (odd/tasks/s3-followups.md,
+# T3 / S3): the LIKE OR-join replaced by a prebuilt inverted index when enabled.
+# Same knob rule as ``RHIZOMA_ANN`` / ``RHIZOMA_KEYWORD_INDEX`` (rhizoma_core):
+# only the literal ``1`` (surrounding whitespace ignored) turns it on, and an
+# explicit constructor argument wins over the environment. No legacy alias: the
+# knob is new, and the default (off) is the shipped LIKE OR-join path, byte for
+# byte.
+ENGRAM_BOUND_ENV: str = "RHIZOMA_ENGRAM_BOUND"
+
+
+def resolve_engram_bound(
+    env: Optional[Dict[str, str]] = None, explicit: Optional[bool] = None
+) -> bool:
+    """Whether ``EngramSource.candidates`` may answer through the indexed bound.
+
+    The knob rule of ``RHIZOMA_ANN`` field for field: only the literal ``1``
+    (whitespace ignored) in ``RHIZOMA_ENGRAM_BOUND`` turns it on, and an
+    explicit argument wins over the environment. Every other value -- unset,
+    blank, ``0``, ``true``, ``yes``, a typo -- leaves it off instead of
+    raising: the shipped LIKE OR-join is the default path, and a mistyped
+    diagnostic must not cost a query.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    source = os.environ if env is None else env
+    return str(source.get(ENGRAM_BOUND_ENV, "")).strip() == "1"
+
+
+# The bound's token space: lowercase alphanumeric runs, the same shape
+# ``EngramSource.candidates`` extracts from a query (its terms keep the
+# alphanumeric core only). A query term the bound can represent is exactly a
+# single token of this space; anything else (non-ASCII, punctuation-fused)
+# declines to the LIKE OR-join.
+_BOUND_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _bound_doc_tokens(text: str) -> List[str]:
+    """The bound's tokens for one stored column: lowercase alphanumeric runs."""
+    return _BOUND_TOKEN_RE.findall(text.lower())
+
+
+def _bound_recency_key(row: Dict[str, Any]) -> tuple:
+    """The ``ORDER BY created_at DESC`` reading of one row's stored value.
+
+    SQLite orders stored values ASC as NULL < numeric < TEXT (BINARY collation,
+    byte-wise); ``ORDER BY ... DESC`` reverses that order, and UTF-8 byte order
+    equals codepoint order, so Python's string comparison reproduces SQLite's
+    text order. The bound sorts ``(score, key)`` with ``reverse=True`` -- the
+    full tuple descending -- which is exactly ``ORDER BY keyword_score DESC,
+    created_at DESC``. A store whose schema has no ``created_at`` column never
+    gets a bound: the build read fails there exactly as the default read does,
+    the bound declines, and the LIKE OR-join records the same error.
+    """
+    value = row.get("created_at")
+    if value is None:
+        return (0, 0.0, "")
+    if isinstance(value, (int, float)):
+        return (1, float(value), "")
+    return (2, 0.0, str(value))
+
+
+class _EngramBound:
+    """The prebuilt inverted index and its scoring payload (derived data).
+
+    ``postings`` maps each document token to the set of row ids holding it --
+    the inverted index the bound's candidate union walks, built in the shipped
+    index's own token-exact pattern (the ``candidate_store`` bound's); the
+    bound keeps its index local to this module because the shipped index's
+    import hygiene pins it to the sanctioned opt-in hosts. ``payload`` maps
+    each row id to ``(row, score_title, score_content)``, the row as the store
+    returned it plus the scorer's own lowercased columns, so scoring a hit is
+    the substring check the SQL ``LIKE`` performs. Derived data: never
+    persisted, rebuilt whenever the store's fingerprint changes.
+    """
+
+    __slots__ = ("postings", "payload", "has_updated_at")
+
+    def __init__(self, postings: Dict[str, set],
+                 payload: Dict[Any, Tuple[Any, str, str]],
+                 has_updated_at: bool):
+        self.postings = postings
+        self.payload = payload
+        self.has_updated_at = has_updated_at
+
+
 class EngramSource:
     """
     Read-only access to the Engram SQLite database.
     """
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(self, db_path: Optional[str] = None, *,
+                 bound: Optional[bool] = None):
         if db_path is None:
             self.db_path = os.path.expanduser("~/.engram/engram.db")
         else:
             self.db_path = os.path.expanduser(db_path)
+
+        # The opt-in indexed bound (odd/tasks/s3-followups.md, T3 / S3),
+        # resolved from ``RHIZOMA_ENGRAM_BOUND`` when the argument is ``None``
+        # -- the ``ann``/``RHIZOMA_ANN`` knob rule field for field. Off by
+        # default: the shipped LIKE OR-join is then exactly what it was. On,
+        # ``candidates`` answers through the prebuilt inverted index whenever
+        # the query is representable, and declines to the LIKE OR-join
+        # otherwise (see ``_bound_candidates``).
+        self.bound = resolve_engram_bound(explicit=bound)
+        # Single-slot cache of the bound: ``(fingerprint, _EngramBound)``. The
+        # fingerprint is the store file's O(1) stat signal; an entry is reused
+        # only while it matches, so a search over an unchanged store never
+        # re-enumerates the rows. A ``None`` fingerprint is never trusted.
+        self._bound_cache: Optional[Tuple[Any, Any]] = None
+        # Diagnostic: whether the last ``candidates`` call answered through the
+        # bound. The bench and the tests read it to tell an engaged bound from
+        # a silent decline; it is never part of the result contract.
+        self._bound_last_used = False
         
         self._conn: Optional[sqlite3.Connection] = None
         # The observations columns as the store actually declares them, read from
@@ -253,8 +358,16 @@ class EngramSource:
 
         Never raises. Returns [] both when there are no matches and when the
         read fails; the caller distinguishes the two through ``last_error``.
+
+        With the opt-in bound on (``bound=True`` or ``RHIZOMA_ENGRAM_BOUND=1``),
+        a representable query answers through the prebuilt inverted index
+        instead of the LIKE OR-join -- byte-identically, wherever the bound
+        covers every match (see ``_bound_candidates`` for the contract and the
+        decline rules). Off -- the shipped default -- the LIKE OR-join below is
+        exactly what it was.
         """
         self.last_error = None
+        self._bound_last_used = False
         conn = self._get_connection()
         if conn is None:
             self._fail("engram_unavailable", "could not open the database read-only")
@@ -275,6 +388,18 @@ class EngramSource:
         terms = terms[:8]
         if not terms:
             return []
+
+        if self.bound:
+            # The opt-in indexed bound (T3 / S3): the postings union names the
+            # rows to score, never the whole corpus; the scoring and ranking
+            # are the LIKE OR-join's own, so the output is byte-identical
+            # wherever the bound covers every match. A decline (``None``) runs
+            # the LIKE OR-join below untouched -- the shipped path byte for
+            # byte.
+            selected = self._bound_candidates(terms, top_k)
+            if selected is not None:
+                self._bound_last_used = True
+                return selected
 
         try:
             columns = self._observation_columns()
@@ -323,6 +448,186 @@ class EngramSource:
         except Exception as e:
             self._fail("engram_read_failed", f"{type(e).__name__}: {e}")
             return []
+
+    # --- the opt-in indexed bound (odd/tasks/s3-followups.md, T3 / S3) -------
+
+    def _bound_fingerprint(self) -> Optional[Tuple[int, int]]:
+        """The O(1) change signal of the store file: ``(mtime_ns, size)``.
+
+        Engram is the system of record and writes out of process, so the bound
+        cannot hook a write counter the way ``LocalStore.content_fingerprint``
+        does; the file's stat is the O(1) fingerprint available from outside.
+        ``None`` when the file cannot be stat'ed -- a missing fingerprint is
+        never trusted, so the cache rebuilds every call (correct, if slower).
+
+        Caveat (documented, not hidden): a write inside the same mtime tick
+        with the same file size is invisible to the signal; the next stat
+        change rebuilds. The same best-effort posture as the ``None`` case of
+        ``LocalStore.content_fingerprint``.
+        """
+        try:
+            st = os.stat(self.db_path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _build_bound(self) -> Optional[_EngramBound]:
+        """One pass over the non-deleted rows: the index plus the payload.
+
+        Returns ``None`` when the pool cannot be represented exactly -- an
+        unhashable or duplicate id, a title/content the store holds as neither
+        text nor NULL -- and lets a failed read raise: the caller declines and
+        the LIKE OR-join records the same error through ``last_error``.
+        """
+        conn = self._get_connection()
+        if conn is None:
+            return None
+        columns = self._observation_columns()
+        has_updated_at = "updated_at" in columns
+        temporal_sql, _ = self._temporal_select(columns)
+        cursor = conn.cursor()
+        cursor.execute(
+            f"SELECT id, title, content{temporal_sql} FROM observations "
+            "WHERE deleted_at IS NULL ORDER BY id ASC"
+        )
+        rows = cursor.fetchall()
+        payload: Dict[Any, Tuple[Any, str, str]] = {}
+        postings: Dict[str, set] = {}
+        for row in rows:
+            row_id = row["id"]
+            try:
+                hash(row_id)
+            except TypeError:
+                return None
+            if row_id in payload:
+                # The index is keyed by id; a duplicate id cannot be
+                # represented, and the LIKE OR-join scores both rows.
+                return None
+            title = row["title"]
+            content = row["content"]
+            if title is not None and not isinstance(title, str):
+                return None
+            if content is not None and not isinstance(content, str):
+                return None
+            # A NULL column matches no LIKE and no substring: it normalizes to
+            # the empty text the scorer reads, never to a value.
+            title_norm = title if isinstance(title, str) else ""
+            content_norm = content if isinstance(content, str) else ""
+            payload[row_id] = (row, title_norm.lower(), content_norm.lower())
+            for token in _bound_doc_tokens(title_norm):
+                postings.setdefault(token, set()).add(row_id)
+            for token in _bound_doc_tokens(content_norm):
+                postings.setdefault(token, set()).add(row_id)
+        return _EngramBound(postings=postings, payload=payload,
+                            has_updated_at=has_updated_at)
+
+    def _bound_candidates(
+        self, terms: List[str], top_k: int
+    ) -> Optional[List[Dict[str, Any]]]:
+        """The opt-in indexed bound of ``candidates``, or ``None`` to decline.
+
+        Returns the exact rows the LIKE OR-join would return for these *terms*
+        and *top_k*, in the same order, or ``None`` when the bound declines --
+        every decline is an exactness guarantee, not a failure path: the caller
+        then runs the untouched LIKE OR-join.
+
+        The bound (the ``candidate_store._indexed_selection`` pattern, for the
+        Engram read). One pass over the non-deleted rows builds the inverted
+        index (token -> row ids) plus a per-id payload of the scorer's own
+        lowercased columns; a query's candidate set is the union of its terms'
+        postings -- never the full corpus -- each hit is scored with the SQL's
+        own arithmetic (one point per ``title``/``content`` substring hit), and
+        the hits are ranked with the SQL's own ``ORDER BY keyword_score DESC,
+        created_at DESC`` reading. The bound is token-exact, like the shipped
+        index bounds: a row whose match is a proper substring of a document
+        token (query "deploy" vs document "deployment") is outside the postings
+        and the bound does not return it. The default path is unaffected.
+
+        The O(1) invalidation (the ``LocalStore.content_fingerprint`` posture).
+        Engram is the system of record and writes out of process, so the bound
+        cannot hook a write counter; the store file's stat -- ``(mtime_ns,
+        size)`` -- is the O(1) fingerprint available from outside. An unchanged
+        store reuses the cached index and never re-enumerates the rows; a
+        changed fingerprint rebuilds exactly once. A ``None`` fingerprint (the
+        file cannot be stat'ed) is never trusted: the cache rebuilds every
+        call, which is correct, if slower.
+
+        Decline rules, each returning ``None`` with the cache untouched: a
+        query term the bound's token space cannot represent as a single token
+        (non-ASCII, punctuation-fused); a non-positive ``top_k`` (the LIKE
+        OR-join's ``LIMIT`` semantics stay the default path's); a row with an
+        unhashable or duplicate id; a title/content the store holds as neither
+        text nor NULL; a build read that fails (the LIKE OR-join then records
+        the same error through ``last_error``).
+        """
+        # The term gate: every term must be a single bound token, or the bound
+        # cannot represent the query and the LIKE OR-join runs instead.
+        for term in terms:
+            if _BOUND_TOKEN_RE.findall(term) != [term]:
+                return None
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
+            # The LIKE OR-join's ``LIMIT`` semantics (0 -> no rows, negative
+            # -> no limit, a non-integer -> the store's own error) stay the
+            # default path's.
+            return None
+        fingerprint = self._bound_fingerprint()
+        cache = self._bound_cache
+        if fingerprint is not None and cache is not None and cache[0] == fingerprint:
+            # O(1) hit: reuse the cached index and payload; never re-read.
+            bound = cache[1]
+        else:
+            try:
+                bound = self._build_bound()
+            except Exception:
+                # A build failure is the LIKE OR-join's to report: it runs
+                # below and records the same error through ``last_error``.
+                return None
+            if bound is None:
+                return None
+            self._bound_cache = (fingerprint, bound)
+        # The candidate set: the union of the query terms' postings -- never
+        # the full corpus. Sorted by id so a tie keeps a deterministic order.
+        candidate_ids: set = set()
+        for term in terms:
+            candidate_ids.update(bound.postings.get(term, ()))
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        try:
+            for row_id in sorted(candidate_ids):
+                row, score_title, score_content = bound.payload[row_id]
+                # The SQL's own arithmetic: one point per (term, column)
+                # substring hit, exactly the ``keyword_score`` the LIKE OR-join
+                # computes.
+                score = 0
+                for term in terms:
+                    if term in score_title:
+                        score += 1
+                    if term in score_content:
+                        score += 1
+                if score <= 0:
+                    continue
+                scored.append((float(score), row))
+        except TypeError:
+            # Ids the sort cannot order (mixed types): decline, the LIKE OR-join
+            # runs instead.
+            return None
+        if not scored:
+            return []
+        # ``ORDER BY keyword_score DESC, created_at DESC``: the full
+        # ``(score, recency)`` tuple descending. Ties keep the id-ascending
+        # order the candidate walk built (the stable sort); SQLite's own tie
+        # order is unspecified, so the exactness contract covers tie-free
+        # pools -- the bench and the tests measure at distinct recency.
+        scored.sort(key=lambda item: (item[0], _bound_recency_key(item[1])),
+                    reverse=True)
+        results: List[Dict[str, Any]] = []
+        for score, row in scored[:top_k]:
+            # A copy: the payload's row is cached and must keep its raw
+            # temporal columns for the next call.
+            result = dict(row)
+            result["keyword_score"] = score
+            self._attach_temporal_view(result, bound.has_updated_at)
+            results.append(result)
+        return results
 
     def corpus(self, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """The bounded, deterministic corpus read behind the opt-in semantic
