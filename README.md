@@ -312,6 +312,7 @@ Provider-neutral names are `RHIZOMA_*`; the legacy `JAI_CTX_*` and `NAN_*` names
 | embedding cache | `NAN_CACHE_PATH` | `~/.engram/smart-retrieval/embeddings.json` (`-`/`off` = memory only) |
 | embedding cache format | `RHIZOMA_EMBEDDING_BINARY` | off; `1` stores binary float32 (magic `RHZM`) instead of JSON |
 | ANN index | `RHIZOMA_ANN` (+ `RHIZOMA_ANN_NPROBE` / `RHIZOMA_ANN_K` / `RHIZOMA_ANN_MIN_POOL`) | off; only the literal `1` turns it on; min pool defaults to 64 |
+| Engram indexed bound | `RHIZOMA_ENGRAM_BOUND` | off; only the literal `1` turns it on; `EngramSource.candidates` answers through a prebuilt inverted index with the SQL's own scoring/order arithmetic and O(1) stat-fingerprint invalidation, declining to the shipped LIKE OR-join when the query is not representable |
 | memory store | `NAN_ENGRAM_DB` | `~/.engram/engram.db` (always read-only) |
 | local-only guard | `RHIZOMA_LOCAL_ONLY` | off; truthy values require loopback endpoints |
 | gaia caretaker | `RHIZOMA_GAIA_*` (settings keys `gaia*`) | off; opt-in via `rhiz gaia provision` (see [Gaia — the memory caretaker](#gaia-the-memory-caretaker)) |
@@ -376,7 +377,7 @@ The perf-040 wave adds two more own-scenario measurements, recorded in the local
 python -m pytest                    # full suite: tests/, tools/ and bench/; no API key needed
 ```
 
-The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run of the perf-040 wave (merged to main @ `5178145`): **3513 passed, 272 subtests** (`.venv/bin/python -m pytest -o addopts= -q`, exit 0); 3513 = the previous 3431 + 82 new tests (8 perf norm-cache + 17 perf storage + 8 schema-version gate + 5 studio v2 decode + 21 perf tags, incl. the canonical-tag pin + 5 mcp tags + 12 ann index + 6 wiki value eval). The ontological-perf wave head (`feat/ontological-perf` @ `993de1a`) observed 3596 passed, 272 subtests (exit 0), since demoted to history; the current head (`main` @ `3c22de6`, tag `v0.6.1`) observed **3608 passed, 273 subtests** (exit 0); 3608 = 3596 + 12 transport tests (`82fbead`). Re-run it as the baseline check whenever the suite changes.
+The suite runs with no `NAN_API_KEY` set — the keyword path is fully covered — and packaging is pinned by test (`tests/test_packaging.py` asserts `dependencies = []`). Observed at the closure run of the perf-040 wave (merged to main @ `5178145`): **3513 passed, 272 subtests** (`.venv/bin/python -m pytest -o addopts= -q`, exit 0); 3513 = the previous 3431 + 82 new tests (8 perf norm-cache + 17 perf storage + 8 schema-version gate + 5 studio v2 decode + 21 perf tags, incl. the canonical-tag pin + 5 mcp tags + 12 ann index + 6 wiki value eval). The ontological-perf wave head (`feat/ontological-perf` @ `993de1a`) observed 3596 passed, 272 subtests (exit 0), since demoted to history; the v0.6.1 head (`main` @ `3c22de6`, tag `v0.6.1`) observed 3608 passed, 273 subtests (exit 0), since demoted to history; the current head (`main` @ `49383bc`, tag `v0.6.2`) observed **3656 passed, 273 subtests** (exit 0); 3656 = 3608 + 15 test-hygiene tests (`01444d1`, suite 3623 at that step) + 33 EngramSource-bound tests (`8b1b7f6`). Re-run it as the baseline check whenever the suite changes.
 
 The Rust memory-view crate tests offline:
 

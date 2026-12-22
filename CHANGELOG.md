@@ -9,9 +9,9 @@ A local-first memory retrieval package with zero runtime dependencies.
 | Release | Date | In one line |
 | --- | --- | --- |
 | [0.6.2](#062---2026-12-22) | 2026-12-22 | The S3 follow-up wave: facade `RHIZOMA_KEYWORD_INDEX` parity, test hygiene, and the opt-in EngramSource indexed bound (p50 33.1x at N=20000, byte-identical default) |
-| [0.6.1](#061---2026-12-23) | 2026-12-23 | The keyword-index opt-in reaches the shipped transports — `RHIZOMA_KEYWORD_INDEX` / `keywordIndex` through MCP and settings — plus the review's advisory docs cleanups |
-| [0.6.0](#060---2026-12-23) | 2026-12-23 | The ontological-perf wave: the opt-in KeywordIndex candidate bound (44–95x measured), hoisted norms in `find_related`/`_expand_candidate_pool`, `EmbeddingStore.prewarm` and a process-level MCP retriever cache |
-| [0.5.0](#050---2026-12-23) | 2026-12-23 | The memory-migration wave: the deterministic migration layer, `rhiz migrate`, the migration skill, the score-only candidate pool and single-transaction migration writes |
+| [0.6.1](#061---2026-12-22) | 2026-12-22 | The keyword-index opt-in reaches the shipped transports — `RHIZOMA_KEYWORD_INDEX` / `keywordIndex` through MCP and settings — plus the review's advisory docs cleanups |
+| [0.6.0](#060---2026-12-22) | 2026-12-22 | The ontological-perf wave: the opt-in KeywordIndex candidate bound (44–95x measured), hoisted norms in `find_related`/`_expand_candidate_pool`, `EmbeddingStore.prewarm` and a process-level MCP retriever cache |
+| [0.5.0](#050---2026-12-22) | 2026-12-22 | The memory-migration wave: the deterministic migration layer, `rhiz migrate`, the migration skill, the score-only candidate pool and single-transaction migration writes |
 | [0.4.0](#040---2026-12-22) | 2026-12-22 | The perf-040 optimization wave: hot-path norms, opt-in binary cache and int8/zlib storage, `#tag` facets, opt-in IVF ANN |
 | [0.3.0](#030---2026-12-21) | 2026-12-21 | The agent-facing write path (`rhiz remember`, `--undo`, `search --batch`) and the audit-v020 instruments |
 | [0.2.0](#020---2026-12-20) | 2026-12-20 | The Gaia caretaker release |
@@ -57,7 +57,9 @@ bound — every default path byte-identical.
   (`OFFLINE_RETRIEVER_ENV`); the keyword-index transport tests own a minimal
   deterministic corpus instead of importing the bench module; scrubbed sets
   byte-identical, full suite 3623 passed / 0 failed. The EngramSource bound
-  adds 33 tests; suite 3929 / 0 failed.
+  adds 33 tests; the suite observes **3656 passed / 273 subtests / 0 failed**
+  at `main` @ `49383bc` (the 3929 figure first written here was a
+  passed+subtests summing error — pytest counts subtests separately).
 
 ### Benchmarks
 
@@ -72,7 +74,7 @@ bound — every default path byte-identical.
 
 ---
 
-## [0.6.1] - 2026-12-23
+## [0.6.1] - 2026-12-22
 
 The keyword-index transport release: the opt-in KeywordIndex bound shipped
 with 0.6.0 now reaches the shipped surfaces — an env knob, the MCP retriever
@@ -108,7 +110,7 @@ review's advisory cleanups folded in.
 
 ---
 
-## [0.6.0] - 2026-12-23
+## [0.6.0] - 2026-12-22
 
 The ontological-perf wave: the retrieval hot path keeps shrinking behind
 opt-in flags — a bounded store-level candidate build, hoisted norms in the
@@ -179,7 +181,7 @@ MCP retriever cache — every default path byte-identical.
 
 ---
 
-## [0.5.0] - 2026-12-23
+## [0.5.0] - 2026-12-22
 
 The memory-migration wave: memories from other systems migrate into Rhizoma
 through a deterministic, stdlib-only adapter layer, plus the optimizations that
