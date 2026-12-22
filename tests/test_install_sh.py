@@ -682,24 +682,30 @@ def test_copy_with_repo_skills_installs_them(home, pi_home, tmp_path):
 
 
 def test_readme_and_installer_skills_wording_agree(home, pi_home):
-    """The README never claims the distributed install ships the agent skills:
-    both wording spots (quick start and Install) carry the unified truth, and
-    the installer help agrees with it."""
+    """The README never claims the distributed install ships the agent skills.
+    The simplified README makes no skills claim at all: its Install section
+    lists only the CLI, the extension and the local-first bootstrap. The
+    installer help carries the honest conditional wording, so the two agree:
+    neither promises skills in a published clone."""
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    # The unified truth appears in both README wording spots.
+    # The README's Install section describes the installer without any skills
+    # claim: it lists exactly what the installer ships.
     assert (
-        readme.count("local-only material under the git-ignored `.agents/`") >= 2
-    ), "both README wording spots must carry the unified skills truth"
-    assert (
-        readme.count(
-            "installs skill copies only when they are present locally"
-        )
-        >= 2
-    ), "both README wording spots must state the installer installs skills only when present"
+        "installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle "
+        "Shell extension and the local-first bootstrap"
+    ) in readme, (
+        "the README Install section must describe the installer's real scope"
+    )
     # The old unconditional quick-start claim is gone.
     assert "extension copies, the agent skills," not in readme, (
         "the README quick start still claims the installer installs the agent "
         "skills unconditionally"
+    )
+    # The README carries no skills wording at all; if skills wording is ever
+    # added it must agree with the installer's honest conditional contract.
+    assert "skill" not in readme.lower(), (
+        "the README carries no skills wording; any added wording must agree "
+        "with the installer's honest conditional contract"
     )
     # The installer help agrees: skills are installed only when present.
     result = run_install(home, pi_home, "--help")

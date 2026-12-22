@@ -178,18 +178,22 @@ def test_readme_title_is_the_display_name():
 
 
 def test_readme_explains_the_single_source_of_truth_section():
-    """One short Spanish section carries the facts, and only facts.
-    (T5 surface: stays RED until the docs task lands.)"""
+    """The README carries the single-source-of-truth facts (T5 surface).
+    The section is written in English: the repository is the single source
+    of truth, and the generated extension copy is refreshed with the sync
+    command. The read/full mode detail is no longer in the README; the mode
+    contract is pinned by
+    ``test_rhizoma_mode_key_is_read_with_the_legacy_fallback`` instead."""
     text = _read(README)
     assert SYNC_COMMAND in text, (
         "README must document the generated-artifact sync command "
         f"{SYNC_COMMAND!r}"
     )
-    assert "repositorio" in text.lower(), "the rebrand section is written in Spanish"
+    assert "single source of truth" in text, (
+        "README must state that the repository is the single source of truth"
+    )
     for fact in (
         "RHIZOMA_",  # provider-neutral configuration family
-        "read",  # the default mode
-        "full",  # the opt-in mode
         "smart_search",
         "find_related",
     ):

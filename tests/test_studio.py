@@ -476,15 +476,21 @@ def test_context_view_states_the_keyword_limit(tmp_path):
 
 
 def test_readme_studio_section_states_the_limits():
+    """The README carries the short studio description: a read-only local
+    web UI, loopback only, opt-in --admin. The detailed studio limits are
+    pinned against studio.INDEX_HTML above; the README keeps the one-line
+    form, so this test pins exactly what the README documents."""
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    assert "read-only memory inspector" in readme
-    assert (
-        "cannot edit memories, resolve contradictions, restore backups, "
-        "modify relations or agent memory"
-    ) in readme
-    assert "keyword matching over the stored text" in readme
-    assert "not the full semantic pipeline" in readme
-    assert "build_context" in readme and "smart_search" in readme
+    assert "studio" in readme, "README must mention the studio command"
+    assert "read-only local web UI" in readme, (
+        "README must describe the studio as a read-only local web UI"
+    )
+    assert "loopback only" in readme, (
+        "README must state the studio binds loopback only"
+    )
+    assert "opt-in `--admin`" in readme, (
+        "README must state the studio admin surface is opt-in"
+    )
 
 
 # --- the real sqlite store view ------------------------------------------------------
