@@ -46,6 +46,7 @@ and dropping it. A store that would silently swallow a write is worse than one
 that says no.
 """
 
+import heapq
 import os
 import re
 import time
@@ -258,10 +259,47 @@ def _as_candidate(item: Union[Candidate, Mapping[str, Any]]) -> Candidate:
     )
 
 
-def _rank(rows: Iterable[Tuple[Candidate, int]]) -> List[Candidate]:
-    """Best score first; a tie keeps *position*, the store's own order."""
-    ordered = sorted(rows, key=lambda pair: (-pair[0].score, pair[1]))
-    return [candidate for candidate, _position in ordered]
+def _candidate_item_shape(item: Any) -> None:
+    """The validation half of ``_as_candidate``, without the construction.
+
+    ``_search_list`` scores rows before it materialises them (memory-migration
+    T4): a row that cannot enter the top-k never needs a ``Candidate`` object.
+    The shape checks -- a ``Candidate``, or a mapping carrying an ``id`` --
+    run per row here so a malformed row raises exactly where, and with the
+    same message, ``_as_candidate`` would have raised it; the ``Candidate``
+    itself is built only for the rows the selection keeps.
+    """
+    if isinstance(item, Candidate):
+        return
+    if not isinstance(item, Mapping):
+        raise TypeError(
+            f"expected a Candidate or a mapping, got {type(item).__name__}"
+        )
+    if "id" not in item:
+        raise ValueError("a candidate mapping must carry an 'id'")
+
+
+def _item_texts(item: Any) -> Tuple[Any, Any]:
+    """The (title, content) of a scored row, raw -- ``keyword_score`` folds.
+
+    A ``Candidate`` carries its own texts; a mapping hands over what it
+    stored. ``keyword_score`` applies ``str(x or "")`` itself, the same
+    normalization ``_as_candidate`` applies before scoring, so the score is
+    the one the materialised candidate would have produced.
+    """
+    if isinstance(item, Candidate):
+        return item.title, item.content
+    return item.get("title"), item.get("content")
+
+
+def _selection_key(row: Tuple[float, int, Any]) -> Tuple[float, int]:
+    """The ranking key of a scored row: score descending, position ascending.
+
+    The same total order the full sort used -- score descending, a tie keeping
+    the store's own position -- so a bounded selection and the full sort pick
+    the same rows in the same order (memory-migration T4).
+    """
+    return (-row[0], row[1])
 
 
 class _ScoredMixin:
@@ -271,22 +309,46 @@ class _ScoredMixin:
     constructor, a registry entry or a write policy it did not ask for.
     """
 
-    def _scored_rows(self) -> Tuple[Candidate, ...]:
-        """The rows to score, in the store's own tie-break order."""
+    def _scored_rows(self) -> Tuple[Any, ...]:
+        """The rows to score, in the store's own tie-break order.
+
+        The rows stay raw (a ``Candidate`` or a row mapping): ``_search_list``
+        scores them and materialises a ``Candidate`` only for the rows the
+        top-k selection keeps, so a large pool never pays a per-row
+        conversion it would discard (memory-migration T4).
+        """
         raise NotImplementedError
 
     def _search_list(self, query: str, top_k: int) -> List[Candidate]:
         terms = query_terms(query)
         if not terms or top_k is None or top_k <= 0:
             return []
-        scored: List[Tuple[Candidate, int]] = []
+        # Score-only pass: the per-row work is the term scan plus the shape
+        # checks (in the same order ``_as_candidate`` raises them), and a
+        # ``Candidate`` is built only for the rows the selection keeps.
+        scored: List[Tuple[float, int, Any]] = []
         for position, item in enumerate(self._scored_rows()):
-            candidate = _as_candidate(item)
-            score = keyword_score(terms, candidate.title, candidate.content)
+            _candidate_item_shape(item)
+            title, content = _item_texts(item)
+            score = keyword_score(terms, title, content)
             if score <= 0.0:
                 continue
-            scored.append((replace(candidate, score=score), position))
-        return _rank(scored)[:top_k]
+            scored.append((score, position, item))
+        if not scored:
+            return []
+        if len(scored) > top_k:
+            # Bounded selection: the ``top_k`` smallest ranking keys are
+            # exactly the first ``top_k`` elements of the full sort, in the
+            # same order -- ``heapq.nsmallest``'s documented equivalence --
+            # so the ranking is byte-identical at O(n log k) instead of
+            # O(n log n) (memory-migration T4).
+            scored = heapq.nsmallest(top_k, scored, key=_selection_key)
+        else:
+            scored.sort(key=_selection_key)
+        return [
+            replace(_as_candidate(item), score=score)
+            for score, _position, item in scored
+        ]
 
 
 class EngramCandidateStore:
@@ -464,10 +526,14 @@ class CallerCandidateStore(_ScoredMixin):
     def is_available(self) -> bool:
         return True
 
-    def _scored_rows(self) -> Tuple[Candidate, ...]:
+    def _scored_rows(self) -> Tuple[Any, ...]:
         # Read the caller's pool at search time, so a candidate the caller
-        # appended between two searches is seen without a rebuild.
-        return tuple(_as_candidate(item) for item in tuple(self._candidates))
+        # appended between two searches is seen without a rebuild. The rows
+        # stay raw: ``_search_list`` scores them and materialises a
+        # ``Candidate`` only for the rows the top-k selection keeps, so a
+        # large caller pool never pays a per-row conversion it discards
+        # (memory-migration T4).
+        return tuple(self._candidates)
 
     def search(self, query: str, top_k: int = 10) -> List[Candidate]:
         return self._search_list(query, top_k)

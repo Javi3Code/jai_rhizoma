@@ -1,4 +1,5 @@
 import sys
+import heapq
 import json
 import os
 import time
@@ -679,6 +680,12 @@ class LocalStoreCandidateStore:
         terms = candidate_store.query_terms(query)
         if not terms:
             return []
+        # Score-only pass (memory-migration T4): the term scan runs per row,
+        # but a ``Candidate`` -- and with it the canonical tag mapping -- is
+        # built only for the rows the top-k selection keeps, and the full
+        # sort becomes a bounded selection. The ranking key is the same
+        # ``(-score, position)`` the full sort used, so the output is
+        # byte-identical (pinned by ``tests/test_candidate_pool_perf.py``).
         scored = []
         for position, obs in enumerate(stored):
             score = candidate_store.keyword_score(
@@ -686,20 +693,23 @@ class LocalStoreCandidateStore:
             )
             if score <= 0.0:
                 continue
-            scored.append(
-                (
-                    candidate_store.Candidate(
-                        id=obs.id,
-                        title=obs.title,
-                        content=obs.content,
-                        score=score,
-                        tags=_canonical_observation_tags(obs),
-                    ),
-                    position,
-                )
+            scored.append((score, position, obs))
+        if len(scored) > top_k:
+            scored = heapq.nsmallest(
+                top_k, scored, key=lambda row: (-row[0], row[1])
             )
-        ranked = sorted(scored, key=lambda pair: (-pair[0].score, pair[1]))
-        return [candidate for candidate, _ in ranked[:top_k]]
+        else:
+            scored.sort(key=lambda row: (-row[0], row[1]))
+        return [
+            candidate_store.Candidate(
+                id=obs.id,
+                title=obs.title,
+                content=obs.content,
+                score=score,
+                tags=_canonical_observation_tags(obs),
+            )
+            for score, _position, obs in scored
+        ]
 
     def get(self, obs_id):
         """Resolve one observation by id, or ``None``. Never raises."""
