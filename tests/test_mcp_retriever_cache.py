@@ -49,6 +49,7 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _path in (
     os.path.join(REPO, "src"),
+    os.path.join(REPO, "tests"),
     os.path.join(REPO, "tools", "mcp"),
     os.path.join(REPO, "bench"),
 ):
@@ -57,6 +58,7 @@ for _path in (
 
 import keyword_index as keyword_index_module  # noqa: E402
 import rhizoma_mcp as mcp  # noqa: E402  (importing it puts src/ on sys.path)
+from _offline_env import OFFLINE_RETRIEVER_ENV  # noqa: E402
 from fusion import WeightedFusion  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
 from rhizoma_core import SmartRetrieval  # noqa: E402
@@ -95,35 +97,14 @@ def _cache() -> "dict | None":
 def clean_env(monkeypatch, tmp_path):
     """The offline keyword configuration, with the retriever cache cleared.
 
-    The cache is process-level module state: every test starts from an empty
-    one (and leaves it empty), so no test can observe another's entry. The
-    ``getattr`` guard keeps the fixture working before the cache exists.
+    The scrub list is the shared ``OFFLINE_RETRIEVER_ENV`` tuple from
+    ``tests/_offline_env.py``, so this fixture and the keyword-index
+    transport fixture scrub from one source. The cache is process-level
+    module state: every test starts from an empty one (and leaves it empty),
+    so no test can observe another's entry. The ``getattr`` guard keeps the
+    fixture working before the cache exists.
     """
-    for name in (
-        "NAN_ROUTER",
-        "NAN_STRATEGY",
-        "NAN_FUSION",
-        "NAN_TELEMETRY_PATH",
-        "NAN_RERANK_CACHE_PATH",
-        "NAN_ENGRAM_DB",
-        "NAN_EMBED_API_KEY",
-        "NAN_API_KEY",
-        "NAN_POOL_WIDTH",
-        "NAN_TOP_K",
-        "NAN_RERANK_DEPTH",
-        "NAN_RERANKER",
-        "NAN_EXPLAIN",
-        "NAN_CANDIDATE_SOURCE",
-        "NAN_USE_ENGRAM_CANDIDATES",
-        "RHIZOMA_ANN",
-        "RHIZOMA_ANN_NPROBE",
-        "RHIZOMA_ANN_K",
-        "RHIZOMA_ANN_MIN_POOL",
-        "RHIZOMA_STRICT",
-        "JAI_CTX_STRICT",
-        "NAN_STRICT",
-        "RHIZOMA_LOCAL_STORE_PATH",
-    ):
+    for name in OFFLINE_RETRIEVER_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("NAN_PROVIDER", "keyword")
     monkeypatch.setenv("NAN_CACHE_PATH", str(tmp_path / "embeddings.json"))

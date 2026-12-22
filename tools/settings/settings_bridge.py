@@ -302,7 +302,11 @@ SCHEMA = {
     # spellings src/rhizoma_core.resolve_keyword_index honours. `null` and an
     # absent key both mean the documented default (off), so a settings file
     # that never mentions it emits no line. Appended last, matching the
-    # append-last discipline of the MAPPING family above.
+    # append-last discipline of the MAPPING family above -- and the position
+    # is a driver, not a style choice: Python dicts preserve insertion order,
+    # so moving this entry would change the observable iteration order for
+    # any consumer that iterates SCHEMA. The move to the end was intentional;
+    # do not reorder it as a cosmetic change.
     "keywordIndex": {"type": "boolean", "nullable": True},
 }
 

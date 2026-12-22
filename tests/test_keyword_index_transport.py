@@ -29,7 +29,6 @@ No test reads ``~/.engram`` and no test touches the network.
 
 import json
 import os
-import random
 import subprocess
 import sys
 import tempfile
@@ -39,44 +38,59 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _path in (
     os.path.join(REPO, "src"),
+    os.path.join(REPO, "tests"),
     os.path.join(REPO, "tools", "mcp"),
-    os.path.join(REPO, "bench"),
 ):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
 import rhizoma_core  # noqa: E402
 import rhizoma_mcp as mcp  # noqa: E402  (importing it puts src/ on sys.path)
+from _offline_env import OFFLINE_RETRIEVER_ENV  # noqa: E402
 from fusion import WeightedFusion  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
 from rhizoma_core import SmartRetrieval  # noqa: E402
-from run_benchmark import build_candidates  # noqa: E402
 from stores import EmbeddingStore, RerankStore  # noqa: E402
 
 SETTINGS_BRIDGE = os.path.join(REPO, "tools", "settings", "settings_bridge.py")
 SETTINGS_EXAMPLE = os.path.join(REPO, "pi", "rhizoma", "settings.example.json")
 
-VOCAB = (
-    "token", "bucket", "rate", "limit", "memory", "vector", "index", "query",
-    "rerank", "fusion", "embedding", "provider", "cache", "store", "graph",
+# The transport tests own their corpus end to end: a minimal deterministic
+# pool with graded overlap against the query -- enough hits that the bound's
+# threshold selection and top-k slicing are exercised, a zero-overlap doc the
+# pool must carry through untouched -- and a local overlap scorer. Nothing is
+# imported from the bench module, so a change to the bench corpus's shape or
+# size cannot break these tests.
+QUERY = "memory vector index"
+
+CORPUS = (
+    {"id": 1, "title": "note 1", "content": "memory vector index"},
+    {"id": 2, "title": "note 2", "content": "memory vector"},
+    {"id": 3, "title": "note 3", "content": "memory index"},
+    {"id": 4, "title": "note 4", "content": "vector index"},
+    {"id": 5, "title": "note 5", "content": "memory"},
+    {"id": 6, "title": "note 6", "content": "vector"},
+    {"id": 7, "title": "note 7", "content": "index"},
+    {"id": 8, "title": "note 8", "content": "unrelated tokens"},
 )
 
 
-def _seeded_corpus(size: int, seed: int) -> list:
-    """The dense synthetic corpus shape the keyword bench measures at."""
-    rng = random.Random(seed)
-    docs = []
-    for doc_id in range(1, size + 1):
-        words = [rng.choice(VOCAB) for _ in range(rng.randint(3, 25))]
-        docs.append(
-            {"id": doc_id, "title": f"note {doc_id}", "content": " ".join(words)}
+def _pool(query: str = QUERY) -> list:
+    """The candidate pool: every doc scored with a plain overlap coefficient.
+
+    The same class of scorer the bench's ``keyword_score`` uses, defined here
+    so the transport tests never import the bench module. The scores only
+    need to be consistent across the retriever runs a test compares: the
+    byte-equality assertion puts two retrievers over this one pool.
+    """
+    q = set(query.lower().split())
+    rows = []
+    for doc in CORPUS:
+        d = set(f"{doc['title']} {doc['content']}".lower().split())
+        rows.append(
+            {**doc, "keyword_score": len(q & d) / len(q) if q else 0.0}
         )
-    return docs
-
-
-def _rows(corpus: list, query: str) -> list:
-    """The bench candidate pool: every doc scored with the exact overlap scorer."""
-    return build_candidates(corpus, query)
+    return rows
 
 
 def _cache() -> "dict | None":
@@ -106,36 +120,13 @@ def _reference_retriever() -> SmartRetrieval:
 def clean_env(monkeypatch, tmp_path):
     """The offline keyword configuration, with the retriever cache cleared.
 
-    The same shape as ``tests/test_mcp_retriever_cache.py``'s fixture, plus
-    ``RHIZOMA_KEYWORD_INDEX`` in the scrub list: the host environment must
-    never decide what these tests resolve.
+    The scrub list is the shared ``OFFLINE_RETRIEVER_ENV`` tuple from
+    ``tests/_offline_env.py`` -- the same single source
+    ``tests/test_mcp_retriever_cache.py``'s fixture iterates -- plus
+    ``RHIZOMA_KEYWORD_INDEX``: the host environment must never decide what
+    these tests resolve.
     """
-    for name in (
-        "NAN_ROUTER",
-        "NAN_STRATEGY",
-        "NAN_FUSION",
-        "NAN_TELEMETRY_PATH",
-        "NAN_RERANK_CACHE_PATH",
-        "NAN_ENGRAM_DB",
-        "NAN_EMBED_API_KEY",
-        "NAN_API_KEY",
-        "NAN_POOL_WIDTH",
-        "NAN_TOP_K",
-        "NAN_RERANK_DEPTH",
-        "NAN_RERANKER",
-        "NAN_EXPLAIN",
-        "NAN_CANDIDATE_SOURCE",
-        "NAN_USE_ENGRAM_CANDIDATES",
-        "RHIZOMA_ANN",
-        "RHIZOMA_ANN_NPROBE",
-        "RHIZOMA_ANN_K",
-        "RHIZOMA_ANN_MIN_POOL",
-        "RHIZOMA_KEYWORD_INDEX",
-        "RHIZOMA_STRICT",
-        "JAI_CTX_STRICT",
-        "NAN_STRICT",
-        "RHIZOMA_LOCAL_STORE_PATH",
-    ):
+    for name in (*OFFLINE_RETRIEVER_ENV, "RHIZOMA_KEYWORD_INDEX"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("NAN_PROVIDER", "keyword")
     monkeypatch.setenv("NAN_CACHE_PATH", str(tmp_path / "embeddings.json"))
@@ -238,9 +229,9 @@ def test_mcp_transport_engages_the_indexed_path_when_the_env_is_on(
         "the transport must pass the resolved flag to the retriever"
     )
 
-    pool = _rows(_seeded_corpus(200, 7), "memory vector index")
+    pool = _pool()
     results, error = mcp.run_smart_search(
-        "memory vector index", keyword_results=pool, top_k=5
+        QUERY, keyword_results=pool, top_k=5
     )
     assert error is None
     assert retriever._keyword_index_cache is not None, (
@@ -271,9 +262,9 @@ def test_mcp_transport_default_path_when_env_is_off_or_unset(
     retriever = mcp.get_smart_retrieval()
     assert retriever.keyword_index is False
 
-    pool = _rows(_seeded_corpus(200, 7), "memory vector index")
+    pool = _pool()
     results, error = mcp.run_smart_search(
-        "memory vector index", keyword_results=pool, top_k=5
+        QUERY, keyword_results=pool, top_k=5
     )
     assert error is None
     assert retriever._keyword_index_cache is None, (
