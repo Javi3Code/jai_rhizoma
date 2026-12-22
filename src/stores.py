@@ -776,6 +776,38 @@ class EmbeddingStore(_JsonFileCache):
 
         return results
 
+    def prewarm(
+        self, provider: Any, texts: List[str], *, role: str = DEFAULT_EMBED_ROLE
+    ) -> int:
+        """Evaluate the cache for *texts* ahead of any query, paying the cold cost early.
+
+        A cold embedding cache makes the first query of a new process pay for
+        every vector at once -- measured find_related latencies of 6.6-18.9 s
+        for a 20-document corpus (tools/mcp/rhizoma_mcp.py:19-23). Prewarming
+        moves that payment to a moment of the caller's choosing -- process
+        start, a deploy hook, a maintenance window -- so the queries that
+        follow are served from cache.
+
+        This is ``vectors()`` and nothing else: the same content-hash keys,
+        the same single batched provider call, the same persist path, the same
+        hit/miss counters. The cache is a pure function of content, so
+        evaluating it earlier adds no state and can never serve a different
+        answer -- a prewarmed vector is the vector the lazy path would have
+        computed. Nothing in the retrieval path calls this; it runs only when
+        a caller asks for it, and the default behaviour is byte-identical.
+
+        A failed provider call poisons nothing: ``vectors()`` fills the cache
+        only after the batch returns, so a raise leaves the cache exactly as
+        it was and the next lazy call pays the embed itself.
+
+        Returns how many vectors this call newly paid for (the miss delta),
+        so a caller can see what the prewarm bought. An empty *texts* is a
+        no-op that never touches the provider.
+        """
+        misses_before = self.misses
+        self.vectors(provider, texts, role=role)
+        return self.misses - misses_before
+
 
 class RerankStore(_JsonFileCache):
     """Caches rerank scores per document, so an edit costs one score, not a batch.
