@@ -4,6 +4,7 @@ import json
 import os
 import time
 import traceback
+from collections import OrderedDict
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 # Make src/ importable from this module regardless of the caller's cwd.
@@ -425,7 +426,76 @@ def query_plan(
     )
 
 
+# Process-level retriever cache (ontological-perf T4, S1).
+#
+# The MCP transport built a fresh retriever per call: a fresh EmbeddingStore
+# (which reads the whole disk cache at construction), a fresh RerankStore, a
+# fresh provider and fusion, and a fresh SmartRetrieval whose single-slot
+# index caches (_keyword_index_cache / _ann_cache in rhizoma_core) died with
+# the instance -- so the index builds they guard were re-paid per query. The
+# cache below amortizes that construction. Its full invalidation story is on
+# ``get_smart_retrieval``'s docstring; the short version: the key is the plan
+# plus a snapshot of the whole process environment, so only a different
+# configuration is a different entry, and the retriever's own content-keyed
+# index caches make staleness impossible by design.
+RETRIEVER_CACHE_MAX_ENTRIES = 4
+_RETRIEVER_CACHE: "OrderedDict[Tuple[Any, ...], Any]" = OrderedDict()
+
+
+def _retriever_cache_key(plan: Optional["gating.RetrievalPlan"]):
+    """The cache key for *plan* plus the current environment, or ``None``.
+
+    The key is ``(plan, sorted environment items)``: every variable the
+    construction reads -- provider, strategy, fusion, top_k, rerank depth,
+    cache paths, strict, reranker, explain, the ANN knobs -- travels in the
+    environment snapshot, so any environment change is a miss and a fresh
+    build. A plan this mapping cannot hash (not a ``RetrievalPlan``) disables
+    caching for the call instead of failing: the pre-cache transport accepted
+    any plan object, and the cache must not narrow that.
+    """
+    try:
+        key = (plan, tuple(sorted(os.environ.items())))
+        hash(key)
+    except TypeError:
+        return None
+    return key
+
+
 def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
+    """The retriever for this configuration, built once and reused per call.
+
+    Process-level retriever cache (ontological-perf T4, S1).
+
+    Lifetime: this process. The MCP server is a long-lived stdio process; the
+    cache dies with it and nothing is persisted.
+
+    Key: the plan the retriever is built from (the resolved plan when the
+    caller passes none) plus a snapshot of the whole process environment --
+    see ``_retriever_cache_key``.
+
+    What invalidates: only a different key. There is no time-based expiry and
+    no store-content invalidation, and neither is needed for staleness: the
+    retriever's own index caches (``_keyword_index_cache`` / ``_ann_cache`` in
+    ``rhizoma_core``) are content-keyed single slots whose keys are recomputed
+    from the current pool on every search, so a changed pool rebuilds the
+    index and an entry can never outlive its pool; the embedding store is
+    content-hash keyed per vector, so a cached store serves exactly the
+    vectors a fresh store would load from the same file.
+
+    Bounded: at most ``RETRIEVER_CACHE_MAX_ENTRIES`` entries, oldest inserted
+    evicted first. Under ``NAN_ROUTER=on`` with highly varied plans the cache
+    can thrash to the pre-T4 shape -- a fresh build per call -- which is never
+    wrong, only never faster than before.
+
+    Concurrency: the stdio loop is single-threaded; a concurrent build race
+    would at worst build twice and keep one, both valid.
+
+    The first call over an empty cache builds exactly what the pre-T4
+    transport built, and the results are byte-identical: the retriever is a
+    function of its construction inputs and the per-call arguments, and every
+    per-search state it carries is either recomputed per search or content
+    keyed.
+    """
     # Add src to path
     current_dir = os.path.dirname(os.path.abspath(__file__))
     src_path = os.path.abspath(os.path.join(current_dir, '..', '..', 'src'))
@@ -447,12 +517,6 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
     top_k = int(os.environ.get("NAN_TOP_K", "10"))
     cache_path = resolve_cache_path(os.environ.get("NAN_CACHE_PATH"))
     engram_db = os.environ.get("NAN_ENGRAM_DB")
-    
-    # Determine Provider
-    provider = None
-    if provider_name != provider_config.AUTO_PROVIDER:
-        provider = provider_config.PROVIDER_REGISTRY[provider_name]()
-    # "auto" is handled by SmartRetrieval's __init__ if provider is None
 
     # Determine Fusion from the strategy plan. The strategy is a decision, not a
     # bare fusion name: the plan validates it loudly (an unknown value must fail
@@ -465,6 +529,24 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
             top_k=top_k,
             rerank_depth=rerank_depth,
         )
+
+    # The cache lookup (ontological-perf T4, S1): a hit returns the retriever
+    # this exact configuration built before, with the plan re-attached so
+    # telemetry reads the decision that produced these results. A miss falls
+    # through to the untouched construction below.
+    cache_key = _retriever_cache_key(plan)
+    if cache_key is not None:
+        cached = _RETRIEVER_CACHE.get(cache_key)
+        if cached is not None:
+            cached.plan = plan
+            return cached
+
+    # Determine Provider
+    provider = None
+    if provider_name != provider_config.AUTO_PROVIDER:
+        provider = provider_config.PROVIDER_REGISTRY[provider_name]()
+    # "auto" is handled by SmartRetrieval's __init__ if provider is None
+
     fusion = _fusion_for_plan(plan)
 
     # Determine Store
@@ -485,6 +567,10 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
     # decision from here instead of recomputing it, so a logged strategy can
     # never disagree with the fusion that actually ranked the results.
     retriever.plan = plan
+    if cache_key is not None:
+        _RETRIEVER_CACHE[cache_key] = retriever
+        if len(_RETRIEVER_CACHE) > RETRIEVER_CACHE_MAX_ENTRIES:
+            _RETRIEVER_CACHE.popitem(last=False)
     return retriever
 
 def get_memory_graph(retriever=None):
