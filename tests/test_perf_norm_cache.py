@@ -18,6 +18,7 @@ Stdlib only; no sockets, no ``~/.engram``, caches are ``cache_path=None``.
 import math
 import random
 import sys
+import zlib
 from pathlib import Path
 
 import pytest
@@ -217,3 +218,206 @@ def test_cosine_similarity_itself_is_unchanged():
         v1 = [rng.uniform(-2.0, 2.0) for _ in range(dims)]
         v2 = [rng.uniform(-2.0, 2.0) for _ in range(dims)]
         assert engine._cosine_similarity(v1, v2) == reference_cosine(v1, v2)
+
+
+# --------------------------------------------------------------------------
+# ontological-perf T2 / S1 — the same hoisting in the two remaining loops:
+# ``find_related`` and ``_expand_candidate_pool``.
+# --------------------------------------------------------------------------
+
+
+def _controlled_vector(text, dims=8):
+    """A deterministic vector for *text* (crc32-seeded: stable across runs,
+    unlike ``hash``), so a test can recompute the exact embeddings the
+    provider returns and compare against them with exact float equality."""
+    rng = random.Random(zlib.crc32(text.encode("utf-8")))
+    return [rng.uniform(-1.0, 1.0) for _ in range(dims)]
+
+
+def _embed_one(text):
+    """The controlled provider's embedding of one text, sentinels included."""
+    if text.startswith("zero:"):
+        return [0.0] * 8
+    if text.startswith("neg:"):
+        return [-x for x in _controlled_vector(text[4:])]
+    return _controlled_vector(text)
+
+
+class _ControlledProvider:
+    """Deterministic embeddings with the degenerate shapes the tests need.
+
+    ``zero:`` embeds to an exact zero vector (norm 0.0), ``neg:`` embeds to
+    the negation of the remainder's vector (same norm, cosine -1.0 clamped
+    to 0.0), and repeated texts embed identically (duplicate norms, tied
+    scores). Everything else is a crc32-seeded random vector.
+    """
+
+    def embed(self, texts, *, role="document"):
+        return [_embed_one(t) for t in texts]
+
+    def rerank(self, query, docs):
+        return []
+
+    def is_available(self):
+        return True
+
+    def name(self):
+        return "controlled"
+
+
+def make_controlled_engine():
+    """A retriever over the controlled provider: in-memory caches, no I/O."""
+    return SmartRetrieval(
+        provider=_ControlledProvider(),
+        store=EmbeddingStore(cache_path=None),
+        rerank_store=RerankStore(cache_path=None),
+        strict=False,
+    )
+
+
+RELATED_QUERY = "alpha memory about routing"
+
+
+def _related_corpus():
+    """Six rows covering the degenerate shapes: a zero vector, a negation
+    (duplicate norm), a duplicate content (tied scores), and the self row."""
+    contents = [
+        "alpha memory about routing",
+        "beta memory about routing",
+        "zero: nothing here",
+        "neg:beta memory about routing",
+        "alpha memory about routing",
+        "gamma unrelated text",
+    ]
+    return [
+        {"id": i, "title": "t%d" % i, "content": c}
+        for i, c in enumerate(contents)
+    ]
+
+
+def test_find_related_similarities_are_bit_identical_to_the_shipped_math():
+    """Every ``similarity`` equals the shipped per-pair formula, exactly.
+
+    The hoisted loop must not move a single float: the corpus mixes random
+    vectors, an exact zero vector, a negation (duplicate norm, cosine -1.0
+    clamped to 0.0) and a duplicate content (tied scores), and the whole
+    returned list -- scores and order -- equals the reference construction.
+    """
+    corpus = _related_corpus()
+    engine = make_controlled_engine()
+    results = engine.find_related(0, content=RELATED_QUERY, corpus=corpus, top_k=10)
+
+    query_vec = _embed_one(RELATED_QUERY)
+    expected = [
+        {
+            "id": r["id"],
+            "title": r["title"],
+            "content": r["content"],
+            "similarity": reference_cosine(query_vec, _embed_one(r["content"])),
+        }
+        for r in corpus
+        if r["id"] != 0
+    ]
+    expected.sort(key=lambda x: x["similarity"], reverse=True)
+    assert results == expected
+
+    # The degenerate shapes keep the exact 0.0 behavior.
+    by_id = {item["id"]: item for item in results}
+    assert by_id[2]["similarity"] == 0.0  # zero vector
+    assert by_id[3]["similarity"] == 0.0  # negation: cosine -1.0 clamped
+    assert 0 not in by_id  # the self row is excluded
+
+
+def test_find_related_query_norm_is_computed_once_per_corpus(monkeypatch):
+    """Counting wrapper: a corpus of n rows costs exactly n + 1 sqrt calls.
+
+    The shipped per-pair loop recomputed BOTH norms for every pair (2 sqrt
+    calls per scored row). The hoisted path computes the query norm once and
+    each corpus norm once: n + 1. Against the unoptimized code this observes
+    2 * (n - 1) and fails -- that failure is the RED for ontological-perf T2.
+    """
+    corpus = _related_corpus()
+    engine = make_controlled_engine()
+
+    calls = []
+    real_sqrt = math.sqrt
+
+    def counting_sqrt(x):
+        calls.append(x)
+        return real_sqrt(x)
+
+    monkeypatch.setattr(math, "sqrt", counting_sqrt)
+    results = engine.find_related(
+        0, content=RELATED_QUERY, corpus=corpus, top_k=10
+    )
+    monkeypatch.undo()
+
+    assert results  # the call really ran the semantic scan
+    # One query norm + one norm per corpus vector: the query norm is not
+    # recomputed per pair, and no corpus norm is computed twice.
+    assert len(calls) == len(corpus) + 1
+
+
+def test_expand_candidate_pool_similarities_are_bit_identical_to_the_shipped_math():
+    """The expansion merge keeps the shipped per-pair numbers, exactly.
+
+    Same degenerate corpus shapes as above; the merged rows and their order
+    (cosine descending, id ascending on ties) must equal the reference
+    construction built from ``reference_cosine``.
+    """
+    engine = make_controlled_engine()
+    keyword_results = [
+        {"id": 99, "title": "kw", "content": "gamma unrelated text"}
+    ]
+    corpus = _related_corpus() + [
+        {"id": 99, "title": "dup", "content": "gamma unrelated text"}
+    ]
+    merged = engine._expand_candidate_pool(
+        RELATED_QUERY, keyword_results, None, corpus, 2
+    )
+
+    query_vec = _embed_one(RELATED_QUERY)
+    scored = [
+        (r, reference_cosine(query_vec, _embed_one(r["content"])))
+        for r in corpus
+        if r["id"] != 99  # ids already in keyword_results are excluded
+    ]
+    scored.sort(key=lambda pair: (-pair[1], pair[0]["id"]))
+    expected = list(keyword_results) + [
+        {"id": r["id"], "title": r["title"], "content": r["content"]}
+        for r, _ in scored[:2]
+    ]
+    assert merged == expected
+
+
+def test_expand_candidate_pool_query_norm_is_computed_once(monkeypatch):
+    """Counting wrapper: n candidate vectors cost exactly n + 1 sqrt calls.
+
+    Against the unoptimized per-pair loop this observes 2n (both norms per
+    scored pair) and fails -- that failure is the RED for ontological-perf T2.
+    """
+    keyword_results = [
+        {"id": 99, "title": "kw", "content": "gamma unrelated text"}
+    ]
+    corpus = _related_corpus() + [
+        {"id": 99, "title": "dup", "content": "gamma unrelated text"}
+    ]
+    candidates = [r for r in corpus if r["id"] != 99]
+    engine = make_controlled_engine()
+
+    calls = []
+    real_sqrt = math.sqrt
+
+    def counting_sqrt(x):
+        calls.append(x)
+        return real_sqrt(x)
+
+    monkeypatch.setattr(math, "sqrt", counting_sqrt)
+    merged = engine._expand_candidate_pool(
+        RELATED_QUERY, keyword_results, None, corpus, 2
+    )
+    monkeypatch.undo()
+
+    assert len(merged) == len(keyword_results) + 2
+    # One query norm + one norm per candidate vector.
+    assert len(calls) == len(candidates) + 1

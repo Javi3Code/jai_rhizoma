@@ -538,7 +538,12 @@ class SmartRetrieval:
                 (64 by default), the semantic stage scores through
                 ``IvfAnnIndex``: the ``nprobe`` cells nearest the query are
                 scanned exactly and every other row keeps ``0.0`` -- an
-                unmeasured score, disclosed, never hidden. The overrides
+                unmeasured score, disclosed, never hidden. The same gate
+                covers the ``find_related`` corpus scan (ontological-perf
+                T2 / S1): off, it is the exact hoisted scan byte for byte;
+                on and above the threshold it scores through the index and
+                discloses through ``ann_last_diagnostics`` exactly like
+                ``smart_search`` does. The overrides
                 ``RHIZOMA_ANN_NPROBE`` and ``RHIZOMA_ANN_K`` tune the probe
                 width and the cell count; unset, the index picks sqrt of the
                 cell count and sqrt of the pool respectively. The final
@@ -713,6 +718,31 @@ class SmartRetrieval:
             return 0.0
         return max(0.0, min(1.0, dot_product / (norm_a * norm_b)))
 
+    def _hoisted_cosine_pair(
+        self,
+        query_vec: List[float],
+        query_norm: float,
+        vec: List[float],
+        doc_norm: float,
+    ) -> float:
+        """One cosine score from PRECOMPUTED norms -- the hoisted pair math.
+
+        ontological-perf T2 / S1: the per-pair expression is exactly the one
+        in ``_score_candidate_pool``'s hoisted loop -- same sum order, same
+        ``sqrt``-free division and clamp -- so a score computed here is
+        byte-identical to ``_cosine_similarity``'s for the same operands.
+        Callers hoist the norms once per query/pool (``query_norm`` once per
+        query, ``doc_norm`` once per document) and pass them in; the check
+        order matches the shipped helper's: shape first, then zero norms, then
+        the dot product.
+        """
+        if len(vec) != len(query_vec) or not query_vec:
+            return 0.0
+        if query_norm == 0 or doc_norm == 0:
+            return 0.0
+        dot_product = sum(a * b for a, b in zip(query_vec, vec))
+        return max(0.0, min(1.0, dot_product / (query_norm * doc_norm)))
+
     def _score_candidate_pool(
         self, query_vec: List[float], doc_vecs: List[List[float]], n: int
     ) -> List[float]:
@@ -752,13 +782,9 @@ class SmartRetrieval:
 
         def score_pair(i: int) -> float:
             vec = doc_vecs[i]
-            if len(vec) != len(query_vec) or not query_vec:
-                return 0.0
-            doc_norm = doc_norms[i]
-            if query_norm == 0 or doc_norm == 0:
-                return 0.0
-            dot_product = sum(a * b for a, b in zip(query_vec, vec))
-            return max(0.0, min(1.0, dot_product / (query_norm * doc_norm)))
+            return self._hoisted_cosine_pair(
+                query_vec, query_norm, vec, doc_norms[i]
+            )
 
         if workers > 1 and n >= MIN_PARALLEL_ITEMS:
             return parallel_map_chunks(range(n), score_pair, workers=workers)
@@ -769,7 +795,8 @@ class SmartRetrieval:
     ) -> List[float]:
         """Semantic scores of the candidate pool: exact scan, or opt-in IVF ANN.
 
-        perf-040 T4 / S4. With ``self.ann`` off -- the shipped default -- or the
+        perf-040 T4 / S4, extended by ontological-perf T2 / S1 to the
+        ``find_related`` corpus scan as well. With ``self.ann`` off -- the shipped default -- or the
         pool at or below ``self.ann_min_pool``, this is
         ``_score_candidate_pool`` and nothing else: the shipped path, byte for
         byte. On and above the threshold, the semantic stage scores through
@@ -1125,12 +1152,24 @@ class SmartRetrieval:
             if not corpus_vecs:
                 return keyword_results
 
+            # Hoisted norms (ontological-perf T2 / S1): the same expressions
+            # as ``_score_candidate_pool``'s, so the bits are identical too.
+            # The query norm is computed once per query and each document
+            # norm once per pool; the per-pair work is the shared hoisted
+            # expression, byte-identical to the shipped per-pair formula.
+            query_norm = math.sqrt(sum(a * a for a in query_vec))
+            corpus_norms = [
+                math.sqrt(sum(b * b for b in vec)) for vec in corpus_vecs
+            ]
+
             scored: List[Tuple[Dict[str, Any], float]] = []
             for i, row in enumerate(candidates):
                 vec = corpus_vecs[i] if i < len(corpus_vecs) else []
                 if not vec:
                     continue
-                scored.append((row, self._cosine_similarity(query_vec, vec)))
+                scored.append(
+                    (row, self._hoisted_cosine_pair(query_vec, query_norm, vec, corpus_norms[i]))
+                )
             # Cosine descending, id ascending on ties: one deterministic
             # order for equal scores (see _expansion_id_key).
             scored.sort(key=lambda pair: (-pair[1], self._expansion_id_key(pair[0])))
@@ -1706,17 +1745,27 @@ class SmartRetrieval:
             if not corpus_vecs or all(not vec for vec in corpus_vecs):
                 return self._empty("empty_corpus_embedding")
 
+            # The semantic scan (ontological-perf T2 / S1): the same hoisted-
+            # norm cosine the candidate pool scores with -- byte-identical to
+            # the shipped per-pair formula -- behind the opt-in IVF ANN gate:
+            # with the flag off (the default) this is the exact scan, byte for
+            # byte; on and above the pool threshold it scores through the
+            # index, disclosing what it scanned in ``ann_last_diagnostics``.
+            # Unmeasured rows keep 0.0, disclosed, never hidden.
+            sims = self._semantic_pool_scores(
+                target_vec, corpus_vecs, len(corpus_vecs)
+            )
+
             related = []
             for i, r in enumerate(corpus):
                 if r.get("id") == obs_id:
                     continue
                 
-                sim = self._cosine_similarity(target_vec, corpus_vecs[i])
                 related.append({
                     "id": r.get("id"),
                     "title": r.get("title", ""),
                     "content": r.get("content", ""),
-                    "similarity": sim
+                    "similarity": sims[i]
                 })
 
             if not related:

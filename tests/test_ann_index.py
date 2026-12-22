@@ -414,3 +414,122 @@ def test_resolve_ann_settings_rules(monkeypatch):
         enabled, nprobe, k, min_pool = resolve_ann_settings()
     assert enabled is True
     assert nprobe is None and k is None
+
+
+# --------------------------------------------------------------------------
+# ontological-perf T2 / S1 — the same opt-in gate on the find_related scan.
+# --------------------------------------------------------------------------
+
+RELATED_KEYS = {"id", "title", "content", "similarity"}
+
+
+def _clear_ann_env(monkeypatch):
+    for name in (
+        "RHIZOMA_ANN",
+        "RHIZOMA_ANN_NPROBE",
+        "RHIZOMA_ANN_K",
+        "RHIZOMA_ANN_MIN_POOL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_find_related_default_off_is_byte_identical_to_the_exact_path(monkeypatch):
+    """Differential pin: with the flag off the find_related scan is untouched.
+
+    Three runs must agree exactly -- the flag unset (the shipped default), the
+    flag explicitly off, and the flag on but the corpus below the engagement
+    threshold -- and every returned ``similarity`` must equal the shipped
+    per-pair cosine formula's number for that (query, document) pair.
+    """
+    _clear_ann_env(monkeypatch)
+
+    rows = pool(40)  # below the default 64 threshold
+    default = make_retrieval().find_related(
+        0, content=QUERY, corpus=rows, top_k=5
+    )
+    explicit_off = make_retrieval(ann=False).find_related(
+        0, content=QUERY, corpus=rows, top_k=5
+    )
+    on_but_below_threshold = make_retrieval(ann=True).find_related(
+        0, content=QUERY, corpus=rows, top_k=5
+    )
+    assert default == explicit_off == on_but_below_threshold
+    assert default  # the corpus really ranked a neighbourhood
+
+    # The differential reference: the pre-hoisting shipped formula.
+    provider = _StubSemanticProvider()
+    query_vec = provider.embed([QUERY], role="query")[0]
+    doc_vecs = provider.embed([r["content"] for r in rows])
+    position_of = {r["id"]: i for i, r in enumerate(rows)}
+    for result in default:
+        expected = _naive_cosine(query_vec, doc_vecs[position_of[result["id"]]])
+        assert result["similarity"] == expected
+        assert set(result) == RELATED_KEYS
+
+    # The exact path never touches the ANN diagnostics.
+    retriever = make_retrieval()
+    retriever.find_related(0, content=QUERY, corpus=rows, top_k=5)
+    assert retriever.ann_last_diagnostics is None
+
+
+def test_find_related_opt_in_full_nprobe_is_exact_and_discloses(monkeypatch):
+    """Opt-in on, full nprobe: same output as the default, diagnostics filled."""
+    _clear_ann_env(monkeypatch)
+
+    rows = pool(200)  # above the default 64 threshold
+    default = make_retrieval().find_related(
+        0, content=QUERY, corpus=rows, top_k=5
+    )
+
+    monkeypatch.setenv("RHIZOMA_ANN", "1")
+    monkeypatch.setenv("RHIZOMA_ANN_NPROBE", "100000")  # >= every cell count
+    retriever = make_retrieval()
+    on_full = retriever.find_related(
+        0, content=QUERY, corpus=rows, top_k=5
+    )
+    assert on_full == default  # full nprobe: the exact scan's scores, end to end
+
+    diagnostics = retriever.ann_last_diagnostics
+    assert diagnostics is not None
+    assert diagnostics["n_pool"] == len(rows)
+    assert diagnostics["n_scored"] == len(rows)
+    assert set(diagnostics["cells_scanned"]) <= set(
+        range(diagnostics["n_cells"])
+    )
+
+
+def test_find_related_opt_in_narrow_probe_discloses_unmeasured_rows(monkeypatch):
+    """A narrow probe keeps the contract and discloses what it did not score.
+
+    Every unmeasured row keeps ``0.0`` -- an unmeasured score, disclosed
+    through ``ann_last_diagnostics``, never hidden -- and the result keeps
+    exactly the four shipped keys.
+    """
+    _clear_ann_env(monkeypatch)
+
+    rows = pool(200)
+    monkeypatch.setenv("RHIZOMA_ANN", "1")
+    monkeypatch.setenv("RHIZOMA_ANN_NPROBE", "1")
+    retriever = make_retrieval()
+    results = retriever.find_related(
+        0, content=QUERY, corpus=rows, top_k=len(rows)
+    )
+
+    diagnostics = retriever.ann_last_diagnostics
+    assert diagnostics is not None
+    assert diagnostics["n_pool"] == len(rows)
+    # The approximation is real: one cell of a multi-cell pool scores a part.
+    assert 0 < diagnostics["n_scored"] < diagnostics["n_pool"]
+    assert len(diagnostics["cells_scanned"]) == 1
+
+    # The frozen contract: the same four keys, nothing invented or dropped.
+    assert results
+    for result in results:
+        assert set(result) == RELATED_KEYS
+
+    # Unmeasured rows keep 0.0. At most one unmeasured row can be the
+    # excluded self row, so the 0.0 count is bounded below by the unmeasured
+    # count minus one.
+    zero_scored = sum(1 for r in results if r["similarity"] == 0.0)
+    unmeasured = diagnostics["n_pool"] - diagnostics["n_scored"]
+    assert zero_scored >= unmeasured - 1
