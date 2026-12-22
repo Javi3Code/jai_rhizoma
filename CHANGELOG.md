@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.6.1](#061---2026-12-23) | 2026-12-23 | The keyword-index opt-in reaches the shipped transports — `RHIZOMA_KEYWORD_INDEX` / `keywordIndex` through MCP and settings — plus the review's advisory docs cleanups |
 | [0.6.0](#060---2026-12-23) | 2026-12-23 | The ontological-perf wave: the opt-in KeywordIndex candidate bound (44–95x measured), hoisted norms in `find_related`/`_expand_candidate_pool`, `EmbeddingStore.prewarm` and a process-level MCP retriever cache |
 | [0.5.0](#050---2026-12-23) | 2026-12-23 | The memory-migration wave: the deterministic migration layer, `rhiz migrate`, the migration skill, the score-only candidate pool and single-transaction migration writes |
 | [0.4.0](#040---2026-12-22) | 2026-12-22 | The perf-040 optimization wave: hot-path norms, opt-in binary cache and int8/zlib storage, `#tag` facets, opt-in IVF ANN |
@@ -16,6 +17,42 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.6.1] - 2026-12-23
+
+The keyword-index transport release: the opt-in KeywordIndex bound shipped
+with 0.6.0 now reaches the shipped surfaces — an env knob, the MCP retriever
+wiring and the settings bridge — on the `RHIZOMA_ANN` pattern, with the
+review's advisory cleanups folded in.
+
+> **Highlight** — the keyword-index opt-in becomes a shipped-transport
+> surface: `RHIZOMA_KEYWORD_INDEX` (settings `keywordIndex`) passes the
+> resolved flag through the MCP retriever — literal-1 env knob, example ships
+> null.
+
+### Added
+
+- **`RHIZOMA_KEYWORD_INDEX` / `keywordIndex` — the shipped-transport
+  keyword-index opt-in** — the store-level KeywordIndex bound reaches the
+  shipped surfaces on the `RHIZOMA_ANN` pattern: a literal-1 env knob, the
+  MCP transport passing the resolved flag to the retriever, and a settings
+  bridge mapping `keywordIndex` (`STRICT_SETTINGS` prints 1/0) with the
+  example shipping null.
+
+### Tests
+
+- **Settings-contract pins extended in place** — 12 new tests pin the shipped
+  keyword-index surface; none weakened; suite observed 3608 passed / 273
+  subtests / 0 failed.
+
+### Docs
+
+- **Keyword-index docs aligned with the approved review** — the README perf
+  heading now names the env/settings surface, the transport test file gains
+  its trailing newline, and the SCHEMA `keywordIndex` entry moves to the end
+  to match MAPPING's append-last discipline.
 
 ---
 
