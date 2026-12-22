@@ -45,12 +45,10 @@ install.log
 # local config: NaN API key resolved from machine config
 scripts/nan_api_key.key
 
-# agent state stays untracked, except the skills: the three skills under
-# .agents/skills/ are versioned by owner decision (they are installed globally
-# by tools/settings/sync_installed_extension.py and travel with the repo);
-# everything else under .agents/ stays local.
-.agents/*
-!.agents/skills/
+# agent state stays untracked, including the three skills: they are local-only
+# material installed globally by tools/settings/sync_installed_extension.py and
+# are deliberately kept out of the repository and GitHub by owner decision.
+.agents/
 
 # local telemetry tooling, not versioned: tools/ is split by context and only telemetry stays local
 /tools/telemetry/
