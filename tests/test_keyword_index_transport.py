@@ -223,14 +223,15 @@ def test_retriever_resolves_the_env_knob_like_the_ann_knob(monkeypatch):
 def test_mcp_transport_engages_the_indexed_path_when_the_env_is_on(
     clean_env, monkeypatch
 ):
-    """The shipped transport: ``RHIZOMA_KEYWORD_INDEX=1`` reaches the
-    retriever constructor, the keyword branch builds the KeywordIndex bound,
-    and the answers are byte-identical to the default path.
+    """The shipped transport: with ``RHIZOMA_KEYWORD_INDEX=1`` in the
+    environment the retriever resolves the knob itself, the keyword branch
+    builds the KeywordIndex bound, and the answers are byte-identical to the
+    default path.
     """
     monkeypatch.setenv("RHIZOMA_KEYWORD_INDEX", "1")
     retriever = mcp.get_smart_retrieval()
     assert retriever.keyword_index is True, (
-        "the transport must pass the resolved flag to the retriever"
+        "the retriever the transport built must resolve the env knob on"
     )
 
     pool = _pool()
