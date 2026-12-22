@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.6.7](#067---2026-12-22) | 2026-12-22 | The identity wave: the three repo skills are versioned in-repo, the README-pinning tests are realigned, and the banner becomes a mycelium-identity SVG (static + animated) |
 | [0.6.6](#066---2026-12-22) | 2026-12-22 | The S6 wave: the Engram bound knob reaches the settings bridge, the ANN pool fingerprint drops to O(N) (21x measured), and the README is synthesized from 413 lines to 54 |
 | [0.6.5](#065---2026-12-22) | 2026-12-22 | The Big-O perf wave: heapq partial selection instead of full sorts, direct keyword-index postings walks, and O(h·T) token-set scoring in the opt-in Engram bound — default paths byte-identical |
 | [0.6.4](#064---2026-12-22) | 2026-12-22 | The natural-corpus validation: the Engram bound's decline gate is now O(1), full-set equality 79/79 stable, whole-token queries stay ~31.9x faster |
@@ -22,6 +23,43 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.6.7] - 2026-12-22
+
+The identity wave: the three repo skills are versioned in-repo, the
+README-pinning tests are realigned with the 54-line README, and the banner
+becomes a mycelium-identity SVG in a static and an animated variant.
+
+> **Highlight** — the three repo skills (`rhizoma-master`, `telemetry-review`,
+> `memory-standard-migration`) now live under `.agents/skills/` and are
+> tracked; the three README-pinning tests are realigned with the 54-line
+> README; and the banner is rebuilt as a mycelium-identity SVG — a static
+> variant for the README and an animated one with SMIL root growth, node
+> pulses and travelling signal pulses — reusing the promo identity (teal
+> `#3ee6c4` roots, periwinkle `#7aa2ff` tips, near-black `#070b12` field,
+> Fraunces wordmark); suite 3684 passed, 0 failed.
+
+### Added
+
+- **The three repo skills are versioned in-repo** — `rhizoma-master`,
+  `telemetry-review` and `memory-standard-migration` now live under
+  `.agents/skills/` and are tracked, with a `.gitignore` negation so they
+  are committed rather than ignored.
+- **The mycelium-identity banner SVGs** — `assets/rhizoma-logo-banner.svg`
+  (static, zero animation elements) for the README, and
+  `assets/rhizoma-logo-banner-animated.svg` (SMIL growth, node and signal
+  pulses) for web and social. Both are self-contained and well-formed XML.
+
+### Changed
+
+- **The README banner points at the static SVG** — GitHub sanitises SVG
+  animation, so the README references the static variant; the animated one
+  stays a web/social asset.
+- **The three README-pinning tests are realigned** with the 54-line README,
+  keeping their assertions substantive (single-source-of-truth, studio
+  limits, installer/skills wording) rather than vacuous.
 
 ---
 
