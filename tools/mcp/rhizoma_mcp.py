@@ -563,11 +563,14 @@ def get_smart_retrieval(plan: Optional["gating.RetrievalPlan"] = None):
         rerank_depth=rerank_depth,
         top_k=top_k,
         memory_factors=memory_factors,
-        # The keyword-index opt-in (P3b) as a shipped-transport surface, on
-        # the RHIZOMA_ANN pattern: the resolved knob travels to the
-        # constructor, so the transport engages the KeywordIndex bound when
-        # the environment says so and the default off stays byte-identical.
-        keyword_index=rhizoma_core.resolve_keyword_index(),
+        # The keyword-index opt-in (P3b) is deliberately NOT resolved here:
+        # ``SmartRetrieval`` resolves ``RHIZOMA_KEYWORD_INDEX`` itself -- the
+        # ``RHIZOMA_ANN`` literal-1 rule -- when its argument is ``None``, so
+        # the knob is resolved exactly once, at the retriever (S6 T3 / S3: the
+        # transport used to pre-resolve and pass the flag, resolving the same
+        # knob twice per build). The resolved flag is identical to the
+        # pre-resolved one the transport used to pass, and the default off
+        # stays byte-identical.
     )
     # The plan the retriever was built from travels with it. Telemetry reads the
     # decision from here instead of recomputing it, so a logged strategy can

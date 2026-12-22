@@ -1749,5 +1749,59 @@ def test_guardrail_over_the_stdio_transport_adds_the_metadata():
     assert resp["result"]["content"][0]["text"] == '{"schemas": [], "count": 0}'
 
 
+def test_keyword_index_is_resolved_once_at_the_retriever():
+    """S6 T3 (S3): the MCP path resolves the keyword-index knob exactly once.
+
+    The transport used to pre-resolve ``RHIZOMA_KEYWORD_INDEX`` and pass the
+    resolved flag to the constructor, while ``SmartRetrieval`` resolved the
+    same knob again -- two resolutions of one knob per build. The retriever is
+    now the single resolution point: it resolves the knob from the environment
+    (the ``RHIZOMA_ANN`` literal-1 rule) when its argument is ``None``, and
+    the resolved flag the transport yields is identical to the pre-resolved
+    one, case for case -- unset stays off, only the literal ``1``
+    (surrounding whitespace ignored) turns it on, every other spelling stays
+    off.
+    """
+    import rhizoma_mcp as mcp  # importing it puts src/ on sys.path
+    import rhizoma_core
+
+    cases = (
+        (None, False),    # unset: the shipped default, byte-identical
+        ("1", True),      # the literal 1 turns the knob on
+        (" 1 ", True),    # surrounding whitespace is ignored
+        ("0", False),
+        ("true", False),  # every non-literal spelling stays off
+    )
+    for value, expected in cases:
+        env = harness_env()
+        if value is not None:
+            env["RHIZOMA_KEYWORD_INDEX"] = value
+        cache = getattr(mcp, "_RETRIEVER_CACHE", None)
+        if cache is not None:
+            cache.clear()
+        calls = []
+        real_resolve = rhizoma_core.resolve_keyword_index
+
+        def _spy(*args, _real=real_resolve, **kwargs):
+            calls.append((args, kwargs))
+            return _real(*args, **kwargs)
+
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            with unittest.mock.patch.object(
+                rhizoma_core, "resolve_keyword_index", _spy
+            ):
+                retriever = mcp.get_smart_retrieval()
+        assert retriever.keyword_index is expected, (
+            f"RHIZOMA_KEYWORD_INDEX={value!r} must resolve to {expected!r} "
+            f"on the MCP path, got {retriever.keyword_index!r}"
+        )
+        assert len(calls) == 1, (
+            f"the knob must be resolved exactly once per build "
+            f"(RHIZOMA_KEYWORD_INDEX={value!r}), observed {len(calls)}: {calls}"
+        )
+        if cache is not None:
+            cache.clear()
+
+
 if __name__ == "__main__":
     test_mcp()
