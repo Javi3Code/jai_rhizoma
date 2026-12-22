@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rhizoma"
-version = "0.6.1"
+version = "0.6.2"
 description = "Rhizoma: the root network that remembers — provider-agnostic context retrieval for memories and wikis — embeddings + rerank over any candidate list, with a stdlib fallback."
 readme = "README.md"
 requires-python = ">=3.11"

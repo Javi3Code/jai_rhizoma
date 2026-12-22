@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.6.2](#062---2026-12-22) | 2026-12-22 | The S3 follow-up wave: facade `RHIZOMA_KEYWORD_INDEX` parity, test hygiene, and the opt-in EngramSource indexed bound (p50 33.1x at N=20000, byte-identical default) |
 | [0.6.1](#061---2026-12-23) | 2026-12-23 | The keyword-index opt-in reaches the shipped transports — `RHIZOMA_KEYWORD_INDEX` / `keywordIndex` through MCP and settings — plus the review's advisory docs cleanups |
 | [0.6.0](#060---2026-12-23) | 2026-12-23 | The ontological-perf wave: the opt-in KeywordIndex candidate bound (44–95x measured), hoisted norms in `find_related`/`_expand_candidate_pool`, `EmbeddingStore.prewarm` and a process-level MCP retriever cache |
 | [0.5.0](#050---2026-12-23) | 2026-12-23 | The memory-migration wave: the deterministic migration layer, `rhiz migrate`, the migration skill, the score-only candidate pool and single-transaction migration writes |
@@ -17,6 +18,57 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.6.2] - 2026-12-22
+
+The S3 follow-up wave: the shipped keyword-index knob reaches the facade, the
+test hygiene lands, and `EngramSource.candidates` gets its opt-in indexed
+bound — every default path byte-identical.
+
+> **Highlight** — the S3 wave: `ContextRetrieval` now resolves
+> `RHIZOMA_KEYWORD_INDEX` on the `RHIZOMA_ANN` literal-1 rule, the test
+> hygiene dedups the offline scrub list, and the opt-in EngramSource indexed
+> bound measures p50 33.1x at N=20000 with byte-identical output.
+
+### Added
+
+- **`ContextRetrieval` resolves `RHIZOMA_KEYWORD_INDEX`** — the facade's
+  default-constructed retriever now resolves the shipped knob through
+  `rhizoma_core.resolve_keyword_index` on the `RHIZOMA_ANN` literal-1 rule:
+  only the literal `1` (surrounding whitespace ignored) turns it on, unset
+  stays off byte-identical, and an explicit `keyword_index` argument still
+  wins over the environment.
+- **Opt-in indexed bound for `EngramSource.candidates`** — behind
+  `RHIZOMA_ENGRAM_BOUND` (default off, byte-identical), a local inverted
+  index replaces the LIKE OR-join with the SQL's own scoring/order
+  arithmetic; O(1) stat-fingerprint invalidation, and the decline rules fall
+  back to the untouched LIKE path.
+
+### Tests
+
+- **Knob-parity pins for the facade** — `tests/test_knob_parity.py` pins the
+  literal-1 rule, field-for-field agreement with `resolve_keyword_index` and
+  `resolve_ann_settings`, the byte-identical unset default, and the explicit
+  argument winning over the environment.
+- **Test hygiene: scrub list deduped, transport tests decoupled** — the
+  clean_env scrub list lives once in `tests/_offline_env.py`
+  (`OFFLINE_RETRIEVER_ENV`); the keyword-index transport tests own a minimal
+  deterministic corpus instead of importing the bench module; scrubbed sets
+  byte-identical, full suite 3623 passed / 0 failed. The EngramSource bound
+  adds 33 tests; suite 3929 / 0 failed.
+
+### Benchmarks
+
+- **Engram-bound bench** (`bench/engram_bound_bench.py`) — the opt-in bound
+  measures p50 33.1x at N=20000 with byte-equality 20/20.
+
+### Docs
+
+- **README suite count re-baselined** — the observed baseline is 3608 passed
+  / 273 subtests at `main` @ `3c22de6` (tag `v0.6.1`); the ontological-perf
+  wave head demoted to history.
 
 ---
 
