@@ -24,7 +24,7 @@ import heapq
 import math
 import random
 import struct
-from typing import Any, List, NamedTuple, Optional, Sequence
+from typing import Any, List, NamedTuple, Optional, Sequence, Tuple
 
 __all__ = [
     "DEFAULT_ANN_SEED",
@@ -53,21 +53,67 @@ def default_cell_count(n: int) -> int:
     return max(1, min(k, n))
 
 
+# Single-slot cache of the last fingerprint: ``(signal, key, rows)``. The
+# ``rows`` leg keeps the fingerprinted pool's vector objects alive, so their
+# ``id()`` values cannot be recycled by a later pool while the entry lives:
+# a signal match therefore means "these exact vector objects again", never
+# "different objects that happen to reuse an address". Derived data, bounded
+# to one entry, never persisted -- the same posture as the retriever's own
+# single-slot index cache.
+_fingerprint_cache: Optional[Tuple[Any, Any, Any]] = None
+
+
+def _pool_signal(vectors: Sequence[Sequence[float]]) -> Tuple[Any, ...]:
+    """The O(N) change signal of a pool: per-row object identity and length.
+
+    Reads no vector bytes -- ``id`` and ``len`` are O(1) per row -- so a
+    fingerprint over an unchanged pool costs the signal's O(N), never the
+    pack's O(N*d). The signal is exact for the pool's lifecycle in this
+    system: vectors are immutable values produced by the content-addressed
+    embedding cache and never mutated in place (nothing in ``src/`` or
+    ``tools/`` assigns into a vector), and a changed pool is either a
+    membership change (an added/removed row moves ``n``) or a new vector
+    object for the changed row (a content change is an embedding-cache miss,
+    which embeds a fresh vector). The cache holds the rows, so a live entry's
+    ids cannot be recycled under it.
+    """
+    return tuple((id(v), len(v)) for v in vectors)
+
+
 def pool_fingerprint(vectors: Sequence[Sequence[float]]) -> Any:
     """A stable, content-sensitive key for a pool of vectors.
 
-    Packs every coordinate as float64 (no precision lost, so two pools that
-    differ in any bit differ in the key) and hashes the bytes. Used to cache
-    the built index across searches over one pool: the key is recomputed from
-    the current pool every search, so an entry can only ever match a pool
-    whose vectors are identical -- there is no invalidation path.
+    The key is the float64 content hash -- it packs every coordinate (no
+    precision lost, so two pools that differ in any bit differ in the key)
+    -- but the pack is paid at most once per pool: a module-level single-slot
+    cache remembers the last pool's signal and key, and a signal match (the
+    same vector objects again) returns the cached key without re-packing. A
+    changed pool -- a row added, removed, or replaced by a new vector object
+    -- changes the signal and pays the pack once, so an entry can only ever
+    match a pool whose vectors are identical; there is no invalidation path
+    and no stale reuse.
+
+    Cost: O(N) per call on an unchanged pool (the signal), O(N*d) only when
+    the pool actually changed (the pack). The one assumption the signal rests
+    on: vector objects are immutable after creation -- the embedding cache's
+    own contract -- because an in-place mutation of a live vector would leave
+    the signal unchanged. That is the same best-effort posture the repo's
+    other O(1) change signals take (``sources._bound_fingerprint``'s mtime
+    tick, ``candidate_store``'s ``None`` key).
     """
+    global _fingerprint_cache
     n = len(vectors)
     if n == 0:
         return (0, 0, b"")
     dim = len(vectors[0])
+    signal = (n, dim, _pool_signal(vectors))
+    cache = _fingerprint_cache
+    if cache is not None and cache[0] == signal:
+        return cache[1]
     flat = struct.pack("<%dd" % (n * dim), *(x for vec in vectors for x in vec))
-    return (n, dim, hash(flat))
+    key = (n, dim, hash(flat))
+    _fingerprint_cache = (signal, key, list(vectors))
+    return key
 
 
 class AnnQueryResult(NamedTuple):

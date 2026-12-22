@@ -24,6 +24,7 @@ touches ``~/.engram`` (caches are ``cache_path=None``).
 
 import math
 import random
+import struct
 import sys
 from pathlib import Path
 
@@ -34,6 +35,7 @@ SRC = str(REPO / "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
+import ann_index  # noqa: E402  (the module object, for patching its struct)
 from ann_index import (  # noqa: E402
     IvfAnnIndex,
     default_cell_count,
@@ -148,6 +150,93 @@ def test_pool_fingerprint_is_stable_and_sensitive():
     mutated = [list(v) for v in vectors]
     mutated[7][0] += 1e-9
     assert pool_fingerprint(mutated) != key_a
+
+
+def test_fingerprint_cache_hit_does_not_repack(monkeypatch):
+    """Unchanged pool: the same key, and the O(N*d) pack is never paid again.
+
+    The retrieval path's warm-cache posture: repeated searches over one pool
+    hand back the same vector objects (the content-addressed embedding cache
+    returns them unchanged), so the O(N) signal matches and the cached key is
+    returned without a single ``struct.pack`` call -- the hit costs the
+    signal's O(N), never the pack's O(N*d).
+    """
+    vectors = _clustered_vectors(50, seed=3)
+    key_a = pool_fingerprint(vectors)  # cold: pays the pack once
+
+    class _CountingStruct:
+        def __init__(self):
+            self.calls = 0
+
+        def pack(self, fmt, *args):
+            self.calls += 1
+            return struct.pack(fmt, *args)
+
+    counter = _CountingStruct()
+    monkeypatch.setattr(ann_index, "struct", counter)
+    key_b = pool_fingerprint(vectors)  # the very same pool objects: a hit
+    assert key_b == key_a
+    assert counter.calls == 0  # cache hit: no re-pack, no byte reads
+
+
+def test_fingerprint_changes_on_membership_and_content_change():
+    """Added, removed, or replaced row: the key moves -- a stale index is
+    never reused for a changed pool.
+
+    A content change in this system is a new vector object for the changed
+    row (the embedding cache never mutates a vector; a changed content is a
+    cache miss, which embeds a fresh one), so the signal moves and the pack
+    is paid once; a membership change moves ``n``.
+    """
+    vectors = _clustered_vectors(50, seed=3)
+    base = pool_fingerprint(vectors)
+
+    added = pool_fingerprint(vectors + [[0.25] * 16])
+    removed = pool_fingerprint(vectors[:-1])
+    replaced = list(vectors)
+    replaced[3] = [x + 1.0 for x in vectors[3]]
+    updated = pool_fingerprint(replaced)
+    mutated = [list(v) for v in vectors]
+    mutated[7][0] += 1e-9
+    mutated_key = pool_fingerprint(mutated)
+
+    assert added != base
+    assert removed != base
+    assert updated != base
+    assert mutated_key != base
+
+
+def test_fingerprint_hit_reads_no_vector_bytes():
+    """The hit path is identity+length only: it never reads a vector's bytes.
+
+    An unchanged pool's fingerprint no longer depends on the vector bytes of
+    its unchanged rows -- the cold call pays the pack once, and the hit
+    returns the cached key without touching a single coordinate.
+    """
+
+    class ByteReadingList(list):
+        def __init__(self, seq):
+            super().__init__(seq)
+            self.reads = 0
+
+        def __iter__(self):
+            self.reads += 1
+            return super().__iter__()
+
+        def __getitem__(self, i):
+            self.reads += 1
+            return super().__getitem__(i)
+
+    rows = [ByteReadingList(v) for v in _clustered_vectors(20, seed=5)]
+    pool_fingerprint(rows)  # cold: pays the pack once, caches the signal
+    reads_after_cold = sum(r.reads for r in rows)
+    assert reads_after_cold > 0  # the cold path really read the bytes
+
+    key = pool_fingerprint(rows)  # hit: the very same objects
+    assert sum(r.reads for r in rows) == reads_after_cold  # zero byte reads
+    # The same content in fresh objects still keys identically: the key is
+    # the content hash; the cache only skips re-paying for it.
+    assert key == pool_fingerprint([list(v) for v in rows])
 
 
 def test_default_cell_count_is_sqrt_clamped():
