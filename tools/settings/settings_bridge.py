@@ -165,6 +165,15 @@ MAPPING = {
     # it emits exactly the lines it emitted before, and `null` (what the
     # shipped example holds) emits nothing.
     "keywordIndex": "RHIZOMA_KEYWORD_INDEX",
+    # The Engram bound opt-in (odd/tasks/s6-backlog.md, T1 / S1) on the same
+    # literal-1 pattern as `keywordIndex`: the resolver (src/sources.py,
+    # resolve_engram_bound) reads the literal `1` and nothing else, so this key
+    # joins `jaiStrict` and `keywordIndex` in STRICT_SETTINGS and prints
+    # `1`/`0` -- a `true`/`false` spelling would be a silent no-op. Appended
+    # last, after `keywordIndex`, for the same reason as the families above: a
+    # settings file that never mentions it emits exactly the lines it emitted
+    # before, and `null` (what the golden example file holds) emits nothing.
+    "engramBound": "RHIZOMA_ENGRAM_BOUND",
 }
 
 # Schema for validation
@@ -308,6 +317,18 @@ SCHEMA = {
     # any consumer that iterates SCHEMA. The move to the end was intentional;
     # do not reorder it as a cosmetic change.
     "keywordIndex": {"type": "boolean", "nullable": True},
+    # The Engram bound opt-in (odd/tasks/s6-backlog.md, T1 / S1): the same
+    # nullable boolean as `keywordIndex`, and it joins `jaiStrict` and
+    # `keywordIndex` in STRICT_SETTINGS because the resolver reads the literal
+    # `1` and nothing else -- the printed `1`/`0` are exactly the spellings
+    # src/sources.resolve_engram_bound honours. `null` and an absent key both
+    # mean the documented default (off), so a settings file that never mentions
+    # it emits no line. Appended last, matching the append-last discipline of
+    # the MAPPING family above -- and the position is a driver, not a style
+    # choice: Python dicts preserve insertion order, so moving this entry would
+    # change the observable iteration order for any consumer that iterates
+    # SCHEMA.
+    "engramBound": {"type": "boolean", "nullable": True},
 }
 
 # A key belongs in the environment, never in a repo-adjacent settings file.
@@ -478,9 +499,10 @@ def validate_setting(key: str, value: Any) -> None:
     if spec.get("format") == "url":
         validate_url(key, value)
 
-# The settings whose printed text is not a plain `str(value)`: strict mode and
-# the keyword-index opt-in are read as the literal `1`, never as `true`.
-STRICT_SETTINGS = frozenset({"jaiStrict", "keywordIndex"})
+# The settings whose printed text is not a plain `str(value)`: strict mode, the
+# keyword-index opt-in and the Engram bound opt-in are read as the literal `1`,
+# never as `true`.
+STRICT_SETTINGS = frozenset({"jaiStrict", "keywordIndex", "engramBound"})
 
 
 def env_value(key: str, value: Any) -> str:

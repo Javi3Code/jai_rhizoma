@@ -515,9 +515,9 @@ def test_rhizoma_mode_key_is_read_with_the_legacy_fallback():
         "the bundled example must keep the legacy jaiContextMode as null"
     )
     # The bridge is the single mapping: both keys print RHIZOMA_MODE, and the
-    # legacy key keeps its pinned position (fourth from last -- the
-    # keyword-index opt-in is appended after the two write paths) so
-    # line-order guards of older installs do not move.
+    # legacy key keeps its pinned position (fifth from last -- the
+    # keyword-index opt-in is appended after the two write paths, then the
+    # Engram bound opt-in) so line-order guards of older installs do not move.
     sys.path.insert(0, str(REPO / "tools" / "settings"))
     try:
         import settings_bridge
@@ -525,8 +525,8 @@ def test_rhizoma_mode_key_is_read_with_the_legacy_fallback():
         sys.path.remove(str(REPO / "tools" / "settings"))
     assert settings_bridge.MAPPING["rhizomaMode"] == "RHIZOMA_MODE"
     assert settings_bridge.MAPPING["jaiContextMode"] == "RHIZOMA_MODE"
-    assert list(settings_bridge.MAPPING)[-4] == "jaiContextMode", (
-        "jaiContextMode stays the fourth-from-last mapped key"
+    assert list(settings_bridge.MAPPING)[-5] == "jaiContextMode", (
+        "jaiContextMode stays the fifth-from-last mapped key"
     )
     assert settings_bridge.SCHEMA["rhizomaMode"]["enum"] == ["read", "full"]
 

@@ -734,12 +734,13 @@ class TestContextModeSetting(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(settings_bridge.MAPPING[key], variable)
                 self.assertFalse(settings_bridge.is_forbidden_key(key))
-        # The legacy key keeps its pinned position -- fourth from last, the
-        # keyword-index opt-in (P3b) being appended after the two write paths --
-        # so the line-order guards of older installs do not move. The rebrand
-        # key sits immediately before it.
+        # The legacy key keeps its pinned position -- fifth from last, the
+        # keyword-index opt-in (P3b) appended after the two write paths and the
+        # Engram bound opt-in (s6-backlog T1) appended after that -- so the
+        # line-order guards of older installs do not move. The rebrand key sits
+        # immediately before it.
         mapping = list(settings_bridge.MAPPING)
-        self.assertEqual(mapping[-4], "jaiContextMode")
+        self.assertEqual(mapping[-5], "jaiContextMode")
         self.assertEqual(mapping[mapping.index("jaiContextMode") - 1], "rhizomaMode")
 
     def test_shipped_example_ships_both_keys_as_null_and_emits_nothing_new(self):
@@ -830,12 +831,14 @@ class TestContextPathSettings(unittest.TestCase):
                     settings_bridge.SCHEMA[key], {"type": "string", "nullable": True}
                 )
         # The two write locations stay the last two of the older families (the
-        # keyword-index opt-in is appended after them, last of all), and both
-        # mode keys sit before them: the line order of a settings file that
-        # never mentions the new keys cannot move.
+        # keyword-index opt-in is appended after them, then the Engram bound
+        # opt-in last of all), and both mode keys sit before them: the line
+        # order of a settings file that never mentions the new keys cannot
+        # move.
         mapping = list(settings_bridge.MAPPING)
         self.assertEqual(
-            mapping[-3:], ["jaiWikiPath", "jaiSidecarPath", "keywordIndex"]
+            mapping[-4:],
+            ["jaiWikiPath", "jaiSidecarPath", "keywordIndex", "engramBound"],
         )
         self.assertLess(mapping.index("rhizomaMode"), mapping.index("jaiWikiPath"))
         self.assertLess(mapping.index("jaiContextMode"), mapping.index("jaiWikiPath"))
@@ -1352,6 +1355,100 @@ class TestGaiaSettingsKeys(unittest.TestCase):
             self.assertNotIn(variable, result.stdout)
 
 
+class TestEngramBoundSetting(unittest.TestCase):
+    """The Engram bound opt-in (odd/tasks/s6-backlog.md, T1 / S1): the bridge
+    surface for ``RHIZOMA_ENGRAM_BOUND``, mapped field for field like the
+    keyword-index opt-in.
+
+    ``src/sources.py`` resolves the knob with the ``RHIZOMA_ANN`` /
+    ``RHIZOMA_KEYWORD_INDEX`` rule -- only the literal ``1`` (surrounding
+    whitespace ignored) turns it on -- so the key joins ``jaiStrict`` and
+    ``keywordIndex`` in ``STRICT_SETTINGS`` and prints ``1``/``0``: a
+    ``true``/``false`` spelling would be a silent no-op. Appended last in
+    ``MAPPING`` and ``SCHEMA``; ``null`` and an absent key emit nothing, so a
+    settings file that never mentions it emits exactly the lines it emitted
+    before.
+    """
+
+    KEY = "engramBound"
+    VARIABLE = "RHIZOMA_ENGRAM_BOUND"
+
+    def test_the_key_converts_to_its_variable_with_the_literal_one(self):
+        result = run_bridge(json.dumps({self.KEY: True}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "RHIZOMA_ENGRAM_BOUND=1\n")
+
+        off = run_bridge(json.dumps({self.KEY: False}))
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertEqual(off.stdout, "RHIZOMA_ENGRAM_BOUND=0\n")
+
+    def test_absent_and_null_emit_nothing(self):
+        for settings in ({}, {self.KEY: None}):
+            with self.subTest(settings=settings):
+                result = run_bridge(json.dumps(settings))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "")
+
+    def test_a_non_boolean_is_refused(self):
+        for value in ("yes", "on", 1, 0, []):
+            with self.subTest(value=json.dumps(value)):
+                result = run_bridge(json.dumps({self.KEY: value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Validation Error", result.stderr)
+                self.assertIn(self.KEY, result.stderr)
+                self.assertIn("must be a boolean", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_the_key_is_mapped_a_nullable_boolean_and_is_not_a_credential(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        import settings_bridge
+
+        self.assertEqual(settings_bridge.MAPPING[self.KEY], self.VARIABLE)
+        self.assertEqual(
+            settings_bridge.SCHEMA[self.KEY], {"type": "boolean", "nullable": True}
+        )
+        self.assertFalse(settings_bridge.is_forbidden_key(self.KEY))
+
+    def test_the_key_is_in_strict_settings_so_it_prints_the_literal_one(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        import settings_bridge
+
+        self.assertIn(self.KEY, settings_bridge.STRICT_SETTINGS)
+        self.assertEqual(settings_bridge.env_value(self.KEY, True), "1")
+        self.assertEqual(settings_bridge.env_value(self.KEY, False), "0")
+
+    def test_the_key_is_appended_last_in_mapping_and_schema(self):
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools", "settings"))
+        import settings_bridge
+
+        mapping = list(settings_bridge.MAPPING)
+        self.assertEqual(mapping[-1], self.KEY)
+        self.assertEqual(mapping[-2], "keywordIndex")
+        self.assertEqual(list(settings_bridge.SCHEMA)[-1], self.KEY)
+
+    def test_the_emitted_literal_round_trips_into_the_resolver(self):
+        """The bridge's text is the resolver's input: the printed ``1`` / ``0``
+        are the spellings ``resolve_engram_bound`` honours on its env head."""
+        sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
+        import sources
+
+        for value in (True, False):
+            with self.subTest(value=value):
+                result = run_bridge(json.dumps({self.KEY: value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                emitted = result.stdout.strip().partition("=")[2]
+                self.assertEqual(
+                    sources.resolve_engram_bound(env={self.VARIABLE: emitted}),
+                    value,
+                )
+
+    def test_the_golden_example_file_ships_it_as_null(self):
+        """The golden file is the example settings document this file pins:
+        ``engramBound`` ships ``null`` there, so the golden stdout cannot move
+        and an untouched install keeps the shipped default (off)."""
+        self.assertIsNone(TestValidFileOutputIsUnchanged.SETTINGS[self.KEY])
+
+
 class TestValidFileOutputIsUnchanged(unittest.TestCase):
     """PRESERVE: a settings file that validated before this change still
     validates and still emits byte-identical output.
@@ -1461,9 +1558,15 @@ class TestValidFileOutputIsUnchanged(unittest.TestCase):
         "outputGuardrail": None,
         # The keyword-index opt-in (P3b), null for the same reason: an
         # untouched install keeps the shipped default (off) and emits no line,
-        # so the golden stdout above cannot move. It is appended last of all in
-        # MAPPING, the appended-last family the bridge's comment documents.
+        # so the golden stdout above cannot move. It is appended last of the
+        # older families in MAPPING, the appended-last family the bridge's
+        # comment documents.
         "keywordIndex": None,
+        # The Engram bound opt-in (odd/tasks/s6-backlog.md, T1 / S1), null for
+        # the same reason: an untouched install keeps the shipped default (off)
+        # and emits no line, so the golden stdout above cannot move. It is
+        # appended last of all in MAPPING, after `keywordIndex`.
+        "engramBound": None,
     }
 
     EXPECTED_STDOUT = (
