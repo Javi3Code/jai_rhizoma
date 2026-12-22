@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.6.3](#063---2026-12-22) | 2026-12-22 | The external-audit response: the Engram bound made substring-safe and WAL-aware (p50 24.74x), and the suite baseline unified to 3656/273 |
 | [0.6.2](#062---2026-12-22) | 2026-12-22 | The S3 follow-up wave: facade `RHIZOMA_KEYWORD_INDEX` parity, test hygiene, and the opt-in EngramSource indexed bound (p50 33.1x at N=20000, byte-identical default) |
 | [0.6.1](#061---2026-12-22) | 2026-12-22 | The keyword-index opt-in reaches the shipped transports — `RHIZOMA_KEYWORD_INDEX` / `keywordIndex` through MCP and settings — plus the review's advisory docs cleanups |
 | [0.6.0](#060---2026-12-22) | 2026-12-22 | The ontological-perf wave: the opt-in KeywordIndex candidate bound (44–95x measured), hoisted norms in `find_related`/`_expand_candidate_pool`, `EmbeddingStore.prewarm` and a process-level MCP retriever cache |
@@ -18,6 +19,48 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.6.3] - 2026-12-22
+
+The external-audit response: the opt-in EngramSource indexed bound answers
+the audit's two findings — it is now substring-safe and WAL-aware — and the
+docs unify the suite baseline.
+
+> **Highlight** — the external-audit response: the Engram bound is now
+> substring-safe (partial-match semantics never change; whole-token queries
+> keep the speedup, p50 24.74x) and WAL-aware (a committed write in `-wal`
+> invalidates the cached index); the suite baseline is unified to 3656/273.
+
+### Fixed
+
+- **Substring-safe Engram bound (audit S1)** — the bound declines to the
+  untouched SQL LIKE path whenever a query term is a proper substring of an
+  indexed token; partial-match semantics never change, whole-token queries
+  keep the speedup.
+- **WAL-aware fingerprint (audit S2)** — the `-wal` file's stat (exists,
+  `mtime_ns`, size) joins the main-file stat, so a committed write in the WAL
+  invalidates the cached index.
+
+### Tests
+
+- **Audit regression pins** — 7 new tests in `tests/test_engram_bound.py` pin
+  the substring decline gate, whole-token engagement and WAL
+  commit/checkpoint invalidation; the suite observes **3663 passed / 273
+  subtests / 0 failed**.
+
+### Benchmarks
+
+- **Engram-bound bench re-measured** — p50 24.74x after the audit hardening.
+
+### Docs
+
+- **Suite baseline unified to 3656/273** — the README Tests chain is re-based
+  to 3656 passed / 273 subtests at `49383bc` (3608/3623 demoted to history);
+  `RHIZOMA_ENGRAM_BOUND` added to the Configuration table; the CHANGELOG 0.6.2
+  total corrected to 3656/273 and the 0.5.0–0.6.1 dates aligned with the
+  git-attested tag dates.
 
 ---
 
