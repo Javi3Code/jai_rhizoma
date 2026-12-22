@@ -654,6 +654,9 @@ EXAMPLE_KEY_ORDER = [
     # The keyword-index opt-in (P3b), null: the shipped default is off and
     # `null` emits nothing.
     "keywordIndex",
+    # The Engram bound opt-in (s6-backlog T1/S4), null: the shipped default
+    # is off and `null` emits nothing.
+    "engramBound",
     "embedBaseUrl", "embedModel", "embedInstruction", "embedMaxChars",
     "rerankBaseUrl", "rerankModel", "reviewMode", "rhizomaMode",
     "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",

@@ -278,7 +278,10 @@ class TestSplitEndpointSettings(unittest.TestCase):
     # preset sets prints its `RHIZOMA_LOCAL_ONLY=true` line after that --
     # exactly where the bridge's MAPPING puts them (localOnly sits with the
     # RHIZOMA_* tail, after the endpoint family). A key added or removed from
-    # the example, or reordered, fails here.
+    # the example, or reordered, fails here. The Engram bound opt-in
+    # (s6-backlog T4) ships `null` in the example and emits nothing, so this
+    # list is unchanged by it; a non-null value would add a
+    # `RHIZOMA_ENGRAM_BOUND` line and fail here.
     SHIPPED_EXAMPLE_STDOUT = [
         "NAN_PROVIDER=auto",
         "NAN_FUSION=weighted",
@@ -744,6 +747,12 @@ class TestContextModeSetting(unittest.TestCase):
         self.assertEqual(mapping[mapping.index("jaiContextMode") - 1], "rhizomaMode")
 
     def test_shipped_example_ships_both_keys_as_null_and_emits_nothing_new(self):
+        # "Both keys" are this class's two retrieval-mode keys (rhizomaMode
+        # and its legacy fallback jaiContextMode), not every nullable knob the
+        # example carries: the Engram bound opt-in (s6-backlog T4) is a
+        # different knob, pinned as null in the example by the ordered-stdout
+        # pin above (a non-null value would emit a RHIZOMA_ENGRAM_BOUND line
+        # and fail there) and by EXAMPLE_KEY_ORDER in tests/test_jai_cli.py.
         example = os.path.join(REPO_ROOT, "pi", "rhizoma", "settings.example.json")
         with open(example, "r", encoding="utf-8") as f:
             shipped = json.load(f)
