@@ -10,9 +10,13 @@ for field on the ``RHIZOMA_ANN`` pattern:
   shipped path off instead of raising;
 * ``SmartRetrieval`` resolves the knob when its ``keyword_index`` argument is
   ``None`` (the default), exactly like ``ann`` resolves ``RHIZOMA_ANN``;
-* the MCP transport (``get_smart_retrieval``) passes the resolved flag to the
-  retriever constructor, so the shipped transport engages the opt-in
-  KeywordIndex bound (44-95x measured, ``bench/candidate_bound_bench.py``);
+* the MCP transport (``get_smart_retrieval``) passes no flag: the retriever
+  argument stays ``None`` and ``SmartRetrieval.__init__`` is the single
+  resolution point, resolving ``RHIZOMA_KEYWORD_INDEX`` from ``os.environ``
+  with the same literal-1 rule (the facade ``ContextRetrieval`` keeps its own
+  resolution because it injects ``self.env``), so the shipped transport still
+  engages the opt-in KeywordIndex bound (44-95x measured,
+  ``bench/candidate_bound_bench.py``);
 * default off / unset stays byte-identical: the default exhaustive loop runs,
   the retriever's ``_keyword_index_cache`` is never built, and the results are
   the reference default retriever's;
