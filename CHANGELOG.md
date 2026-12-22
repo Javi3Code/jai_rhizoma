@@ -8,12 +8,56 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [0.5.0](#050---2026-12-23) | 2026-12-23 | The memory-migration wave: the deterministic migration layer, `rhiz migrate`, the migration skill, the score-only candidate pool and single-transaction migration writes |
 | [0.4.0](#040---2026-12-22) | 2026-12-22 | The perf-040 optimization wave: hot-path norms, opt-in binary cache and int8/zlib storage, `#tag` facets, opt-in IVF ANN |
 | [0.3.0](#030---2026-12-21) | 2026-12-21 | The agent-facing write path (`rhiz remember`, `--undo`, `search --batch`) and the audit-v020 instruments |
 | [0.2.0](#020---2026-12-20) | 2026-12-20 | The Gaia caretaker release |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [0.5.0] - 2026-12-23
+
+The memory-migration wave: memories from other systems migrate into Rhizoma
+through a deterministic, stdlib-only adapter layer, plus the optimizations that
+make migrating large exports performant — every default path stays
+byte-identical.
+
+> **Highlight** — `rhiz migrate` ingests an external memory export (plain JSON,
+> Markdown notes or generic memory JSON) through the deterministic adapter
+> layer and lands it in a version-1 store through the validated remember path:
+> secret-filtered, undo-journaled, and batched into a single transaction.
+
+### Added
+
+- **Deterministic migration adapter layer** (`src/memory_migration.py`) — maps
+  external record shapes (plain JSON / Markdown notes / generic memory JSON) to
+  canonical `Observation`/LocalStore rows; collapses near-duplicates through
+  `dedup.find_duplicates` and invalidates — never deletes — superseded records;
+  stdlib-only, no I/O.
+- **`rhiz migrate` — the migration verb** — reads an external export file,
+  applies the adapter layer and writes through the existing remember
+  validation/secret-filter/undo-journal path into a version-1 store; the import
+  manifest is registered as a versioned sidecar kind (`src/memory_backup.py`).
+- **memory-standard-migration skill** — the local-only workflow skill (git-
+  ignored, pinned in the canonical-skills test) that understands an external
+  memory standard and adapts its extraction to injection.
+- **`LocalStore.write_batch`** — additive batch-write primitive: many rows in a
+  single commit; `write` delegates to it and the per-record journal semantics
+  are unchanged.
+- **Score-only candidate pool pass with bounded top-k selection** — the shared
+  candidate-build pool no longer enumerates every row per query; measured
+  ~6.9x faster on a 20k-row pool with byte-identical output, pinned by
+  differential tests.
+
+### Changed
+
+- **Migration writes batched into one transaction** — `rhiz migrate` collects
+  the adapted payloads and lands a large export in a single `write_batch`
+  commit (a 200-record export lands in exactly 1 commit); the secret pre-scan,
+  undo journal, manifest and summary are untouched.
 
 ---
 
