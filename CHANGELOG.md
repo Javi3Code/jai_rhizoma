@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The perf-040 optimization wave: hot-path norms, opt-in binary cache and int8/zlib storage, `#tag` facets, opt-in IVF ANN |
+| [0.4.0](#040---2026-12-22) | 2026-12-22 | The perf-040 optimization wave: hot-path norms, opt-in binary cache and int8/zlib storage, `#tag` facets, opt-in IVF ANN |
 | [0.3.0](#030---2026-12-21) | 2026-12-21 | The agent-facing write path (`rhiz remember`, `--undo`, `search --batch`) and the audit-v020 instruments |
 | [0.2.0](#020---2026-12-20) | 2026-12-20 | The Gaia caretaker release |
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
@@ -17,7 +17,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ---
 
-## [Unreleased]
+## [0.4.0] - 2026-12-22
 
 The perf-040 optimization wave: the retrieval hot path gets faster and the
 store smaller behind opt-in flags, with every default path byte-identical.
