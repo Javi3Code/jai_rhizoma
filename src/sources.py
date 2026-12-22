@@ -154,7 +154,10 @@ def resolve_engram_bound(
 # ``EngramSource.candidates`` extracts from a query (its terms keep the
 # alphanumeric core only). A query term the bound can represent is exactly a
 # single token of this space; anything else (non-ASCII, punctuation-fused)
-# declines to the LIKE OR-join.
+# declines to the LIKE OR-join. The bound is token-exact while the SQL path is
+# a substring scan (``title LIKE '%term%'``), so a term that is a proper
+# substring of some indexed token also declines (audit S1, odd/tasks/s4-a.md):
+# the bound never silently narrows the search semantics to win speed.
 _BOUND_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -190,20 +193,25 @@ class _EngramBound:
     the inverted index the bound's candidate union walks, built in the shipped
     index's own token-exact pattern (the ``candidate_store`` bound's); the
     bound keeps its index local to this module because the shipped index's
-    import hygiene pins it to the sanctioned opt-in hosts. ``payload`` maps
+    import hygiene pins it to the sanctioned opt-in hosts. ``tokens`` is the
+    set of distinct indexed tokens: the audit S1 (odd/tasks/s4-a.md) decline
+    rule asks whether a query term is a proper substring of some indexed
+    token, and this is the set it asks against. ``payload`` maps
     each row id to ``(row, score_title, score_content)``, the row as the store
     returned it plus the scorer's own lowercased columns, so scoring a hit is
     the substring check the SQL ``LIKE`` performs. Derived data: never
     persisted, rebuilt whenever the store's fingerprint changes.
     """
 
-    __slots__ = ("postings", "payload", "has_updated_at")
+    __slots__ = ("postings", "payload", "tokens", "has_updated_at")
 
     def __init__(self, postings: Dict[str, set],
                  payload: Dict[Any, Tuple[Any, str, str]],
+                 tokens: set,
                  has_updated_at: bool):
         self.postings = postings
         self.payload = payload
+        self.tokens = tokens
         self.has_updated_at = has_updated_at
 
 
@@ -451,14 +459,28 @@ class EngramSource:
 
     # --- the opt-in indexed bound (odd/tasks/s3-followups.md, T3 / S3) -------
 
-    def _bound_fingerprint(self) -> Optional[Tuple[int, int]]:
-        """The O(1) change signal of the store file: ``(mtime_ns, size)``.
+    def _bound_fingerprint(self) -> Optional[Tuple[Any, ...]]:
+        """The O(1) change signal of the store: the main file's stat plus the
+        ``-wal`` file's stat.
 
         Engram is the system of record and writes out of process, so the bound
         cannot hook a write counter the way ``LocalStore.content_fingerprint``
         does; the file's stat is the O(1) fingerprint available from outside.
-        ``None`` when the file cannot be stat'ed -- a missing fingerprint is
-        never trusted, so the cache rebuilds every call (correct, if slower).
+        ``None`` when the main file cannot be stat'ed -- a missing fingerprint
+        is never trusted, so the cache rebuilds every call (correct, if slower).
+
+        The WAL leg (audit S2, odd/tasks/s4-a.md): in WAL mode a committed
+        write can sit in the ``-wal`` file without changing the main file's
+        size or mtime, so the main file's stat alone is blind to it. The
+        fingerprint therefore also carries the ``-wal`` file's
+        ``(exists, mtime_ns, size)`` -- ``None`` when it is absent. A commit
+        creates or grows the ``-wal`` file and changes the signal; a
+        checkpoint moves the data back into the main file (its stat changes)
+        and removes the ``-wal`` file (the signal changes back), so both
+        directions invalidate. ``PRAGMA data_version`` would be a third
+        signal, but the two stats are O(1) syscalls on every query while the
+        pragma needs a connection round-trip; the stat legs cover the WAL
+        blind spot the audit named.
 
         Caveat (documented, not hidden): a write inside the same mtime tick
         with the same file size is invisible to the signal; the next stat
@@ -469,7 +491,14 @@ class EngramSource:
             st = os.stat(self.db_path)
         except OSError:
             return None
-        return (st.st_mtime_ns, st.st_size)
+        wal_stat: Optional[Tuple[int, int]] = None
+        try:
+            wst = os.stat(self.db_path + "-wal")
+        except OSError:
+            wst = None
+        if wst is not None:
+            wal_stat = (wst.st_mtime_ns, wst.st_size)
+        return (st.st_mtime_ns, st.st_size, wal_stat)
 
     def _build_bound(self) -> Optional[_EngramBound]:
         """One pass over the non-deleted rows: the index plus the payload.
@@ -519,7 +548,7 @@ class EngramSource:
             for token in _bound_doc_tokens(content_norm):
                 postings.setdefault(token, set()).add(row_id)
         return _EngramBound(postings=postings, payload=payload,
-                            has_updated_at=has_updated_at)
+                            tokens=set(postings), has_updated_at=has_updated_at)
 
     def _bound_candidates(
         self, terms: List[str], top_k: int
@@ -538,23 +567,36 @@ class EngramSource:
         postings -- never the full corpus -- each hit is scored with the SQL's
         own arithmetic (one point per ``title``/``content`` substring hit), and
         the hits are ranked with the SQL's own ``ORDER BY keyword_score DESC,
-        created_at DESC`` reading. The bound is token-exact, like the shipped
-        index bounds: a row whose match is a proper substring of a document
-        token (query "deploy" vs document "deployment") is outside the postings
-        and the bound does not return it. The default path is unaffected.
+        created_at DESC`` reading.
+
+        Substring equivalence (audit S1, odd/tasks/s4-a.md): the bound is
+        token-exact while the SQL path is a substring scan (``title LIKE
+        '%term%'``), so "deploy" matches "deployment" in SQL but not in the
+        index. The bound therefore declines whenever a query term is a proper
+        substring of some indexed token (asked against the index's own token
+        set, O(vocabulary) per query): substring semantics always fall back
+        to the untouched LIKE OR-join, and the bound never silently narrows
+        the search to win speed. Whole-token queries -- the common case, and
+        the one the bench measures -- keep the speedup: the decline check is
+        a set of substring tests against the vocabulary, not a corpus scan.
 
         The O(1) invalidation (the ``LocalStore.content_fingerprint`` posture).
         Engram is the system of record and writes out of process, so the bound
         cannot hook a write counter; the store file's stat -- ``(mtime_ns,
-        size)`` -- is the O(1) fingerprint available from outside. An unchanged
-        store reuses the cached index and never re-enumerates the rows; a
-        changed fingerprint rebuilds exactly once. A ``None`` fingerprint (the
-        file cannot be stat'ed) is never trusted: the cache rebuilds every
-        call, which is correct, if slower.
+        size)`` -- plus the ``-wal`` file's stat (audit S2: a committed write
+        can sit in the WAL without touching the main file's stat) is the O(1)
+        fingerprint available from outside. An unchanged store reuses the
+        cached index and never re-enumerates the rows; a changed fingerprint
+        rebuilds exactly once. A ``None`` fingerprint (the file cannot be
+        stat'ed) is never trusted: the cache rebuilds every call, which is
+        correct, if slower.
 
-        Decline rules, each returning ``None`` with the cache untouched: a
+        Decline rules, each returning ``None`` (the cache is only ever
+        refreshed with a valid index, never corrupted by a decline): a
         query term the bound's token space cannot represent as a single token
-        (non-ASCII, punctuation-fused); a non-positive ``top_k`` (the LIKE
+        (non-ASCII, punctuation-fused); a query term that is a proper
+        substring of some indexed token (the LIKE OR-join's substring
+        semantics stay the default path's); a non-positive ``top_k`` (the LIKE
         OR-join's ``LIMIT`` semantics stay the default path's); a row with an
         unhashable or duplicate id; a title/content the store holds as neither
         text nor NULL; a build read that fails (the LIKE OR-join then records
@@ -585,6 +627,16 @@ class EngramSource:
             if bound is None:
                 return None
             self._bound_cache = (fingerprint, bound)
+        # The substring gate (audit S1): the bound is token-exact, the SQL
+        # path is a substring scan. A term that is a proper substring of some
+        # indexed token ("deploy" vs "deployment") would silently drop the
+        # substring matches, so the bound declines and the LIKE OR-join runs.
+        # Checked against the index's own token set -- O(vocabulary) substring
+        # tests, not a corpus scan -- so whole-token queries keep the speedup.
+        for term in terms:
+            for token in bound.tokens:
+                if term != token and term in token:
+                    return None
         # The candidate set: the union of the query terms' postings -- never
         # the full corpus. Sorted by id so a tie keeps a deterministic order.
         candidate_ids: set = set()

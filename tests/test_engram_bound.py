@@ -24,6 +24,14 @@ What these tests pin:
 * O(1) invalidation: an unchanged store reuses the cached index (no rebuild,
   and the cached payload is never mutated by a result), a store mutation
   rebuilds exactly once, and the rebuilt index sees the new row;
+* substring equivalence (audit S1): the bound declines whenever a query term
+  is a proper substring of some indexed token ("deploy" vs "deployment"), so
+  the LIKE OR-join's substring semantics are never silently changed -- the
+  bound's output is byte-equal to the LIKE OR-join's on prefix, suffix,
+  compound and partial queries, and whole-token queries still engage;
+* WAL invalidation (audit S2): the fingerprint covers the ``-wal`` file, so a
+  committed write sitting in the WAL (main file stat unchanged) rebuilds the
+  index and the next query sees the new row immediately;
 * the bound never raises: a missing store records the same ``last_error`` the
   default path records.
 
@@ -31,6 +39,7 @@ Nothing here reads ``~/.engram``: every database is a synthetic SQLite file
 built inside ``tmp_path``.
 """
 
+import os
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -72,15 +81,21 @@ def iso(seconds: int) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def make_db(tmp_path, rows, *, with_created_at=True, with_updated_at=False):
+def make_db(tmp_path, rows, *, with_created_at=True, with_updated_at=False,
+            wal=False):
     """Build a synthetic ``observations`` table and return its path.
 
     The same shape ``tests/test_temporal_relevance.py`` builds: the real
-    Engram schema is not ours, and ``updated_at`` may not exist at all.
+    Engram schema is not ours, and ``updated_at`` may not exist at all. With
+    ``wal=True`` the store is put in WAL journal mode -- the mode the audit
+    (S2) found the stat fingerprint blind to: a committed write can sit in
+    the ``-wal`` file without changing the main file's size or mtime.
     """
     path = tmp_path / "engram.db"
     conn = sqlite3.connect(str(path))
     try:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
         column_sql = ["id INTEGER PRIMARY KEY", "title TEXT", "content TEXT"]
         if with_created_at:
             column_sql.append("created_at TEXT")
@@ -224,9 +239,11 @@ def test_bound_engages_and_is_byte_identical_to_the_like_or_join(
 def test_bound_declines_queries_it_cannot_represent(tmp_path, monkeypatch):
     """A term the bound's token space cannot represent (non-ASCII) declines
     the bound, and the LIKE OR-join answers it -- with the LIKE OR-join's own
-    result, not an empty one. A plain alphanumeric term the bound can represent
-    ("por", which the shipped index's stopword list would decline) engages
-    instead and stays byte-identical."""
+    result, not an empty one. A term that is a proper substring of an indexed
+    token ("por" vs "porque") also declines under the audit S1 rule, with the
+    LIKE OR-join's own result. A plain whole-token query the bound can
+    represent exactly ("ftok000", a token in the fixture and a substring of
+    no other token) engages instead and stays byte-identical."""
     monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
     rows = fair_rows() + [
         {
@@ -253,9 +270,18 @@ def test_bound_declines_queries_it_cannot_represent(tmp_path, monkeypatch):
     actual = bound.candidates(query, top_k=10)
     assert actual == expected, f"declined bound changed the output for {query!r}"
     assert bound._bound_last_used is False
-    # "por" is a plain alphanumeric token: the bound engages and is
-    # byte-identical to the LIKE OR-join's own result.
+    # "por" is a proper substring of the indexed token "porque": the audit S1
+    # rule declines it (the LIKE OR-join's substring semantics stay the
+    # default path's) and the LIKE OR-join answers byte-identically.
     query = "por"
+    expected = default.candidates(query, top_k=10)
+    assert expected, "the fixture must give the LIKE OR-join something to find"
+    actual = bound.candidates(query, top_k=10)
+    assert actual == expected, f"declined bound changed the output for {query!r}"
+    assert bound._bound_last_used is False
+    # "ftok000" is a plain whole-token query: the bound engages and is
+    # byte-identical to the LIKE OR-join's own result.
+    query = "ftok000"
     expected = default.candidates(query, top_k=10)
     assert expected, "the fixture must give the LIKE OR-join something to find"
     actual = bound.candidates(query, top_k=10)
@@ -378,3 +404,168 @@ def test_invalidation_rebuilds_after_a_store_mutation(tmp_path, monkeypatch):
     rebuilt = bound._bound_cache
     bound.candidates("q0001", top_k=10)
     assert bound._bound_cache is rebuilt
+
+
+# --- substring equivalence (audit S1): the bound never changes LIKE semantics
+
+
+def substring_rows():
+    """A pool where query terms are proper substrings of indexed tokens.
+
+    "deploy" is a proper substring of "deployment", "deploying" and
+    "redeploy"; "ploy" is a proper substring of "deployment" and "deploying"
+    without being a token anywhere. The LIKE OR-join matches all of them by
+    substring; the token-exact bound must decline every such query instead of
+    silently dropping the substring matches.
+    """
+    return [
+        {"id": 1, "title": "deployment plan", "content": "the deployment ships",
+         "created_at": iso(0)},
+        {"id": 2, "title": "deploying now", "content": "deploying the fix",
+         "created_at": iso(1)},
+        {"id": 3, "title": "redeploy the api", "content": "redeploy at noon",
+         "created_at": iso(2)},
+        {"id": 4, "title": "deploy the api", "content": "deploy today",
+         "created_at": iso(3)},
+        {"id": 5, "title": "unrelated", "content": "nothing here",
+         "created_at": iso(4)},
+    ]
+
+
+@pytest.mark.parametrize("query", [
+    "deploy",        # proper substring of deployment/deploying/redeploy
+    "ploy",          # substring of tokens, not a token anywhere
+    "deplo",         # prefix of several tokens
+    "loyment",       # suffix of deployment
+])
+def test_bound_declines_substring_queries_and_matches_the_like_or_join(
+    tmp_path, monkeypatch, query
+):
+    """Audit S1: the bound matches whole tokens, the SQL path matches
+    substrings. Whenever a query term is a proper substring of some indexed
+    token the bound declines, and the LIKE OR-join answers -- byte-equal to
+    the default arm, never a silently narrowed result set."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(tmp_path, substring_rows())
+    default = EngramSource(db_path=db)
+    bound = EngramSource(db_path=db)
+    expected = default.candidates(query, top_k=10)
+    assert expected, f"the fixture must give the LIKE OR-join something to find for {query!r}"
+    actual = bound.candidates(query, top_k=10)
+    assert actual == expected, f"bound changed the output for {query!r}"
+    assert bound._bound_last_used is False
+
+
+def test_whole_token_queries_still_engage_the_bound(tmp_path, monkeypatch):
+    """The decline rule is substring-only: a query term that is exactly an
+    indexed token (never a proper substring of another) still engages the
+    bound, byte-identically to the LIKE OR-join."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(tmp_path, substring_rows())
+    default = EngramSource(db_path=db)
+    bound = EngramSource(db_path=db)
+    for query in ["deployment", "deploying", "redeploy", "unrelated"]:
+        expected = default.candidates(query, top_k=10)
+        assert expected, f"the fixture must give the LIKE OR-join something to find for {query!r}"
+        actual = bound.candidates(query, top_k=10)
+        assert actual == expected, f"bound changed the output for {query!r}"
+        assert bound._bound_last_used is True, f"the bound must engage for {query!r}"
+
+
+# --- WAL invalidation (audit S2): the fingerprint covers the -wal file
+
+
+def test_wal_committed_write_invalidates_the_cached_index(tmp_path, monkeypatch):
+    """Audit S2: in WAL mode a committed write can sit in the ``-wal`` file
+    without changing the main file's size or mtime. The fingerprint covers
+    the WAL's presence/size/mtime, so the cached index is invalidated and the
+    next query sees the new record immediately -- the two-process shape
+    (process A queries, process B commits, A's next query sees it) simulated
+    in one process with a separate writer connection."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(tmp_path, fair_rows(), wal=True)
+    wal_path = db + "-wal"
+    bound = EngramSource(db_path=db)
+    first = bound.candidates("q0000", top_k=10)
+    assert bound._bound_last_used is True
+    cached = bound._bound_cache
+    assert cached is not None
+
+    main_stat = os.stat(db)
+
+    # Process B: a separate connection commits a newer two-point row. In WAL
+    # mode the commit lands in the -wal file; the main file's stat is
+    # unchanged, which is exactly the blind spot the audit found.
+    writer = sqlite3.connect(db)
+    try:
+        writer.execute(
+            "INSERT INTO observations (id, title, content, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (50, "q0000 nuevo", "q0000 nuevo", iso(900)),
+        )
+        writer.commit()
+    finally:
+        writer.close()
+
+    # The write is committed and visible to a fresh reader, yet the main
+    # file's stat did not change: only the -wal file did.
+    assert os.path.exists(wal_path), "the WAL-mode commit must leave a -wal file"
+    after_stat = os.stat(db)
+    assert (after_stat.st_mtime_ns, after_stat.st_size) == (
+        main_stat.st_mtime_ns, main_stat.st_size
+    ), "the WAL-mode commit must not touch the main file's stat"
+    fresh = EngramSource(db_path=db)
+    assert any(r["id"] == 50 for r in fresh.candidates("q0000", top_k=10)), \
+        "the committed row must be visible to a fresh reader"
+
+    # Process A's next query: the fingerprint changed (the -wal file appeared),
+    # so the index rebuilds and the new record is seen immediately.
+    after = bound.candidates("q0000", top_k=10)
+    assert bound._bound_last_used is True
+    assert bound._bound_cache is not cached, \
+        "a WAL-committed write must invalidate the cached index"
+    assert any(r["id"] == 50 for r in after), \
+        "the next query must see the WAL-committed record immediately"
+    # The default path, reading the same store, agrees byte for byte.
+    assert after == fresh.candidates("q0000", top_k=10)
+
+    # The rebuild happened once: the next query reuses the new entry.
+    rebuilt = bound._bound_cache
+    bound.candidates("q0001", top_k=10)
+    assert bound._bound_cache is rebuilt
+
+
+def test_wal_checkpoint_invalidates_the_cached_index(tmp_path, monkeypatch):
+    """The mirror of the audit case: a checkpoint moves the committed data
+    back into the main file and removes the ``-wal`` file. The main file's
+    stat changes, so the fingerprint changes and the index rebuilds -- the
+    WAL's disappearance is covered by the main file's stat, not missed."""
+    monkeypatch.setenv(ENGRAM_BOUND_ENV, "1")
+    db = make_db(tmp_path, fair_rows(), wal=True)
+    wal_path = db + "-wal"
+    bound = EngramSource(db_path=db)
+    bound.candidates("q0000", top_k=10)
+    cached = bound._bound_cache
+    assert cached is not None
+
+    writer = sqlite3.connect(db)
+    try:
+        writer.execute(
+            "INSERT INTO observations (id, title, content, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (50, "q0000 nuevo", "q0000 nuevo", iso(900)),
+        )
+        writer.commit()
+        # Checkpoint: the WAL's contents move into the main file and the
+        # -wal file goes away.
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer.commit()
+    finally:
+        writer.close()
+
+    after = bound.candidates("q0000", top_k=10)
+    assert bound._bound_last_used is True
+    assert bound._bound_cache is not cached, \
+        "a checkpoint must invalidate the cached index"
+    assert any(r["id"] == 50 for r in after)
+    assert not os.path.exists(wal_path) or os.path.getsize(wal_path) == 0
