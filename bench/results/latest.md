@@ -13,12 +13,12 @@ Both arms rank the **same candidate pool** with the same keyword scores; only th
 | Metric | keyword | semantic | engram | engram+vectors | engram+pipeline |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | recall@1 | 0.430 | 0.665 | 0.443 | 0.456 | 0.506 |
-| recall@5 | 0.570 | 0.873 | 0.595 | 0.601 | 0.635 |
-| recall@10 | 0.601 | 0.937 | 0.646 | 0.665 | 0.660 |
-| mrr@10 | 0.580 | 0.874 | 0.611 | 0.618 | 0.669 |
-| ndcg@5 | 0.541 | 0.824 | 0.565 | 0.574 | 0.616 |
-| ndcg@10 | 0.554 | 0.848 | 0.583 | 0.600 | 0.626 |
-| p50/p95 latency | 0.1 ms / 0.3 ms | 12145.7 ms / 16581.6 ms | 0.5 ms / 0.9 ms | 12080.4 ms / 18721.2 ms | 12029.4 ms / 18272.6 ms |
+| recall@5 | 0.570 | 0.873 | 0.595 | 0.601 | 0.639 |
+| recall@10 | 0.601 | 0.937 | 0.646 | 0.665 | 0.665 |
+| mrr@10 | 0.580 | 0.874 | 0.611 | 0.618 | 0.673 |
+| ndcg@5 | 0.541 | 0.824 | 0.565 | 0.574 | 0.620 |
+| ndcg@10 | 0.554 | 0.848 | 0.583 | 0.600 | 0.631 |
+| p50/p95 latency | 0.1 ms / 0.2 ms | 12060.1 ms / 13123.1 ms | 0.7 ms / 1.3 ms | 11949.5 ms / 18003.1 ms | 12024.1 ms / 18124.7 ms |
 
 ## By Query Class
 
@@ -38,7 +38,7 @@ Both arms rank the **same candidate pool** with the same keyword scores; only th
 | conceptual | semantic | 0.400 | 0.720 | 0.887 | 0.703 |
 | conceptual | engram | 0.280 | 0.660 | 0.727 | 0.596 |
 | conceptual | engram+vectors | 0.300 | 0.600 | 0.718 | 0.567 |
-| conceptual | engram+pipeline | 0.396 | 0.708 | 0.854 | 0.683 |
+| conceptual | engram+pipeline | 0.400 | 0.720 | 0.860 | 0.695 |
 | duplicadas | keyword | 0.500 | 1.000 | 1.000 | 1.000 |
 | duplicadas | semantic | 0.500 | 1.000 | 1.000 | 1.000 |
 | duplicadas | engram | 0.500 | 1.000 | 1.000 | 1.000 |
@@ -66,10 +66,10 @@ Both arms rank the **same candidate pool** with the same keyword scores; only th
 
 | Metric | keyword | semantic | engram | engram+vectors | engram+pipeline |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| tokens consumed (mean) | 125.8 | 140.4 | 85.2 | 86.4 | 85.8 |
-| tokens consumed (total) | 9937 | 11092 | 6729 | 6823 | 6693 |
-| irrelevant injected (mean) | 7.87 | 8.75 | 5.25 | 5.22 | 5.19 |
-| irrelevant injected rate (mean) | 0.787 | 0.875 | 0.718 | 0.714 | 0.713 |
+| tokens consumed (mean) | 125.8 | 140.4 | 85.2 | 86.4 | 86.4 |
+| tokens consumed (total) | 9937 | 11092 | 6729 | 6822 | 6823 |
+| irrelevant injected (mean) | 7.87 | 8.75 | 5.25 | 5.22 | 5.22 |
+| irrelevant injected rate (mean) | 0.787 | 0.875 | 0.718 | 0.714 | 0.714 |
 | missed (mean) | 0.48 | 0.09 | 0.44 | 0.41 | 0.41 |
 | missed (total) | 38 | 7 | 35 | 32 | 32 |
 
@@ -94,7 +94,7 @@ The judged temporal and contradiction scenarios, reported from this run's own ro
 
 The following IDs were retrieved by at least one arm but were not in the ground truth for their query:
 
-**Total unjudged IDs: 1272**
+**Total unjudged IDs: 1273**
 
 | Query | Unjudged IDs |
 | :--- | :--- |
@@ -169,7 +169,7 @@ The following IDs were retrieved by at least one arm but were not in the ground 
 | Security of agent-to-parent interaction | 1, 2, 35, 3, 33, 6, 9, 16, 18, 20, 31 |
 | The role of reranking in precision and recall | 1, 2, 4, 5, 6, 7, 8, 67, 10, 69, 17, 35, 36, 37, 38, 39, 49, 56, 57, 60 |
 | Benefits of using topic keys for organization | 1, 2, 3, 4, 5, 6, 66, 9, 12, 23, 31, 36, 37, 39, 47, 48, 49, 51, 55, 56, 59, 60 |
-| Handling concurrency in Python with asyncio | 1, 2, 3, 4, 5, 6, 65, 9, 15, 21, 26, 27, 28, 30, 35, 54, 56, 61 |
+| Handling concurrency in Python with asyncio | 1, 2, 3, 4, 5, 6, 65, 9, 11, 15, 21, 26, 27, 28, 30, 35, 54, 56, 61 |
 | Impact of environment variables on API security | 1, 34, 35, 2, 3, 33, 6, 51, 27, 61 |
 | How semantic similarity improves discovery | 1, 2, 3, 4, 5, 36, 38, 39, 40, 28 |
 | Relationship between data normalization and consistency | 1, 2, 3, 4, 5, 67, 17, 20, 33, 35, 38, 39, 40, 45, 55, 56, 57, 59, 60 |
@@ -178,8 +178,4 @@ The following IDs were retrieved by at least one arm but were not in the ground 
 | Should I rebase or merge to keep a clean project history? | 1, 2, 35, 70, 47, 52, 21, 22, 23, 25, 26, 27, 29 |
 | What is the default timeout for NaNProvider requests? | 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 65, 12, 68, 18, 23, 34, 36, 39, 48, 49, 54, 59, 60, 61 |
 
-## Errors
-
-- `engram+pipeline` · conceptual · RemoteDisconnected: Remote end closed connection without response
-
-_2026-12-18T22:57:31+0100 · `run_benchmark.py --allow-long-run`_
+_2026-12-22T10:22:25+0100 · `run_benchmark.py --allow-long-run`_
