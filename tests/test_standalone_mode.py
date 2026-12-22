@@ -863,7 +863,12 @@ def test_local_store_candidate_store_is_read_only_and_never_registered(
     clean_env, tmp_path
 ):
     store_path = tmp_path / "store.sqlite3"
-    _seed_store(store_path)
+    seed = _seed_store(store_path)
+    # Close the seeding connection before the baseline: closing bumps the
+    # SQLite header change-counter, so an orphaned seed store finalized later
+    # by the GC would move the very bytes this test compares against. The
+    # baseline must be the true post-seed, post-close state.
+    seed.close()
     before = store_path.read_bytes()
 
     import candidate_store
