@@ -89,6 +89,30 @@ Determinism. The synthetic corpus and the query set are generated from
 The latency, RSS, CPU and Gaia figures are machine measurements and vary run to
 run; the seed makes the *inputs* repeatable, not the clock.
 
+Evidence arms (T1, additive -- the arms above are untouched). Three further
+measurement arms travel in the report's ``evidence_arms`` section, all offline
+and deterministic over the bench's own seeded scenario:
+
+* ``rerank_isolation``: the rerank call timed ALONE (one request per query over
+  a fixed deterministic window of the shipped rerank depth), separate from the
+  exact scan, so the hybrid-vs-scan latency delta decomposes into its parts.
+  The rerank path is whichever the run configured: the declared endpoint (a
+  real POST through the shipped provider), the disclosed stub, or the bench's
+  deterministic offline hash stub. A rerank server that cannot be reached is
+  recorded as ``measured: false`` with the reason -- the number is never
+  fabricated;
+* ``rerank_depth_curve``: recall@1 (top-1 agreement with the shipped default
+  depth 20, the reference row is 1.0 by construction and disclosed) and warm
+  p50/p95 latency at rerank_depth 5/10/20, over the bench's own scenario with
+  the deterministic offline HashEmbedder as the semantic provider, printed as
+  a small table;
+* ``find_related_ann``: ``find_related`` warm latency with the opt-in IVF ANN
+  off (exact scan) vs on (nprobe=8), at the bench's pool sizes, reusing the
+  ann_onoff_bench approach (latency paired with recall@1 against the exact
+  scan). The pure-Python IVF build is O(k*n*d), so pools above
+  ``FIND_RELATED_POOL_CAP`` are measured on the first cap rows -- disclosed as
+  ``pool_capped``, never passed off as the full pool.
+
 Output: a machine-readable JSON summary on stdout (or ``--json-out``), with the
 scenario description (own-scenario, no comparative claim), the arm that ran,
 the sizes, the per-size per-cache-state metrics and the config used.
@@ -135,7 +159,7 @@ from providers import (  # noqa: E402
 )
 from rhizoma_core import SmartRetrieval  # noqa: E402
 from run_benchmark import keyword_score  # noqa: E402
-from stores import EmbeddingStore  # noqa: E402
+from stores import EmbeddingStore, RerankStore  # noqa: E402
 
 # A fixed vocabulary so the synthetic corpora are built from known words and
 # the seeded queries can actually match them: a performance measurement with no
@@ -158,6 +182,20 @@ DEFAULT_QUERIES = 20
 DEFAULT_SEED = 42
 DEFAULT_TOP_K = 10
 DEFAULT_EMBED_DIM = 64
+
+# The T1 evidence arms' knobs. The rerank window matches SmartRetrieval's
+# shipped default ``rerank_depth`` (20): the isolation arm times the rerank
+# call over the same window the shipped path sends. The depth ladder is the
+# curve's measured points; 20 is the shipped default and the recall reference.
+# The find_related ANN arm probes 8 cells (the task's nprobe) and caps the
+# corpus it scans: the pure-Python IVF build is O(k*n*d), so the cap keeps the
+# arm feasible at the bench's larger sizes (ann_onoff_bench's own ladder tops
+# out at 8k); above the cap the arm measures the first cap rows and discloses
+# it.
+RERANK_WINDOW_DOCS = 20
+RERANK_DEPTH_LADDER: Tuple[int, ...] = (5, 10, 20)
+FIND_RELATED_NPROBE = 8
+FIND_RELATED_POOL_CAP = 8_192
 
 # The two arms this instrument measures, and says which one ran. The offline
 # default is the keyword fallback (no network, no key); with --embed-url the
@@ -286,6 +324,37 @@ class HashEmbedder:
 def build_hash_embedder(dim: int = DEFAULT_EMBED_DIM) -> HashEmbedder:
     """The deterministic offline embedder this instrument ships by default."""
     return HashEmbedder(dim=dim)
+
+
+class HashSemanticProvider:
+    """The bench's deterministic embedder behind the shipped provider contract.
+
+    ``HashEmbedder`` is the bench's offline embedder; its ``rerank`` hook
+    answers with ``relevance_score`` (the hook's own shape), while the shipped
+    ``RerankStore`` reads ``score``. This adapter presents the same embedder --
+    same vectors, same scores, byte for byte -- through the provider contract
+    the shipped caches expect, so the T1 evidence arms can run the shipped
+    retrieval path (``smart_search`` / ``find_related``) over the bench's
+    offline embedder with no network and no key. It adds no scoring of its
+    own: every vector and every score is the embedder's.
+    """
+
+    def __init__(self, embedder: HashEmbedder) -> None:
+        self._embedder = embedder
+
+    def embed(
+        self, texts: Sequence[str], *, role: str = "document"
+    ) -> List[List[float]]:
+        return self._embedder.embed(texts, role=role)
+
+    def rerank(self, query: str, docs: Sequence[str]) -> List[Dict[str, Any]]:
+        return [
+            {"index": row["index"], "score": row["relevance_score"]}
+            for row in self._embedder.rerank(query, docs)
+        ]
+
+    def name(self) -> str:
+        return self._embedder.name()
 
 
 # --- endpoint validation: loopback only, never a server -----------------------------------
@@ -565,6 +634,324 @@ def _measure_gaia(store: LocalStore, state_dir: Path) -> Dict[str, Any]:
     }
 
 
+# --- the T1 evidence arms: rerank isolation, depth curve, find_related under ANN -------------
+#
+# Additive measurement arms over the bench's own seeded scenario. None of them
+# changes a default retrieval behavior: they time the shipped components (the
+# provider's rerank call, ``smart_search``, ``find_related``) under explicitly
+# pinned bench-isolated configurations -- the deterministic offline
+# HashEmbedder as the semantic provider, in-memory embedding and rerank caches,
+# explicit ``strict``/``ann``/``explain``/``reranker``/``keyword_index`` -- so
+# no host environment variable decides what an arm measures.
+
+
+def _cap_corpus_rows(
+    rows: List[Dict[str, Any]], cap: int
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """The first *cap* rows of *rows*, and whether the pool was capped.
+
+    The pure-Python IVF build is O(k*n*d): at the bench's larger sizes the
+    find_related ANN arm would spend minutes building the index alone. Above
+    the cap the arm measures the first *cap* rows -- a disclosed, deterministic
+    subset -- and reports ``pool_capped: true`` rather than passing the subset
+    off as the full pool.
+    """
+    if len(rows) > cap:
+        return rows[:cap], True
+    return rows, False
+
+
+def measure_rerank_isolation(
+    rerank: Any,
+    queries: Sequence[str],
+    window_docs: Sequence[str],
+    *,
+    rerank_source: str,
+    rerank_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """The rerank call timed ALONE, separate from the exact scan.
+
+    The hybrid-vs-scan latency delta is embed + rerank + fusion over the scan;
+    this arm isolates the rerank part: one probe call, then one timed
+    ``rerank(query, window_docs)`` per query, nothing else inside the timed
+    region. *rerank* is whichever rerank path the run configured -- the shipped
+    provider's real POST (``rerank_source="endpoint"``), the disclosed stub
+    (``"stub"``), or the bench's deterministic offline hash stub
+    (``"offline_hash_stub"``).
+
+    Honesty contract: the probe is a real call. When the rerank server cannot
+    be reached, the arm is recorded as ``measured: false`` with the reason and
+    ``None`` latencies -- a number is never fabricated for an unreachable
+    server. A failure inside the measured loop (after a successful probe) is a
+    measurement error and propagates loudly, like the main arm's.
+    """
+    base: Dict[str, Any] = {
+        "rerank_source": rerank_source,
+        "rerank_url": rerank_url,
+        "queries": len(queries),
+        "window_docs": len(window_docs),
+    }
+    try:
+        rerank(queries[0], list(window_docs))
+    except Exception as exc:
+        return {
+            **base,
+            "measured": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+            "p50_latency_ms": None,
+            "p95_latency_ms": None,
+            "mean_latency_ms": None,
+            "note": (
+                "the rerank call is unreachable; the arm is recorded as "
+                "unmeasured and no latency is fabricated"
+            ),
+        }
+    latencies_ms: List[float] = []
+    for query in queries:
+        started = time.perf_counter()
+        rerank(query, list(window_docs))
+        latencies_ms.append((time.perf_counter() - started) * 1000.0)
+    ordered = sorted(latencies_ms)
+    return {
+        **base,
+        "measured": True,
+        "p50_latency_ms": ordered[len(ordered) // 2],
+        "p95_latency_ms": ordered[int(len(ordered) * 0.95)],
+        "mean_latency_ms": sum(ordered) / len(ordered),
+        "note": (
+            "the rerank call timed alone (one probe call plus one per query "
+            "over the window), separate from the exact scan; decomposes the "
+            "hybrid-vs-scan latency delta"
+        ),
+    }
+
+
+def _timed_retrieval_pass(
+    store: LocalStore,
+    queries: Sequence[str],
+    retriever: SmartRetrieval,
+    top_k: int,
+) -> Tuple[List[float], List[Any]]:
+    """One retrieval pass with the existing arm's timed region, plus top-1 ids.
+
+    The timed region is exactly ``_measure_retrieval``'s -- the candidate build
+    from the store, the full-corpus keyword scan and ``smart_search`` -- so the
+    curve arm's latency is comparable to the main arms'. The per-query top-1
+    result id is collected alongside for the recall@1 agreement figures.
+    """
+    corpus = store.observations()
+    latencies_ms: List[float] = []
+    top1_ids: List[Any] = []
+    for query in queries:
+        started = time.perf_counter()
+        candidates = [
+            {
+                "id": item.id,
+                "title": item.title,
+                "content": item.content,
+            }
+            for item in corpus
+        ]
+        for row in candidates:
+            row["keyword_score"] = keyword_score(query, row)
+        results = retriever.smart_search(query, keyword_results=candidates, top_k=top_k)
+        latencies_ms.append((time.perf_counter() - started) * 1000.0)
+        top1_ids.append(results[0]["id"] if results else None)
+    return latencies_ms, top1_ids
+
+
+def _latency_stats(latencies_ms: Sequence[float]) -> Dict[str, Any]:
+    """p50/p95/mean with the bench's own percentile formulas."""
+    ordered = sorted(latencies_ms)
+    return {
+        "p50_latency_ms": ordered[len(ordered) // 2],
+        "p95_latency_ms": ordered[int(len(ordered) * 0.95)],
+        "mean_latency_ms": sum(ordered) / len(ordered),
+        "queries": len(ordered),
+    }
+
+
+def _format_curve_table(rows: Sequence[Dict[str, Any]]) -> str:
+    """The curve's small printed table: one header line plus one line per depth."""
+    header = (
+        f"{'rerank_depth':>13}  {'recall@1':>8}  {'p50_ms':>9}  "
+        f"{'p95_ms':>9}  {'queries':>7}"
+    )
+    lines = [header]
+    for row in rows:
+        lines.append(
+            f"{row['rerank_depth']:>13}  {row['recall_at_1']:>8.3f}  "
+            f"{row['p50_latency_ms']:>9.3f}  {row['p95_latency_ms']:>9.3f}  "
+            f"{row['queries']:>7}"
+        )
+    return "\n".join(lines)
+
+
+def measure_rerank_depth_curve(
+    store: LocalStore,
+    queries: Sequence[str],
+    top_k: int,
+) -> Dict[str, Any]:
+    """recall@1 and warm latency at each depth of ``RERANK_DEPTH_LADDER``.
+
+    The bench's own scenario (the seeded store, the seeded queries) over the
+    deterministic offline semantic path: the bench's ``HashEmbedder`` is the
+    provider (no network, no key), one in-memory ``EmbeddingStore`` is shared
+    across the depths so the corpus is embedded once, and each depth gets its
+    own in-memory ``RerankStore``. Every configuration is pinned explicitly
+    (``strict``, ``ann=False``, ``explain=False``, ``reranker="provider"``,
+    ``keyword_index=False``), so no host variable moves the measurement.
+
+    Per depth: one untimed warm-up pass fills the embedding and rerank caches,
+    then one timed pass reports the warm p50/p95 latency (the main arms' timed
+    region). recall@1 is top-1 agreement with the reference depth -- the last
+    ladder entry, 20, the shipped default -- so the reference row is 1.0 by
+    construction and the disclosure says so; the recall figures are repeatable
+    (seeded inputs, deterministic embedder), the latencies are machine
+    measurements.
+    """
+    provider = HashSemanticProvider(build_hash_embedder())
+    shared_store = EmbeddingStore()
+    passes: Dict[int, Tuple[List[float], List[Any]]] = {}
+    for depth in RERANK_DEPTH_LADDER:
+        retriever = SmartRetrieval(
+            provider=provider,
+            store=shared_store,
+            rerank_store=RerankStore(),
+            rerank_depth=depth,
+            top_k=top_k,
+            strict=True,
+            explain=False,
+            reranker="provider",
+            keyword_index=False,
+            ann=False,
+        )
+        # Warm-up (untimed): fills this retriever's rerank cache and the shared
+        # embedding cache, so the timed pass below makes no cold calls.
+        _timed_retrieval_pass(store, queries, retriever, top_k)
+        passes[depth] = _timed_retrieval_pass(store, queries, retriever, top_k)
+
+    reference_depth = RERANK_DEPTH_LADDER[-1]
+    reference_top1 = passes[reference_depth][1]
+    rows: List[Dict[str, Any]] = []
+    for depth in RERANK_DEPTH_LADDER:
+        latencies_ms, top1_ids = passes[depth]
+        recall = (
+            sum(1 for mine, ref in zip(top1_ids, reference_top1) if mine == ref)
+            / len(queries)
+        )
+        row: Dict[str, Any] = {"rerank_depth": depth, "recall_at_1": recall}
+        row.update(_latency_stats(latencies_ms))
+        rows.append(row)
+    return {
+        "offline_provider": provider.name(),
+        "recall_reference": (
+            f"top-1 agreement with rerank_depth={reference_depth} (the shipped "
+            "default); the reference row is 1.0 by construction"
+        ),
+        "rows": rows,
+        "table": _format_curve_table(rows),
+    }
+
+
+def measure_find_related_ann(
+    store: LocalStore,
+    queries: Sequence[str],
+    top_k: int = 5,
+) -> Dict[str, Any]:
+    """``find_related`` warm latency with the opt-in IVF ANN off vs on.
+
+    The ann_onoff_bench approach applied to ``find_related``: the OFF arm is
+    the exact hoisted scan (the shipped default), the ON arm the opt-in index
+    at ``FIND_RELATED_NPROBE`` cells, both over the bench's own seeded corpus
+    and the deterministic offline HashEmbedder, each with one untimed warm-up
+    pass (the ON arm's warm-up is also where the IVF index is built) before the
+    timed pass. The report pairs the latencies with recall@1 -- top-1 agreement
+    of the ON arm against the OFF arm's exact top-1 -- and discloses whether
+    the ANN actually engaged (``ann_engaged``, read from the retriever's own
+    ``ann_last_diagnostics``). Pools above ``FIND_RELATED_POOL_CAP`` are
+    measured on the first cap rows, disclosed as ``pool_capped``.
+    """
+    rows, capped = _cap_corpus_rows(
+        [
+            {"id": item.id, "title": item.title, "content": item.content}
+            for item in store.observations()
+        ],
+        FIND_RELATED_POOL_CAP,
+    )
+    provider = HashSemanticProvider(build_hash_embedder())
+    shared_store = EmbeddingStore()
+
+    def timed_pass(ann: bool, nprobe: Optional[int] = None) -> Tuple[List[float], List[Any], SmartRetrieval]:
+        retriever = SmartRetrieval(
+            provider=provider,
+            store=shared_store,
+            rerank_store=RerankStore(),
+            top_k=top_k,
+            strict=True,
+            explain=False,
+            reranker="provider",
+            keyword_index=False,
+            ann=ann,
+        )
+        if nprobe is not None:
+            # The constructor resolves nprobe from the environment; the arm
+            # pins it explicitly so no host variable moves the measurement.
+            retriever.ann_nprobe = nprobe
+        # Warm-up (untimed): fills the embedding cache; for the ON arm this is
+        # also where the IVF index is built (the index is cached on the
+        # retriever, so the timed pass below reuses it).
+        for query in queries:
+            retriever.find_related(obs_id=-1, content=query, corpus=rows, top_k=top_k)
+        latencies_ms: List[float] = []
+        top1_ids: List[Any] = []
+        for query in queries:
+            started = time.perf_counter()
+            results = retriever.find_related(
+                obs_id=-1, content=query, corpus=rows, top_k=top_k
+            )
+            latencies_ms.append((time.perf_counter() - started) * 1000.0)
+            top1_ids.append(results[0]["id"] if results else None)
+        return latencies_ms, top1_ids, retriever
+
+    off_times, off_top1, _ = timed_pass(ann=False)
+    on_times, on_top1, on_retriever = timed_pass(ann=True, nprobe=FIND_RELATED_NPROBE)
+
+    recall = (
+        sum(1 for on_id, off_id in zip(on_top1, off_top1) if on_id == off_id)
+        / len(queries)
+    )
+    diagnostics = on_retriever.ann_last_diagnostics or {}
+    engaged = (
+        bool(diagnostics)
+        and diagnostics.get("n_pool") == len(rows)
+        and diagnostics.get("nprobe") == FIND_RELATED_NPROBE
+    )
+    on_stats = _latency_stats(on_times)
+    on_stats["nprobe"] = FIND_RELATED_NPROBE
+    return {
+        "nprobe": FIND_RELATED_NPROBE,
+        "pool": len(rows),
+        "pool_capped": capped,
+        "pool_cap": FIND_RELATED_POOL_CAP,
+        "ann_engaged": engaged,
+        "recall_at_1": recall,
+        "recall_reference": (
+            "top-1 agreement of the ANN arm against the exact-scan (ANN off) "
+            "arm on the same queries"
+        ),
+        "ann_off": _latency_stats(off_times),
+        "ann_on": on_stats,
+        "note": (
+            "find_related warm latency, ANN off (exact hoisted scan) vs on "
+            "(IVF index, nprobe=8), at the bench's own seeded corpus; the "
+            "index build is absorbed by the untimed warm-up pass. Pools above "
+            "the cap are measured on the first cap rows (disclosed as "
+            "pool_capped)."
+        ),
+    }
+
+
 def run_bench(
     *,
     sizes: Sequence[int],
@@ -632,10 +1019,18 @@ def run_bench(
 
     query_set = build_queries(queries, seed)
     runs: List[Dict[str, Any]] = []
+    # The T1 evidence arms' per-size collections (additive; the runs above are
+    # untouched) and the first size's corpus, whose deterministic prefix feeds
+    # the size-independent rerank isolation arm's window.
+    evidence_curve: Dict[str, Any] = {}
+    evidence_ann: Dict[str, Any] = {}
+    first_size_docs: Optional[List[Dict[str, Any]]] = None
     for size in sizes:
         import tempfile
 
         docs = build_synthetic_corpus(size, seed)
+        if first_size_docs is None:
+            first_size_docs = docs
         observations = build_store_observations(docs)
         with tempfile.TemporaryDirectory(prefix="local-perf-bench-") as scratch:
             scratch_path = Path(scratch)
@@ -699,6 +1094,17 @@ def run_bench(
                 "embedding_cache": dict(retriever.store.stats()),
                 "gaia_consolidation": _measure_gaia(gaia_store, gaia_state_dir),
             }
+
+            # The T1 evidence arms (additive; the arms above are intact): the
+            # rerank depth/recall-latency curve and the find_related warm
+            # latency under ANN, over this size's seeded store. Both run
+            # offline and deterministically on the bench's own scenario.
+            evidence_curve[str(size)] = measure_rerank_depth_curve(
+                store, query_set, top_k
+            )
+            evidence_ann[str(size)] = measure_find_related_ann(
+                store, query_set, top_k=5
+            )
             store.close()
 
         runs.append(
@@ -729,6 +1135,28 @@ def run_bench(
         if rerank_mode == "remote_nan"
         else None
     )
+
+    # T1 evidence arm 1: the isolated rerank latency. The rerank path is
+    # whichever the run configured: the declared endpoint (a real POST through
+    # the shipped provider), the disclosed stub, or the bench's deterministic
+    # offline hash stub. The window is the shipped rerank depth over the first
+    # size's deterministic corpus prefix (identical across sizes for one seed),
+    # so the arm is size-independent. An unreachable rerank server is recorded
+    # as unmeasured -- the number is never fabricated.
+    if semantic:
+        rerank_callable: Any = provider.rerank
+        rerank_source = "stub" if rerank_url is None else "endpoint"
+    else:
+        rerank_callable = build_hash_embedder().rerank
+        rerank_source = "offline_hash_stub"
+    rerank_isolation = measure_rerank_isolation(
+        rerank_callable,
+        query_set,
+        [doc["content"] for doc in (first_size_docs or [])[:RERANK_WINDOW_DOCS]],
+        rerank_source=rerank_source,
+        rerank_url=rerank_url,
+    )
+
     report = {
         "scenario": {
             "label": SCENARIO_LABEL,
@@ -759,6 +1187,18 @@ def run_bench(
             "quick": quick,
         },
         "runs": runs,
+        "evidence_arms": {
+            "rerank_isolation": rerank_isolation,
+            "rerank_depth_curve": {
+                "depths": list(RERANK_DEPTH_LADDER),
+                "per_size": evidence_curve,
+            },
+            "find_related_ann": {
+                "nprobe": FIND_RELATED_NPROBE,
+                "pool_cap": FIND_RELATED_POOL_CAP,
+                "per_size": evidence_ann,
+            },
+        },
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     if json_out is not None:

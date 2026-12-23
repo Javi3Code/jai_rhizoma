@@ -23,12 +23,29 @@ import pytest
 BENCH_DIR = Path(__file__).resolve().parent
 REPO_ROOT = BENCH_DIR.parent
 sys.path.append(str(BENCH_DIR))
+# The shared offline scrub list lives in tests/_offline_env.py; the bench
+# tests iterate it so the instrument -- and its evidence arms -- never let a
+# leftover host variable decide a run.
+sys.path.append(str(REPO_ROOT / "tests"))
+
+from _offline_env import OFFLINE_RETRIEVER_ENV  # noqa: E402
 
 from local_perf_bench import (  # noqa: E402
     DEFAULT_SIZES,
+    FIND_RELATED_NPROBE,
+    FIND_RELATED_POOL_CAP,
+    RERANK_DEPTH_LADDER,
+    RERANK_WINDOW_DOCS,
     _bench_gaia_cap,
+    _cap_corpus_rows,
     build_hash_embedder,
     build_parser,
+    build_queries,
+    build_store_observations,
+    build_synthetic_corpus,
+    measure_find_related_ann,
+    measure_rerank_depth_curve,
+    measure_rerank_isolation,
     percentile,
     resolve_endpoint,
     run_bench,
@@ -57,7 +74,10 @@ _ENDPOINT_ENV_VARS = (
 
 
 def _clean_env(extra=None):
-    env = {k: v for k, v in os.environ.items() if k not in _ENDPOINT_ENV_VARS}
+    # The endpoint knobs AND the shared retriever scrub list from
+    # tests/_offline_env.py: a leftover variable must never decide a run.
+    scrub = set(_ENDPOINT_ENV_VARS) | set(OFFLINE_RETRIEVER_ENV)
+    env = {k: v for k, v in os.environ.items() if k not in scrub}
     env.update(extra or {})
     return env
 
@@ -738,6 +758,10 @@ def _stable(report):
         "generated_at", "p50_latency_ms", "p95_latency_ms", "mean_latency_ms",
         "peak_rss_bytes", "rss_growth_bytes", "cpu_user_seconds",
         "cpu_system_seconds", "seconds",
+        # The curve arm's printed table embeds the latency figures, so it is
+        # a clock-read field too; the recall numbers inside it are covered by
+        # the row-level keys, which are deterministic and stay compared.
+        "table",
     }
 
     def strip(value):
@@ -754,3 +778,213 @@ def test_cli_refuses_bad_sizes():
     """A non-positive or non-integer size is a loud refusal, exit code 2."""
     assert _run_cli(["--sizes", "0"]).returncode == 2
     assert _run_cli(["--sizes", "abc"]).returncode == 2
+
+
+# --- T1 evidence arms: rerank isolation, depth curve, find_related under ANN ----------------
+#
+# All three arms run offline and deterministically: the corpus and queries come
+# from the bench's own seeded generators, the semantic provider for the curve
+# and find_related arms is the bench's deterministic HashEmbedder (no network,
+# no key), and the rerank isolation arm uses whichever rerank path the run
+# actually configured -- the declared endpoint, the disclosed stub, or the
+# offline hash stub. A dead rerank server is recorded as unmeasured, never as
+# a fabricated number.
+
+
+def test_rerank_isolation_offline_stub_is_measured():
+    """The isolated rerank arm times the rerank call alone, offline.
+
+    With no rerank server the bench's deterministic offline stub
+    (``HashEmbedder.rerank``, the cosine hook) is the rerank path that exists;
+    the arm measures it and says so -- never a fabricated endpoint number.
+    """
+    embedder = build_hash_embedder()
+    queries = build_queries(5, 42)
+    window = [doc["content"] for doc in build_synthetic_corpus(30, 42)[:RERANK_WINDOW_DOCS]]
+    arm = measure_rerank_isolation(
+        embedder.rerank, queries, window,
+        rerank_source="offline_hash_stub", rerank_url=None,
+    )
+    assert arm["measured"] is True
+    assert arm["rerank_source"] == "offline_hash_stub"
+    assert arm["rerank_url"] is None
+    assert arm["queries"] == 5
+    assert arm["window_docs"] == RERANK_WINDOW_DOCS
+    assert arm["p50_latency_ms"] >= 0.0
+    assert arm["p50_latency_ms"] <= arm["p95_latency_ms"]
+    assert arm["mean_latency_ms"] >= 0.0
+
+
+def test_rerank_isolation_unmeasured_when_rerank_unreachable():
+    """A dead rerank server is recorded as unmeasured -- no fabricated number.
+
+    The arm probes the rerank call once; when it raises, the arm reports
+    ``measured: false`` with the reason and ``None`` latencies. This is the
+    honest marker for "no reachable server": the number is never invented.
+    """
+    def dead_rerank(query, docs):
+        raise ConnectionError("connection refused")
+
+    arm = measure_rerank_isolation(
+        dead_rerank, ["token bucket", "rate limit"], ["memory vector"],
+        rerank_source="endpoint", rerank_url="http://127.0.0.1:1/v1",
+    )
+    assert arm["measured"] is False
+    assert "ConnectionError" in arm["reason"]
+    assert arm["p50_latency_ms"] is None
+    assert arm["p95_latency_ms"] is None
+    assert arm["mean_latency_ms"] is None
+    assert arm["rerank_url"] == "http://127.0.0.1:1/v1"
+
+
+def test_rerank_depth_curve_rows_table_and_reference():
+    """The depth curve: one row per depth, a table, and the depth-20 reference.
+
+    recall@1 is top-1 agreement with the shipped default depth (20), so the
+    reference row is 1.0 by construction -- disclosed, not hidden. The rows
+    carry warm p50/p95 latency over the bench's own scenario.
+    """
+    from local_store import LocalStore
+
+    with tempfile.TemporaryDirectory() as scratch:
+        store = LocalStore(Path(scratch) / "store.sqlite3")
+        store.write(build_store_observations(build_synthetic_corpus(300, 42)))
+        queries = build_queries(8, 42)
+        curve = measure_rerank_depth_curve(store, queries, top_k=5)
+        rows = curve["rows"]
+        assert [row["rerank_depth"] for row in rows] == list(RERANK_DEPTH_LADDER)
+        for row in rows:
+            assert 0.0 <= row["recall_at_1"] <= 1.0
+            assert row["queries"] == 8
+            assert row["p50_latency_ms"] >= 0.0
+            assert row["p95_latency_ms"] >= row["p50_latency_ms"]
+            assert row["mean_latency_ms"] >= 0.0
+        # The reference (shipped default depth 20) agrees with itself.
+        assert rows[-1]["rerank_depth"] == 20
+        assert rows[-1]["recall_at_1"] == 1.0
+        # The printed table: one header line plus one line per depth.
+        lines = [line for line in curve["table"].splitlines() if line.strip()]
+        assert len(lines) == len(RERANK_DEPTH_LADDER) + 1
+        assert "rerank_depth" in lines[0] and "recall@1" in lines[0]
+        store.close()
+
+
+def test_find_related_ann_arm_off_vs_on():
+    """The find_related arm times warm latency with ANN off vs on (nprobe=8).
+
+    Both arms answer the same queries over the same seeded corpus; the report
+    pairs the latencies with recall@1 against the exact scan (the
+    ann_onoff_bench approach) and discloses that the ANN actually engaged.
+    """
+    from local_store import LocalStore
+
+    with tempfile.TemporaryDirectory() as scratch:
+        store = LocalStore(Path(scratch) / "store.sqlite3")
+        store.write(build_store_observations(build_synthetic_corpus(300, 42)))
+        queries = build_queries(6, 42)
+        arm = measure_find_related_ann(store, queries, top_k=5)
+        assert arm["nprobe"] == FIND_RELATED_NPROBE == 8
+        assert arm["pool"] == 300
+        assert arm["pool_capped"] is False
+        assert arm["ann_engaged"] is True
+        assert 0.0 <= arm["recall_at_1"] <= 1.0
+        for side in ("ann_off", "ann_on"):
+            assert arm[side]["queries"] == 6
+            assert arm[side]["p50_latency_ms"] >= 0.0
+            assert arm[side]["p95_latency_ms"] >= arm[side]["p50_latency_ms"]
+            assert arm[side]["mean_latency_ms"] >= 0.0
+        assert arm["ann_on"]["nprobe"] == 8
+        store.close()
+
+
+def test_find_related_ann_pool_cap_is_disclosed():
+    """Above the cap the arm measures the first cap rows and says so.
+
+    The pure-Python IVF build is O(k*n*d); the cap keeps the arm feasible at
+    the bench's larger sizes, and the report discloses the capped pool rather
+    than passing it off as the full one.
+    """
+    rows = [{"id": i, "title": f"t{i}", "content": f"c{i}"} for i in range(25)]
+    capped_rows, capped = _cap_corpus_rows(rows, 10)
+    assert capped is True
+    assert len(capped_rows) == 10
+    assert capped_rows[0]["id"] == 0
+    small_rows, small_capped = _cap_corpus_rows(rows[:5], 10)
+    assert small_capped is False
+    assert len(small_rows) == 5
+
+
+def test_run_bench_report_carries_evidence_arms():
+    """The offline report carries all three arms, additively, with structure."""
+    report = run_bench(
+        sizes=(300,), queries=5, seed=42, top_k=5,
+        json_out=None, embed_url=None, rerank_url=None,
+    )
+    arms = report["evidence_arms"]
+    assert set(arms) == {"rerank_isolation", "rerank_depth_curve", "find_related_ann"}
+    # Arm 1: offline, the deterministic stub is the rerank path.
+    isolation = arms["rerank_isolation"]
+    assert isolation["measured"] is True
+    assert isolation["rerank_source"] == "offline_hash_stub"
+    assert isolation["window_docs"] == RERANK_WINDOW_DOCS
+    # Arm 2: one curve per size, rows for the ladder, a table.
+    curve = arms["rerank_depth_curve"]["per_size"]["300"]
+    assert [row["rerank_depth"] for row in curve["rows"]] == list(RERANK_DEPTH_LADDER)
+    assert curve["table"]
+    # Arm 3: off vs on at nprobe=8, ANN engaged at this pool size.
+    ann = arms["find_related_ann"]["per_size"]["300"]
+    assert ann["nprobe"] == 8
+    assert ann["ann_engaged"] is True
+    assert ann["pool"] == 300
+    # The existing arms and their output are intact: the report still carries
+    # the same top-level shape and the offline arm label.
+    assert report["arm"] == "offline_keyword"
+    assert set(report["runs"][0]["cache_states"]) == {"cold", "warm"}
+
+
+def test_rerank_isolation_semantic_stub_source(fake_openai_server):
+    """Semantic mode without --rerank-url: the stub is the rerank path, disclosed."""
+    url = f"http://127.0.0.1:{fake_openai_server.server_port}/v1"
+    report = run_bench(
+        sizes=(200,), queries=3, seed=42, top_k=5,
+        json_out=None, embed_url=url, rerank_url=None,
+    )
+    isolation = report["evidence_arms"]["rerank_isolation"]
+    assert isolation["measured"] is True
+    assert isolation["rerank_source"] == "stub"
+    # The stub is the only rerank path: no rerank request reached the server.
+    assert fake_openai_server.state["rerank_requests"] == 0
+
+
+def test_rerank_isolation_endpoint_measured(fake_openai_server):
+    """Semantic mode with --rerank-url: the real rerank POST is timed alone."""
+    url = f"http://127.0.0.1:{fake_openai_server.server_port}/v1"
+    report = run_bench(
+        sizes=(200,), queries=3, seed=42, top_k=5,
+        json_out=None, embed_url=url, rerank_url=url,
+    )
+    isolation = report["evidence_arms"]["rerank_isolation"]
+    assert isolation["measured"] is True
+    assert isolation["rerank_source"] == "endpoint"
+    assert isolation["rerank_url"] == url
+    assert isolation["p50_latency_ms"] >= 0.0
+    # The arm really issued rerank requests through the shipped provider.
+    assert fake_openai_server.state["rerank_requests"] > 0
+
+
+def test_evidence_arms_are_deterministic_across_runs():
+    """Same seed -> same evidence-arm structure and recall numbers.
+
+    The recall figures are repeatable (seeded inputs, seeded ANN); the latency
+    figures are machine measurements and are stripped before comparison, the
+    same posture the existing determinism test takes.
+    """
+    first = run_bench(
+        sizes=(300,), queries=5, seed=42, top_k=5,
+        json_out=None, embed_url=None, rerank_url=None,
+    )
+    second = run_bench(
+        sizes=(300,), queries=5, seed=42, top_k=5,
+        json_out=None, embed_url=None, rerank_url=None,
+    )
+    assert _stable(first["evidence_arms"]) == _stable(second["evidence_arms"])
