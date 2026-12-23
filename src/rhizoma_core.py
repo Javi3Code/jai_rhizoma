@@ -27,7 +27,12 @@ from provider_config import (
     missing_semantic_provider_message,
     resolve_strict_mode,
 )
-from stores import EmbeddingStore, RerankStore, resolve_rerank_cache_path
+from stores import (
+    EmbeddingStore,
+    RerankStore,
+    resolve_ann_sidecar_path,
+    resolve_rerank_cache_path,
+)
 from fusion import RRFFusion, WeightedFusion
 from parallel_scoring import (
     MIN_PARALLEL_ITEMS,
@@ -617,7 +622,8 @@ class SmartRetrieval:
                 scanned (cells, scored count, pool size). The index is
                 cached on the retriever keyed by the pool's content
                 fingerprint, so repeated searches over one pool build it
-                once; it is derived data and is never persisted. The recall
+                once; it is derived data and is persisted only when the opt-in
+                sidecar path resolves (T5 follow-up). The recall
                 cost of the approximation is measured, not assumed: see
                 ``bench/ann_parity_bench.py``.
         """
@@ -875,7 +881,9 @@ class SmartRetrieval:
         fusion/rerank/tier stages downstream. The index is cached on the
         retriever keyed by the pool's float64 content fingerprint, so repeated
         searches over one pool build it once; a new pool replaces the entry.
-        It is derived data: never persisted.
+        It is derived data: persisted only when the opt-in sidecar path
+        resolves (T5 follow-up), and never persisted otherwise -- the default
+        path does no I/O.
         """
         if not self.ann or n <= self.ann_min_pool:
             return self._score_candidate_pool(query_vec, doc_vecs, n)
@@ -884,7 +892,22 @@ class SmartRetrieval:
         vecs = doc_vecs[:n]
         key = pool_fingerprint(vecs)
         if self._ann_cache is None or self._ann_cache[0] != key:
-            self._ann_cache = (key, IvfAnnIndex(vecs, k=self.ann_k))
+            # T5 follow-up (wiring): the opt-in build-cost persistence. The
+            # sidecar resolves from ``RHIZOMA_ANN_SIDECAR_PATH``, or the
+            # embedding cache's directory when that is unset; ``None`` -- the
+            # shipped default -- hands ``IvfAnnIndex`` no sidecar, so the
+            # default ANN path stays byte-identical and does no I/O.
+            self._ann_cache = (
+                key,
+                IvfAnnIndex(
+                    vecs,
+                    k=self.ann_k,
+                    sidecar_path=resolve_ann_sidecar_path(
+                        os.environ.get("RHIZOMA_ANN_SIDECAR_PATH"),
+                        embedding_cache_path=getattr(self.store, "cache_path", None),
+                    ),
+                ),
+            )
         index = self._ann_cache[1]
         nprobe = self.ann_nprobe
         if nprobe is None:
