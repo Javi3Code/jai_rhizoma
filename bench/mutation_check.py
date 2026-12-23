@@ -44,6 +44,19 @@ Design rules:
     from the denominator.
 
   Score = ``killed / (killed + survived)``; ``None`` when nothing was scored.
+* **Documented-equivalent allowlist** (:data:`ALLOWED_EQUIVALENTS`): a module
+  stem -> set of exact mutant site keys ``"line:col:operator"`` for mutants
+  proven semantically equivalent to the original (each entry cites its
+  adjudication in ``docs/benchmark.md``). When such a mutant *survives*, the
+  report splits survivors into ``documented_equivalent_survivors`` and
+  ``true_survivors`` and reports the score both ways: the raw
+  ``mutation_score`` (``killed / scored``) and the ``adjusted_mutation_score``
+  (``killed / (scored - allowlisted survivors)``). The allowlist only
+  re-labels documented equivalents: it never hides a survivor (the full
+  ``survivors`` list is unchanged), never counts an allowlisted survivor as
+  killed, and never covers a site it does not name exactly. With no
+  allowlisted survivor present the report shape is unchanged apart from the
+  new fields.
 * **Baseline guard.** Before any mutant runs, the focused target is run once
   against the *unmutated* temp copy. If the baseline itself fails, the run
   aborts (exit 2) instead of scoring mutants against a broken harness.
@@ -101,6 +114,22 @@ STATUS_KILLED = "killed"
 STATUS_SURVIVED = "survived"
 STATUS_TIMEOUT = "timeout"
 STATUS_INVALID = "invalid"
+
+# Documented genuine equivalent mutants: module stem -> exact mutant site keys
+# ``"line:col:operator"`` (the id suffix after the module stem). An entry here
+# is a survivor the harness re-labels as documented-equivalent; it is never
+# hidden and never counted as killed. Keying is exact: a different line, col
+# or operator at the same site is NOT covered. Each entry cites its
+# adjudication in docs/benchmark.md.
+ALLOWED_EQUIVALENTS: Dict[str, frozenset] = {
+    # ``top_k <= 0`` -> ``<`` in ``_search_list``: both forms return ``[]``
+    # for 0, negative and ``None`` (docs/benchmark.md §28.2).
+    # ``len(scored) > top_k`` -> ``>=`` in ``_indexed_selection``: the
+    # ``nsmallest`` ``n >= size`` shortcut is the same stable sort, so the
+    # mutant is semantically identical (docs/benchmark.md §45; same-site
+    # precedent 993de1a at then-line 434).
+    "candidate_store": frozenset({"251:41:cmp_flip", "440:7:cmp_flip"}),
+}
 
 
 class MutationCheckError(RuntimeError):
@@ -408,16 +437,46 @@ def wilson_interval(killed: int, n: int, z: float = Z_95) -> Optional[Tuple[floa
     return lower, upper
 
 
-def summarize(results: Sequence[MutantResult]) -> Dict[str, object]:
+def mutant_site_key(mutant: Mutant) -> str:
+    """Exact site key for the allowlist: ``"line:col:operator"``."""
+    return f"{mutant.line}:{mutant.col}:{mutant.operator}"
+
+
+def is_documented_equivalent(module_rel: str, mutant: Mutant) -> bool:
+    """True when ``(module stem, site key)`` is in :data:`ALLOWED_EQUIVALENTS`.
+
+    Keying is exact: a different line, col or operator is not covered.
+    """
+    stem = Path(module_rel).stem
+    return mutant_site_key(mutant) in ALLOWED_EQUIVALENTS.get(stem, frozenset())
+
+
+def _survivor_entry(result: MutantResult) -> Dict[str, object]:
+    return {
+        "id": result.mutant.id,
+        "line": result.mutant.line,
+        "col": result.mutant.col,
+        "operator": result.mutant.operator,
+    }
+
+
+def summarize(results: Sequence[MutantResult],
+              allowlist: Optional[Dict[str, frozenset]] = None) -> Dict[str, object]:
     """Counts + score + Wilson interval. ``invalid`` and ``timeout`` mutants
-    are reported but excluded from the score denominator."""
+    are reported but excluded from the score denominator.
+
+    When ``allowlist`` (module stem -> exact site keys) is given, surviving
+    mutants whose site it names are split out as documented equivalents and
+    the score is additionally reported adjusted: ``killed / (scored -
+    allowlisted survivors)``. The raw score, the full survivor count and the
+    ``survived`` count are never altered by the allowlist."""
     counts = {STATUS_KILLED: 0, STATUS_SURVIVED: 0, STATUS_TIMEOUT: 0, STATUS_INVALID: 0}
     for result in results:
         counts[result.status] += 1
     scored = counts[STATUS_KILLED] + counts[STATUS_SURVIVED]
     score = (counts[STATUS_KILLED] / scored) if scored else None
     interval = wilson_interval(counts[STATUS_KILLED], scored)
-    return {
+    summary: Dict[str, object] = {
         "killed": counts[STATUS_KILLED],
         "survived": counts[STATUS_SURVIVED],
         "timeout": counts[STATUS_TIMEOUT],
@@ -430,6 +489,20 @@ def summarize(results: Sequence[MutantResult]) -> Dict[str, object]:
             else None
         ),
     }
+    if allowlist is not None:
+        documented = [
+            r for r in results
+            if r.status == STATUS_SURVIVED
+            and mutant_site_key(r.mutant)
+            in allowlist.get(Path(r.mutant.module).stem, frozenset())
+        ]
+        adjusted_scored = scored - len(documented)
+        adjusted = (counts[STATUS_KILLED] / adjusted_scored) if adjusted_scored else None
+        summary["adjusted_scored"] = adjusted_scored
+        summary["adjusted_mutation_score"] = (
+            round(adjusted, 6) if adjusted is not None else None
+        )
+    return summary
 
 
 # --- execution ---------------------------------------------------------------------
@@ -518,22 +591,18 @@ def run_module(
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
-    summary = summarize(results)
+    summary = summarize(results, allowlist=ALLOWED_EQUIVALENTS)
+    survivors = [r for r in results if r.status == STATUS_SURVIVED]
+    documented = [
+        r for r in survivors if is_documented_equivalent(module_rel, r.mutant)
+    ]
+    documented_ids = {r.mutant.id for r in documented}
     report: Dict[str, object] = {
         "module": module_rel,
         "generated": generated,
         "sampled": len(mutants),
         **summary,
-        "survivors": [
-            {
-                "id": r.mutant.id,
-                "line": r.mutant.line,
-                "col": r.mutant.col,
-                "operator": r.mutant.operator,
-            }
-            for r in results
-            if r.status == STATUS_SURVIVED
-        ],
+        "survivors": [_survivor_entry(r) for r in survivors],
         "mutants": [
             {
                 "id": r.mutant.id,
@@ -543,6 +612,15 @@ def run_module(
                 "status": r.status,
             }
             for r in results
+        ],
+        # The split re-labels documented equivalents; it never hides them:
+        # ``survivors`` above stays the full list.
+        "documented_equivalent_survivors": [
+            _survivor_entry(r) for r in documented
+        ],
+        "true_survivors": [
+            _survivor_entry(r) for r in survivors
+            if r.mutant.id not in documented_ids
         ],
     }
     return report, results
@@ -636,7 +714,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "max_mutants_per_module": args.max_mutants,
         "test_target": args.test_target,
         "modules": reports,
-        "totals": summarize(all_results),
+        "totals": summarize(all_results, allowlist=ALLOWED_EQUIVALENTS),
     }
     text = json.dumps(report, indent=2)
     if args.out:

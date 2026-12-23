@@ -12,7 +12,10 @@ These tests pin the harness contract, not retrieval quality:
 * a timeout is reported as not-run, never silently as killed or survived;
 * invalid (non-compiling) mutants are excluded from the score denominator;
 * the run cleans up its temp directories;
-* the CLI emits the documented JSON shape and refuses modules outside ``src/``.
+* the CLI emits the documented JSON shape and refuses modules outside ``src/``;
+* the documented-equivalent allowlist (T14) splits survivors into
+  documented-equivalent vs true, reports the score both ways, never hides a
+  survivor, and is keyed exactly (a different site is not covered).
 
 The synthetic runs execute real pytest subprocesses against a temp copy of the
 sources; nothing here touches the repository tree.
@@ -427,12 +430,27 @@ def test_cli_json_shape(tmp_path):
         "module", "generated", "sampled", "killed", "survived", "timeout",
         "invalid", "scored", "mutation_score", "wilson_95", "survivors",
         "mutants",
+        # T14 additions: present even when no allowlisted survivor exists.
+        "documented_equivalent_survivors", "true_survivors",
+        "adjusted_scored", "adjusted_mutation_score",
     ):
         assert key in module, key
     assert module["killed"] == 2
     assert module["survived"] == 2
+    # No allowlisted survivor in the synthetic run: the split is empty vs the
+    # full survivor list and the adjusted score equals the raw score.
+    assert module["documented_equivalent_survivors"] == []
+    assert [s["id"] for s in module["true_survivors"]] == [
+        s["id"] for s in module["survivors"]
+    ]
+    assert module["adjusted_scored"] == module["scored"]
+    assert module["adjusted_mutation_score"] == module["mutation_score"]
     assert report["totals"]["killed"] == 2
     assert report["totals"]["survived"] == 2
+    # Totals carry the same new fields; with no allowlisted survivor the
+    # adjusted denominator equals the raw one.
+    assert report["totals"]["adjusted_scored"] == report["totals"]["scored"]
+    assert report["totals"]["adjusted_mutation_score"] == report["totals"]["mutation_score"]
 
 
 def test_cli_out_writes_file(tmp_path):
@@ -488,3 +506,145 @@ def test_harness_never_writes_to_the_repo(tmp_path):
     )
     after = {p: p.read_bytes() for p in sorted(repo.rglob("*")) if p.is_file()}
     assert before == after
+
+
+# --- T14: documented-equivalent allowlist ------------------------------------
+
+def _synth_result(module: str, line: int, col: int, operator: str, status: str):
+    mutant = mc.Mutant(
+        id=f"{Path(module).stem}:{line}:{col}:{operator}",
+        module=module, line=line, col=col, operator=operator, source="",
+    )
+    return mc.MutantResult(mutant=mutant, status=status)
+
+
+def test_allowlist_names_the_two_documented_candidate_store_equivalents():
+    """The shipped allowlist carries exactly the two adjudicated mutants and
+    nothing else; each site key is exact (line:col:operator)."""
+    assert mc.ALLOWED_EQUIVALENTS["candidate_store"] == frozenset(
+        {"251:41:cmp_flip", "440:7:cmp_flip"}
+    )
+    assert set(mc.ALLOWED_EQUIVALENTS) == {"candidate_store"}
+
+
+def test_summarize_splits_survivors_and_reports_both_scores():
+    """One allowlisted survivor + one true survivor: the raw score counts the
+    allowlisted survivor as survived (never killed), the adjusted score
+    removes it from the denominator only."""
+    results = [
+        _synth_result("src/candidate_store.py", 1, 0, "cmp_flip", "killed"),
+        _synth_result("src/candidate_store.py", 2, 0, "cmp_flip", "killed"),
+        _synth_result("src/candidate_store.py", 440, 7, "cmp_flip", "survived"),
+        _synth_result("src/candidate_store.py", 99, 3, "bool_swap", "survived"),
+    ]
+    summary = mc.summarize(results, allowlist=mc.ALLOWED_EQUIVALENTS)
+    assert summary["killed"] == 2
+    assert summary["survived"] == 2  # unchanged: never hidden, never killed
+    assert summary["scored"] == 4
+    assert summary["mutation_score"] == pytest.approx(0.5)
+    assert summary["adjusted_scored"] == 3
+    assert summary["adjusted_mutation_score"] == pytest.approx(2 / 3)
+
+
+def test_summarize_without_allowlist_keeps_the_previous_shape():
+    """Preservation: ``summarize`` with no allowlist emits exactly the old
+    fields -- no adjusted keys, no split."""
+    results = [
+        _synth_result("src/candidate_store.py", 440, 7, "cmp_flip", "survived"),
+        _synth_result("src/candidate_store.py", 1, 0, "cmp_flip", "killed"),
+    ]
+    summary = mc.summarize(results)
+    assert set(summary) == {
+        "killed", "survived", "timeout", "invalid", "scored",
+        "mutation_score", "wilson_95",
+    }
+    assert summary["mutation_score"] == pytest.approx(0.5)
+
+
+def test_non_allowlisted_survivor_still_counts_as_true():
+    """A survivor at a site the allowlist does not name stays a true survivor
+    and keeps dragging the raw score down."""
+    results = [
+        _synth_result("src/candidate_store.py", 1, 0, "cmp_flip", "killed"),
+        _synth_result("src/candidate_store.py", 500, 2, "cmp_flip", "survived"),
+    ]
+    summary = mc.summarize(results, allowlist=mc.ALLOWED_EQUIVALENTS)
+    assert summary["adjusted_scored"] == 2
+    assert summary["adjusted_mutation_score"] == pytest.approx(0.5)
+    assert summary["mutation_score"] == pytest.approx(0.5)
+
+
+def test_allowlist_is_keyed_exactly():
+    """A different line, col or operator at the same site is NOT covered, and
+    the same site in a different module is NOT covered."""
+    exact = _synth_result("src/candidate_store.py", 440, 7, "cmp_flip", "survived")
+    assert mc.is_documented_equivalent("src/candidate_store.py", exact.mutant)
+    for line, col, op in ((440, 8, "cmp_flip"), (441, 7, "cmp_flip"),
+                          (440, 7, "bool_swap"), (251, 42, "cmp_flip")):
+        other = _synth_result("src/candidate_store.py", line, col, op, "survived")
+        assert not mc.is_documented_equivalent("src/candidate_store.py", other.mutant), \
+            (line, col, op)
+    # Same site key, different module stem: not covered.
+    twin = _synth_result("src/other_store.py", 440, 7, "cmp_flip", "survived")
+    assert not mc.is_documented_equivalent("src/other_store.py", twin.mutant)
+    # summarize agrees: the near-miss survivor is not split out.
+    summary = mc.summarize(
+        [_synth_result("src/candidate_store.py", 440, 8, "cmp_flip", "survived"),
+         _synth_result("src/candidate_store.py", 1, 0, "cmp_flip", "killed")],
+        allowlist=mc.ALLOWED_EQUIVALENTS,
+    )
+    assert summary["adjusted_scored"] == 2
+    assert summary["adjusted_mutation_score"] == pytest.approx(0.5)
+
+
+def test_all_survivors_allowlisted_adjusted_score_is_none():
+    """When every scored mutant is an allowlisted survivor the adjusted
+    denominator is 0 and the adjusted score is None -- never a division by
+    zero and never a fabricated 1.0."""
+    results = [
+        _synth_result("src/candidate_store.py", 440, 7, "cmp_flip", "survived"),
+        _synth_result("src/candidate_store.py", 251, 41, "cmp_flip", "survived"),
+    ]
+    summary = mc.summarize(results, allowlist=mc.ALLOWED_EQUIVALENTS)
+    assert summary["mutation_score"] == 0.0
+    assert summary["adjusted_scored"] == 0
+    assert summary["adjusted_mutation_score"] is None
+
+
+def test_run_module_report_splits_allowlisted_survivor(tmp_path):
+    """End to end through ``run_module``: a tiny module whose stem is
+    allowlisted for one of its own survivor sites gets the split, both
+    scores, and the full survivor list preserved."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    # ``pick``'s ``==`` site is killed; ``clamp``'s ``<`` site survives and is
+    # allowlisted under the tiny_mod stem; ``clamp``'s ``>`` site survives and
+    # is NOT allowlisted.
+    (repo / "src" / "tiny_mod.py").write_text(TINY_SRC)
+    (repo / "tests" / "test_tiny.py").write_text(TINY_TEST)
+    allowlist = {"tiny_mod": frozenset({"8:7:cmp_flip"})}  # the ``v < lo`` site
+    original = mc.ALLOWED_EQUIVALENTS
+    mc.ALLOWED_EQUIVALENTS.clear()
+    mc.ALLOWED_EQUIVALENTS.update(allowlist)
+    try:
+        report, _ = mc.run_module(
+            "src/tiny_mod.py", "tests/test_tiny.py", seed=0, max_mutants=10,
+            timeout=60, repo_root=repo,
+        )
+    finally:
+        mc.ALLOWED_EQUIVALENTS.clear()
+        mc.ALLOWED_EQUIVALENTS.update(original)
+    survivor_ids = {s["id"] for s in report["survivors"]}
+    assert len(survivor_ids) == 2  # never hidden
+    documented = {s["id"] for s in report["documented_equivalent_survivors"]}
+    true = {s["id"] for s in report["true_survivors"]}
+    assert documented == {"tiny_mod:8:7:cmp_flip"}
+    assert true == survivor_ids - documented
+    assert documented | true == survivor_ids  # a partition, nothing lost
+    assert report["survived"] == 2
+    assert report["killed"] == 2
+    assert report["mutation_score"] == pytest.approx(0.5)
+    assert report["adjusted_scored"] == 3
+    assert report["adjusted_mutation_score"] == pytest.approx(2 / 3)
