@@ -10,11 +10,14 @@ either as a library import or through ``python -m cache_maintenance``.
 What it maintains, and what it refuses:
 
 * the target is ``EmbeddingStore``'s shape: a flat ``{hash: vector}`` JSON
-  snapshot at ``path`` plus its ``.journal`` sibling (JSONL ``{"k": ..., "v":
-  ...}`` lines). The journal filename and the journal line grammar are the
-  store's own -- this module reuses ``stores.EMBED_CACHE_JOURNAL_SUFFIX`` and
-  ``stores._JsonFileCache._parse_journal_line`` so maintenance can never drift
-  from what the retrieval path wrote;
+  snapshot at ``path`` carrying an additive top-level ``sidecar_version`` stamp
+  (T16), plus its ``.journal`` sibling (JSONL ``{"k": ..., "v": ...}`` lines
+  whose first line is the same stamp as a header). The journal filename, the
+  journal line grammar and the stamp are the store's own -- this module reuses
+  ``stores.EMBED_CACHE_JOURNAL_SUFFIX``, ``stores._JsonFileCache._parse_journal_line``
+  and ``stores._JsonFileCache._is_journal_header`` so maintenance can never
+  drift from what the retrieval path wrote; the stamp is metadata, never counted
+  as a cache entry and never reported as an invalid vector;
 * a versioned sidecar shape (the ``rerank.json`` family: an object carrying an
   integer ``version`` and an ``entries`` object) is refused loudly by
   ``compact_cache``: folding journal vectors into it, or counting its top-level
@@ -109,11 +112,19 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from stores import EMBED_CACHE_JOURNAL_SUFFIX, _JsonFileCache
+from stores import (
+    EMBED_CACHE_JOURNAL_SUFFIX,
+    EMBED_SIDECAR_VERSION_KEY,
+    _JsonFileCache,
+)
 
 # The journal line grammar is the store's own contract: reuse its parser so a
 # valid/torn judgement here can never drift from what the retrieval path wrote.
 _parse_journal_line = _JsonFileCache._parse_journal_line
+# The journal header (the additive version stamp) is the store's own contract
+# too: reuse its header check so maintenance skips the stamp exactly as the
+# retrieval path's loader does.
+_is_journal_header = _JsonFileCache._is_journal_header
 
 
 class CacheMaintenanceError(Exception):
@@ -131,6 +142,16 @@ def _is_numeric_vector(value: Any) -> bool:
         isinstance(item, (int, float)) and not isinstance(item, bool)
         for item in value
     )
+
+
+def _entry_count(entries: Dict[str, Any]) -> int:
+    """The number of cache entries, excluding the additive version stamp.
+
+    T16 stamped every snapshot with a top-level ``sidecar_version`` key; the
+    stamp is metadata, not a cached vector, so it is never counted as an entry
+    and never reported as an invalid vector.
+    """
+    return sum(1 for key in entries if key != EMBED_SIDECAR_VERSION_KEY)
 
 
 def _is_versioned_envelope(loaded: Dict[str, Any]) -> bool:
@@ -213,6 +234,10 @@ def _read_journal(
     for line in text.splitlines():
         if not line.strip():
             continue
+        if _is_journal_header(line):
+            # The version stamp is a header line, not an entry and not a torn
+            # line: metadata, skipped exactly as the store's loader skips it.
+            continue
         lines += 1
         record = _parse_journal_line(line)
         if record is None:
@@ -260,7 +285,7 @@ def cache_stats(path: Any) -> CacheStats:
     """
     target = Path(str(path))
     present, size, status, reason, loaded = _read_snapshot(target)
-    entries = len(loaded) if loaded is not None else 0
+    entries = _entry_count(loaded) if loaded is not None else 0
     (
         j_present,
         j_size,
@@ -360,7 +385,9 @@ def verify_cache(path: Any) -> CacheReport:
         effective[key] = value
 
     invalid = sorted(
-        key for key, value in effective.items() if not _is_numeric_vector(value)
+        key
+        for key, value in effective.items()
+        if key != EMBED_SIDECAR_VERSION_KEY and not _is_numeric_vector(value)
     )
     dims = tuple(
         sorted(
@@ -369,9 +396,9 @@ def verify_cache(path: Any) -> CacheReport:
     )
     return CacheReport(
         path=str(target),
-        snapshot_entries=len(snapshot),
+        snapshot_entries=_entry_count(snapshot),
         journal_records=len(records),
-        entries=len(effective),
+        entries=_entry_count(effective),
         torn_lines=torn,
         shadowed_keys=tuple(sorted(shadowed)),
         repeated_keys=tuple(sorted(repeated)),
@@ -469,10 +496,10 @@ def compact_cache(path: Any) -> CompactReport:
             path=str(target),
             no_op=True,
             reason="journal absent" if not j_present else "journal has no lines",
-            snapshot_entries_before=len(snapshot),
+            snapshot_entries_before=_entry_count(snapshot),
             journal_lines_folded=0,
             journal_torn_lines=0,
-            entries_after=len(snapshot),
+            entries_after=_entry_count(snapshot),
             bytes_before=snapshot_bytes + journal_bytes,
             bytes_after=snapshot_bytes,
             journal_removed=False,
@@ -481,6 +508,8 @@ def compact_cache(path: Any) -> CompactReport:
     effective = dict(snapshot)
     for key, value in records:
         effective[key] = value
+    # The folded snapshot keeps the additive version stamp (it is still a v1
+    # snapshot); only the entry counts below exclude it.
     payload = _serialize_snapshot(effective)
 
     # Same directory (a rename across filesystems is not atomic) and a name no
@@ -520,10 +549,10 @@ def compact_cache(path: Any) -> CompactReport:
         path=str(target),
         no_op=False,
         reason=removal_reason,
-        snapshot_entries_before=len(snapshot),
+        snapshot_entries_before=_entry_count(snapshot),
         journal_lines_folded=j_lines,
         journal_torn_lines=torn,
-        entries_after=len(effective),
+        entries_after=_entry_count(effective),
         bytes_before=snapshot_bytes + journal_bytes,
         bytes_after=len(payload),
         journal_removed=journal_removed,
@@ -629,7 +658,7 @@ def reset_cache(path: Any, *, backup_path: Optional[Any] = None) -> ResetReport:
     effective = dict(snapshot)
     for key, value in records:
         effective[key] = value
-    entries_removed = len(effective)
+    entries_removed = _entry_count(effective)
 
     backup_dest: Optional[Path] = None
     backup_journal_dest: Optional[Path] = None

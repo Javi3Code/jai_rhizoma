@@ -60,12 +60,16 @@ kind                 owner                       shape                         k
                       manifest.json``)             "invalidated",
                                                   "skipped_blank", "records",
                                                   "migrated_at"}``
-``embedding``        ``stores.EmbeddingStore``   flat ``{hash: vector}``     unversioned (no marker
-                     (cache snapshot)             snapshot, no marker
-``long_term``        ``memory_stack``            flat ``{id: row}``          unversioned (no marker
-                     (L2 long-term adapter)
-``embedding_journal`` ``stores.EmbeddingStore``  JSONL ``{"k": ..., "v": ...}`` unversioned (no marker)
-                     (cache journal)              lines
+``embedding``        ``stores.EmbeddingStore``   flat ``{hash: vector}``     1 (``EMBED_SIDECAR_VERSION``);
+                     (cache snapshot)             snapshot, additive          additive ``sidecar_version``
+                                                  ``sidecar_version: 1``      key; unversioned legacy
+                                                                             tolerated as v1
+``long_term``        ``memory_stack``            flat ``{id: row}``          1 (``LONG_TERM_VERSION``);
+                     (L2 long-term adapter)       + additive ``sidecar_       additive stamp; unversioned
+                                                  version: 1``                legacy tolerated as v1
+``embedding_journal`` ``stores.EmbeddingStore``  JSONL ``{"k": ..., "v":     1 (``EMBED_SIDECAR_VERSION``);
+                     (cache journal)              ...}``, header first        header first line; headerless
+                                                  line ``sidecar_version``     legacy tolerated as v1
 ``memory_graph``     ``memory_graph``            sqlite binary               1, read from the
                      (sqlite sidecar)                                   ``memory_graph_meta``
                                                                        table; never migrated
@@ -151,12 +155,17 @@ class SidecarKind:
 
     ``version_key`` is ``None`` for kinds that carry no version marker (they
     are reported as ``UNVERSIONED``); ``versions`` lists every stored version
-    this build knows, ascending; ``format`` is the storage the bytes are in.
+    this build knows, ascending; ``format`` is the storage the bytes are in;
+    ``tolerates_unversioned`` marks the kinds whose legacy stores carry no
+    marker yet: a missing marker reads as ``versions[0]`` instead of being
+    refused, so an existing unversioned store keeps working. An unknown
+    version is refused loudly for every kind, tolerant or not.
     """
 
     version_key: Optional[str]
     versions: Tuple[int, ...]
     format: str  # "json" | "jsonl" | "sqlite" | "blob"
+    tolerates_unversioned: bool = False
 
 
 SIDECAR_KINDS: Dict[str, SidecarKind] = {
@@ -179,12 +188,17 @@ SIDECAR_KINDS: Dict[str, SidecarKind] = {
     # rhizoma_cli migrate import manifest (memory-migration T2):
     # IMPORT_MANIFEST_VERSION = 1 under "version".
     "import_manifest": SidecarKind("version", (1,), "json"),
-    # stores.EmbeddingStore snapshot: a flat {hash: vector} dict, no marker.
-    "embedding": SidecarKind(None, (), "json"),
-    # memory_stack.LongTermMemoryAdapter: a flat {id: row} dict, no marker.
-    "long_term": SidecarKind(None, (), "json"),
-    # stores.EmbeddingStore journal: JSONL {"k": ..., "v": ...} lines, no marker.
-    "embedding_journal": SidecarKind(None, (), "jsonl"),
+    # stores.EmbeddingStore snapshot: a flat {hash: vector} dict. T16 added an
+    # additive ``sidecar_version`` key (EMBED_SIDECAR_VERSION = 1); a legacy
+    # file with no marker is tolerated as v1, an unknown version is refused.
+    "embedding": SidecarKind("sidecar_version", (1,), "json", True),
+    # memory_stack.LongTermMemoryAdapter: a flat {id: row} dict. T16 added the
+    # same additive stamp (LONG_TERM_VERSION = 1); unversioned legacy tolerated.
+    "long_term": SidecarKind("sidecar_version", (1,), "json", True),
+    # stores.EmbeddingStore journal: JSONL {"k": ..., "v": ...} lines. T16
+    # stamps the version as a header first line (EMBED_SIDECAR_VERSION = 1);
+    # a headerless legacy journal is tolerated as v1.
+    "embedding_journal": SidecarKind("sidecar_version", (1,), "jsonl", True),
     # memory_graph sqlite sidecar: binary, version in memory_graph_meta.
     "memory_graph": SidecarKind(None, (1,), "sqlite"),
     # The opaque fallback: any file not recognised as a known sidecar.
@@ -286,12 +300,17 @@ def detect_sidecar_version(kind: str, data: Any) -> Any:
     """The stored version marker of *data*, or ``UNVERSIONED`` when it carries none.
 
     *kind* names a registered kind. Versioned JSON kinds must be objects
-    carrying their version key with a known integer value: a missing marker or
-    an unknown version raises ``UnsupportedSidecarVersionError`` loudly --
-    never a silent empty, which is the loss S6 exists to prevent. Unversioned
-    kinds report ``UNVERSIONED`` without judging the payload. SQLite and blob
-    kinds carry no JSON marker and are not detected here: the sqlite version is
-    read from the file with :func:`read_sqlite_sidecar_version`.
+    carrying their version key with a known integer value: an unknown version
+    raises ``UnsupportedSidecarVersionError`` loudly -- never a silent empty,
+    which is the loss S6 exists to prevent. A kind registered with
+    ``tolerates_unversioned`` reads a *missing* marker as its first known
+    version instead (its legacy stores carry no marker yet); the unknown-version
+    refusal is unchanged for every kind. Unversioned kinds report
+    ``UNVERSIONED`` without judging the payload. JSONL kinds (the embedding
+    journal) take the file's *raw text*: their version lives in the header first
+    line, and the entry lines are never judged here. SQLite and blob kinds carry
+    no JSON marker and are not detected here: the sqlite version is read from
+    the file with :func:`read_sqlite_sidecar_version`.
     """
     spec = _kind_spec(kind)
     if spec.format in ("sqlite", "blob"):
@@ -301,12 +320,48 @@ def detect_sidecar_version(kind: str, data: Any) -> Any:
         )
     if spec.version_key is None:
         return UNVERSIONED
+    if spec.format == "jsonl":
+        # The journal's version lives in its header first line; the rest of the
+        # file is entry lines this function never judges. *data* is the
+        # journal's raw text (str or bytes), not a parsed document.
+        if isinstance(data, bytes):
+            data = data.decode("utf-8", errors="replace")
+        if not isinstance(data, str):
+            raise BackupError(
+                f"sidecar kind {kind!r} is a jsonl journal: its version is read "
+                f"from the raw text's header line, got {type(data).__name__}"
+            )
+        lines = data.splitlines()
+        record = None
+        if lines:
+            try:
+                record = json.loads(lines[0])
+            except ValueError:
+                record = None
+        if isinstance(record, dict) and spec.version_key in record:
+            version = record[spec.version_key]
+            if not _is_real_int(version) or version not in spec.versions:
+                raise UnsupportedSidecarVersionError(
+                    f"sidecar kind {kind!r} has unsupported version {version!r}; "
+                    f"this build reads version {spec.versions[0]}"
+                )
+            return version
+        # No recognizable header: a legacy journal, or a damaged first line.
+        if spec.tolerates_unversioned:
+            return spec.versions[0]
+        raise UnsupportedSidecarVersionError(
+            f"sidecar kind {kind!r} has no {spec.version_key!r} header; "
+            f"this build reads version {spec.versions[0]}"
+        )
     if not isinstance(data, dict):
         raise BackupError(
             f"sidecar kind {kind!r} has an unexpected shape: "
             f"the top level must be an object, got {type(data).__name__}"
         )
     if spec.version_key not in data:
+        if spec.tolerates_unversioned:
+            # A legacy unversioned store: tolerated as the first known version.
+            return spec.versions[0]
         raise UnsupportedSidecarVersionError(
             f"sidecar kind {kind!r} has no {spec.version_key!r} marker; "
             f"this build reads version {spec.versions[0]}"
@@ -412,6 +467,23 @@ def _recorded_version(kind: str, spec: SidecarKind, data: bytes, path: Path) -> 
         return None
     if spec.version_key is None:
         return UNVERSIONED
+    if spec.format == "jsonl":
+        # The journal's version is its header first line; a file with no
+        # recognizable header records None (the manifest records verbatim).
+        try:
+            text = data.decode("utf-8", errors="replace")
+        except (UnicodeDecodeError, ValueError):
+            return None
+        lines = text.splitlines()
+        record = None
+        if lines:
+            try:
+                record = json.loads(lines[0])
+            except ValueError:
+                record = None
+        if isinstance(record, dict) and spec.version_key in record:
+            return record[spec.version_key]
+        return None
     try:
         loaded = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -778,6 +850,21 @@ def restore_backup(
                 payload = (
                     data if migrated == parsed else _serialize_document(migrated)
                 )
+                version = current
+            elif migrate and spec.format == "jsonl" and spec.version_key is not None:
+                # The journal's version is its header first line: validate it
+                # before writing anything, then write the bytes verbatim (no
+                # registered migration rewrites entry lines). An unknown header
+                # version raises loudly here, before any member is written.
+                try:
+                    text = data.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise BackupError(
+                        f"backup member is not valid UTF-8: {entry.name}: {exc}"
+                    ) from exc
+                current = detect_sidecar_version(entry.kind, text)
+                migrate_sidecar(entry.kind, text, target_version=current)
+                payload = data
                 version = current
             elif migrate and spec.format in ("json", "jsonl") and spec.version_key is None:
                 version = UNVERSIONED

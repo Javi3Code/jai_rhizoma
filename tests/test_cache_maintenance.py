@@ -61,7 +61,11 @@ from cache_maintenance import (  # noqa: E402
     reset_cache,
     verify_cache,
 )
-from stores import RERANK_CACHE_VERSION, EmbeddingStore  # noqa: E402
+from stores import (  # noqa: E402
+    EMBED_SIDECAR_VERSION_KEY,
+    RERANK_CACHE_VERSION,
+    EmbeddingStore,
+)
 
 JOURNAL_SUFFIX = ".journal"
 
@@ -134,7 +138,10 @@ def build_scenario(path):
     writer = EmbeddingStore(str(cache), journal_from_entries=0)
     writer.vectors(provider, ["doc-12"])
     snapshot = json.loads(cache.read_text(encoding="utf-8"))
-    first_key = next(iter(snapshot))  # insertion order = the store's write order
+    # The first *vector* key: the additive version stamp (T16) is metadata
+    # written first, not an entry, so the duplicate override must target a real
+    # vector. Insertion order = the store's write order.
+    first_key = next(k for k in snapshot if k != EMBED_SIDECAR_VERSION_KEY)
     # Duplicate-key override: the journal's last-wins replacement of a snapshot entry.
     append_journal_line(cache, first_key, [99.0, 99.0])
     # Torn line: a process killed mid-write leaves half a line behind.
@@ -189,6 +196,32 @@ def test_stats_counts_valid_and_torn_journal_lines(tmp_path):
     assert stats.journal_torn_lines == 1
     # Distinct dims across every usable vector on disk (snapshot + journal).
     assert stats.dims == (2,)
+
+
+def test_the_tool_filters_the_additive_version_stamp(tmp_path):
+    """T16: the stamp is metadata -- never an entry, never an invalid vector,
+    and the journal header is neither a journal line nor a torn line."""
+    cache, provider, _texts = seed_snapshot(tmp_path, count=3)
+    snapshot = json.loads(cache.read_text(encoding="utf-8"))
+    assert snapshot[EMBED_SIDECAR_VERSION_KEY] == 1, "the snapshot carries the stamp"
+
+    stats = cache_stats(cache)
+    assert stats.snapshot_entries == 3, "the stamp is not counted as an entry"
+
+    report = verify_cache(cache)
+    assert report.snapshot_entries == 3
+    assert report.entries == 3
+    assert report.invalid_vectors == (), "the stamp is not an invalid vector"
+
+    # A store-written journal carries the stamp as a header first line: it is
+    # neither a journal line nor a torn line, and the entry still replays.
+    writer = EmbeddingStore(str(cache), journal_from_entries=0)
+    writer.vectors(provider, ["brand-new-doc"])
+    stats = cache_stats(cache)
+    assert stats.journal_lines == 1, "the header is not a journal line"
+    assert stats.journal_valid_lines == 1
+    assert stats.journal_torn_lines == 0, "the header is not a torn line"
+    assert verify_cache(cache).entries == 4, "the journal entry replays over the stamp"
 
 
 def test_stats_reports_a_corrupt_snapshot_as_data_and_never_raises(tmp_path):
@@ -354,7 +387,12 @@ def test_compact_folds_the_journal_exactly(tmp_path):
     assert not journal.exists()
 
     folded = json.loads(cache.read_text(encoding="utf-8"))
-    assert len(folded) == 13
+    # T16: the additive version stamp survives compaction beside the entries;
+    # the entry count itself is unchanged (12 + 2 valid - 1 override = 13).
+    assert folded[EMBED_SIDECAR_VERSION_KEY] == 1
+    assert len(
+        {k: v for k, v in folded.items() if k != EMBED_SIDECAR_VERSION_KEY}
+    ) == 13
     # The duplicate override won (last wins) and the torn line vanished.
     assert folded[first_key] == [99.0, 99.0]
     new_key = key_for(provider, "doc-12")

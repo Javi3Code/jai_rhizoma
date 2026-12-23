@@ -26,7 +26,7 @@ import pytest
 sys.path.append(os.path.abspath("src"))
 
 import stores  # noqa: E402
-from stores import EmbeddingStore  # noqa: E402
+from stores import EMBED_SIDECAR_VERSION_KEY, EmbeddingStore  # noqa: E402
 
 
 class FakeProvider:
@@ -88,9 +88,13 @@ def test_prewarm_fills_cache_and_serves_later_vectors(tmp_path):
     assert stats["misses"] == len(TEXTS)
     assert stats["hits"] == 0
 
-    # The snapshot on disk holds exactly the content-hash keys of the texts.
+    # The snapshot on disk holds exactly the content-hash keys of the texts,
+    # plus the additive version stamp.
     on_disk = json.loads(cache_path.read_text(encoding="utf-8"))
-    assert set(on_disk) == {_expected_key(provider, t) for t in TEXTS}
+    assert on_disk[EMBED_SIDECAR_VERSION_KEY] == 1, "the snapshot carries the stamp"
+    assert set(on_disk) - {EMBED_SIDECAR_VERSION_KEY} == {
+        _expected_key(provider, t) for t in TEXTS
+    }
 
     # A later query over the same texts pays nothing: same vectors, no embed.
     vectors = store.vectors(provider, TEXTS)

@@ -535,6 +535,16 @@ def _row_to_observation(row: object) -> Optional[Observation]:
     )
 
 
+# The long-term sidecar version (T16). Every persisted file stamps an additive
+# ``sidecar_version`` key at the top; a file with no stamp is a legacy store and
+# reads as version 1, so existing stores keep working byte-for-byte. A file
+# stamped with a version this build does not know reads as empty state -- the
+# adapter's standing rule for damage, never a raise; the loud refusal lives at
+# the backup/restore gate.
+LONG_TERM_SIDECAR_VERSION_KEY = "sidecar_version"
+LONG_TERM_VERSION = 1
+
+
 class LongTermMemoryAdapter:
     """L2 long-term memory: durable JSON persistence at an injectable path.
 
@@ -570,17 +580,38 @@ class LongTermMemoryAdapter:
             return
         loaded: Dict[str, Observation] = {}
         if isinstance(raw, dict):
+            if LONG_TERM_SIDECAR_VERSION_KEY in raw:
+                version = raw[LONG_TERM_SIDECAR_VERSION_KEY]
+                if (
+                    not isinstance(version, int)
+                    or isinstance(version, bool)
+                    or version != LONG_TERM_VERSION
+                ):
+                    # A file stamped with a version this build does not know
+                    # reads as empty state -- the adapter's standing rule for
+                    # damage, never a raise. The loud refusal lives at the
+                    # backup/restore gate.
+                    self._data = {}
+                    return
             for key, row in raw.items():
+                if key == LONG_TERM_SIDECAR_VERSION_KEY:
+                    # The version stamp is metadata, not an observation.
+                    continue
                 observation = _row_to_observation(row)
                 if observation is not None:
                     loaded[str(key)] = observation
         self._data = loaded
 
     def _persist(self) -> None:
-        payload = {
-            key: _observation_to_row(observation)
-            for key, observation in self._data.items()
+        # The stamp is written first so a pathological observation id colliding
+        # with the reserved key degrades to an unversioned (tolerated) file
+        # rather than dropping the observation: the row wins the key, and an
+        # unstamped file reads as version 1 exactly as a legacy store does.
+        payload: Dict[str, object] = {
+            LONG_TERM_SIDECAR_VERSION_KEY: LONG_TERM_VERSION
         }
+        for key, observation in self._data.items():
+            payload[key] = _observation_to_row(observation)
         text = json.dumps(payload, ensure_ascii=False) + "\n"
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_name(self._path.name + ".tmp")

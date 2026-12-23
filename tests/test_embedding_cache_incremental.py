@@ -24,6 +24,7 @@ sys.path.append(os.path.abspath("src"))
 import stores  # noqa: E402
 from stores import (  # noqa: E402
     EMBED_CACHE_JOURNAL_SUFFIX,
+    EMBED_SIDECAR_VERSION_KEY,
     EmbeddingStore,
     RerankStore,
 )
@@ -84,9 +85,19 @@ def _journal_lines(store):
     path = _journal(store)
     if not path.exists():
         return []
-    return [
+    lines = [
         line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
+    # The version stamp is a header first line, not an entry: skip it so entry
+    # counts keep their meaning (one line per vector).
+    if lines and store._is_journal_header(lines[0]):
+        lines = lines[1:]
+    return lines
+
+
+def _entries(snapshot):
+    """A loaded snapshot with the version stamp removed (the stamp is not a vector)."""
+    return {k: v for k, v in snapshot.items() if k != EMBED_SIDECAR_VERSION_KEY}
 
 
 def _journal_records(store):
@@ -108,7 +119,7 @@ def test_a_new_vector_appends_one_line_and_leaves_the_snapshot_untouched(tmp_pat
 
     seeded = store.vectors(provider, ["alpha", "beta"])
     snapshot = store.cache_path.read_bytes()
-    assert sorted(json.loads(snapshot.decode("utf-8")).values()) == sorted(seeded)
+    assert sorted(_entries(json.loads(snapshot.decode("utf-8"))).values()) == sorted(seeded)
     assert not _journal(store).exists(), "a small cache keeps the flat single file"
 
     added = store.vectors(provider, ["gamma"])
@@ -143,7 +154,7 @@ def test_a_later_journal_line_for_the_same_key_wins(tmp_path):
     """A journal is an ordered log, not a set: the newest line is the answer."""
     seeded = EmbeddingStore(str(_cache(tmp_path)))
     first = seeded.vectors(FakeProvider(), ["alpha"])
-    snapshot = json.loads(seeded.cache_path.read_text(encoding="utf-8"))
+    snapshot = _entries(json.loads(seeded.cache_path.read_text(encoding="utf-8")))
     (key,) = snapshot.keys()
     assert snapshot[key] == first[0]
 
@@ -183,7 +194,7 @@ def test_compaction_folds_the_journal_back_into_the_snapshot(tmp_path):
 
     assert not _journal(store).exists(), "compaction empties the journal"
     assert store.cache_path.read_bytes() != folded_before
-    folded = json.loads(store.cache_path.read_text(encoding="utf-8"))
+    folded = _entries(json.loads(store.cache_path.read_text(encoding="utf-8")))
     assert len(folded) == 5, "the snapshot now holds every vector"
 
     reloaded = EmbeddingStore(str(_cache(tmp_path)))
@@ -219,7 +230,7 @@ def test_the_default_threshold_scales_with_the_snapshot(tmp_path):
 
     _warm(store, ["entry 399"])
     assert not _journal(store).exists(), "the journal folds back at four times 100"
-    assert len(json.loads(store.cache_path.read_text(encoding="utf-8"))) == 500
+    assert len(_entries(json.loads(store.cache_path.read_text(encoding="utf-8")))) == 500
 
 
 # --- R4: an interrupted compaction leaves a valid snapshot ------------------
@@ -315,7 +326,7 @@ def test_a_cold_start_from_the_journal_alone_serves_everything(tmp_path):
 def test_truncated_and_unusable_journal_lines_are_skipped(tmp_path, capsys):
     seed = EmbeddingStore(str(tmp_path / "seed.json"))
     stored = seed.vectors(FakeProvider(), ["alpha", "beta"])
-    records = json.loads(seed.cache_path.read_text(encoding="utf-8"))
+    records = _entries(json.loads(seed.cache_path.read_text(encoding="utf-8")))
 
     body = "".join(
         json.dumps({"k": key, "v": value}) + "\n" for key, value in records.items()
@@ -344,7 +355,7 @@ def test_a_journal_with_invalid_utf8_bytes_still_replays_its_valid_lines(tmp_pat
     """Bad bytes drop only their own line; the rest of the journal replays."""
     seed = EmbeddingStore(str(tmp_path / "seed.json"))
     stored = seed.vectors(FakeProvider(), ["alpha", "beta"])
-    records = json.loads(seed.cache_path.read_text(encoding="utf-8"))
+    records = _entries(json.loads(seed.cache_path.read_text(encoding="utf-8")))
     lines = [
         json.dumps({"k": key, "v": value}) + "\n" for key, value in records.items()
     ]
@@ -374,7 +385,7 @@ def test_a_journal_with_invalid_utf8_bytes_still_replays_its_valid_lines(tmp_pat
     compact = EmbeddingStore(str(_cache(tmp_path)), compact_entries=3)
     delta = compact.vectors(FakeProvider(), ["delta"])
     assert not journal.exists(), "compaction empties the recovered journal"
-    folded = json.loads(compact.cache_path.read_text(encoding="utf-8"))
+    folded = _entries(json.loads(compact.cache_path.read_text(encoding="utf-8")))
     assert len(folded) == 4, "the snapshot holds every surviving vector"
 
     replay = EmbeddingStore(str(_cache(tmp_path)))
@@ -486,8 +497,9 @@ def test_a_small_cache_still_writes_the_flat_json_file_it_always_did(tmp_path):
     stored = store.vectors(provider, ["alpha", "beta"])
 
     written = json.loads(store.cache_path.read_text(encoding="utf-8"))
-    assert isinstance(written, dict) and len(written) == 2
-    assert sorted(written.values()) == sorted(stored)
+    assert isinstance(written, dict) and len(_entries(written)) == 2
+    assert written[EMBED_SIDECAR_VERSION_KEY] == 1, "the flat file carries the stamp"
+    assert sorted(_entries(written).values()) == sorted(stored)
     assert not _journal(store).exists()
     assert [p.name for p in tmp_path.iterdir()] == ["embeddings.json"], (
         "no temporary file, and no journal, for a small cache"

@@ -50,7 +50,6 @@ if SRC not in sys.path:
 import memory_backup  # noqa: E402
 from memory_backup import (  # noqa: E402
     BACKUP_BUNDLE_VERSION,
-    UNVERSIONED,
     BackupError,
     UnsupportedSidecarVersionError,
     create_backup,
@@ -285,16 +284,31 @@ def test_detect_version_for_envelope(tmp_path):
     assert detect_sidecar_version("envelope", data) == 1
 
 
-def test_detect_version_for_unversioned_kinds(tmp_path):
+def test_detect_version_tolerates_unversioned_and_reads_stamped_kinds(tmp_path):
+    """T16: the embedding/long-term/journal kinds are now versioned.
+
+    The original guarantee -- an unversioned sidecar is handled, never refused
+    or silently lost -- now reads as "tolerated as v1": a legacy file with no
+    marker detects as version 1, and a stamped file reads its version. The
+    loud refusal for an *unknown* version is unchanged (pinned elsewhere).
+    """
     embedding = seed_embedding(tmp_path)
-    assert detect_sidecar_version(
-        "embedding", json.loads(embedding.read_text(encoding="utf-8"))
-    ) == UNVERSIONED
+    stamped = json.loads(embedding.read_text(encoding="utf-8"))
+    assert stamped["sidecar_version"] == 1, "a fresh snapshot carries the stamp"
+    assert detect_sidecar_version("embedding", stamped) == 1
+    legacy = {k: v for k, v in stamped.items() if k != "sidecar_version"}
+    assert detect_sidecar_version("embedding", legacy) == 1, (
+        "a legacy unversioned snapshot is tolerated as v1"
+    )
+
     long_term = seed_long_term(tmp_path)
-    assert detect_sidecar_version(
-        "long_term", json.loads(long_term.read_text(encoding="utf-8"))
-    ) == UNVERSIONED
-    assert detect_sidecar_version("embedding_journal", "anything") == UNVERSIONED
+    stamped_lt = json.loads(long_term.read_text(encoding="utf-8"))
+    assert detect_sidecar_version("long_term", stamped_lt) == 1
+    legacy_lt = {k: v for k, v in stamped_lt.items() if k != "sidecar_version"}
+    assert detect_sidecar_version("long_term", legacy_lt) == 1
+
+    # The journal: a headerless file (legacy) is tolerated as v1.
+    assert detect_sidecar_version("embedding_journal", "anything") == 1
 
 
 def test_detect_version_reads_the_sqlite_meta_table(tmp_path):

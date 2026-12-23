@@ -9,7 +9,7 @@ sys.path.append(os.path.abspath("src"))
 
 from rhizoma_core import SmartRetrieval, NaNProvider, KeywordProvider, OpenAIProvider, Provider
 from providers import Provider as ProviderBase
-from stores import EmbeddingStore
+from stores import EMBED_SIDECAR_VERSION_KEY, EmbeddingStore
 from fusion import RRFFusion, WeightedFusion
 from tiering import tiers
 from memory import MemoryFactors
@@ -342,7 +342,12 @@ def test_missing_cache_parent_directory_is_created(tmp_path):
     store.vectors(_CountingProvider(), ["a", "b"])
 
     assert cache_file.is_file()
-    assert len(json.loads(cache_file.read_text(encoding="utf-8"))) == 2
+    snapshot = json.loads(cache_file.read_text(encoding="utf-8"))
+    # T16: the snapshot carries an additive version stamp beside the vectors.
+    assert snapshot[EMBED_SIDECAR_VERSION_KEY] == 1
+    assert len(
+        {k: v for k, v in snapshot.items() if k != EMBED_SIDECAR_VERSION_KEY}
+    ) == 2
 
 
 def test_cache_save_failure_never_raises(tmp_path):

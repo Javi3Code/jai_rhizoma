@@ -61,6 +61,16 @@ EMBEDDING_BINARY_ENV = "RHIZOMA_EMBEDDING_BINARY"
 EMBEDDING_BINARY_MAGIC = b"RHZM"
 EMBEDDING_BINARY_VERSION = 1
 
+# The embedding sidecar version (T16). Every JSON snapshot write and every
+# freshly created journal stamps an additive ``sidecar_version`` key -- the
+# journal stamps it as a header first line; a file with no stamp is a legacy
+# store and reads as version 1, so existing caches keep working byte-for-byte.
+# The binary snapshot container is deliberately NOT stamped in this unit: it is
+# an opt-in experimental format that already carries its own version byte
+# (``EMBEDDING_BINARY_VERSION``), and stamping it is a separate decision.
+EMBED_SIDECAR_VERSION_KEY = "sidecar_version"
+EMBED_SIDECAR_VERSION = 1
+
 # The environment values that mean "on" for an opt-in flag. Anything else --
 # unset, blank, ``0``, ``off`` -- means off, matching the cache's rule that a
 # typo must not fail a search.
@@ -407,6 +417,24 @@ class _JsonFileCache:
             return None
         return key, record["v"]
 
+    @staticmethod
+    def _is_journal_header(line: str) -> bool:
+        """Whether a journal line is the version-stamp header, not an entry.
+
+        The header carries the sidecar version and no ``"k"`` key, so it is
+        never mistaken for an entry line (every entry has a ``"k"``). It is
+        metadata: skipped on load, never counted as a journal line.
+        """
+        try:
+            record = json.loads(line)
+        except ValueError:
+            return False
+        return (
+            isinstance(record, dict)
+            and EMBED_SIDECAR_VERSION_KEY in record
+            and "k" not in record
+        )
+
     def _load_journal(self) -> None:
         """Replay the journal over the snapshot: in order, the last entry wins.
 
@@ -433,6 +461,10 @@ class _JsonFileCache:
             return
         for line in lines:
             if not line.strip():
+                continue
+            if self._is_journal_header(line):
+                # The version stamp is a header line, not an entry: it is
+                # metadata, never replayed and never counted as a journal line.
                 continue
             self._journal_lines += 1
             record = self._parse_journal_line(line)
@@ -465,6 +497,24 @@ class _JsonFileCache:
                 return False
         if not payload:
             return False
+        # A journal (re)created from scratch -- the first one, or the one a
+        # compaction discarded -- carries the version stamp as its header first
+        # line. A journal that already exists without a header is legacy: it is
+        # appended to as-is (readers tolerate it as v1) and only gains the stamp
+        # when compaction re-creates it; rewriting it here would touch existing
+        # data, which the additive versioning never does.
+        try:
+            has_content = path.exists() and path.stat().st_size > 0
+        except OSError:
+            has_content = False
+        if not has_content:
+            payload.insert(
+                0,
+                json.dumps(
+                    {EMBED_SIDECAR_VERSION_KEY: EMBED_SIDECAR_VERSION},
+                    separators=(",", ":"),
+                ),
+            )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             with open(path, "a", encoding="utf-8") as f:
@@ -630,6 +680,43 @@ class EmbeddingStore(_JsonFileCache):
         if self.binary_enabled:
             return _serialize_binary_cache(self._cache)
         return super()._encode()
+
+    def _serialize(self) -> Dict[str, Any]:
+        """The flat {hash: vector} snapshot, stamped with the sidecar version.
+
+        The stamp is an additive top-level key beside the vectors: a legacy file
+        carries no stamp and reads unchanged, and the stamp is what lets a later
+        format change invalidate a file instead of misreading it. The binary
+        container (``_encode`` with the flag on) is not stamped -- see the
+        ``EMBED_SIDECAR_VERSION`` note at the top of this module.
+        """
+        return {EMBED_SIDECAR_VERSION_KEY: EMBED_SIDECAR_VERSION, **self._cache}
+
+    def _deserialize(self, loaded: Any) -> Optional[Dict[str, Any]]:
+        """The snapshot's vectors, with the version stamp filtered out.
+
+        A legacy file carries no stamp and reads exactly as it always did -- the
+        additive stamp changes no existing store's bytes. A file stamped with a
+        version this build does not know is unreadable here: the cache's standing
+        rule for damage is an empty cache, never an error on the retrieval path.
+        The loud refusal lives at the backup/restore gate.
+        """
+        if not isinstance(loaded, dict):
+            return None
+        if EMBED_SIDECAR_VERSION_KEY in loaded:
+            version = loaded[EMBED_SIDECAR_VERSION_KEY]
+            if (
+                not isinstance(version, int)
+                or isinstance(version, bool)
+                or version != EMBED_SIDECAR_VERSION
+            ):
+                return None
+            loaded = {
+                key: value
+                for key, value in loaded.items()
+                if key != EMBED_SIDECAR_VERSION_KEY
+            }
+        return super()._deserialize(loaded)
 
     def _persist_new(self, entries: List[Tuple[str, Any]]) -> None:
         """Persist the vectors this call paid for, incrementally once it pays.

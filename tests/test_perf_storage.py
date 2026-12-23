@@ -58,7 +58,7 @@ from local_store import (  # noqa: E402
     SCHEMA_VERSION,
     LocalStore,
 )
-from stores import EmbeddingStore  # noqa: E402
+from stores import EMBED_SIDECAR_VERSION_KEY, EmbeddingStore  # noqa: E402
 
 
 # --- helpers --------------------------------------------------------------
@@ -176,7 +176,11 @@ def test_default_embedding_snapshot_is_byte_identical_json(tmp_path, monkeypatch
     loaded = json.loads(raw.decode("utf-8"))
     # The historical document shape: JSON, 2-space indent, no trailing newline.
     assert raw == json.dumps(loaded, indent=2).encode("utf-8")
-    assert sorted(loaded.values()) == sorted(vectors)
+    # T16: the snapshot now carries an additive version stamp beside the
+    # vectors; the vectors themselves are exactly what the provider produced.
+    assert loaded[EMBED_SIDECAR_VERSION_KEY] == 1
+    entries = {k: v for k, v in loaded.items() if k != EMBED_SIDECAR_VERSION_KEY}
+    assert sorted(entries.values()) == sorted(vectors)
 
 
 def test_damaged_binary_snapshot_is_an_empty_cache(tmp_path):
