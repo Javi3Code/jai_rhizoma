@@ -42,7 +42,7 @@ results = retriever.smart_search("como configurar modelo NaN",
 - `transactive_who_knows` — ranked "who knows about X" over caller-curated records.
 - `schema_derive` — deterministic episode → gist-schema extraction.
 
-The first three are the retrieval surface; the last three are read-only curation tools. All six accept an opt-in `scope` filter. `rhiz` (legacy alias `jai-ctx`) is stdlib-only, emits one JSON document on stdout and never prints a credential; exit codes are `0` success, `1` runtime/validation, `2` usage. Beyond search it ships `context`, `remember` / `--undo` (secret-filtered, journaled writes), `migrate`, `backup` / `restore`, `cache`, `envelope merge`, `export-view`, `init`, `doctor`, `capabilities`, `gaia` (the opt-in memory caretaker: `provision`, `run`, `review`, `status`, `cron --print`) and `studio` (read-only local web UI, loopback only, opt-in `--admin`). Full list: `rhiz --help`.
+The first three are the retrieval surface; the last three are read-only curation tools. All six accept an opt-in `scope` filter. `rhiz` (legacy alias `jai-ctx`) is stdlib-only, emits one JSON document on stdout and never prints a credential; exit codes are `0` success, `1` runtime/validation, `2` usage. Beyond search it ships `context`, `remember` / `--undo` (secret-filtered, journaled writes; `--undo` refuses when the key changed behind the journal), `migrate` (crash-recoverable: `--resume` completes or rolls back an interrupted run), `backup` / `restore`, `cache`, `envelope merge`, `export-view`, `init`, `doctor`, `capabilities`, `gaia` (the opt-in memory caretaker: `provision`, `run`, `review`, `status`, `cron --print`) and `studio` (read-only local web UI, loopback only, opt-in `--admin`). Full list: `rhiz --help`.
 
 ## Configuration
 
@@ -50,7 +50,7 @@ Provider-neutral names are `RHIZOMA_*`; legacy `JAI_CTX_*` / `NAN_*` keep workin
 
 ## Benchmarks
 
-Measured, not claimed: [bench/](bench/README.md) is the in-repo lab (79 queries), and the published record is [bench/results/latest.md](bench/results/latest.md) — recall@10 0.601 for the stdlib keyword fallback vs 0.937 for semantic re-ranking of the same candidate pool. The opt-in ANN parity and the other own-scenario measurements are recorded in `bench/` (e.g. `bench/ann_parity_bench.py`). The full suite runs with `python -m pytest` (tests/, tools/ and bench/; no API key needed).
+Measured, not claimed: [bench/](bench/README.md) is the in-repo lab (79 queries), and the published record is [bench/results/latest.md](bench/results/latest.md) — recall@10 0.601 for the stdlib keyword fallback vs 0.937 for semantic re-ranking of the same candidate pool. The opt-in ANN parity and the other own-scenario measurements are recorded in `bench/` (e.g. `bench/ann_parity_bench.py`, `bench/ann_onoff_bench.py` — ANN on/off Recall@K + latency, and `bench/multilingual_corpus_bench.py` — multilingual Engram-bound equality + latency). The full suite runs with `python -m pytest` (tests/, tools/ and bench/; no API key needed).
 
 ## License
 
