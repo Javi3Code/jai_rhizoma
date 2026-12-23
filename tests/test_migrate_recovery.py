@@ -446,3 +446,34 @@ def test_resume_refuses_a_corrupted_journal_tail(migrate_env, tmp_path, monkeypa
     assert code == 1
     assert "manual review" in err
     assert _staging_path(tmp_path).is_file()  # marker survives the refusal
+
+
+def test_resume_refuses_a_journal_tail_that_is_not_utf8(migrate_env, tmp_path, monkeypatch):
+    # Verifier advisory 1 (T11, S5): a SIGKILL landing inside a multi-byte
+    # character of a journal line leaves a tail that cannot be decoded as
+    # UTF-8. The rollback must produce the SAME documented manual-review
+    # refusal as a corrupted non-prefix tail -- exit 1, a "manual review"
+    # message naming the journal, the marker preserved, the journal bytes
+    # untouched -- never an unhandled codec error.
+    export = _write_export(tmp_path, "export.json", _three_records())
+    with monkeypatch.context() as ctx:
+        def crash(self, items):
+            raise RuntimeError("simulated interruption")
+        ctx.setattr(LocalStore, "write_batch", crash)
+        with pytest.raises(RuntimeError):
+            _run(_migrate_argv(tmp_path, export))
+    data = _journal_path(tmp_path).read_bytes()
+    lines = data.split(b"\n")
+    # A valid line, then the first byte of a 3-byte UTF-8 sequence: the
+    # crash landed mid-character, so the tail cannot be decoded as UTF-8.
+    truncated = lines[0] + b"\n" + b"\xe2"
+    _journal_path(tmp_path).write_bytes(truncated)
+    code, out, err = _run(["migrate", "--resume", "--store", str(_store_path(tmp_path))])
+    assert code == 1
+    assert out == ""
+    assert "manual review" in err
+    # The refusal names the journal it cannot roll back.
+    assert str(_journal_path(tmp_path)) in err
+    # The marker survives the refusal and the journal bytes are untouched.
+    assert _staging_path(tmp_path).is_file()
+    assert _journal_path(tmp_path).read_bytes() == truncated

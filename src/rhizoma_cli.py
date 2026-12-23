@@ -57,7 +57,9 @@ surfaces the repository already ships, so adoption needs no new code:
   an interrupted run whose batched write committed or rolls it back (the undo
   journal returns to its pre-migration line count, verified against the
   plan), so a crash mid-migration leaves the store fully migrated or cleanly
-  at the pre-migration state.
+  at the pre-migration state. A journal tail that cannot be decoded as UTF-8
+  (a crash landing mid-character) is the same manual-review refusal as a tail
+  that does not match the plan -- never a guess.
 * ``export-view`` maps records/relations into the ``rhizoma-view/1``
   document through ``memory_view_export.write_graph`` (validated, atomic), or
   emits the tiny documented demo graph with ``--demo``. With ``--html PATH``
@@ -168,7 +170,9 @@ Limits, stated so they are not mistaken for coverage
   an interrupted run whose batched write committed or rolls it back (the undo
   journal returns to its pre-migration line count, verified against the
   plan), so a crash mid-migration leaves the store fully migrated or cleanly
-  at the pre-migration state.
+  at the pre-migration state. A journal tail that cannot be decoded as UTF-8
+  (a crash landing mid-character) is the same manual-review refusal as a tail
+  that does not match the plan -- never a guess.
 * This module is a seam, not a second implementation: it adds no ranking, no
   validation and no storage of its own beyond the argument plumbing.
 """
@@ -2865,7 +2869,8 @@ def _migrate_parse_export(text: str) -> List[Dict[str, Any]]:
 #   (verified against the plan, atomic rewrite) and the marker removed.
 #   Either way the store ends fully migrated or cleanly at the pre-migration
 #   state, and a journal tail that does not match the plan (another writer)
-#   is a loud refusal, never a guess.
+#   or cannot be decoded as UTF-8 (a crash landing mid-character) is a loud
+#   manual-review refusal, never a guess.
 
 # The staging marker's version: the on-disk recovery point ``rhiz migrate``
 # writes before any mutation and ``--resume`` (or a re-run of the same
@@ -2992,7 +2997,10 @@ def _migrate_rollback_journal(journal_path: Path, plan: Dict[str, Any]) -> int:
     verified against the plan and the journal rewritten with only the kept
     lines, atomically. A tail that does not match is a loud refusal: the
     journal changed outside the interrupted migration, and rolling it back
-    would destroy someone else's entries. Returns the kept line count.
+    would destroy someone else's entries. A tail that cannot be decoded as
+    UTF-8 (the crash landing mid-character) is the same documented manual-
+    review refusal -- the journal is left untouched, never rewritten from a
+    lossy decode. Returns the kept line count.
     """
     entries = plan.get("entries") or []
     keep = int(plan.get("journal_lines_before") or 0)
@@ -3005,9 +3013,18 @@ def _migrate_rollback_journal(journal_path: Path, plan: Dict[str, Any]) -> int:
                 "required"
             )
         return 0
+    try:
+        journal_text = journal_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(
+            f"migrate --resume refused: the undo journal {journal_path} "
+            "cannot be decoded as UTF-8 -- the interrupted migration's last "
+            "append landed mid-character; the journal cannot be rolled back "
+            "automatically -- manual review is required"
+        ) from None
     lines = [
         line
-        for line in journal_path.read_text(encoding="utf-8").splitlines()
+        for line in journal_text.splitlines()
         if line.strip()
     ]
     if len(lines) < keep:
@@ -3143,7 +3160,8 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     undo journal is rolled back to the run's starting line count, verified
     against the plan, and the marker removed). Either way the store ends
     fully migrated or cleanly at the pre-migration state; a journal tail
-    that does not match the plan (another writer) is a loud refusal asking
+    that does not match the plan (another writer) or cannot be decoded as
+    UTF-8 (a crash landing mid-character) is a loud refusal asking
     for manual review, never a guess. A pending marker also guards a fresh
     run: migrating a DIFFERENT export while one is pending is a refusal
     naming the remedy.
@@ -3620,7 +3638,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "committed (the undo journal returns to its pre-migration line "
             "count, the marker removed) -- a crash mid-migration therefore "
             "leaves the store fully migrated or cleanly at the "
-            "pre-migration state. --from is optional and must name the "
+            "pre-migration state. A journal tail that cannot be decoded as "
+            "UTF-8 (a crash landing mid-character) is a manual-review "
+            "refusal, never a guess. --from is optional and must name the "
             "pending export when given"
         ),
     )
