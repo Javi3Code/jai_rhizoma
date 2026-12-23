@@ -9,6 +9,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 | Release | Date | In one line |
 | --- | --- | --- |
 | [Unreleased](#unreleased) | — | Nothing recorded yet — future waves land here |
+| [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
 | [0.7.0](#070---2026-12-23) | 2026-12-23 | The consolidation-and-optimization release: conditional undo with a drift guard, recoverable migrations, atomic store creation and the ANN immutability contract, plus opt-in parallel embedding fan-out, rerank cache journaling and the persisted IVF ANN sidecar — defaults byte-identical, ANN stays opt-in |
 | [0.6.7](#067---2026-12-22) | 2026-12-22 | The identity wave: the three agent skills are confirmed local-only (sync-tool installed, deliberately untracked), the README-pinning tests are realigned, and the banner becomes a mycelium-identity SVG (static + animated) |
 | [0.6.6](#066---2026-12-22) | 2026-12-22 | The S6 wave: the Engram bound knob reaches the settings bridge, the ANN pool fingerprint drops to O(N) (21x measured), and the README is synthesized from 413 lines to 54 |
@@ -31,6 +32,67 @@ A local-first memory retrieval package with zero runtime dependencies.
 ## [Unreleased]
 
 Nothing recorded yet — future waves land here.
+
+---
+
+## [0.8.0] - 2026-12-23
+
+The local-inference wave: Rhizoma runs keyless against a loopback inference
+endpoint for embeddings and rerank, the shipped settings example pins the
+complete keyless Jai inference preset, and the local key helper stays
+local-only; suite 3881 passed / 283 subtests / 0 failed.
+
+> **Highlight** — `NaNProvider` runs keyless against a loopback endpoint: it
+> sends no `Authorization` header when `api_key` is falsy and
+> `is_local_endpoint(base_url)` holds, and `is_available()` returns True for a
+> loopback base URL without a key, while a remote endpoint without a key still
+> raises; the shipped `pi/rhizoma/settings.example.json` pins the complete
+> keyless preset (`localOnly: true`, `embedBaseUrl`/`rerankBaseUrl`
+> `http://127.0.0.1:8082/v1`, `embedModel` `Qwen3-Embedding-8B-4bit-DWQ`,
+> `rerankModel` `Qwen3-Reranker-0.6B`); suite 3881 passed / 283 subtests /
+> 0 failed.
+
+### Added
+
+- **Keyless loopback inference for local embeddings and rerank** —
+  `NaNProvider` accepts an installation that points a capability at a loopback
+  endpoint with no key: `_post` omits the `Authorization` header when
+  `api_key` is falsy and `is_local_endpoint(base_url)` holds, and
+  `is_available()` returns True for a loopback base URL without a key; a remote
+  endpoint without a key still raises.
+- **The complete keyless Jai inference preset in the shipped example** —
+  `pi/rhizoma/settings.example.json` pins `localOnly: true`,
+  `embedBaseUrl`/`rerankBaseUrl` `http://127.0.0.1:8082/v1`, `embedModel`
+  `Qwen3-Embedding-8B-4bit-DWQ` and `rerankModel` `Qwen3-Reranker-0.6B`.
+
+### Changed
+
+- **Local inference settings kept out of version control** —
+  `pi/rhizoma/settings.local.example.json` is untracked and git-ignored.
+- **`/scripts/` git-ignored, key helper optional in `install.sh`** — the local
+  key helper is no longer tracked; `install.sh` copies it only when it is
+  present locally and reports it skipped otherwise.
+
+### Docs
+
+- **README documents local inference** — a local inference settings example
+  and the local-versus-remote switching story sit alongside the shipped
+  example.
+
+### Tests
+
+- **Local inference pinned** — `tests/test_local_inference.py` (8) and
+  `tests/test_local_inference_contract.py` (3) pin keyless loopback embed and
+  rerank with no `Authorization` header, `is_available()` True for a loopback
+  base URL without a key, and the remote-without-key refusal; the
+  shipped-example pins in `tools/settings/test_plugin_settings.py` are updated
+  to the preset; suite 3881 passed / 283 subtests / 0 failed.
+
+### Benchmarks
+
+- **Local rerank on the natural corpus** — with `Qwen3-Reranker-0.6B`
+  (n=78, top-20), recall@1 0.654 → 0.782 and recall@10 0.917 → 0.949;
+  latency p50 ≈ 238 ms, p95 ≈ 302 ms after the omlx pinning change.
 
 ---
 
