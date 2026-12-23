@@ -9,24 +9,40 @@ never assumed: ``bench/ann_parity_bench.py`` reports top-k recall against the
 exact scan next to every latency number, and ``nprobe >= n_cells`` reproduces
 the exact scan's scores byte for byte.
 
-Stdlib only: ``math``, ``random``, ``heapq``, ``struct``. No new dependencies,
-no I/O, no threads. Determinism: the same pool and the same seed build the
-same centroids, the same assignments and the same query results; a different
-seed may build a different index, which is why the seed is a parameter and a
-module constant, not a hidden default.
+Stdlib only: ``math``, ``random``, ``heapq``, ``struct``, ``hashlib``,
+``json``, ``os``, ``pathlib``. No new dependencies, no threads. Determinism:
+the same pool and the same seed build the same centroids, the same
+assignments and the same query results; a different seed may build a
+different index, which is why the seed is a parameter and a module constant,
+not a hidden default.
+
+The default path does no I/O. The opt-in build-cost persistence (T5) is the
+one exception, and only when a caller hands ``IvfAnnIndex`` a
+``sidecar_path``: the built centroids and cell assignments are persisted to
+that JSON file and revalidated by the pool fingerprint on the next build, so
+an unchanged pool loads the persisted state instead of paying the k-means
+build again, and a changed pool rebuilds. A missing, corrupt, or mismatched
+sidecar is a fresh build, never an error; a failed write costs only the
+persistence. The sidecar removes rebuild work and never moves a score: a
+loaded index scores byte for byte like a fresh build on the same pool.
 
 Degenerate pools are first-class, not crashes: an empty pool answers an empty
 query, ``n < k`` clamps the cell count, zero vectors score ``0.0`` exactly as
 the exact path scores them, and duplicate vectors get identical scores.
 """
 
+import hashlib
 import heapq
+import json
 import math
+import os
 import random
 import struct
-from typing import Any, List, NamedTuple, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 __all__ = [
+    "ANN_SIDECAR_VERSION",
     "DEFAULT_ANN_SEED",
     "DEFAULT_ANN_MAX_ITER",
     "AnnQueryResult",
@@ -44,6 +60,13 @@ DEFAULT_ANN_SEED: int = 20250401
 # Lloyd iterations for the k-means refinement; the loop stops early when the
 # assignments stop moving, so this is a bound, not a cost.
 DEFAULT_ANN_MAX_ITER: int = 8
+
+# The ANN sidecar version (T5). The persisted build state is stamped with it
+# like every other sidecar in this system: a file stamped with a version this
+# build does not know is unreadable here, which is how a future shape change
+# invalidates a file instead of misreading it. A file with no stamp is legacy
+# and is never loaded.
+ANN_SIDECAR_VERSION: int = 1
 
 
 def default_cell_count(n: int) -> int:
@@ -84,14 +107,19 @@ def _pool_signal(vectors: Sequence[Sequence[float]]) -> Tuple[Any, ...]:
 def pool_fingerprint(vectors: Sequence[Sequence[float]]) -> Any:
     """A stable, content-sensitive key for a pool of vectors.
 
-    The key is the float64 content hash -- it packs every coordinate (no
-    precision lost, so two pools that differ in any bit differ in the key)
-    -- but the pack is paid at most once per pool: a module-level single-slot
-    cache remembers the last pool's signal and key, and a signal match (the
-    same vector objects again) returns the cached key without re-packing. A
-    changed pool -- a row added, removed, or replaced by a new vector object
-    -- changes the signal and pays the pack once, so an entry can only ever
-    match a pool whose vectors are identical.
+    The key is the float64 content digest -- a SHA-256 over the packed
+    coordinates (no precision lost, so two pools that differ in any bit differ
+    in the key) -- but the pack is paid at most once per pool: a module-level
+    single-slot cache remembers the last pool's signal and key, and a signal
+    match (the same vector objects again) returns the cached key without
+    re-packing. A changed pool -- a row added, removed, or replaced by a new
+    vector object -- changes the signal and pays the pack once, so an entry
+    can only ever match a pool whose vectors are identical.
+
+    The digest is stable across processes (unlike ``hash()``, which is
+    randomized per process), so the key is the invalidation signal for the
+    opt-in ANN sidecar too: a persisted index is reused only when the pool
+    fingerprints identically, in this process or any other.
 
     Immutability contract: vectors handed to the store must not be mutated in
     place after insertion. The signal reads only ``id`` and ``len`` per row,
@@ -116,7 +144,7 @@ def pool_fingerprint(vectors: Sequence[Sequence[float]]) -> Any:
     if cache is not None and cache[0] == signal:
         return cache[1]
     flat = struct.pack("<%dd" % (n * dim), *(x for vec in vectors for x in vec))
-    key = (n, dim, hash(flat))
+    key = (n, dim, hashlib.sha256(flat).hexdigest())
     _fingerprint_cache = (signal, key, list(vectors))
     return key
 
@@ -138,6 +166,117 @@ def invalidate_pool_fingerprint() -> None:
     """
     global _fingerprint_cache
     _fingerprint_cache = None
+
+
+def _is_usable_float(value: Any) -> bool:
+    """Whether a persisted number is a finite, non-bool int or float.
+
+    ``json`` parses ``NaN``/``Infinity`` literals by default, so a damaged
+    sidecar can carry values no centroid may hold; a bool is an int to
+    ``isinstance`` but never a coordinate. An integer too large to be a float
+    is unusable too.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
+def _load_sidecar_state(
+    path: str,
+    key: Any,
+    k: int,
+    seed: int,
+    max_iter: int,
+    n: int,
+    dim: int,
+) -> Optional[Tuple[List[List[float]], List[int]]]:
+    """The persisted build state at *path*, or ``None`` when it cannot be trusted.
+
+    Never raises: a missing, unreadable, corrupt, wrongly shaped, or
+    fingerprint-mismatched sidecar is ``None``, and the caller builds fresh.
+    The state is trusted only when every field checks out -- the version stamp,
+    the pool fingerprint (the existing ``pool_fingerprint`` key, so a changed
+    pool never loads), the build parameters (``k``, ``seed``, ``max_iter``),
+    the pool shape (``n``, ``dim``), and the state itself (``k`` centroids of
+    ``dim`` finite numbers, ``n`` assignments in ``[0, k)``). The cells are
+    not stored: they are derived from the assignments by the same code the
+    fresh build uses, so a loaded index cannot disagree with a built one.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, ValueError):
+        # OSError: missing file, permission denied, a directory in the way.
+        # ValueError: JSONDecodeError, undecodable bytes.
+        return None
+    if not isinstance(payload, dict):
+        return None
+    version = payload.get("sidecar_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        return None
+    if version != ANN_SIDECAR_VERSION:
+        return None
+    if payload.get("fingerprint") != list(key):
+        return None
+    for name, expected in (
+        ("k", k),
+        ("seed", seed),
+        ("max_iter", max_iter),
+        ("n", n),
+        ("dim", dim),
+    ):
+        value = payload.get(name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        if value != expected:
+            return None
+    centroids = payload.get("centroids")
+    if not isinstance(centroids, list) or len(centroids) != k:
+        return None
+    for row in centroids:
+        if not isinstance(row, list) or len(row) != dim:
+            return None
+        if not all(_is_usable_float(x) for x in row):
+            return None
+    assignments = payload.get("assignments")
+    if not isinstance(assignments, list) or len(assignments) != n:
+        return None
+    for cell in assignments:
+        if isinstance(cell, bool) or not isinstance(cell, int):
+            return None
+        if not (0 <= cell < k):
+            return None
+    return [list(row) for row in centroids], list(assignments)
+
+
+def _save_sidecar(path: str, payload: Dict[str, Any]) -> bool:
+    """Persist the sidecar atomically; ``False`` on any write failure, never raises.
+
+    The write goes to a temporary file in the same directory and is moved into
+    place with ``os.replace``, so a concurrent reader sees either the previous
+    sidecar or the new one, never a half-written file. A failed write -- a
+    read-only volume, a blocked path, a value JSON cannot encode -- costs only
+    the persistence: the in-memory index is already built and serves queries.
+    """
+    temp_path: Optional[Path] = None
+    try:
+        target = Path(path)
+        temp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, separators=(",", ":"))
+        os.replace(temp_path, target)
+    except (OSError, TypeError, ValueError):
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        return False
+    return True
 
 
 class AnnQueryResult(NamedTuple):
@@ -196,7 +335,17 @@ class IvfAnnIndex:
         k: Optional[int] = None,
         seed: int = DEFAULT_ANN_SEED,
         max_iter: int = DEFAULT_ANN_MAX_ITER,
+        sidecar_path: Optional[str] = None,
     ) -> None:
+        """Build (or load) the index over *vectors*.
+
+        ``sidecar_path`` is the opt-in build-cost persistence (T5): with it,
+        a sidecar whose pool fingerprint and build parameters match this call
+        loads its centroids and assignments instead of paying the k-means
+        build, and a fresh build persists its state there. Without it -- the
+        shipped default -- the constructor does no I/O at all, byte for byte
+        what it was before the parameter existed.
+        """
         self.vectors: List[List[float]] = [list(v) for v in vectors]
         self.n = len(self.vectors)
         self.dim = len(self.vectors[0]) if self.n else 0
@@ -209,7 +358,42 @@ class IvfAnnIndex:
         # query touches only the probed cells' members.
         self._cells: List[List[int]] = []
         if self.n and self.k:
-            self._build(max_iter)
+            loaded: Optional[Tuple[List[List[float]], List[int]]] = None
+            key: Any = None
+            if sidecar_path is not None:
+                # The caller's own vector objects, so the fingerprint's
+                # single-slot cache hits when the caller fingerprinted the
+                # same pool a moment ago (the retrieval path does).
+                key = pool_fingerprint(vectors)
+                loaded = _load_sidecar_state(
+                    sidecar_path,
+                    key,
+                    k=self.k,
+                    seed=self.seed,
+                    max_iter=max_iter,
+                    n=self.n,
+                    dim=self.dim,
+                )
+            if loaded is None:
+                self._build(max_iter)
+                if sidecar_path is not None:
+                    _save_sidecar(
+                        sidecar_path,
+                        {
+                            "sidecar_version": ANN_SIDECAR_VERSION,
+                            "fingerprint": list(key),
+                            "k": self.k,
+                            "seed": self.seed,
+                            "max_iter": max_iter,
+                            "n": self.n,
+                            "dim": self.dim,
+                            "centroids": self.centroids,
+                            "assignments": self.assignments,
+                        },
+                    )
+            else:
+                self.centroids, self.assignments = loaded
+                self._cells = self._cells_from_assignments()
 
     # -- build -------------------------------------------------------------
 
@@ -264,9 +448,7 @@ class IvfAnnIndex:
                 break
             previous = list(self.assignments)
             self._recompute_centroids()
-        self._cells = [[] for _ in range(self.k)]
-        for i, cell in enumerate(self.assignments):
-            self._cells[cell].append(i)
+        self._cells = self._cells_from_assignments()
 
     def _nearest_cell(self, vec: Sequence[float]) -> int:
         best_cell = 0
@@ -295,6 +477,17 @@ class IvfAnnIndex:
             row = sums[cell]
             count = float(counts[cell])
             self.centroids[cell] = [x / count for x in row]
+
+    def _cells_from_assignments(self) -> List[List[int]]:
+        """cell index -> pool indices assigned to it, ascending.
+
+        The one derivation, shared by the fresh build and the sidecar load,
+        so a loaded index's cells cannot disagree with a built index's.
+        """
+        cells: List[List[int]] = [[] for _ in range(self.k)]
+        for i, cell in enumerate(self.assignments):
+            cells[cell].append(i)
+        return cells
 
     # -- query -------------------------------------------------------------
 

@@ -16,6 +16,11 @@ CACHE_DISABLE_VALUES = ("-", "off")
 # cache's sibling, so it lands in whatever directory that one was put in.
 RERANK_CACHE_FILENAME = "rerank.json"
 
+# The ANN build-cost sidecar (T5) is the embedding cache's sibling too: the
+# persisted IVF build state lands in whatever directory the embedding cache
+# was put in, next to the vectors it was built from.
+ANN_SIDECAR_FILENAME = "ann_index.json"
+
 # The rerank cache stores per-document scores inside a per-query index, so its
 # file needs a shape marker of its own: an older file keyed whole batches and
 # carries no per-document identity to migrate, and reading it as an empty cache
@@ -238,6 +243,38 @@ def resolve_rerank_cache_path(
         return None
     return str(
         Path(_expand_user(str(embedding_cache_path))).with_name(RERANK_CACHE_FILENAME)
+    )
+
+
+def resolve_ann_sidecar_path(
+    env_value: Optional[str], embedding_cache_path: Optional[Any] = None
+) -> Optional[str]:
+    """Turn the ``RHIZOMA_ANN_SIDECAR_PATH`` value into the sidecar's path.
+
+    explicit path  -> that path, with a leading ``~`` expanded (see ``_expand_user``)
+    "-" or "off"   -> None: no sidecar, the ANN index is never persisted
+    unset / blank  -> next to the embedding cache, in the same directory
+                      (``~/.engram/smart-retrieval/ann_index.json`` by default)
+
+    The inherited case is what keeps one configuration in charge of the
+    persisted ANN build: a warm embedding cache on disk gets a warm ANN
+    sidecar beside it, and the library default -- an in-memory embedding store,
+    because a library must not drop a surprise file in the caller's directory
+    -- keeps the ANN index unpersisted too. The sibling derivation expands as
+    well, so a ``~`` embedding path still yields an expanded sidecar sibling.
+    The sidecar is derived data: ``ann_index`` revalidates it by the pool
+    fingerprint on every load, so a changed pool rebuilds and never reads a
+    stale index.
+    """
+    value = (env_value or "").strip()
+    if value.lower() in CACHE_DISABLE_VALUES:
+        return None
+    if value:
+        return _expand_user(value)
+    if not embedding_cache_path:
+        return None
+    return str(
+        Path(_expand_user(str(embedding_cache_path))).with_name(ANN_SIDECAR_FILENAME)
     )
 
 
