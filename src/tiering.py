@@ -1,4 +1,5 @@
 from typing import List
+import heapq
 import math
 
 def tiers(scores: List[float], min_results: int = 1) -> List[str]:
@@ -27,12 +28,17 @@ def tiers(scores: List[float], min_results: int = 1) -> List[str]:
 
     # 2. Calculate top-k margin
     # We'll take the top-1 score and see how much it leads.
-    sorted_scores = sorted(scores, reverse=True)
-    top_score = sorted_scores[0]
+    # Partial selection (T2): the margin reads only the top two scores, so a
+    # two-element partial selection replaces the full O(n log n) sort. The
+    # margin needs the same values in the same order the sort produced --
+    # ``heapq.nlargest(2, scores)`` is the documented equivalent of
+    # ``sorted(scores, reverse=True)[:2]``, ties included -- at O(n).
+    top_two = heapq.nlargest(2, scores)
+    top_score = top_two[0]
     
     # margin = top_score - next_best_score
     # if n > 1, else margin = top_score
-    next_score = sorted_scores[1] if n > 1 else 0.0
+    next_score = top_two[1] if n > 1 else 0.0
     margin = top_score - next_score
 
     results = []

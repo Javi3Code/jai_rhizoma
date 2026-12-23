@@ -1592,14 +1592,28 @@ class SmartRetrieval:
                         ]
                     )
                 )
+            # One pass per row instead of two (T2): the boost/invalidation
+            # product and the dedup view are built in the same loop -- the view
+            # reads the boosted score, and this loop is its only producer. The
+            # arithmetic order is untouched (fusion * boost * invalidation), so
+            # every score stays bit-identical; with dedup=None (the default) the
+            # view list is never built and the loop body is what it was.
             boosted_scores = []
             memory_boosts = []
+            dedup_views = None if self.dedup is None else []
             for i, r in enumerate(keyword_results):
                 boost = self.memory_factors.boost(r, now=now)
                 memory_boosts.append(boost)
-                boosted_scores.append(
-                    fusion_scores[i] * boost * invalidation_factors[i]
-                )
+                boosted = fusion_scores[i] * boost * invalidation_factors[i]
+                boosted_scores.append(boosted)
+                if dedup_views is not None:
+                    dedup_views.append(
+                        {
+                            "id": r.get("id"),
+                            "content": r.get("content", ""),
+                            "hybrid_score": boosted,
+                        }
+                    )
 
             # 6. Candidate deduplication (opt-in), after fusion and before tiers:
             # two paraphrases of one memory must not occupy two slots of top_k,
@@ -1607,16 +1621,8 @@ class SmartRetrieval:
             # With dedup=None the survivor list is the whole pool, so this step
             # moves nothing on the default path.
             survivor_indices = list(range(len(keyword_results)))
-            if self.dedup is not None:
-                views = [
-                    {
-                        "id": r.get("id"),
-                        "content": r.get("content", ""),
-                        "hybrid_score": boosted_scores[i],
-                    }
-                    for i, r in enumerate(keyword_results)
-                ]
-                survivor_indices = list(self.dedup.keep_indices(views))
+            if dedup_views is not None:
+                survivor_indices = list(self.dedup.keep_indices(dedup_views))
 
             # 7. Tiers, over the surviving pool only.
             survivor_tiers = tiers([boosted_scores[i] for i in survivor_indices])
