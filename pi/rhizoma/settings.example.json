@@ -32,7 +32,7 @@
   "embedInstruction": "Given a search query, retrieve relevant passages that answer the query",
   "embedMaxChars": null,
   "rerankBaseUrl": "http://127.0.0.1:8082/v1",
-  "rerankModel": null,
+  "rerankModel": "Qwen3-Reranker-0.6B",
   "reviewMode": null,
   "rhizomaMode": null,
   "jaiContextMode": null,

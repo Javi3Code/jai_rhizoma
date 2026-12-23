@@ -60,6 +60,8 @@ Alternatively, from a shell: `pi mcp add rhizoma -- python3 /absolute/path/to/to
 | `NAN_RERANK_API_KEY` | `NAN_API_KEY` | rerank credential |
 | `NAN_RERANK_MODEL` | `rerank` | rerank model |
 
+**Local Jai inference is the complete local integration, for both capabilities.** A base URL on loopback (`localhost` / `127.0.0.1` / `::1`) needs **no API key** — the request goes out without an `Authorization` header — so the local omlx server at `http://127.0.0.1:8082/v1` covers embeddings and rerank end to end: `Qwen3-Embedding-8B-4bit-DWQ` for embeddings and `Qwen3-Reranker-0.6B` for rerank, the preset the shipped `pi/rhizoma/settings.example.json` pins (`localOnly: true`, both base URLs on loopback, both model ids, keyless). `scripts/` — including the `scripts/nan_api_key.sh` key helper — is local-only material kept out of version control by owner decision: a clone ships none and the install succeeds without it, and the helper is only for a remote keyed provider.
+
 Local embeddings, remote rerank:
 
 ```bash
@@ -135,7 +137,7 @@ python3 tools/settings/sync_installed_extension.py           # copy, report OK
 python3 tools/settings/sync_installed_extension.py --check   # compare only
 ```
 
-The script copies exactly the three files the extension loads and documents (`index.ts`, `settings.example.json`, `README.md`) into `~/.gentle-shell/agent/extensions/rhizoma` and `~/.pi/agent/extensions/rhizoma`. It never reads or writes an installed `settings.json` and never touches `scripts/`. A sync creates a missing installed extension directory; under `--check` a missing directory is reported as `DRIFT` and nothing is created.
+The script copies exactly the three files the extension loads and documents (`index.ts`, `settings.example.json`, `README.md`) into `~/.gentle-shell/agent/extensions/rhizoma` and `~/.pi/agent/extensions/rhizoma`. It never reads or writes an installed `settings.json` and never touches `scripts/`. A sync creates a missing installed extension directory; under `--check` a missing directory is reported as `DRIFT` and nothing is created. `scripts/` is local-only material kept out of version control by owner decision (the `nan_api_key.sh` key helper is only for a remote keyed provider: the shipped loopback Jai inference is keyless), so no copy from this repository ships one.
 
 Exit codes: `0` in sync (or, without `--check`, successfully synced); `1` `--check` found drift and nothing was written; `2` a source file is missing, an installed directory could not be created, or a copy failed.
 
@@ -150,7 +152,7 @@ No credential is part of any cache key or file. The plugin settings `cachePath` 
 
 ## Fallback story
 
-- If no embed credential is available (`NAN_EMBED_API_KEY` or `NAN_API_KEY`), it falls back to `KeywordProvider` automatically.
+- If no embed credential is available (`NAN_EMBED_API_KEY` or `NAN_API_KEY`) and the embed endpoint is not loopback, it falls back to `KeywordProvider` automatically. A loopback embed endpoint (local Jai inference / omlx) is available keyless, so it needs no credential at all.
 - An unreachable embed endpoint still returns keyword-ranked rows with a `degraded_reason`, and the server keeps serving.
 - If `src/sources.py` or the Engram DB is missing, `smart_search` returns an actionable error message instead of failing silently.
 

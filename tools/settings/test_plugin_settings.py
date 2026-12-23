@@ -148,11 +148,14 @@ class TestSplitEndpointSettings(unittest.TestCase):
     }
 
     # What settings.example.json ships as the fresh-install preset (audit-2026-12
-    # S2): embeddings AND rerank on the local omlx loopback server -- the same
-    # preset `rhiz init` writes -- so a Local-First install never mixes a local
-    # embedding endpoint with a remote rerank fallback. No rerank model name
-    # ships anywhere in the repository, so `rerankModel` stays null and init
-    # never invents one.
+    # S2, owner decision: complete Jai inference integration): embeddings AND
+    # rerank on the local omlx loopback server, keyless loopback, and both
+    # capability models named -- the shipped embedder and the measured local
+    # reranker -- so a Local-First install never mixes a local embedding
+    # endpoint with a remote rerank fallback and needs no API key at all.
+    # `rhiz init` still writes `rerankModel: null` (it never invents a model
+    # name on a user's machine); the shipped example names the measured one
+    # deliberately.
     SHIPPED_EMBED_PRESET = {
         "embedBaseUrl": "http://127.0.0.1:8082/v1",
         "embedModel": "Qwen3-Embedding-8B-4bit-DWQ",
@@ -161,6 +164,7 @@ class TestSplitEndpointSettings(unittest.TestCase):
         ),
     }
     SHIPPED_RERANK_PRESET_URL = "http://127.0.0.1:8082/v1"
+    SHIPPED_RERANK_PRESET_MODEL = "Qwen3-Reranker-0.6B"
 
     def test_each_new_key_converts_to_its_provider_variable(self):
         expected = {
@@ -274,8 +278,10 @@ class TestSplitEndpointSettings(unittest.TestCase):
     # list: the embedding persistence path (U2) is explicit in the preset, so
     # `cachePath` prints its `NAN_CACHE_PATH` line between `NAN_TOP_K` and
     # `NAN_ENGRAM_DB`; the audit-2026-12 S2 rerank alignment prints its
-    # `NAN_RERANK_BASE_URL` line after the embed keys, and the S2 guard the
-    # preset sets prints its `RHIZOMA_LOCAL_ONLY=true` line after that --
+    # `NAN_RERANK_BASE_URL` line after the embed keys, and the owner decision to
+    # complete the Jai inference integration prints the measured local reranker
+    # as `NAN_RERANK_MODEL` right after it; the S2 guard the preset sets prints
+    # its `RHIZOMA_LOCAL_ONLY=true` line after that --
     # exactly where the bridge's MAPPING puts them (localOnly sits with the
     # RHIZOMA_* tail, after the endpoint family). A key added or removed from
     # the example, or reordered, fails here. The Engram bound opt-in
@@ -296,6 +302,7 @@ class TestSplitEndpointSettings(unittest.TestCase):
         "NAN_EMBED_MODEL=Qwen3-Embedding-8B-4bit-DWQ",
         "NAN_EMBED_INSTRUCTION=Given a search query, retrieve relevant passages that answer the query",
         "NAN_RERANK_BASE_URL=http://127.0.0.1:8082/v1",
+        "NAN_RERANK_MODEL=Qwen3-Reranker-0.6B",
         "RHIZOMA_LOCAL_ONLY=true",
     ]
 
@@ -321,15 +328,19 @@ class TestSplitEndpointSettings(unittest.TestCase):
                     f"NAN_EMBED_MODEL={self.SHIPPED_EMBED_PRESET['embedModel']}",
                     f"NAN_EMBED_INSTRUCTION={self.SHIPPED_EMBED_PRESET['embedInstruction']}",
                     f"NAN_RERANK_BASE_URL={self.SHIPPED_RERANK_PRESET_URL}",
+                    f"NAN_RERANK_MODEL={self.SHIPPED_RERANK_PRESET_MODEL}",
                 ]
             ),
         )
-        # Rerank ships on the same loopback server: exactly one rerank endpoint
-        # line, and no credential line anywhere (keys live in the environment,
-        # never here).
+        # Rerank ships on the same loopback server with the measured local
+        # reranker named: exactly the rerank endpoint and model lines, and no
+        # credential line anywhere (keys live in the environment, never here).
         self.assertEqual(
             [line for line in split_endpoint_lines(result) if line.startswith("NAN_RERANK_")],
-            [f"NAN_RERANK_BASE_URL={self.SHIPPED_RERANK_PRESET_URL}"],
+            [
+                f"NAN_RERANK_BASE_URL={self.SHIPPED_RERANK_PRESET_URL}",
+                f"NAN_RERANK_MODEL={self.SHIPPED_RERANK_PRESET_MODEL}",
+            ],
         )
         self.assertNotIn("API_KEY", result.stdout)
         with open(example, "r", encoding="utf-8") as f:
@@ -343,10 +354,13 @@ class TestSplitEndpointSettings(unittest.TestCase):
             shipped["cachePath"], "~/.engram/smart-retrieval/embeddings.json"
         )
         self.assertEqual(shipped["rerankBaseUrl"], self.SHIPPED_RERANK_PRESET_URL)
-        # No rerank model name ships anywhere in the repository: init never
-        # invents one, and the example does not either.
+        # The shipped example names both capability models of the complete Jai
+        # inference integration: the embedder and the measured local reranker
+        # (keyless loopback -- no credential in the file).
         self.assertIn("rerankModel", shipped)
-        self.assertIsNone(shipped["rerankModel"])
+        self.assertEqual(
+            shipped["rerankModel"], self.SHIPPED_RERANK_PRESET_MODEL
+        )
         # The Local-First guard ships on (audit-2026-12 S2): the preset sets
         # `localOnly: true`, the bridge emits it in its own MAPPING position,
         # and the emitted text is exactly the spelling the resolver honours.

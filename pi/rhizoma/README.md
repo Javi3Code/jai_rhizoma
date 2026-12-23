@@ -25,11 +25,11 @@ Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put a
 | `gaiaAgentModel` / `gaiaAgentBaseUrl` | `null` | the optional agent of the turn for the caretaker's placement planner; map to `RHIZOMA_GAIA_AGENT_MODEL` / `RHIZOMA_GAIA_AGENT_BASE_URL`. The agent's credential never ships here — it stays in the environment (`RHIZOMA_GAIA_AGENT_API_KEY`, legacy `NAN_API_KEY`). Under `localOnly: true` a non-loopback agent endpoint is refused and the caretaker falls back to its deterministic planner; with no agent configured the deterministic path needs no key and no network |
 | `timeoutSeconds` | `30` | per-request timeout |
 | `maxRetries` | `2` | bounded retries on 429 / 5xx |
-| `embedBaseUrl` | `"http://127.0.0.1:8082/v1"` | embeddings endpoint; the shipped example points embeddings at a local OpenAI-compatible server. `null` falls back to the shared base URL |
+| `embedBaseUrl` | `"http://127.0.0.1:8082/v1"` | embeddings endpoint; the shipped example points embeddings at the local Jai inference server (local omlx on loopback, keyless). `null` falls back to the shared base URL |
 | `embedModel` | `"Qwen3-Embedding-8B-4bit-DWQ"` | embeddings model id of the shipped local preset; `null` keeps the module's own default |
 | `embedInstruction` | `"Given a search query, retrieve relevant passages that answer the query"` | query-side task instruction sent with every text embedded as a **query** (never with a document); `null` or blank leaves it off |
 | `embedMaxChars` | `null` | pre-embedding text cap in **characters**, per text (queries included, never the rerank texts); `null`, `0` or negative means off |
-| `rerankBaseUrl` / `rerankModel` | `"http://127.0.0.1:8082/v1"` / `null` | rerank endpoint and model; the shipped example points rerank at the same local loopback server as embeddings — the `rhiz init` default — so a fresh install never mixes a local embedding endpoint with a remote rerank fallback. `null` falls back to the shared base URL; no rerank model name ships anywhere, and `init` never invents one |
+| `rerankBaseUrl` / `rerankModel` | `"http://127.0.0.1:8082/v1"` / `"Qwen3-Reranker-0.6B"` (shipped) | rerank endpoint and model; the shipped example completes the Jai inference integration — the local omlx loopback server at `http://127.0.0.1:8082/v1`, keyless (no API key), for **both** embeddings (`Qwen3-Embedding-8B-4bit-DWQ`) and rerank (`Qwen3-Reranker-0.6B`) — so a fresh install never mixes a local embedding endpoint with a remote rerank fallback and needs no credential. `null` falls back to the shared base URL; `rhiz init` still writes `rerankModel: null` and never invents a model name on your machine |
 | `localOnly` | `true` (shipped) | the Local-First guard the shipped example sets: every non-loopback semantic endpoint — embeddings, rerank, provider auto and injected configs alike — is refused before any request leaves the machine, degrading to the keyword pool instead of sending data off-machine. To run remote endpoints, set `"localOnly": false` (or remove the key) and unset `RHIZOMA_LOCAL_ONLY` |
 | `reviewMode` | `null` | accepted and ignored by design — the native review switch is owned by the host app, not by user config |
 | `enableSmartSearch` | `null` (enabled) | `false` retires `smart_search`; maps to `RHIZOMA_ENABLE_SMART_SEARCH` |
@@ -62,15 +62,15 @@ Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit. Never put a
   "embedBaseUrl": "http://127.0.0.1:8082/v1",
   "embedModel": "Qwen3-Embedding-8B-4bit-DWQ",
   "rerankBaseUrl": "http://127.0.0.1:8082/v1",
-  "rerankModel": null
+  "rerankModel": "Qwen3-Reranker-0.6B"
 }
 ```
 
-That is what the shipped example holds: a fresh install starts with both embeddings and rerank on the local loopback server — the same preset `rhiz init` writes — so a Local-First install never mixes a local embedding endpoint with a remote rerank fallback, and the preset sets `"localOnly": true` so the guard is durable for every process reading the file. A `null` endpoint emits nothing, so that capability falls back to the shared base URL; under `localOnly: true` the guard then refuses the shared remote fallback whenever the capability carries a credential, which is exactly why the shipped preset names the loopback endpoint for both.
+That is what the shipped example holds: Jai inference — the local omlx server on loopback, keyless — is the complete integration for both embeddings and rerank, with both models named (`Qwen3-Embedding-8B-4bit-DWQ`, `Qwen3-Reranker-0.6B`), so a Local-First install starts embedding and reranking locally with no credential at all and never mixes a local embedding endpoint with a remote rerank fallback, and the preset sets `"localOnly": true` so the guard is durable for every process reading the file. `rhiz init` writes the same loopback endpoints with `rerankModel: null` and never invents a model name on your machine. A `null` endpoint emits nothing, so that capability falls back to the shared base URL; under `localOnly: true` the guard then refuses the shared remote fallback whenever the capability carries a credential, which is exactly why the shipped preset names the loopback endpoint for both.
 
 Three rules the schema enforces, because a mistake here would cost a silent fallback instead of an error:
 
-- **No credential lives in the settings file.** A credential-shaped *name* is refused: `apikey` squashed of case and separators anywhere in the name, `token` / `secret` / `password` / `passwd` as a whole snake or kebab segment, or a camelCase name whose trailing word is one of those. Keys come from the environment — the bridge exports them into every Python subprocess: the shared key `NAN_API_KEY`, or a per-capability key (`NAN_EMBED_API_KEY` / `NAN_RERANK_API_KEY`) for the half that needs a different one.
+- **No credential lives in the settings file.** A credential-shaped *name* is refused: `apikey` squashed of case and separators anywhere in the name, `token` / `secret` / `password` / `passwd` as a whole snake or kebab segment, or a camelCase name whose trailing word is one of those. Keys come from the environment — the bridge exports them into every Python subprocess: the shared key `NAN_API_KEY`, or a per-capability key (`NAN_EMBED_API_KEY` / `NAN_RERANK_API_KEY`) for the half that needs a different one. The shipped preset needs none: a loopback base URL (local Jai inference / omlx) is keyless. The `scripts/nan_api_key.sh` key helper is only for a remote keyed provider, and `scripts/` is local-only material kept out of version control by owner decision.
 - **A URL must be `http` or `https` with a host**, and must not carry user info — `http://user:key@127.0.0.1:8000/v1` is a credential, so it is refused. Anything else stops the extension from loading with a message naming the setting.
 - **Moving `embedBaseUrl` or `embedModel` starts a fresh set of cached embeddings**, while moving the rerank endpoint invalidates nothing, because rerank produces no vectors.
 
@@ -105,6 +105,8 @@ python3 tools/settings/sync_installed_extension.py --check   # compare only: OK 
 ```
 
 The script only ever touches those three files, never an installed `settings.json` (your live settings) and never `scripts/`. A sync creates a missing installed extension directory; `--check` reports a missing directory as `DRIFT` and creates nothing.
+
+`scripts/` — including the `scripts/nan_api_key.sh` key helper the extension looks up at `<ext>/scripts` (installed copy) or `repo scripts/` — is local-only material kept out of version control by owner decision. A clone ships none, `install.sh` copies the helper only when the repository carries it locally and reports it skipped otherwise, and the helper is only for a remote keyed provider: the default loopback Jai inference (`Qwen3-Embedding-8B-4bit-DWQ` + `Qwen3-Reranker-0.6B` on `http://127.0.0.1:8082/v1`) is keyless.
 
 Exit codes: `0` in sync (or, without `--check`, successfully synced); `1` `--check` found drift and nothing was written; `2` a source file is missing, an installed directory could not be created, or a copy failed.
 
