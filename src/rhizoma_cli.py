@@ -147,10 +147,15 @@ Limits, stated so they are not mistaken for coverage
   configured standalone LocalStore) only; a caller with its own candidate rows
   keeps using the library API, which accepts them directly.
 * The CLI reads the settings file chain for the standalone keys
-  (``localStorePath``, ``localOnly``) and the capability switches the resolver
-  governs (``candidateExpansion``, which ``search``'s expansion default honors):
-  provider and endpoint configuration stays environment-only, and the bundled
-  settings example is never read.
+  (``localStorePath``, ``localOnly``), the capability switches the resolver
+  governs (``candidateExpansion``, which ``search``'s expansion default honors)
+  and -- T15, consolidation-guarantees wave 3 -- the non-secret provider
+  settings keys (``provider``, ``embedBaseUrl``, ``embedModel``,
+  ``rerankBaseUrl``, ``rerankModel``, ``timeoutSeconds``, ``maxRetries`` and
+  the ``jai*`` family), which feed the provider resolution only where the
+  environment is silent for their chain (env beats settings); credentials
+  stay environment-only and a credential-shaped settings key is never read.
+  The bundled settings example is never read.
 * ``backup`` restores only what ``memory_backup`` registers; an unknown sidecar
   version is a loud refusal, never a silent empty.
 * ``remember``'s undo journal records the full inverse payload of every
@@ -185,11 +190,12 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 import uuid
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from candidate_store import keyword_score
 from cache_maintenance import (
@@ -211,9 +217,13 @@ from provider_config import (
     EMBED_MODEL_CHAIN,
     LOCAL_ONLY_CHAIN,
     LOCAL_ONLY_ENV,
+    MAX_RETRIES_CHAIN,
+    MAX_RETRY_WAIT_CHAIN,
+    PROVIDER_CHAIN,
     RERANK_API_KEY_CHAIN,
     RERANK_BASE_URL_CHAIN,
     RERANK_MODEL_CHAIN,
+    TIMEOUT_CHAIN,
     is_local_endpoint,
     local_only_rejection,
     resolve_local_only,
@@ -338,6 +348,141 @@ _DOCTOR_CHAINS = {
         DEFAULT_RERANK_MODEL,
     ),
 }
+
+# T15 (consolidation-guarantees wave 3): the non-secret provider settings keys
+# the CLI reads from the settings chain, mapped to the environment variable
+# each feeds -- the same mapping ``tools/settings/settings_bridge.py`` holds as
+# the single source of truth for the bridge. The CLI mirrors the entries here,
+# the way it mirrors the gaia family above, because the bridge is not part of
+# the installed package. The hard rule: credentials live only in the
+# environment. This whitelist is deliberately non-secret -- no API-key-shaped
+# key is in it, so a credential-shaped settings key is never read and the
+# credential chains stay environment-only.
+PROVIDER_SETTINGS_ENV: Dict[str, str] = {
+    "provider": "NAN_PROVIDER",
+    "embedBaseUrl": "NAN_EMBED_BASE_URL",
+    "embedModel": "NAN_EMBED_MODEL",
+    "rerankBaseUrl": "NAN_RERANK_BASE_URL",
+    "rerankModel": "NAN_RERANK_MODEL",
+    "timeoutSeconds": "NAN_TIMEOUT",
+    "maxRetries": "NAN_MAX_RETRIES",
+    # The generic, vendor-neutral family (the Rhizoma rebrand): the same keys
+    # the bridge maps onto the ``RHIZOMA_*`` head of the chains, so a settings
+    # file written in either spelling feeds the CLI resolution the same way it
+    # feeds the environment, and the generic spelling still wins where both
+    # are set (``RHIZOMA_*`` precedes ``NAN_*`` in every chain).
+    "jaiProvider": "RHIZOMA_PROVIDER",
+    "jaiEmbedBaseUrl": "RHIZOMA_EMBED_BASE_URL",
+    "jaiEmbedModel": "RHIZOMA_EMBED_MODEL",
+    "jaiRerankBaseUrl": "RHIZOMA_RERANK_BASE_URL",
+    "jaiRerankModel": "RHIZOMA_RERANK_MODEL",
+    "jaiTimeoutSeconds": "RHIZOMA_TIMEOUT",
+    "jaiMaxRetries": "RHIZOMA_MAX_RETRIES",
+    "jaiMaxRetryWaitSeconds": "RHIZOMA_MAX_RETRY_WAIT",
+}
+
+# The keys whose settings shape is an integer (the bridge's SCHEMA says the
+# same, and the shipped example ships integers): a boolean is refused -- the
+# bridge refuses it for the same reason -- and anything else is a loud refusal
+# naming the key.
+_PROVIDER_INTEGER_SETTINGS = frozenset(
+    {"timeoutSeconds", "maxRetries", "jaiTimeoutSeconds", "jaiMaxRetries",
+     "jaiMaxRetryWaitSeconds"}
+)
+
+# Every chain the provider resolution reads, for the per-variable chain lookup
+# below and for the ``settings_source`` attribution.
+_PROVIDER_CHAINS: Tuple[Tuple[str, ...], ...] = (
+    PROVIDER_CHAIN,
+    EMBED_BASE_URL_CHAIN,
+    EMBED_MODEL_CHAIN,
+    RERANK_BASE_URL_CHAIN,
+    RERANK_MODEL_CHAIN,
+    TIMEOUT_CHAIN,
+    MAX_RETRIES_CHAIN,
+    MAX_RETRY_WAIT_CHAIN,
+)
+
+
+def _chain_for(env_var: str) -> Tuple[str, ...]:
+    """The resolution chain *env_var* belongs to.
+
+    The variable itself alone when no chain names it, so the lookup never
+    fails closed: a mapped variable outside the shipped chains still gets the
+    environment-silence check, on itself.
+    """
+    for chain in _PROVIDER_CHAINS:
+        if env_var in chain:
+            return chain
+    return (env_var,)
+
+
+def _provider_settings_env(
+    document: dict,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """``(merged_env, injected)``: the resolution environment with the
+    settings chain's non-secret provider keys folded in, environment first.
+
+    T15 (consolidation-guarantees wave 3): the resolution order is preserved --
+    constructor argument > env > settings > default. A settings key feeds the
+    same resolution the environment chain feeds (the mapped variable), but only
+    where the environment is silent for that variable's chain: any non-blank
+    entry of the chain already set in the environment means the environment
+    spoke, and the settings key stays out (env beats settings, chain by
+    chain). ``null`` and an absent key emit nothing, so a settings file that
+    never mentions them resolves byte-identically to the shipped default.
+
+    The hard rule: credentials live only in the environment. The mapping is a
+    whitelist of non-secret keys, so a credential-shaped settings key is never
+    read; a URL value carrying a userinfo section is a credential in the
+    settings file and is refused loudly, exactly as the bridge's
+    ``validate_url`` refuses it. A wrong-shaped value is a loud refusal naming
+    the key -- the same shape rule the CLI applies to ``localStorePath`` --
+    never a silent fall back.
+
+    ``injected`` maps each injected variable back to the settings key that fed
+    it, so the doctor report can attribute a settings-carried value honestly.
+    """
+    merged = dict(os.environ)
+    injected: Dict[str, str] = {}
+    for key, env_var in PROVIDER_SETTINGS_ENV.items():
+        value = document.get(key)
+        if value is None:
+            continue
+        if key in _PROVIDER_INTEGER_SETTINGS:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(
+                    f"settings key '{key}' must be an integer, got "
+                    f"{type(value).__name__}"
+                )
+            value = str(value)
+        else:
+            if not isinstance(value, str):
+                raise ValueError(
+                    f"settings key '{key}' must be a string, got "
+                    f"{type(value).__name__}"
+                )
+        value = value.strip()
+        if not value:
+            # Blank is absent, the shipped convention: the next, more general
+            # source decides.
+            continue
+        if key.endswith("BaseUrl"):
+            parsed = urlparse(value)
+            if parsed.username is not None or parsed.password is not None:
+                raise ValueError(
+                    f"settings key '{key}' must not carry a credential. Put "
+                    "the key in the environment (the RHIZOMA_*/NAN_* API-key "
+                    "chains) instead; expected an http(s) URL without user "
+                    "info."
+                )
+        chain = _chain_for(env_var)
+        if any(str(os.environ.get(name) or "").strip() for name in chain):
+            # The environment spoke for this chain: env beats settings.
+            continue
+        merged[env_var] = value
+        injected[env_var] = key
+    return merged, injected
 
 _EPILOG = """\
 Exit codes:
@@ -473,17 +618,22 @@ def _emit(payload: Any) -> None:
 
 
 def _first_env_value(
-    chain: Tuple[str, ...], default: Optional[str] = None
+    chain: Tuple[str, ...],
+    default: Optional[str] = None,
+    source: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """``(variable, value)`` of the first non-blank entry of *chain*.
 
     Mirrors ``provider_config._first_set`` -- blank is absent, the chain order
     is the contract -- so the doctor report quotes the same value the resolver
     would read when the resolver itself refused to return one (the local-only
-    guard raising inside ``resolve_provider_config``).
+    guard raising inside ``resolve_provider_config``). *source* is the mapping
+    to read (the process environment by default); the doctor passes the merged
+    resolution environment so the report mirrors what the resolver saw.
     """
+    mapping = os.environ if source is None else source
     for name in chain:
-        raw = os.environ.get(name)
+        raw = mapping.get(name)
         if raw is None:
             continue
         value = str(raw).strip()
@@ -1180,23 +1330,26 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     Resolves the provider configuration with the shipped
     ``resolve_provider_config`` and the local-only guard with
-    ``resolve_local_only`` -- the environment chain decides the effective
-    guard (B1: an explicit ``false`` wins, blank is absent), and a
-    settings-chain ``localOnly`` is reported informatively (``settings_local_only``),
-    never enforced against the environment's endpoints: the CLI's provider
-    resolution reads the environment only (documented design), so a
-    settings-carried guard must not fail doctor on endpoints it never sees --
-    a fresh install with the shipped preset stays green. The settings request
-    is noted as an issue when the environment is silent, telling the operator
-    how to make it take effect. Reports per endpoint whether the base URL is
-    loopback and -- unless ``--no-probe`` -- reachable, and reports the
-    standalone LocalStore section: whether ``localStorePath`` (environment or
-    settings chain) is configured, from where, and whether the store is
-    readable -- the same availability check the MCP standalone route makes,
-    reported instead of raised. The CLI reads the provider configuration from
-    the environment only; the report says so honestly (``settings_source:
-    "env"`` plus an issue naming the settings-chain keys the CLI does read)
-    instead of inventing a source.
+    ``resolve_local_only``. T15 (consolidation-guarantees wave 3): the
+    provider resolution reads the environment chain and the settings chain's
+    non-secret provider keys (``PROVIDER_SETTINGS_ENV``), environment first --
+    constructor > env > settings > default, a settings key feeding the
+    resolution only where the environment is silent for its chain -- and the
+    report says where the configuration came from (``settings_source``).
+    Credentials stay environment-only: a credential-shaped settings key is
+    never read. The environment chain decides the effective guard (B1: an
+    explicit ``false`` wins, blank is absent), and a settings-chain
+    ``localOnly`` is reported informatively (``settings_local_only``), never
+    enforced against the endpoints: the guard reads the environment only
+    (documented design), so a settings-carried guard must not fail doctor on
+    endpoints it never sees -- a fresh install with the shipped preset stays
+    green. The settings request is noted as an issue when the environment is
+    silent, telling the operator how to make it take effect. Reports per
+    endpoint whether the base URL is loopback and -- unless ``--no-probe`` --
+    reachable, and reports the standalone LocalStore section: whether
+    ``localStorePath`` (environment or settings chain) is configured, from
+    where, and whether the store is readable -- the same availability check
+    the MCP standalone route makes, reported instead of raised.
 
     Exit codes: 0 when ``ok``; 1 when ``RHIZOMA_LOCAL_ONLY`` is on and any
     endpoint base URL is not loopback -- stderr then carries the exact
@@ -1209,16 +1362,22 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     sentence.
     """
     settings_document, _settings_path = _standalone_settings_document()
+    # T15 (consolidation-guarantees wave 3): the settings chain's non-secret
+    # provider keys fold into the resolution environment, environment first --
+    # constructor > env > settings > default, env beats settings chain by
+    # chain. The local-only guard below stays environment-only (the settings
+    # chain never enforces the guard; it is reported informatively).
+    provider_env, provider_injected = _provider_settings_env(settings_document)
     # audit-v020 S4 + B1: the environment chain decides the effective guard
     # whenever it carries an explicit value -- an explicit ``false`` wins, blank
     # is absent (``resolve_local_only`` answers False for both an unset chain
     # and an explicit ``false``, so a bare OR would let the settings chain
     # silently override an explicit RHIZOMA_LOCAL_ONLY=false).
-    # install.sh closure: the settings chain NEVER enforces. The CLI's provider
-    # resolution reads the environment only (documented design), so a
+    # install.sh closure: the settings chain NEVER enforces the guard. The
+    # guard reads the environment only (documented design), so a
     # settings-carried ``localOnly`` is reported informatively
     # (``settings_local_only`` + the issue note below), never against the
-    # environment's endpoints -- a fresh install with the shipped preset
+    # endpoints -- a fresh install with the shipped preset
     # (localOnly:true + loopback endpoints in the settings file, env silent)
     # stays green.
     _guard_name, _guard_value = _first_env_value(LOCAL_ONLY_CHAIN, None)
@@ -1226,12 +1385,12 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         resolve_local_only(os.environ) if _guard_name is not None else False
     )
     settings_local_only = _settings_local_only(settings_document)
-    provider = resolve_provider_name(os.environ)
+    provider = resolve_provider_name(provider_env)
 
     rejection: Optional[str] = None
     config = None
     try:
-        config = resolve_provider_config(os.environ)
+        config = resolve_provider_config(provider_env)
     except ValueError as exc:
         # The shipped local-only guard fired: a configured endpoint is not
         # loopback. Its message is the exact ``local_only_rejection`` text S9
@@ -1253,10 +1412,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         else:
             # The guard refused resolution, so the report mirrors the chains
             # the resolver reads (same normalization: first non-blank, trailing
-            # slash stripped, shipped defaults last).
-            _name, url = _first_env_value(url_chain, DEFAULT_BASE_URL)
+            # slash stripped, shipped defaults last). The credential chain
+            # reads the process environment: the hard rule keeps credentials
+            # out of the settings fold, so the merged environment carries no
+            # credential variable to read.
+            _name, url = _first_env_value(url_chain, DEFAULT_BASE_URL, provider_env)
             url = url.rstrip("/")
-            _model_name, model = _first_env_value(model_chain, default_model)
+            _model_name, model = _first_env_value(model_chain, default_model, provider_env)
             _key_name, api_key = _first_env_value(key_chain, None)
         loopback = is_local_endpoint(url)
         if args.no_probe:
@@ -1277,14 +1439,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             # while the guard is on -- including a settings-carried guard over
             # an environment-set URL, which the resolver never saw. Attribute
             # the URL's origin honestly (B1): a URL some chain entry set is
-            # "set by <variable>", never "the unconfigured default".
-            _origin_name, _origin_value = _first_env_value(url_chain, None)
+            # "set by <variable>", a URL the settings chain fed is "set by the
+            # settings chain's <key>", and neither is "the unconfigured default".
+            _origin_name, _origin_value = _first_env_value(url_chain, None, provider_env)
+            if _origin_name is not None and _origin_name in provider_injected:
+                _origin = f"set by the settings chain's {provider_injected[_origin_name]}"
+            elif _origin_name is not None:
+                _origin = f"set by {_origin_name}"
+            else:
+                _origin = "the unconfigured default"
             violations.append(
                 local_only_rejection(
                     capability,
                     f"{capability}_base_url",
                     url,
-                    f"set by {_origin_name}" if _origin_name else "the unconfigured default",
+                    _origin,
                     url_chain[0],
                 )
             )
@@ -1300,15 +1469,35 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if local_store_report["configured"] and not local_store_report["available"]:
         store_issue = _standalone_remedy(store_path, local_store_report["detail"])
 
+    # T15: where the provider configuration came from. ``env`` when no
+    # settings key fed the resolution (today's value, byte-identical),
+    # ``settings`` when settings fed it and the environment was silent for
+    # every provider chain, ``env+settings`` when both contributed.
+    if not provider_injected:
+        settings_source = "env"
+    elif any(
+        str(os.environ.get(name) or "").strip()
+        for chain in _PROVIDER_CHAINS
+        for name in chain
+    ):
+        settings_source = "env+settings"
+    else:
+        settings_source = "settings"
+
     issues = [
-        "the rhiz CLI resolves provider configuration from the environment only "
-        "(RHIZOMA_* > JAI_CTX_* > NAN_* > defaults); it reads the settings file "
-        "chain (~/.pi/agent/rhizoma.json, RHIZOMA_SETTINGS, the legacy files) "
-        "for the standalone keys localStorePath and localOnly and the capability "
-        "switches the resolver governs (candidateExpansion) -- every other "
-        "settings key reaches retrieval through the Pi extension and "
-        "tools/settings/settings_bridge.py, never through the CLI's provider "
-        "resolution"
+        "the rhiz CLI resolves provider configuration from the environment "
+        "(RHIZOMA_* > JAI_CTX_* > NAN_* > defaults) and the settings file "
+        "chain's non-secret provider keys (provider, embedBaseUrl, embedModel, "
+        "rerankBaseUrl, rerankModel, timeoutSeconds, maxRetries and the jai* "
+        "family), environment first: a settings key feeds the resolution only "
+        "where the environment is silent for its chain. Credentials stay "
+        "environment-only (the RHIZOMA_*/NAN_* API-key chains): a "
+        "credential-shaped settings key is never read. The settings file chain "
+        "(~/.pi/agent/rhizoma.json, RHIZOMA_SETTINGS, the legacy files) also "
+        "carries the standalone keys localStorePath and localOnly and the "
+        "capability switches the resolver governs (candidateExpansion); every "
+        "other settings key reaches retrieval through the Pi extension and "
+        "tools/settings/settings_bridge.py"
     ]
     if rejection is not None:
         issues.append(rejection)
@@ -1321,8 +1510,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         issues.append(
             "the settings file chain requests localOnly: true (the Local-First "
             "guard); the CLI honours the guard from the environment only "
-            "(RHIZOMA_LOCAL_ONLY / JAI_CTX_LOCAL_ONLY) -- its provider "
-            "resolution never reads the settings file -- so export the "
+            "(RHIZOMA_LOCAL_ONLY / JAI_CTX_LOCAL_ONLY) -- the guard never "
+            "enforces from the settings file -- so export the "
             "variable, or let the Pi extension / tools/settings/"
             "settings_bridge.py translate the file into the environment of "
             "the process it serves"
@@ -1333,7 +1522,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "provider": provider,
             "local_only": local_only,
             "settings_local_only": settings_local_only,
-            "settings_source": "env",
+            "settings_source": settings_source,
             "embed": endpoints["embed"],
             "rerank": endpoints["rerank"],
             "local_store": local_store_report,
