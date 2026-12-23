@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | — | The consolidation-guarantees wave: conditional undo with a drift guard and recoverable migration writes, the ANN immutability contract with an invalidation seam, multiprocess SQLite/WAL tests, and the ANN on/off bench instrument |
 | [0.6.7](#067---2026-12-22) | 2026-12-22 | The identity wave: the three agent skills are confirmed local-only (sync-tool installed, deliberately untracked), the README-pinning tests are realigned, and the banner becomes a mycelium-identity SVG (static + animated) |
 | [0.6.6](#066---2026-12-22) | 2026-12-22 | The S6 wave: the Engram bound knob reaches the settings bridge, the ANN pool fingerprint drops to O(N) (21x measured), and the README is synthesized from 413 lines to 54 |
 | [0.6.5](#065---2026-12-22) | 2026-12-22 | The Big-O perf wave: heapq partial selection instead of full sorts, direct keyword-index postings walks, and O(h·T) token-set scoring in the opt-in Engram bound — default paths byte-identical |
@@ -23,6 +24,54 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [Unreleased]
+
+The consolidation-guarantees wave: conditional undo with a drift guard and
+recoverable migration writes, the ANN vector immutability contract with an
+invalidation seam, multiprocess SQLite/WAL tests, and the ANN on/off
+Recall@K/latency instrument; suite 3722 passed / 283 subtests / 0 failed.
+
+> **Highlight** — `rhiz remember --undo` is now conditional: it compares the
+> expected current state before applying the inverse and refuses on drift, and
+> `rhiz migrate` writes are recoverable after interruption; the full suite
+> reaches 3722 passed / 283 subtests / 0 failed at `961c71d`.
+
+### Added
+
+- **ANN vector immutability contract and invalidation seam (S7)** —
+  `src/ann_index.py` documents the pool-fingerprint immutability contract and
+  adds the public `invalidate_pool_fingerprint()` to clear the single-slot
+  cache; the default path is byte-identical when the seam is never called.
+
+### Fixed
+
+- **Conditional undo drift guard and recoverable migration (S4, S5)** —
+  `remember --undo` compares the expected current state before applying the
+  inverse and refuses on drift; migration writes in `rhiz migrate` are
+  crash-safe and recoverable after an interruption.
+
+### Docs
+
+- **The 0.6.7 skills claim corrected** — the 0.6.7 section now matches the
+  local-only owner decision at `4cf4f1d` instead of claiming the three skills
+  are tracked in-repo.
+
+### Tests
+
+- **Multiprocess SQLite/WAL guarantees pinned (S6)** —
+  `tests/test_multiprocess_wal.py` (576 lines): concurrent writers land
+  whole-or-absent, WAL-leg fingerprint invalidation is exact in both
+  directions, and `content_fingerprint()` is stable across checkpoint.
+
+### Benchmarks
+
+- **ANN on/off Recall@K and latency instrument (S8)** —
+  `bench/ann_onoff_bench.py` with its test file records recall@1/@10 and
+  latency with ANN on vs off on an own scenario; no published-corpus quality
+  claim.
 
 ---
 
