@@ -58,3 +58,6 @@ scripts/nan_api_key.key
 
 .DS_Store
 .scratch/
+
+# local inference profile: kept out of version control by owner decision
+pi/rhizoma/settings.local.example.json
