@@ -51,6 +51,8 @@ from memory_backup import (  # noqa: E402
 from memory_stack import LongTermMemoryAdapter, Observation  # noqa: E402
 from stores import EMBED_CACHE_JOURNAL_SUFFIX, EmbeddingStore  # noqa: E402
 
+import cache_maintenance  # noqa: E402
+
 CREATED_AT = "2026-12-23T00:00:00+00:00"
 STAMP_KEY = "sidecar_version"
 STAMP_VERSION = 1
@@ -349,3 +351,35 @@ def test_an_unversioned_sidecar_restores_byte_identically(tmp_path):
     assert (target / "embeddings.json").read_bytes() == path.read_bytes(), (
         "an unversioned store restores byte-identically"
     )
+
+
+def test_maintenance_counts_exclude_the_stamp_in_the_journal_regime(tmp_path):
+    """T16: stamp/header are metadata in every count; folded snapshot keeps the stamp."""
+    path = tmp_path / "cache.json"
+    store = EmbeddingStore(str(path), journal_from_entries=1)
+    store.vectors(FakeEmbedProvider(), ["alpha", "beta"])  # flat regime: snapshot
+    store.vectors(FakeEmbedProvider(), ["gamma"])          # past threshold: journal
+    stats = cache_maintenance.cache_stats(path)
+    assert stats.snapshot_entries == 2 and stats.journal_lines == 1
+    report = cache_maintenance.verify_cache(path)
+    assert report.snapshot_entries == 2 and report.entries == 3
+    assert report.invalid_vectors == () and report.valid
+    comp = cache_maintenance.compact_cache(path)
+    assert comp.snapshot_entries_before == 2 and comp.entries_after == 3
+    folded = json.loads(path.read_text(encoding="utf-8"))
+    assert folded["sidecar_version"] == 1 and _key("gamma") in folded
+
+def test_reset_cache_count_excludes_the_stamp(tmp_path):
+    path = tmp_path / "cache.json"
+    EmbeddingStore(str(path)).vectors(FakeEmbedProvider(), ["alpha", "beta"])
+    assert cache_maintenance.reset_cache(path).entries_removed == 2
+
+def test_legacy_bundle_restores_as_version_1_byte_identically(tmp_path):
+    path = tmp_path / "embeddings.json"
+    legacy = {_key("alpha"): [0.5]}
+    path.write_text(json.dumps(legacy, indent=2), encoding="utf-8")
+    bundle = tmp_path / "bundle.zip"
+    create_backup([path], bundle, created_at=CREATED_AT, kinds={str(path): "embedding"})
+    report = restore_backup(bundle, tmp_path / "out")
+    assert report.files[0].version == 1
+    assert (tmp_path / "out" / "embeddings.json").read_bytes() == path.read_bytes()
