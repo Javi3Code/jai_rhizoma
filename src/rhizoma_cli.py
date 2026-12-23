@@ -37,7 +37,11 @@ surfaces the repository already ships, so adoption needs no new code:
   write. ``remember --undo`` (T6) replays the inverse of the most recent
   journaled entry -- a write of the journaled prior row for an update, a
   per-key ``LocalStore.delete`` for a new key -- and journals the undo
-  itself, so the undo is reversible too.
+  itself, so the undo is reversible too. The undo is conditional
+  (consolidation T4a, S4): before applying the inverse it compares the key's
+  current stored state against the state the journaled write produced and
+  refuses on drift -- a key updated, deleted or otherwise changed behind the
+  journal's back leaves the store and the journal unchanged (exit 1).
 * ``migrate`` (memory-migration T2, S1) imports external memory exports --
   a JSON array of records, JSONL, or Markdown ``## `` sections -- through the
   deterministic adapter (``memory_migration.adapt_batch``) and writes every
@@ -47,6 +51,13 @@ surfaces the repository already ships, so adoption needs no new code:
   record is counted and skipped; a secret-matching record refuses the whole
   migration before anything is written. The run records an import manifest
   as the versioned ``import_manifest`` sidecar kind (``memory_backup``).
+  The migration is recoverable (consolidation T4b, S5): a staging marker
+  (``<store>.migrate-staging.json``) written before any mutation records the
+  run's plan, and ``--resume`` -- or a re-run of the same export -- completes
+  an interrupted run whose batched write committed or rolls it back (the undo
+  journal returns to its pre-migration line count, verified against the
+  plan), so a crash mid-migration leaves the store fully migrated or cleanly
+  at the pre-migration state.
 * ``export-view`` maps records/relations into the ``rhizoma-view/1``
   document through ``memory_view_export.write_graph`` (validated, atomic), or
   emits the tiny documented demo graph with ``--demo``. With ``--html PATH``
@@ -144,9 +155,20 @@ Limits, stated so they are not mistaken for coverage
   write; ``remember --undo`` replays the inverse of the most recent entry
   (a write of the journaled prior row for an update, a per-key
   ``LocalStore.delete`` for a new key) and journals the undo itself, so the
-  undo is reversible. The journal assumes the CLI is the only writer of the
-  store: a key deleted behind the journal's back makes the create-inverse a
-  reported no-op (``removed: 0``), never a crash.
+  undo is reversible. The undo is conditional (consolidation T4a, S4): it
+  compares the key's current stored state against the state the journaled
+  write produced and refuses on drift -- a key updated, deleted or otherwise
+  changed behind the journal's back leaves the store and the journal
+  unchanged (exit 1). The one documented exception: a create-inverse whose
+  key is still absent (the journaled write's store write never landed) is
+  the reported no-op (``removed: 0``) it has always been.
+* ``migrate`` is recoverable (consolidation T4b, S5): a staging marker
+  (``<store>.migrate-staging.json``) written before any mutation records the
+  run's plan, and ``--resume`` -- or a re-run of the same export -- completes
+  an interrupted run whose batched write committed or rolls it back (the undo
+  journal returns to its pre-migration line count, verified against the
+  plan), so a crash mid-migration leaves the store fully migrated or cleanly
+  at the pre-migration state.
 * This module is a seam, not a second implementation: it adds no ranking, no
   validation and no storage of its own beyond the argument plumbing.
 """
@@ -349,7 +371,15 @@ before anything is written (a credential refuses the write, and the refusal
 never echoes it), and every write lands in an append-only undo journal
 beside the store with its full inverse payload. ``remember --undo`` replays
 the inverse of the most recent journaled entry and journals the undo itself,
-so the undo is reversible too.
+so the undo is reversible too -- and it is conditional: it refuses (exit 1)
+when the key was updated, deleted or otherwise changed behind the journal's
+back, leaving the store and the journal unchanged.
+
+migrate is the recoverable import: a staging marker written before any
+mutation records the run's plan, and ``--resume`` (or a re-run of the same
+export) completes an interrupted migration whose batch committed or rolls it
+back, so a crash leaves the store fully migrated or cleanly at the
+pre-migration state.
 """
 
 
@@ -2235,6 +2265,111 @@ def _remember_journal_entries(journal_path: Path) -> List[Dict[str, Any]]:
     return entries
 
 
+def _stored_row_matches_payload(
+    row: Any, store: Any, key: str, expected: Dict[str, Any]
+) -> bool:
+    """Whether the stored row for *key* still holds exactly the *expected* payload.
+
+    The conditional-undo comparison (consolidation T4a, S4): the journaled
+    write's ``after`` payload against the store's current state for the key
+    -- every shipped field (with the store's own write defaults applied),
+    the metadata column and the vector. The affective fields compare with a
+    float tolerance the store's own round-trip never needs; the vector
+    comparison is tolerant because the journal carries the decoded float32
+    values.
+    """
+    from local_store import RECORD_FIELDS
+
+    if row.content != expected.get("content"):
+        return False
+    expected_title = expected.get("title")
+    if row.title != (key if expected_title is None else expected_title):
+        return False
+    if row.source != str(expected.get("source") or ""):
+        return False
+    if list(row.tags) != list(expected.get("tags") or []):
+        return False
+    if row.valid_from != expected.get("valid_from"):
+        return False
+    for field in ("salience", "valence"):
+        stored = float(getattr(row, field))
+        journaled = expected.get(field)
+        try:
+            value = 0.0 if journaled is None else float(journaled)
+        except (TypeError, ValueError):
+            return False
+        if abs(stored - value) > 1e-9:
+            return False
+    expected_metadata = {
+        name: value
+        for name, value in expected.items()
+        if name not in RECORD_FIELDS and name != "vector"
+    }
+    if (store.metadata(key) or {}) != expected_metadata:
+        return False
+    expected_vector = expected.get("vector")
+    actual_vector = store.vector(key)
+    if expected_vector is None:
+        return actual_vector is None
+    if actual_vector is None or len(actual_vector) != len(expected_vector):
+        return False
+    return all(
+        abs(float(a) - float(b)) <= 1e-6
+        for a, b in zip(actual_vector, expected_vector)
+    )
+
+
+def _undo_state_drift(store: Any, key: str, entry: Dict[str, Any]) -> Optional[str]:
+    """Why the current stored state drifted from the entry's expected post-state.
+
+    The conditional-undo guard (consolidation T4a, S4): the most recent
+    journal entry's write produced a known post-state -- its ``after`` --
+    and the undo may only apply while the key still holds exactly that
+    state. Returns ``None`` when the state matches, and a human-readable
+    drift reason (naming the key and the drift kind, never any content)
+    when the key was updated, deleted or otherwise changed behind the
+    journal's back. The one documented exception: a create-inverse
+    (``before`` = ``null``) whose key is still absent -- the journaled
+    write's store write never landed, and the inverse is the reported
+    no-op (``removed: 0``) it has always been.
+    """
+    before = entry.get("before")
+    after = entry.get("after")
+    rows = store.read(key)
+    if before is None and not rows:
+        # create-inverse against a still-absent key: apply as today.
+        return None
+    if after is None:
+        # The entry's write produced an absent key (an undo of a create):
+        # the key must still be absent.
+        if rows:
+            return (
+                f"the key {key!r} was recreated behind the journal's back "
+                "(the journal expects it absent)"
+            )
+        return None
+    if not isinstance(after, dict):
+        return (
+            f"the journal entry for key {key!r} carries a malformed expected "
+            "state; the journal is corrupt"
+        )
+    if not rows:
+        return (
+            f"the key {key!r} was deleted behind the journal's back "
+            "(the journal expects it present as journaled)"
+        )
+    try:
+        matches = _stored_row_matches_payload(rows[0], store, key, after)
+    except (TypeError, ValueError, AttributeError):
+        matches = False
+    if not matches:
+        return (
+            f"the key {key!r} was changed behind the journal's back "
+            "(the store no longer matches the journaled write)"
+        )
+    return None
+
+
 def _cmd_remember(args: argparse.Namespace) -> int:
     """``rhiz remember`` -- the validated agent-facing memory write (T1).
 
@@ -2472,6 +2607,16 @@ def _cmd_remember_undo(args: argparse.Namespace) -> int:
     (``removed: 0``), never a crash. The report never echoes memory content
     or credentials: it names the key, the inverse kind and the outcome only.
 
+    The undo is conditional (consolidation T4a, S4): before applying the
+    inverse, the CURRENT stored state of the key is compared against the
+    state the most recent entry's write produced (its ``after`` -- the
+    expected post-state). A key updated, deleted or otherwise changed behind
+    the journal's back refuses the undo -- exit 1, a clear error naming the
+    key and the drift kind, and the store and the journal left unchanged (no
+    undo entry is appended). The one documented exception: a create-inverse
+    whose key is still absent (the journaled write's store write never
+    landed) applies as today -- the reported no-op (``removed: 0``).
+
     ``--undo`` is mutually exclusive with every write argument (the
     positional content, ``--content``, ``--type``, ``--provenance``,
     ``--scope``, ``--id``): combining it with any of them is a usage refusal
@@ -2544,6 +2689,18 @@ def _cmd_remember_undo(args: argparse.Namespace) -> int:
     from local_store import LocalStore
 
     store = LocalStore(store_path)
+    # The conditional-undo guard (consolidation T4a, S4): compare the current
+    # stored state of the key against the state the most recent entry's write
+    # produced (its ``after`` -- the expected post-state). Drift -- the key
+    # updated, deleted or otherwise changed behind the journal's back --
+    # refuses the undo before anything moves: the store and the journal stay
+    # byte-identical.
+    drift = _undo_state_drift(store, key, entry)
+    if drift is not None:
+        raise ValueError(
+            "remember --undo refused: " + drift
+            + "; the store and the journal are unchanged"
+        )
     if before is None:
         # create-inverse: the journaled write created the key, so the undo
         # deletes it through the store's own per-key delete (T5). A missing
@@ -2687,6 +2844,258 @@ def _migrate_parse_export(text: str) -> List[Dict[str, Any]]:
     return records
 
 
+# --- the recoverable migration path (consolidation T4b, S5) -------------------
+#
+# A crash mid-migration must leave the store either fully migrated or cleanly
+# at the pre-migration state, with a deterministic recovery path. The design:
+#
+# * STAGING: before any mutation -- journal append or store write -- the run
+#   writes a staging marker (``<store>.migrate-staging.json``) carrying the
+#   full plan: source, store, counts, the journaled entries (with their
+#   sequence numbers) and the journal line count before the run.
+# * APPLY: the journal entries are appended, then ONE atomic batched store
+#   write (``LocalStore.write_batch``), then the import manifest.
+# * COMPLETE: the marker is removed -- its lifecycle ends with the run.
+# * RECOVER: ``rhiz migrate --resume`` (or a re-run of the same export)
+#   reads the pending marker and either COMPLETES the run -- the store
+#   already holds every planned record exactly as journaled (the batched
+#   write committed before the crash): the manifest is rewritten from the
+#   plan and the marker removed -- or ROLLS IT BACK -- the batch never
+#   committed: the journal is rolled back to the run's starting line count
+#   (verified against the plan, atomic rewrite) and the marker removed.
+#   Either way the store ends fully migrated or cleanly at the pre-migration
+#   state, and a journal tail that does not match the plan (another writer)
+#   is a loud refusal, never a guess.
+
+# The staging marker's version: the on-disk recovery point ``rhiz migrate``
+# writes before any mutation and ``--resume`` (or a re-run of the same
+# export) completes or rolls back.
+_MIGRATE_STAGING_VERSION = 1
+
+
+def _migrate_staging_path(store_path: str) -> Path:
+    """The staging marker beside the store: ``<store>.migrate-staging.json``."""
+    return Path(str(store_path) + ".migrate-staging.json")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Write *text* to *path* atomically: a temp file in the same directory,
+    then ``os.replace``.
+
+    A crash mid-write leaves the previous file intact, never a half-written
+    one -- the staging marker and the journal rollback both depend on it.
+    """
+    handle_fd, temp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(handle_fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temp_name, str(path))
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _migrate_journal_entry_count(journal_path: Path) -> int:
+    """The journal's non-blank line count -- the marker's rollback anchor."""
+    if not journal_path.is_file():
+        return 0
+    return sum(
+        1
+        for line in journal_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    )
+
+
+def _migrate_read_staging(staging_path: Path, store_path: str) -> Dict[str, Any]:
+    """The pending marker's plan, validated -- or a loud refusal.
+
+    The marker is the interrupted run's own record: a file that is not
+    readable JSON, is not a JSON object, carries an unknown version or
+    another store's path, or a plan whose entries are malformed, is corrupt
+    -- a refusal that names the marker and asks for manual review, never a
+    guess.
+    """
+    try:
+        plan = json.loads(staging_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError(
+            f"migrate --resume refused: the migration marker {staging_path} "
+            "is not readable JSON; the interrupted migration cannot be "
+            "recovered automatically -- manual review is required"
+        ) from None
+    if not isinstance(plan, dict):
+        raise ValueError(
+            f"migrate --resume refused: the migration marker {staging_path} "
+            "is not a JSON object; manual review is required"
+        )
+    if plan.get("version") != _MIGRATE_STAGING_VERSION:
+        raise ValueError(
+            f"migrate --resume refused: the migration marker {staging_path} "
+            f"carries unknown version {plan.get('version')!r}; manual review "
+            "is required"
+        )
+    if plan.get("status") != "in_progress":
+        raise ValueError(
+            f"migrate --resume refused: the migration marker {staging_path} "
+            "is not an in-progress migration; manual review is required"
+        )
+    if plan.get("store") != str(store_path):
+        raise ValueError(
+            f"migrate --resume refused: the migration marker {staging_path} "
+            "names a different store than the one resolved; manual review "
+            "is required"
+        )
+    entries = plan.get("entries")
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("key"), str)
+        for entry in entries
+    ):
+        raise ValueError(
+            f"migrate --resume refused: the migration marker {staging_path} "
+            "carries a malformed plan; manual review is required"
+        )
+    return plan
+
+
+def _migrate_entry_landed(store: Any, entry: Dict[str, Any]) -> bool:
+    """Whether the interrupted run's write for *entry* is in the store.
+
+    The completion check: the key is present and still holds exactly the
+    entry's ``after`` payload -- the same comparison the conditional undo
+    uses.
+    """
+    after = entry.get("after")
+    if not isinstance(after, dict):
+        return False
+    key = str(entry["key"])
+    rows = store.read(key)
+    if not rows:
+        return False
+    try:
+        return _stored_row_matches_payload(rows[0], store, key, after)
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def _migrate_rollback_journal(journal_path: Path, plan: Dict[str, Any]) -> int:
+    """Roll the undo journal back to the interrupted run's starting count.
+
+    The rollback half of the recovery (consolidation T4b, S5): the journal
+    lines beyond ``journal_lines_before`` are exactly the interrupted run's
+    entries (or a partial remnant of its last append -- a byte-prefix of the
+    entry's exact journal line, the crash landing mid-write). They are
+    verified against the plan and the journal rewritten with only the kept
+    lines, atomically. A tail that does not match is a loud refusal: the
+    journal changed outside the interrupted migration, and rolling it back
+    would destroy someone else's entries. Returns the kept line count.
+    """
+    entries = plan.get("entries") or []
+    keep = int(plan.get("journal_lines_before") or 0)
+    if not journal_path.is_file():
+        if keep > 0:
+            raise ValueError(
+                "migrate --resume refused: the undo journal is missing, but "
+                "the interrupted migration recorded prior entries; the "
+                "journal changed outside the migration -- manual review is "
+                "required"
+            )
+        return 0
+    lines = [
+        line
+        for line in journal_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if len(lines) < keep:
+        raise ValueError(
+            "migrate --resume refused: the undo journal shrank below the "
+            "interrupted migration's starting count; the journal changed "
+            "outside the migration -- manual review is required"
+        )
+    for index, line in enumerate(lines[keep:]):
+        if index >= len(entries):
+            raise ValueError(
+                "migrate --resume refused: the undo journal carries entries "
+                "beyond the interrupted migration's plan; the journal "
+                "changed outside the migration -- manual review is required"
+            )
+        expected_line = json.dumps(entries[index], sort_keys=True, ensure_ascii=False)
+        if line == expected_line:
+            continue
+        if expected_line.startswith(line):
+            # A partial remnant of the interrupted append: the crash landed
+            # mid-write, so the line is a byte-prefix of the entry's exact
+            # journal line.
+            continue
+        raise ValueError(
+            "migrate --resume refused: the undo journal's tail does not "
+            "match the interrupted migration's plan; the journal changed "
+            "outside the migration -- manual review is required"
+        )
+    _write_text_atomic(journal_path, "".join(line + "\n" for line in lines[:keep]))
+    return keep
+
+
+def _migrate_resume_report(
+    plan: Dict[str, Any], store_path: str, outcome: str
+) -> Dict[str, Any]:
+    """The ``--resume`` report: the outcome (``completed``/``rolled_back``) and the paths."""
+    return {
+        "command": "migrate",
+        "action": "resume",
+        "resumed": outcome,
+        "source": plan.get("source"),
+        "store": str(store_path),
+        "kept": plan.get("kept"),
+        "manifest": str(Path(str(store_path) + ".import-manifest.json")),
+        "journal": str(Path(str(store_path) + ".undo.jsonl")),
+    }
+
+
+def _migrate_recover(store: Any, staging_path: Path, plan: Dict[str, Any]) -> str:
+    """Complete or roll back an interrupted migration; return the outcome.
+
+    ``"completed"`` -- the store already holds every planned record exactly
+    as journaled (the batched write committed before the interruption): the
+    import manifest is rewritten from the plan and the marker removed.
+    ``"rolled_back"`` -- the store does not hold the plan (the atomic batch
+    never committed): the journal is rolled back to the run's starting line
+    count (verified against the plan) and the marker removed, leaving the
+    store and the journal cleanly at the pre-migration state.
+    """
+    from memory_backup import IMPORT_MANIFEST_VERSION
+
+    entries = plan.get("entries") or []
+    store_path = str(plan["store"])
+    if entries and all(_migrate_entry_landed(store, entry) for entry in entries):
+        # The batched write committed: complete the interrupted run.
+        manifest = {
+            "version": IMPORT_MANIFEST_VERSION,
+            "source": str(plan.get("source")),
+            "store": store_path,
+            "kept": int(plan.get("kept") or len(entries)),
+            "invalidated": int(plan.get("invalidated") or 0),
+            "skipped_blank": int(plan.get("skipped_blank") or 0),
+            "records": [str(entry["key"]) for entry in entries],
+            "migrated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        manifest_path = Path(store_path + ".import-manifest.json")
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        staging_path.unlink()
+        return "completed"
+    # The batch never committed: roll the journal back and clear the marker.
+    _migrate_rollback_journal(Path(store_path + ".undo.jsonl"), plan)
+    staging_path.unlink()
+    return "rolled_back"
+
+
 def _cmd_migrate(args: argparse.Namespace) -> int:
     """``rhiz migrate`` -- import external memory exports (memory-migration T2).
 
@@ -2720,8 +3129,28 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     (``memory_backup.IMPORT_MANIFEST_VERSION``) at ``<store>.import-
     manifest.json``, so backup/restore validates it like every other kind.
 
+    The migration is recoverable after an interruption (consolidation T4b,
+    S5): before any mutation -- journal append or store write -- the run
+    writes a staging marker (``<store>.migrate-staging.json``) carrying the
+    full plan (source, store, counts, the journaled entries with their
+    sequence numbers, and the journal line count before the run); the marker
+    is removed when the run completes. A crash anywhere after staging leaves
+    the marker behind, and ``rhiz migrate --resume`` -- or a re-run of the
+    same export -- recovers it deterministically: COMPLETES the run when the
+    store already holds every planned record exactly as journaled (the
+    batched write committed: the manifest is rewritten from the plan, the
+    marker removed), or ROLLS IT BACK when the batch never committed (the
+    undo journal is rolled back to the run's starting line count, verified
+    against the plan, and the marker removed). Either way the store ends
+    fully migrated or cleanly at the pre-migration state; a journal tail
+    that does not match the plan (another writer) is a loud refusal asking
+    for manual review, never a guess. A pending marker also guards a fresh
+    run: migrating a DIFFERENT export while one is pending is a refusal
+    naming the remedy.
+
     Exit codes: 0 ok; 1 validation (secret refusal, bad export shape, store
-    failure); 2 usage (missing --from/--store, unknown type).
+    failure, a corrupt or conflicting pending marker); 2 usage (missing
+    --from without --resume, missing --store, unknown type).
     """
     from local_store import LocalStore
     from memory_backup import IMPORT_MANIFEST_VERSION
@@ -2740,8 +3169,57 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
             "(RHIZOMA_LOCAL_STORE_PATH or the settings chain)"
         )
 
-    # The export file.
+    # The recoverable path (consolidation T4b, S5): a pending staging marker
+    # is the interrupted run's recovery point. --resume completes or rolls it
+    # back; a plain run of the same export recovers it first (completing it,
+    # or rolling it back and migrating fresh); a different export is a loud
+    # refusal while one is pending.
+    resume = bool(getattr(args, "resume", False))
+    staging_path = _migrate_staging_path(store_path)
+    if resume:
+        source_path = os.path.expanduser(args.source) if args.source else None
+        if not staging_path.is_file():
+            raise ValueError(
+                "migrate --resume refused: no interrupted migration to "
+                f"recover -- no migration marker at {staging_path}"
+            )
+        plan = _migrate_read_staging(staging_path, store_path)
+        if source_path is not None and plan.get("source") != source_path:
+            raise ValueError(
+                "migrate --resume refused: the interrupted migration is of a "
+                f"different export ({plan.get('source')!r}); recover it "
+                "without --from, or migrate the pending export first"
+            )
+        store = LocalStore(store_path)
+        outcome = _migrate_recover(store, staging_path, plan)
+        _emit(_migrate_resume_report(plan, store_path, outcome))
+        return EXIT_OK
+    if args.source is None:
+        raise _Usage(
+            "migrate needs --from PATH (the export file), or --resume to "
+            "complete or roll back an interrupted migration"
+        )
     source_path = os.path.expanduser(args.source)
+    if staging_path.is_file():
+        plan = _migrate_read_staging(staging_path, store_path)
+        if plan.get("source") != source_path:
+            raise ValueError(
+                "migrate refused: an interrupted migration of a different "
+                f"export is pending (marker: {staging_path}); complete or "
+                "roll it back with rhiz migrate --resume --store PATH before "
+                "migrating this export"
+            )
+        store = LocalStore(store_path)
+        outcome = _migrate_recover(store, staging_path, plan)
+        if outcome == "completed":
+            # The interrupted run's write committed: the re-run completes it
+            # instead of writing a second time.
+            _emit(_migrate_resume_report(plan, store_path, outcome))
+            return EXIT_OK
+        # rolled_back: the store and the journal are cleanly at the
+        # pre-migration state; fall through to a fresh run of the same export.
+
+    # The export file.
     try:
         export_text = Path(source_path).read_text(encoding="utf-8")
     except OSError as exc:
@@ -2832,6 +3310,7 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
     store = LocalStore(store_path)
     journal_path = Path(str(store_path) + ".undo.jsonl")
     payloads: List[Dict[str, Any]] = []
+    entries: List[Dict[str, Any]] = []
     for record in kept:
         record_id = str(record["id"])
         payload: Dict[str, Any] = {
@@ -2852,18 +3331,52 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
         payload["type"] = memory_type
         payload["scope"] = scope
         prior = _remember_prior_row(store, record_id)
-        _remember_journal_append(
-            journal_path,
+        entries.append(
             {
                 "ts": datetime.now(timezone.utc).isoformat(),
                 "kind": "remember",
                 "key": record_id,
                 "before": prior,
                 "after": payload,
-            },
+            }
         )
         payloads.append(payload)
     if payloads:
+        # The staging marker (consolidation T4b, S5): the on-disk recovery
+        # point, written BEFORE any mutation -- journal append or store
+        # write. A crash anywhere after this point leaves the marker behind;
+        # ``rhiz migrate --resume`` (or a re-run of the same export) then
+        # completes the run (the batched write committed: the manifest is
+        # rewritten, the marker removed) or rolls it back (the batch never
+        # committed: the journal returns to its pre-run line count, the
+        # marker removed) -- the store ends fully migrated or cleanly at the
+        # pre-migration state, deterministically.
+        journal_lines_before = _migrate_journal_entry_count(journal_path)
+        staged_entries = [
+            dict(entry, seq=journal_lines_before + index + 1)
+            for index, entry in enumerate(entries)
+        ]
+        staging = {
+            "version": _MIGRATE_STAGING_VERSION,
+            "status": "in_progress",
+            "source": str(source_path),
+            "store": str(store_path),
+            "type": memory_type,
+            "provenance": provenance,
+            "scope": scope,
+            "kept": len(kept),
+            "invalidated": len(invalidated),
+            "skipped_blank": skipped_blank,
+            "journal_lines_before": journal_lines_before,
+            "entries": staged_entries,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _write_text_atomic(
+            staging_path,
+            json.dumps(staging, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        )
+        for entry in entries:
+            _remember_journal_append(journal_path, entry)
         store.write_batch(payloads)
 
     # The import manifest: a versioned sidecar kind, so backup/restore
@@ -2883,6 +3396,12 @@ def _cmd_migrate(args: argparse.Namespace) -> int:
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+    # Completion (consolidation T4b, S5): the staging marker's lifecycle ends
+    # with the run -- the store is fully migrated and the manifest is on
+    # disk, so the recovery point is no longer needed.
+    if payloads:
+        staging_path.unlink()
 
     _emit(
         {
@@ -3000,7 +3519,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "write a validated memory to the local store (secret-filtered "
             "before the write, journaled for reversibility); --undo undoes "
-            "the most recent journaled write"
+            "the most recent journaled write, refusing on drift"
         ),
     )
     remember.add_argument(
@@ -3060,7 +3579,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "undo the most recent journaled remember (mutually exclusive "
-            "with every write argument; takes no content)"
+            "with every write argument; takes no content). The undo is "
+            "conditional: it refuses on drift -- when the key was updated, "
+            "deleted or otherwise changed behind the journal's back it "
+            "exits 1 and leaves the store and the journal unchanged, "
+            "comparing the key's current state against the state the "
+            "journaled write produced"
         ),
     )
 
@@ -3070,16 +3594,34 @@ def _build_parser() -> argparse.ArgumentParser:
             "import external memory exports (JSON array, JSONL or Markdown "
             "## sections) through the deterministic adapter into the local "
             "store, via the remember validation/journal path; records an "
-            "import manifest sidecar"
+            "import manifest sidecar; recoverable after an interruption "
+            "(--resume completes or rolls back the interrupted run)"
         ),
     )
     migrate.add_argument(
         "--from",
         dest="source",
-        required=True,
+        required=False,
+        default=None,
         help=(
             "the external export file: a JSON array of records, JSONL, or "
-            "Markdown whose ## sections are records"
+            "Markdown whose ## sections are records (required unless "
+            "--resume)"
+        ),
+    )
+    migrate.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "recover an interrupted migration from the staging marker "
+            "(<store>.migrate-staging.json): complete it when the store is "
+            "already fully migrated (the manifest is rewritten, the marker "
+            "removed), or roll it back when the batched write never "
+            "committed (the undo journal returns to its pre-migration line "
+            "count, the marker removed) -- a crash mid-migration therefore "
+            "leaves the store fully migrated or cleanly at the "
+            "pre-migration state. --from is optional and must name the "
+            "pending export when given"
         ),
     )
     migrate.add_argument(
