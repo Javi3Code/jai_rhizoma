@@ -33,6 +33,7 @@ __all__ = [
     "IvfAnnIndex",
     "default_cell_count",
     "pool_fingerprint",
+    "invalidate_pool_fingerprint",
 ]
 
 # The fixed initialization seed: the same pool always builds the same index
@@ -90,16 +91,20 @@ def pool_fingerprint(vectors: Sequence[Sequence[float]]) -> Any:
     same vector objects again) returns the cached key without re-packing. A
     changed pool -- a row added, removed, or replaced by a new vector object
     -- changes the signal and pays the pack once, so an entry can only ever
-    match a pool whose vectors are identical; there is no invalidation path
-    and no stale reuse.
+    match a pool whose vectors are identical.
+
+    Immutability contract: vectors handed to the store must not be mutated in
+    place after insertion. The signal reads only ``id`` and ``len`` per row,
+    so an in-place mutation of a live vector -- same object, same length --
+    leaves the signal unchanged and the cached key stale; the signal cannot
+    see it. A caller that does mutate a vector in place must call
+    ``invalidate_pool_fingerprint()`` before the next fingerprint, which
+    drops the single-slot cache and forces the next call to miss and re-pack
+    the current bytes. With the seam never called, the default path is
+    byte-identical to what it was before the seam existed.
 
     Cost: O(N) per call on an unchanged pool (the signal), O(N*d) only when
-    the pool actually changed (the pack). The one assumption the signal rests
-    on: vector objects are immutable after creation -- the embedding cache's
-    own contract -- because an in-place mutation of a live vector would leave
-    the signal unchanged. That is the same best-effort posture the repo's
-    other O(1) change signals take (``sources._bound_fingerprint``'s mtime
-    tick, ``candidate_store``'s ``None`` key).
+    the pool actually changed (the pack).
     """
     global _fingerprint_cache
     n = len(vectors)
@@ -114,6 +119,25 @@ def pool_fingerprint(vectors: Sequence[Sequence[float]]) -> Any:
     key = (n, dim, hash(flat))
     _fingerprint_cache = (signal, key, list(vectors))
     return key
+
+
+def invalidate_pool_fingerprint() -> None:
+    """Drop the single-slot fingerprint cache so the next call re-packs.
+
+    The immutability contract's explicit seam (S7): the fingerprint's
+    identity signal reads only ``id`` and ``len`` per row, so an in-place
+    mutation of a live vector -- same object, same length -- leaves the
+    signal unchanged and the cached key stale. Vectors handed to the store
+    must not be mutated in place after insertion; a caller that does mutate
+    one in place must call this before the next fingerprint, which forces
+    the next ``pool_fingerprint`` call to miss and re-pack the current
+    bytes.
+
+    Additive and stdlib-only: nothing on the default path calls this, and
+    clearing an already-empty cache is a no-op that never raises.
+    """
+    global _fingerprint_cache
+    _fingerprint_cache = None
 
 
 class AnnQueryResult(NamedTuple):
