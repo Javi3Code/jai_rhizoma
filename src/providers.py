@@ -11,9 +11,11 @@ vendor -- the endpoint, credential and model of each come from
 import os
 import json
 import time
+import warnings
 import urllib.request
 import urllib.error
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 
 from provider_config import (
     DEFAULT_BASE_URL as _DEFAULT_BASE_URL,
@@ -27,7 +29,7 @@ from provider_config import (
     resolve_local_only,
     resolve_provider_config,
 )
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 
 # The generic client's endpoint settings (T12): the base URL feeds both
@@ -133,6 +135,82 @@ def apply_embed_instruction(text: str, instruction: str) -> str:
     if not instruction:
         return text
     return EMBED_QUERY_INSTRUCTION_FORMAT.format(instruction=instruction, text=text)
+
+
+# The chunk-level parallel fan-out knob (T4 of
+# odd/tasks/search-embed-rerank-optimization.md), in the ``RHIZOMA_*`` family
+# the repo's env chain heads with. ``1`` is the shipped behaviour: the plain
+# sequential chunk loop, no thread, and the returned vectors byte-identical to
+# the run before this knob existed. Above ``1`` the chunks fan out over
+# threads and the results still come back **in declaration order**, whatever
+# order the chunks finished in -- position is identity, not timing.
+#
+# The seam pattern is ``parallel.py`` / ``parallel_scoring.py``: unset and
+# blank count as unset (the sequential default); a bad value is a
+# ``RuntimeWarning`` naming the variable, the value and the default, then the
+# default -- a typo must not fail a search, and must not silently look like
+# the parallel arm either.
+EMBED_PARALLEL_ENV = "RHIZOMA_EMBED_PARALLEL"
+DEFAULT_EMBED_WORKERS = 1
+
+# The chunk size the sequential path has always used: the fan-out changes
+# *who* sends a chunk, never *how many* chunks exist or what they contain.
+EMBED_CHUNK_SIZE = 100
+
+
+def normalize_embed_parallel(
+    value: Any, variable: str = EMBED_PARALLEL_ENV
+) -> int:
+    """One accepted worker count, or a loud ``ValueError`` naming the knob.
+
+    The same rule as ``parallel.normalize_parallel_sources`` and
+    ``parallel_scoring.normalize_parallel_workers``: a silent fallback would
+    make an experiment report the wrong arm. A bool is rejected even though
+    ``int(True) == 1``, because ``True`` as a worker count is a mistake, not a
+    configuration.
+    """
+    number: Optional[int] = None
+    if not isinstance(value, bool):
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            number = None
+    if number is None or number < DEFAULT_EMBED_WORKERS:
+        raise ValueError(
+            f"{variable}={value!r} is not a positive integer; expected "
+            f"{DEFAULT_EMBED_WORKERS} (sequential, the default) or more to fan "
+            "the embedding chunks out"
+        )
+    return number
+
+
+def resolve_embed_parallel(
+    env: Optional[Mapping[str, str]] = None,
+    variable: str = EMBED_PARALLEL_ENV,
+) -> int:
+    """The worker count the environment asks for; unset is the sequential default.
+
+    Unset and blank count as unset, so a variable exported empty keeps today's
+    byte-identical path instead of failing a search. Anything else that is not
+    a positive integer is a ``RuntimeWarning`` naming the variable, the value
+    and the default, and then the default: the search still runs sequentially,
+    and the warning is the record that nothing was parallelised.
+    """
+    source: Mapping[str, str] = os.environ if env is None else env
+    raw = source.get(variable)
+    if raw is None or not str(raw).strip():
+        return DEFAULT_EMBED_WORKERS
+    try:
+        return normalize_embed_parallel(raw, variable=variable)
+    except ValueError:
+        warnings.warn(
+            f"{variable}={str(raw)!r} is not a positive integer; falling back to "
+            f"{DEFAULT_EMBED_WORKERS} (sequential). Set {variable}=1 to silence "
+            "this, or a larger integer to fan the embedding chunks out.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return DEFAULT_EMBED_WORKERS
 
 
 class Provider(ABC):
@@ -375,45 +453,97 @@ class NaNProvider(Provider):
                 time.sleep(min(delay, self.max_retry_wait))
                 attempt += 1
 
+    def _embed_chunk(self, chunk: List[str], *, role: str) -> List[List[float]]:
+        """One chunk's whole call: the request, then its vectors in chunk order.
+
+        Module-internal and shared by both arms of ``embed`` -- sequential and
+        parallel -- so the request body, the per-text preparation and the
+        within-chunk ordering are one implementation, not two that can drift.
+        """
+        # Per text, never the batch: the cap bounds what one vector
+        # represents, so a batch of three texts still sends three capped
+        # texts, and a query batch is three instructed queries.
+        # ``embed_input`` is the same call the cache keys on.
+        body = {
+            "model": self.embed_model,
+            "input": [self.embed_input(text, role=role) for text in chunk],
+        }
+        resp = self._request(
+            "POST",
+            "/embeddings",
+            body,
+            base_url=self.embed_base_url,
+            api_key=self.embed_api_key,
+            capability="embed",
+        )
+
+        # OpenAI-compatible response: {"data":[{"index":0,"embedding":[...]}]}
+        # Order by `index` inside each chunk: if the service ever returns the
+        # items out of order, positionally appending would silently pair every
+        # document with the wrong vector and corrupt the ranking.
+        data = resp.get("data", [])
+        ordered = sorted(data, key=lambda item: item.get("index", 0))
+        return [item.get("embedding", []) for item in ordered]
+
     def embed(
         self, texts: List[str], *, role: str = "document"
     ) -> List[List[float]]:
         if not texts:
             return []
 
-        # API accepts arrays, but we chunk to be safe if needed (though 32K input is large)
-        # For simplicity in this module, we assume texts fit or we chunk if we were more robust.
-        # Let's implement simple chunking for the embeddings call.
-        all_embeddings = []
-        for i in range(0, len(texts), 100):
-            chunk = texts[i : i + 100]
-            # Per text, never the batch: the cap bounds what one vector
-            # represents, so a batch of three texts still sends three capped
-            # texts, and a query batch is three instructed queries.
-            # ``embed_input`` is the same call the cache keys on.
-            body = {
-                "model": self.embed_model,
-                "input": [self.embed_input(text, role=role) for text in chunk],
-            }
-            resp = self._request(
-                "POST",
-                "/embeddings",
-                body,
-                base_url=self.embed_base_url,
-                api_key=self.embed_api_key,
-                capability="embed",
-            )
-            
-            # OpenAI-compatible response: {"data":[{"index":0,"embedding":[...]}]}
-            # Order by `index` inside each chunk: if the service ever returns the
-            # items out of order, positionally appending would silently pair every
-            # document with the wrong vector and corrupt the ranking.
-            data = resp.get("data", [])
-            ordered = sorted(data, key=lambda item: item.get("index", 0))
-            for item in ordered:
-                all_embeddings.append(item.get("embedding", []))
-        
-        return all_embeddings
+        # API accepts arrays, but we chunk to be safe if needed (though 32K
+        # input is large). The chunk geometry is fixed: the parallel knob
+        # changes *who* sends a chunk, never *how many* chunks exist.
+        bounds = [
+            (start, min(start + EMBED_CHUNK_SIZE, len(texts)))
+            for start in range(0, len(texts), EMBED_CHUNK_SIZE)
+        ]
+        workers = resolve_embed_parallel()
+        if workers <= DEFAULT_EMBED_WORKERS or len(bounds) <= 1:
+            # The shipped path: one plain loop, declaration order, no thread,
+            # no executor at all -- byte-identical to the run before the knob
+            # existed.
+            all_embeddings: List[List[float]] = []
+            for start, end in bounds:
+                all_embeddings.extend(self._embed_chunk(texts[start:end], role=role))
+            return all_embeddings
+
+        # Opt-in fan-out (T4): at most min(workers, chunks) threads, one per
+        # chunk, and the results are re-collected in declaration order -- a
+        # chunk that finishes first does not move up, and a slow one does not
+        # move down. A chunk that raises: the first error in declaration order
+        # propagates, never a race-dependent exception (the
+        # ``parallel_scoring`` rule).
+        width = max(1, min(workers, len(bounds)))
+        pool = ThreadPoolExecutor(
+            max_workers=width, thread_name_prefix="nan-embed-chunk"
+        )
+        futures = []
+        try:
+            futures = [
+                pool.submit(self._embed_chunk, texts[start:end], role=role)
+                for start, end in bounds
+            ]
+            results: List[List[List[float]]] = []
+            first_error: Optional[BaseException] = None
+            # Declaration order decides which error propagates: the scan runs
+            # in ascending chunk index, so the first exception found is the
+            # smallest chunk index, whatever order the chunks finished in.
+            for future in futures:
+                try:
+                    results.append(future.result())
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+            return [vector for chunk in results for vector in chunk]
+        finally:
+            # Pending work is cancelled in declaration order; a chunk already
+            # running is abandoned instead of joined.
+            for future in futures:
+                future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def rerank(self, query: str, docs: List[str]) -> List[Dict[str, Any]]:
         if not docs:
