@@ -853,12 +853,6 @@ def test_enabled_non_guard_config_error_still_raises_under_auto(
 EXAMPLE_PATH = REPO_ROOT / "pi" / "rhizoma" / "settings.example.json"
 
 
-def _example_urls():
-    """The embed and rerank endpoints the shipped example names."""
-    document = json.loads(EXAMPLE_PATH.read_text(encoding="utf-8"))
-    return document["embedBaseUrl"], document["rerankBaseUrl"]
-
-
 def test_the_shipped_example_passes_bridge_validation(clean_provider_env):
     """The preset the installer ships is a valid settings file: the bridge
     validates it and emits one env line per key it sets."""
@@ -926,17 +920,19 @@ def test_the_shipped_example_emits_the_local_only_guard_the_resolver_honours():
     assert provider_config.resolve_local_only({"RHIZOMA_LOCAL_ONLY": "false"}) is False
 
 
-def test_the_shipped_example_configuration_degrades_to_keyword_without_a_credential(
+def test_a_remote_configuration_without_a_credential_degrades_to_keyword(
     clean_provider_env, no_network
 ):
-    """S2: the shipped preset under the guard with no credential never selects
-    the semantic provider -- auto-selection answers the keyword pool, the
-    fallback that must keep working without credentials, and nothing leaves
-    the machine."""
-    embed_url, rerank_url = _example_urls()
-    clean_provider_env.setenv("RHIZOMA_EMBED_BASE_URL", embed_url)
-    clean_provider_env.setenv("RHIZOMA_RERANK_BASE_URL", rerank_url)
-    clean_provider_env.setenv("RHIZOMA_LOCAL_ONLY", "true")
+    """S2/S3: a configuration WITHOUT a credential degrades to the keyword
+    provider -- the fallback that must keep working without credentials, and
+    nothing leaves the machine. The guarantee holds for a REMOTE endpoint:
+    a loopback endpoint needs no credential and selects the semantic provider
+    (pinned solely in tests/test_local_inference.py, one source of truth).
+    The local-only guard is deliberately off here: guard-on plus a remote URL
+    is a different guarantee (``local_only_rejected``), pinned by the tests
+    above."""
+    clean_provider_env.setenv("RHIZOMA_EMBED_BASE_URL", "https://api.nan.builders/v1")
+    clean_provider_env.setenv("RHIZOMA_RERANK_BASE_URL", "https://api.nan.builders/v1")
 
     retriever = sr.SmartRetrieval(store=EmbeddingStore(cache_path=None))
 

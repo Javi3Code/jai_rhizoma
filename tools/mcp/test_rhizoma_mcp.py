@@ -1422,7 +1422,9 @@ def test_candidate_expansion_off_is_byte_identical_and_pool_only():
     assert [r["id"] for r in results] == [1]
     # The invisible corpus memory was never embedded: the pool-only call count.
     assert "a zebra memoir about distant galaxies" not in _embed_inputs(endpoint)
-    assert len(endpoint.requests) == 2  # query + pool document, nothing more
+    # query + pool document + rerank: keyless loopback rerank now proceeds (no
+    # rerank key set, loopback NAN_BASE_URL), so one extra rerank request.
+    assert len(endpoint.requests) == 3
 
 
 def test_candidate_expansion_on_merges_the_corpus_slice():
@@ -1450,8 +1452,10 @@ def test_candidate_expansion_on_merges_the_corpus_slice():
     # The corpus content was embedded, and only through the configured endpoint.
     assert "a zebra memoir about distant galaxies" in _embed_inputs(endpoint)
     # One more embed batch than the off path (the corpus slice); the query is
-    # a cache hit on the shipped store, so the count is exact.
-    assert len(endpoint.requests) == 3
+    # a cache hit on the shipped store, so the count is exact. Plus the rerank
+    # request: keyless loopback rerank now proceeds (no rerank key set,
+    # loopback NAN_BASE_URL), so one extra rerank request.
+    assert len(endpoint.requests) == 4
 
 
 def test_candidate_expansion_resolves_from_the_workspace_file():

@@ -415,17 +415,28 @@ class NaNProvider(Provider):
         api_key: Optional[str],
         capability: str,
     ) -> Dict[str, Any]:
-        if not api_key:
+        # The credential rule, per capability (odd/tasks/local-inference-
+        # integration.md, S2-S3): a stated key always rides along; a keyless
+        # call is allowed only against a loopback endpoint -- the local omlx /
+        # "Jai inference" server serves embeddings and reranking with no key --
+        # and then the request goes out with no ``Authorization`` header at
+        # all. A remote endpoint without a key keeps raising exactly what it
+        # always raised.
+        if api_key:
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+        elif is_local_endpoint(base_url):
+            headers = {"Content-Type": "application/json"}
+        else:
             raise ValueError(missing_credential_message(capability))
 
         url = f"{base_url}{path}"
         req = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
             method=method,
         )
 
@@ -592,9 +603,13 @@ class NaNProvider(Provider):
         The embed credential is the one that decides: both ``smart_search``
         and ``find_related`` embed before they can rank anything, so a
         rerank-only configuration would be selected and then fail on every
-        single call, hiding the failure instead of reporting it.
+        single call, hiding the failure instead of reporting it. A loopback
+        embed endpoint counts as available without a credential: the local
+        omlx / "Jai inference" server serves embeddings keyless, so an
+        installation pointed at it must select the semantic provider too
+        (odd/tasks/local-inference-integration.md, S2-S3).
         """
-        return bool(self.embed_api_key)
+        return bool(self.embed_api_key) or is_local_endpoint(self.embed_base_url)
 
     def name(self) -> str:
         return "nan"
