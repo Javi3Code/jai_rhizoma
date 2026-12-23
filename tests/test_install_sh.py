@@ -6,10 +6,15 @@ Spec: odd/tasks/installer-skills.md, I2 (S2, S3).
 Every test drives `bash install.sh` in a subprocess with `HOME` and `PI_HOME`
 pointed at temp directories, so the real user home is never touched:
 
-- fresh install copies the extension files, the scripts/ key helper, every repo
-  skill (`.agents/skills/*/` containing `SKILL.md`) into `~/.agents/skills/`,
-  writes `rhizoma.json` with the repo root, validates it and passes the smoke
-  call (the offline keyword path — no network, no API key);
+- fresh install copies the extension files, every repo skill
+  (`.agents/skills/*/` containing `SKILL.md`) into `~/.agents/skills/`, writes
+  `rhizoma.json` with the repo root, validates it and passes the smoke call
+  (the offline keyword path — no network, no API key);
+- the `scripts/nan_api_key.sh` key helper is local-only material (`scripts/` is
+  git-ignored, like `.agents/`): a copy that carries one gets it installed
+  executable (the test materialises its own inside the temp repo copy, so the
+  pin never depends on the tracked file), and a copy without one still
+  installs, exits 0 and reports the helper skipped;
 - reinstall over a previous install removes stale files of the old extension
   copy while `settings.json`, `scripts/` local material and the existing
   settings file survive byte-identical;
@@ -67,6 +72,16 @@ KEY_HELPER = "scripts/nan_api_key.sh"
 LIVE_SETTINGS = b'{"sentinel": "live settings inside the extension dir"}\n'
 LOCAL_SCRIPT = b"#!/bin/sh\necho local material of the installed copy\n"
 
+# A self-contained stand-in for the local-only key helper: `scripts/` is
+# git-ignored material, so the tests that pin the copy contract materialise
+# their own inside the temp repo copy instead of reading the working tree.
+FIXTURE_KEY_HELPER = b"#!/bin/sh\necho fixture key helper\n"
+
+# What the installer reports when a copy ships no local scripts/ helper.
+KEY_HELPER_SKIPPED = (
+    "skipped scripts/nan_api_key.sh (local-only material, not present in this copy)"
+)
+
 
 def repo_skill_names() -> list[str]:
     """The repo skill dirs the installer must copy (those carrying SKILL.md).
@@ -123,20 +138,27 @@ def run_install(
     )
 
 
-def repo_copy(tmp_path: Path, *, with_skill: bool) -> Path:
+def repo_copy(
+    tmp_path: Path, *, with_skill: bool, with_key_helper: bool = False
+) -> Path:
     """A minimal runnable copy of the repository for the clone-contract tests.
 
-    Mirrors what a clone from GitHub carries: no `.agents/` (git-ignored local
-    material), so the installer has no skill source unless `with_skill`
-    materialises one inside the copy. Only the pieces install.sh reads and
-    executes are copied (src, tools, pi, scripts, install.sh).
+    Mirrors what a clone from GitHub carries: no `.agents/` and no `scripts/`
+    (both are git-ignored local material), so the installer has no skill source
+    unless `with_skill` materialises one inside the copy, and no key helper
+    unless `with_key_helper` materialises one. Only the pieces install.sh reads
+    and executes are copied (src, tools, pi, install.sh).
     """
     dst = tmp_path / "repo-copy"
     dst.mkdir()
     ignore = shutil.ignore_patterns("__pycache__")
-    for part in ("src", "tools", "pi", "scripts"):
+    for part in ("src", "tools", "pi"):
         shutil.copytree(REPO_ROOT / part, dst / part, ignore=ignore)
     shutil.copy2(INSTALL_SH, dst / "install.sh")
+    if with_key_helper:
+        helper = dst / "scripts" / "nan_api_key.sh"
+        helper.parent.mkdir(parents=True)
+        helper.write_bytes(FIXTURE_KEY_HELPER)
     if with_skill:
         skill = dst / ".agents" / "skills" / "demo-skill"
         skill.mkdir(parents=True)
@@ -398,8 +420,9 @@ def test_fresh_install_copies_extension_skills_and_settings(home, pi_home):
     ext = ext_dir(pi_home)
     for name in EXT_MANIFEST:
         assert (ext / name).is_file(), f"missing installed extension file {name}"
-    assert (ext / KEY_HELPER).is_file(), "missing installed scripts/nan_api_key.sh"
-    assert os.access(ext / KEY_HELPER, os.X_OK), "nan_api_key.sh is not executable"
+    # The scripts/ key helper is local-only material (`scripts/` is git-ignored,
+    # so a published clone ships none): its copy + executable-bit contract is
+    # pinned by the dedicated tests below against a self-made helper.
 
     if names:
         # Skills: every repo skill dir lands in ~/.agents/skills/<name>/,
@@ -479,8 +502,13 @@ def test_legacy_settings_chain_is_migrated(home, pi_home):
 # --- clean reinstall over a previous install --------------------------------
 
 
-def test_reinstall_removes_stale_files_but_never_live_material(home, pi_home):
-    first = run_install(home, pi_home)
+def test_reinstall_removes_stale_files_but_never_live_material(
+    home, pi_home, tmp_path
+):
+    # The copy carries its own local-only helper, so the manifest + helper
+    # contract after a clean reinstall is pinned without reading the worktree.
+    repo = repo_copy(tmp_path, with_skill=False, with_key_helper=True)
+    first = run_install(home, pi_home, install_sh=repo / "install.sh")
     assert first.returncode == 0, first.stderr
     ext = ext_dir(pi_home)
 
@@ -495,7 +523,7 @@ def test_reinstall_removes_stale_files_but_never_live_material(home, pi_home):
 
     settings_before = (pi_home / "rhizoma.json").read_bytes()
 
-    second = run_install(home, pi_home)
+    second = run_install(home, pi_home, install_sh=repo / "install.sh")
     assert second.returncode == 0, second.stderr
 
     # Stale files of the previous copy are gone.
@@ -679,6 +707,56 @@ def test_copy_with_repo_skills_installs_them(home, pi_home, tmp_path):
     )
     assert "skills installed: 1" in result.stdout, result.stdout
     assert "demo-skill" in result.stdout, result.stdout
+
+
+# --- local-only key helper: scripts/ is git-ignored material ---------------
+
+
+def test_install_copies_the_key_helper_when_present_locally(home, pi_home, tmp_path):
+    """A copy that carries the local-only helper installs it into the extension
+    dir, executable and byte-identical to its source."""
+    repo = repo_copy(tmp_path, with_skill=False, with_key_helper=True)
+    result = run_install(home, pi_home, install_sh=repo / "install.sh")
+    assert result.returncode == 0, result.stderr
+
+    installed = ext_dir(pi_home) / KEY_HELPER
+    assert installed.is_file(), "missing installed scripts/nan_api_key.sh"
+    assert os.access(installed, os.X_OK), "nan_api_key.sh is not executable"
+    assert installed.read_bytes() == FIXTURE_KEY_HELPER, (
+        "the installed key helper is not the local helper's bytes"
+    )
+    assert "created scripts/nan_api_key.sh" in result.stdout, result.stdout
+
+
+def test_clone_without_key_helper_installs_and_reports_it_skipped(
+    home, pi_home, tmp_path
+):
+    """A clone from GitHub ships no `scripts/` (git-ignored local material):
+    the install still exits 0, copies the whole manifest, creates no helper and
+    reports the helper skipped — never as created or as a failure."""
+    repo = repo_copy(tmp_path, with_skill=False, with_key_helper=False)
+    assert not (repo / "scripts").exists()
+    result = run_install(home, pi_home, install_sh=repo / "install.sh")
+    assert result.returncode == 0, result.stderr
+
+    ext = ext_dir(pi_home)
+    for name in EXT_MANIFEST:
+        assert (ext / name).is_file(), f"missing installed extension file {name}"
+    assert not (ext / KEY_HELPER).exists(), (
+        "the installer created a key helper from a copy that ships none"
+    )
+    assert KEY_HELPER_SKIPPED in result.stdout, result.stdout
+    assert "skipped=1" in result.stdout, result.stdout
+    assert "created scripts/nan_api_key.sh" not in result.stdout, result.stdout
+    assert "updated scripts/nan_api_key.sh" not in result.stdout, result.stdout
+    assert not re.search(r"conflicts=[1-9]", result.stdout), result.stdout
+
+    # Idempotent: a second run reports the same skip and creates nothing new.
+    second = run_install(home, pi_home, install_sh=repo / "install.sh")
+    assert second.returncode == 0, second.stderr
+    assert KEY_HELPER_SKIPPED in second.stdout, second.stdout
+    assert "skipped=1" in second.stdout, second.stdout
+    assert not re.search(r"created=[1-9]", second.stdout), second.stdout
 
 
 def test_readme_and_installer_skills_wording_agree(home, pi_home):

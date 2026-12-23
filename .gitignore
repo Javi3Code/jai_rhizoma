@@ -42,6 +42,10 @@ promo/
 node_modules/
 install.log
 .smart-retrieval-install*
+# local scripts: the key helper and anything else under scripts/ are local-only
+# material kept out of version control by owner decision (the shipped install
+# works without it: the default loopback Jai inference is keyless)
+/scripts/
 # local config: NaN API key resolved from machine config
 scripts/nan_api_key.key
 

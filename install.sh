@@ -15,10 +15,13 @@
 #                              this installer owns
 #
 # What a (re)install does:
-#   - copies the extension (index.ts, settings.example.json, README.md and the
-#     scripts/nan_api_key.sh helper) into $PI_HOME/extensions/rhizoma, removing
-#     stale files of a previous installed copy — never the live settings.json,
-#     never the local material under scripts/
+#   - copies the extension (index.ts, settings.example.json, README.md) into
+#     $PI_HOME/extensions/rhizoma, removing stale files of a previous installed
+#     copy — never the live settings.json, never the local material under
+#     scripts/. The scripts/nan_api_key.sh key helper is local-only material
+#     (scripts/ is git-ignored, like .agents/, by owner decision): it is copied
+#     only when this repository carries it locally, and otherwise reported as
+#     skipped — the install still succeeds without it
 #   - installs the agent skills from the repository's .agents/skills/ (local,
 #     git-ignored material — not committed) into ~/.agents/skills/<name>/,
 #     replacing any previous installed copy of each skill; when none are
@@ -343,8 +346,9 @@ say "2/7 installing the extension files (clean over a previous copy)"
 if [ -d "$EXT_DST" ]; then
   # Stale material of a previous installed copy: everything in the extension dir
   # that is not in the current manifest (index.ts, settings.example.json,
-  # README.md, scripts/nan_api_key.sh). The live settings.json, the scripts/
-  # local material and hidden files are never touched.
+  # README.md, and the optional local-only scripts/nan_api_key.sh helper). The
+  # live settings.json, the scripts/ local material and hidden files are never
+  # touched.
   for entry in "$EXT_DST"/*; do
     [ -e "$entry" ] || continue
     name="$(basename "$entry")"
@@ -393,10 +397,22 @@ for f in index.ts settings.example.json README.md; do
     fi
   fi
 done
-# Key helper: the extension resolves it at <ext>/scripts (installed) or repo scripts/.
+# Key helper: the extension resolves it at <ext>/scripts (installed) or repo
+# scripts/, and the helper is local-only material (scripts/ is git-ignored, like
+# .agents/ by owner decision): a clone from GitHub ships none, so the copy is
+# conditional and an absent helper is reported skipped, never a failure. The
+# keyless loopback provider (Jai inference / omlx) needs no key at all, and the
+# helper only exists for a remote keyed provider.
 src_helper="$REPO_ROOT/scripts/nan_api_key.sh"
 dst_helper="$EXT_DST/scripts/nan_api_key.sh"
-if [ "$DRY" = 1 ]; then
+if [ ! -f "$src_helper" ]; then
+  if [ "$DRY" = 1 ]; then
+    say "  would skip scripts/nan_api_key.sh (local-only material, not present in this copy)"
+  else
+    say "  skipped scripts/nan_api_key.sh (local-only material, not present in this copy)"
+    skipped=$((skipped + 1))
+  fi
+elif [ "$DRY" = 1 ]; then
   say "  would copy scripts/nan_api_key.sh -> $dst_helper"
 else
   mkdir -p "$EXT_DST/scripts"
@@ -579,5 +595,6 @@ fi
 say "  - the CLI is $LAUNCH_DIR/rhiz (legacy alias jai-ctx); if that dir is not on"
 say "    your PATH, add it, or set RHIZOMA_PYTHON to point the launchers at your Python"
 say "  - to switch to the MCP route, set \"transport\": \"mcp\" in $SETTINGS"
+say "  - to use a remote keyed provider, keep the local scripts/nan_api_key.sh helper (scripts/ is local-only material, never committed); the default loopback Jai inference needs no key"
 say "  - to turn the plugin off without uninstalling, set \"enabled\": false"
 say "  - to undo: $0 --uninstall"
