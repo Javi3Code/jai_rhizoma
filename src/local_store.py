@@ -222,6 +222,16 @@ RESET_REFUSAL_MESSAGE: str = (
     "derived rows"
 )
 
+# Concurrent first-creation race (T17): the bounded deadline a writable open
+# waits for an in-progress creation to commit its schema stamp before the
+# loud version gate refuses a version-0 file as a remnant, and the poll
+# interval of that wait. Creation commits in milliseconds, so the deadline
+# only bounds the wait for a file that is genuinely unstamped (an interrupted
+# creation); a version-0 file still unstamped when it passes refuses loudly,
+# the shipped convention. The quiet path (a non-zero version) pays nothing.
+_CREATION_WAIT_SECONDS: float = 5.0
+_CREATION_RETRY_SLEEP_SECONDS: float = 0.01
+
 # The shipped record fields a mapping item may carry; everything else a
 # mapping carries rides along as canonical-JSON metadata.
 RECORD_FIELDS: Tuple[str, ...] = (
@@ -1457,37 +1467,168 @@ class LocalStore:
 
         The file is created only here -- on a write, a backup or a confirmed
         reset -- with the documented pragmas and the schema version stamped.
-        An existing file is version-checked before any schema touch.
+        Creation is ATOMIC (T17): the stamp, the schema and the derived-table
+        seeding land in ONE ``BEGIN IMMEDIATE`` transaction, so concurrent
+        first-creators serialize on the write lock and can never interleave --
+        a creator either wins the whole creation or finds the store already
+        stamped and proceeds through the version gate. An existing file is
+        version-checked before any schema touch; a version-0 file is treated
+        as "creation in progress" and the open waits for its stamp within a
+        bounded deadline (``_CREATION_WAIT_SECONDS``) before the loud version
+        gate refuses it as a remnant of an interrupted creation.
         """
         if self._conn is not None:
             return self._conn
         existed = self._path.is_file()
         self._path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self._path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        if existed:
-            self._check_version(conn)
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == SCHEMA_VERSION and self._optimizations_enabled():
-                self._migrate_to_optimized(conn)
-        else:
-            stamped = (
-                OPTIMIZED_SCHEMA_VERSION
-                if self._optimizations_enabled()
-                else SCHEMA_VERSION
-            )
-            conn.execute(f"PRAGMA user_version={stamped}")
-            conn.execute(SCHEMA_SQL)
-            conn.commit()
-        # The derived facet table (perf-040 S3) exists on every writable open:
-        # created for a new store, backfilled for a legacy one, a no-op once
-        # it is there. It is derived data, so it never moves the schema
-        # version and the observation bytes stay exactly as they were.
-        self._ensure_tags_table(conn)
-        self._ensure_meta_table(conn)
+        try:
+            self._set_wal(conn)
+            conn.execute("PRAGMA foreign_keys=ON")
+            if existed:
+                self._await_creation_stamp(conn)
+                self._check_version(conn)
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == SCHEMA_VERSION and self._optimizations_enabled():
+                    self._migrate_to_optimized(conn)
+            else:
+                self._atomic_create(conn)
+            # The derived facet table (perf-040 S3) exists on every writable open:
+            # created for a new store, backfilled for a legacy one, a no-op once
+            # it is there. It is derived data, so it never moves the schema
+            # version and the observation bytes stay exactly as they were.
+            self._ensure_tags_table(conn)
+            self._ensure_meta_table(conn)
+        except BaseException:
+            conn.close()
+            raise
         self._conn = conn
         return conn
+
+    def _set_wal(self, conn: sqlite3.Connection) -> None:
+        """Switch the file to WAL mode, retrying transient lock contention.
+
+        ``PRAGMA journal_mode=WAL`` needs an exclusive lock to rewrite the
+        file header and fails IMMEDIATELY (``database is locked`` -- the busy
+        handler does not wait out the header-switch upgrade) when another
+        connection holds the write lock, which concurrent first-creators do
+        constantly: that immediate refusal was the old race's dominant failure
+        mode. The switch is a no-op once the file is already WAL, so the first
+        creator to grab the lock pays it and every other creator's retry finds
+        the file already in WAL; retrying within a bounded deadline lets a
+        creator wait out the contention instead of abandoning the open (which
+        would orphan the version-0 file ``connect`` just created).
+        """
+        deadline = time.monotonic() + _CREATION_WAIT_SECONDS
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError:
+                if time.monotonic() < deadline:
+                    time.sleep(_CREATION_RETRY_SLEEP_SECONDS)
+                    continue
+                raise
+
+    def _await_creation_stamp(self, conn: sqlite3.Connection) -> None:
+        """Wait for an in-progress creation to commit its schema stamp.
+
+        A version-0 file on the writable path is either a concurrent
+        first-creator that has not committed its stamp yet (the file exists,
+        the creation transaction has not landed) or a remnant of an
+        interrupted creation. The two are told apart only by time: the open
+        waits for the stamp within ``_CREATION_WAIT_SECONDS`` -- creation
+        commits in milliseconds -- and leaves the loud version gate to refuse
+        a file that is still unstamped when the deadline passes (the remnant
+        convention). A non-zero version returns at once, so the quiet path
+        and every already-stamped store pay nothing. The wait never holds the
+        write lock, so it can never block the creator it is waiting for.
+        """
+        deadline = time.monotonic() + _CREATION_WAIT_SECONDS
+        while True:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != 0:
+                return
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(_CREATION_RETRY_SLEEP_SECONDS)
+
+    def _atomic_create(self, conn: sqlite3.Connection) -> None:
+        """Create the store schema in ONE atomic transaction (T17).
+
+        The whole creation -- the ``PRAGMA user_version`` stamp, the schema
+        and the derived-table seeding -- lands in a single ``BEGIN IMMEDIATE``
+        transaction, so concurrent first-creators serialize on the write lock
+        and can never interleave: the winner stamps and seeds atomically (the
+        stamp and the schema become visible together, never one without the
+        other), and a loser that waited on the lock finds the store already
+        stamped and proceeds through the version gate instead of seeding a
+        second time. A version-0 file with no schema inside the lock is this
+        creator's own fresh path (the file appeared after the ``is_file()``
+        check, or a remnant inside that check window): creation is the only
+        writer of a fresh path, so it stamps it. An unknown version still
+        refuses loudly, and an optimization-enabled creator migrates a
+        version-1 store in place exactly as the existing-file path does.
+        """
+        stamped = (
+            OPTIMIZED_SCHEMA_VERSION
+            if self._optimizations_enabled()
+            else SCHEMA_VERSION
+        )
+        deadline = time.monotonic() + _CREATION_WAIT_SECONDS
+        while True:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError:
+                # The write lock is held by another creator mid-creation:
+                # wait it out within the bounded deadline, then raise.
+                if time.monotonic() < deadline:
+                    time.sleep(_CREATION_RETRY_SLEEP_SECONDS)
+                    continue
+                raise
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        has_table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (TABLE_NAME,),
+        ).fetchone() is not None
+        if version == 0 and not has_table:
+            # This creator wins the fresh path: stamp + schema + derived
+            # seeding in the ONE transaction, so the stamp and the schema
+            # commit together and no creator can observe one without the
+            # other (the old race's "no such table" and "UNIQUE meta.id"
+            # modes are gone). The derived tables are seeded here rather than
+            # through ``_ensure_tags_table`` / ``_ensure_meta_table`` because
+            # those commit internally, which would split the atomic step.
+            conn.execute(f"PRAGMA user_version={stamped}")
+            conn.execute(SCHEMA_SQL)
+            conn.execute(TAGS_SCHEMA_SQL)
+            conn.execute(TAGS_INDEX_SQL)
+            conn.execute(META_SCHEMA_SQL)
+            conn.execute(META_INSERT_SQL)
+            conn.commit()
+        elif version == 0:
+            # Version 0 with a schema is not a state this build creates;
+            # release the lock and refuse loudly, the shipped convention.
+            conn.execute("ROLLBACK")
+            raise ValueError(
+                f"local store file {str(self._path)!r} has unsupported "
+                f"version {version!r}; this build reads version "
+                f"{SCHEMA_VERSION}"
+            )
+        else:
+            # Another creator already won the fresh path: the store is
+            # stamped. Release the lock; the version gate decides (an unknown
+            # version still refuses loudly).
+            conn.commit()
+            if version not in SUPPORTED_SCHEMA_VERSIONS:
+                raise ValueError(
+                    f"local store file {str(self._path)!r} has unsupported "
+                    f"version {version!r}; this build reads version "
+                    f"{SCHEMA_VERSION}"
+                )
+            if version == SCHEMA_VERSION and self._optimizations_enabled():
+                self._migrate_to_optimized(conn)
 
     class _ReadOnlyConnection:
         """A short-lived read-only connection with the loud version gate."""
