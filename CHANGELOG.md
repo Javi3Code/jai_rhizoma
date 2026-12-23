@@ -8,7 +8,8 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The consolidation-guarantees wave: conditional undo with a drift guard and recoverable migration writes, the ANN immutability contract with an invalidation seam, multiprocess SQLite/WAL tests, and the ANN on/off bench instrument |
+| [Unreleased](#unreleased) | — | Nothing recorded yet — future waves land here |
+| [0.7.0](#070---2026-12-23) | 2026-12-23 | The consolidation-and-optimization release: conditional undo with a drift guard, recoverable migrations, atomic store creation and the ANN immutability contract, plus opt-in parallel embedding fan-out, rerank cache journaling and the persisted IVF ANN sidecar — defaults byte-identical, ANN stays opt-in |
 | [0.6.7](#067---2026-12-22) | 2026-12-22 | The identity wave: the three agent skills are confirmed local-only (sync-tool installed, deliberately untracked), the README-pinning tests are realigned, and the banner becomes a mycelium-identity SVG (static + animated) |
 | [0.6.6](#066---2026-12-22) | 2026-12-22 | The S6 wave: the Engram bound knob reaches the settings bridge, the ANN pool fingerprint drops to O(N) (21x measured), and the README is synthesized from 413 lines to 54 |
 | [0.6.5](#065---2026-12-22) | 2026-12-22 | The Big-O perf wave: heapq partial selection instead of full sorts, direct keyword-index postings walks, and O(h·T) token-set scoring in the opt-in Engram bound — default paths byte-identical |
@@ -29,15 +30,27 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## [Unreleased]
 
-The consolidation-guarantees wave: conditional undo with a drift guard and
-recoverable migration writes, the ANN vector immutability contract with an
-invalidation seam, multiprocess SQLite/WAL tests, and the ANN on/off
-Recall@K/latency instrument; suite 3722 passed / 283 subtests / 0 failed.
+Nothing recorded yet — future waves land here.
 
-> **Highlight** — `rhiz remember --undo` is now conditional: it compares the
-> expected current state before applying the inverse and refuses on drift, and
-> `rhiz migrate` writes are recoverable after interruption; the full suite
-> reaches 3722 passed / 283 subtests / 0 failed at `961c71d`.
+---
+
+## [0.7.0] - 2026-12-23
+
+The consolidation-and-optimization release: the consolidation-guarantees wave
+closes the external re-evaluation's write-path and store findings —
+conditional undo, recoverable migrations, the ANN immutability contract,
+multiprocess WAL guarantees and atomic store creation — and the
+search/embed/rerank optimization wave adds measured opt-in speedups with
+every default path byte-identical; suite 3868 passed / 283 subtests /
+0 failed.
+
+> **Highlight** — `rhiz remember --undo` is now conditional (it compares the
+> expected current state and refuses on drift) and `rhiz migrate` writes are
+> recoverable after interruption; the opt-in parallel embedding fan-out,
+> rerank cache journaling, `tiers()` partial selection and the persisted IVF
+> ANN sidecar (641–1076x reload) land with byte-identical defaults, and ANN
+> stays opt-in (default off) by decision; the suite reaches 3868 passed /
+> 283 subtests / 0 failed.
 
 ### Added
 
@@ -45,6 +58,32 @@ Recall@K/latency instrument; suite 3722 passed / 283 subtests / 0 failed.
   `src/ann_index.py` documents the pool-fingerprint immutability contract and
   adds the public `invalidate_pool_fingerprint()` to clear the single-slot
   cache; the default path is byte-identical when the seam is never called.
+- **Non-secret provider settings keys (T15)** — the settings chain gains
+  non-secret provider settings keys (model, top_n, endpoints); credentials
+  stay env-only (hard rule) and an explicit environment value beats settings.
+- **Additive sidecar versioning (T16)** — sidecar writes carry an additive
+  version stamp; readers tolerate unversioned sidecars (treated as v1) and
+  still refuse unknown versions loudly; the `migrate_sidecar` contract is
+  unchanged.
+- **Opt-in parallel embedding chunk fan-out (`RHIZOMA_EMBED_PARALLEL`, T4)** —
+  chunk-level thread fan-out behind an env knob, default off; measured with a
+  cold-latency arm.
+- **Persisted IVF ANN build sidecar, wired into retrieval (T5, T5b)** — the
+  IVF build is persisted to a fingerprint-invalidated sidecar and retrieval
+  loads it instead of rebuilding; sidecar reload measured 641–1076x versus a
+  rebuild.
+- **Rerank cache journaling (T3)** — the embedding store's journal pattern
+  extends to `RerankStore`; cache files stay byte-compatible; internal.
+
+### Changed
+
+- **`tiers()` partial selection and fused semantic-boost loop (T2)** —
+  `heapq.nlargest(2)` partial selection plus one pass, and the semantic
+  branch's boost/invalidation loops fused; output byte-identical, measured
+  with `bench/efficiency_bench.py`.
+- **ANN stays opt-in (default off) by decision (T6)** — the default-on
+  question was gated on the measured recall evidence and decided: no default
+  change.
 
 ### Fixed
 
@@ -52,6 +91,14 @@ Recall@K/latency instrument; suite 3722 passed / 283 subtests / 0 failed.
   `remember --undo` compares the expected current state before applying the
   inverse and refuses on drift; migration writes in `rhiz migrate` are
   crash-safe and recoverable after an interruption.
+- **Atomic LocalStore creation fixes the version-0 brick (T13, T17)** —
+  concurrent first creation of a LocalStore could leave an unusable
+  version-0 store; creation is now atomic (independent verifier: 96/96
+  first-attempt, quiet-path bytes identical).
+- **Undecodable journal tail refuses loudly (T11)** — a SIGKILL landing
+  inside a multi-byte journal character now produces the documented
+  manual-review refusal (exit 1, journal named, marker preserved, journal
+  untouched) instead of leaking an unhandled codec error.
 
 ### Docs
 
@@ -65,6 +112,9 @@ Recall@K/latency instrument; suite 3722 passed / 283 subtests / 0 failed.
   `tests/test_multiprocess_wal.py` (576 lines): concurrent writers land
   whole-or-absent, WAL-leg fingerprint invalidation is exact in both
   directions, and `content_fingerprint()` is stable across checkpoint.
+- **Concurrent first-creation race pinned (T13)** — the concurrent
+  first-creation behavior of LocalStore is pinned by tests alongside the
+  atomic-creation fix.
 
 ### Benchmarks
 
@@ -72,6 +122,16 @@ Recall@K/latency instrument; suite 3722 passed / 283 subtests / 0 failed.
   `bench/ann_onoff_bench.py` with its test file records recall@1/@10 and
   latency with ANN on vs off on an own scenario; no published-corpus quality
   claim.
+- **Multilingual corpus instrument (T12)** — EN/ES/FR/DE with 10 hand-crafted
+  queries each at sizes 240/960: full-set equality 100% everywhere, decline
+  rates en 0.30 / es-fr-de 0.40; hand-crafted and small, not a natural
+  corpus.
+- **Rerank isolation / depth-curve / find_related-ANN evidence arms (T1)** —
+  rerank isolation sub-ms (offline stub); find_related ANN ~3.6x at 95%
+  top-1; ANN nprobe=8 5.9–16.8x at recall 1.0.
+- **Mutation allowlist (T14)** — the mutation report splits survivors into
+  documented-equivalent and true, never hiding a survivor, and scores both
+  ways.
 
 ---
 
