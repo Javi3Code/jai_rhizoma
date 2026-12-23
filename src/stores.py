@@ -252,8 +252,8 @@ class _JsonFileCache:
     """
 
     # Whether new entries are appended to a journal beside the snapshot. Off
-    # here: the rerank cache keeps its whole-file write, and a subclass that
-    # wants incremental writes opts in explicitly.
+    # here; a subclass that wants incremental writes opts in explicitly (both
+    # content-addressed caches do: the embedding store and the rerank store).
     journal_enabled = False
 
     # Journal settings, read only when ``journal_enabled`` is on. ``0`` for
@@ -394,8 +394,7 @@ class _JsonFileCache:
         """Where appended entries live, or ``None`` when this cache has none.
 
         Only a cache that opts in (``journal_enabled``) *and* was given a path
-        has a journal: an in-memory cache writes no file at all, and the rerank
-        cache keeps its whole-file write.
+        has a journal: an in-memory cache writes no file at all.
         """
         if not self.cache_path or not self.journal_enabled:
             return None
@@ -595,6 +594,31 @@ class _JsonFileCache:
                 return value
         return provider.name()
 
+    def _persist_new(self, entries: List[Tuple[str, Any]]) -> None:
+        """Persist the entries this call paid for, incrementally once it pays.
+
+        Two regimes, chosen by how much the cache already holds. A small cache
+        keeps the flat single file and is rewritten whole, exactly as before: a
+        journal line for a two-entry cache would cost more file than it saves,
+        and the flat shape is what anything else reading this cache expects.
+        Past the threshold, each new entry is one appended line, so the bytes an
+        entry costs stop depending on the number already stored, and the journal
+        is folded back into the snapshot once it outgrows it.
+        """
+        if not self.cache_path or not entries:
+            return
+        if self._snapshot_entries < self.journal_from_entries and not self._journal_lines:
+            if self._save_cache():
+                self._snapshot_entries = len(self._cache)
+            return
+        if not self._append(entries):
+            # A value JSON cannot encode, or a journal that cannot be written:
+            # the entries stay in the cache in memory and are served from there,
+            # exactly what a failed whole-file write used to do.
+            return
+        self._journal_lines += len(entries)
+        self.maybe_compact()
+
     def stats(self) -> Dict[str, int]:
         return {
             "hits": self.hits,
@@ -717,31 +741,6 @@ class EmbeddingStore(_JsonFileCache):
                 if key != EMBED_SIDECAR_VERSION_KEY
             }
         return super()._deserialize(loaded)
-
-    def _persist_new(self, entries: List[Tuple[str, Any]]) -> None:
-        """Persist the vectors this call paid for, incrementally once it pays.
-
-        Two regimes, chosen by how much the cache already holds. A small cache
-        keeps the flat single file and is rewritten whole, exactly as before: a
-        journal line for a two-entry cache would cost more file than it saves,
-        and the flat shape is what anything else reading this cache expects.
-        Past the threshold, each new vector is one appended line, so the bytes a
-        vector costs stop depending on the number already stored, and the
-        journal is folded back into the snapshot once it outgrows it.
-        """
-        if not self.cache_path or not entries:
-            return
-        if self._snapshot_entries < self.journal_from_entries and not self._journal_lines:
-            if self._save_cache():
-                self._snapshot_entries = len(self._cache)
-            return
-        if not self._append(entries):
-            # A value JSON cannot encode, or a journal that cannot be written:
-            # the vectors stay in the cache in memory and are served from there,
-            # exactly what a failed whole-file write used to do.
-            return
-        self._journal_lines += len(entries)
-        self.maybe_compact()
 
     def _compute_hash(self, model: str, text: str) -> str:
         return hashlib.sha256(f"{model}:{text}".encode("utf-8")).hexdigest()
@@ -916,6 +915,18 @@ class RerankStore(_JsonFileCache):
     subset happened to be sent -- because the caller maps the answer back onto
     its own candidate list by index.
     """
+
+    # New entries are appended to a journal beside the cache file rather than
+    # re-serialised with everything stored, the same pattern the embedding cache
+    # uses: one JSONL line per new entry, replayed in order on load, folded back
+    # into the snapshot past a threshold. The snapshot keeps its versioned
+    # envelope shape, so a journaled cache reads back exactly like a
+    # non-journaled one and an existing cache file keeps loading unchanged.
+    journal_enabled = True
+
+    # The same threshold the embedding cache journals past: below it the whole
+    # file is one cheap write and the flat single-file shape is kept.
+    journal_from_entries = EMBED_CACHE_JOURNAL_FROM_ENTRIES
 
     def __init__(self, cache_path: Optional[str] = None):
         """
@@ -1122,5 +1133,5 @@ class RerankStore(_JsonFileCache):
 
         entry = {"scores": scores, "order": order}
         self._cache[entry_key] = entry
-        self._save_cache()
+        self._persist_new([(entry_key, entry)])
         return self._assemble(entry, doc_keys)
