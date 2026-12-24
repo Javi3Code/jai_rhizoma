@@ -273,8 +273,13 @@ def test_distribution_name_is_rhizoma_and_the_import_paths_stay():
     assert re.search(r'^name\s*=\s*"rhizoma"$', text, re.MULTILINE), (
         "the distribution name is `rhizoma` after the rebrand"
     )
-    for module in ("rhizoma_core.py", "rhizoma.py", "rhizoma_cli.py"):
+    for module in ("rhizoma_core.py", "rhizoma_cli.py"):
         assert (REPO / "src" / module).is_file(), f"the module file src/{module} must exist"
+    # The facade moved into the package (package architecture, T2/S2): the
+    # same property -- the facade file ships -- against its new location.
+    assert (REPO / "src" / "rhizoma" / "facade.py").is_file(), (
+        "the facade file src/rhizoma/facade.py must exist"
+    )
     for shim in ("smart_retrieval.py", "jai_context_retrieval.py", "jai_cli.py"):
         assert (REPO / "src" / shim).is_file(), (
             f"the legacy re-export shim src/{shim} must stay importable"
@@ -284,13 +289,19 @@ def test_distribution_name_is_rhizoma_and_the_import_paths_stay():
     names = re.findall(r'"([^"]+)"', modules.group(1))
     for expected in (
         "rhizoma_core",
-        "rhizoma",
         "rhizoma_cli",
         "smart_retrieval",
         "jai_context_retrieval",
         "jai_cli",
     ):
         assert expected in names, f"py-modules must keep {expected!r} installable"
+    # ``rhizoma`` ships as the declared package, not as a flat py-module.
+    packages = re.search(r"^packages\s*=\s*\[(.*?)\]", text, re.DOTALL | re.MULTILINE)
+    assert packages, "pyproject must declare its packages"
+    package_names = re.findall(r'"([^"]+)"', packages.group(1))
+    assert "rhizoma" in package_names, (
+        "packages must keep 'rhizoma' installable"
+    )
 
 
 def test_module_alias_is_importable_beside_the_original():

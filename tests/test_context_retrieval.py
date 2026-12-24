@@ -1261,7 +1261,7 @@ def test_the_producer_never_writes_engram_db(tmp_path):
 
 
 def test_the_module_does_not_import_sqlite3():
-    source = (REPO / "src" / "rhizoma.py").read_text(encoding="utf-8")
+    source = (REPO / "src" / "rhizoma" / "facade.py").read_text(encoding="utf-8")
     assert "import sqlite3" not in source
 
 

@@ -31,7 +31,7 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 sys.path.append(str(REPO / "src"))
 
-import rhizoma  # noqa: E402
+import rhizoma.facade  # noqa: E402
 from rhizoma import ContextRetrieval  # noqa: E402
 from rhizoma_core import (  # noqa: E402
     ANN_ENV,
@@ -53,7 +53,10 @@ class _RecordingRetriever:
 @pytest.fixture
 def recording_retriever(monkeypatch):
     _RecordingRetriever.recorded = []
-    monkeypatch.setattr(rhizoma, "SmartRetrieval", _RecordingRetriever)
+    # The facade constructor resolves ``SmartRetrieval`` from the facade
+    # module's globals, so the recorder patches ``rhizoma.facade`` (the flat
+    # ``rhizoma.py`` became ``rhizoma/facade.py`` in the package architecture).
+    monkeypatch.setattr(rhizoma.facade, "SmartRetrieval", _RecordingRetriever)
     return _RecordingRetriever
 
 

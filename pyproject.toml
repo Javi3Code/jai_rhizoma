@@ -35,9 +35,11 @@ late-interaction = []
 
 [tool.setuptools]
 package-dir = { "" = "src" }
+# The ``rhizoma`` package (facade + grouped subpackages, T2/S2); everything
+# else stays a flat top-level py-module until its slice moves it.
+packages = ["rhizoma"]
 py-modules = [
   "rhizoma_core",
-  "rhizoma",
   "rhizoma_cli",
   "smart_retrieval",
   "jai_context_retrieval",
@@ -59,7 +61,6 @@ py-modules = [
   "candidate_store",
   "parallel",
   "parallel_scoring",
-  "jai_context_retrieval",
   "memory_stack",
   "memory_identity",
   "memory_ontology",
@@ -86,7 +87,6 @@ py-modules = [
   "context_compaction",
   "keyword_index",
   "ann_index",
-  "jai_cli",
   "capabilities",
   "local_store",
   "gaia",

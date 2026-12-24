@@ -2,8 +2,11 @@
 
 Spec: odd/tasks/audit-improvements.md, T19 (S16 "ligero, optimizado y
 probado") and the repo hard rule: every module shipped from ``src/`` must be
-registered in ``pyproject.toml`` ``[tool.setuptools] py-modules``, and the
-zero-dependency contract (``dependencies = []``) must never drift.
+registered in ``pyproject.toml`` ``[tool.setuptools]`` — inside a directory
+declared in ``packages`` or listed in ``py-modules`` (recursive form since the
+package architecture, odd/tasks/comment-quality-and-package-architecture.md,
+T2/S2) — and the zero-dependency contract (``dependencies = []``) must never
+drift.
 
 The defect this pins: ``src/provider_config.py`` ships and is imported by the
 retrieval path, but was never listed in ``py-modules``, so an installed wheel
@@ -21,32 +24,83 @@ def _pyproject():
         return tomllib.load(fh)
 
 
-def test_every_src_module_is_registered_in_py_modules():
-    """Every .py file directly under src/ (except __init__.py) is a py-module."""
+def _setuptools_config():
+    return _pyproject()["tool"]["setuptools"]
+
+
+def _walk_src_modules():
+    """Every .py under src/ (recursively) as a dotted module path.
+
+    ``src/pkg/mod.py`` is ``pkg.mod``; ``src/pkg/__init__.py`` is ``pkg``
+    itself. ``__pycache__`` is skipped.
+    """
     src_dir = os.path.join(REPO, "src")
-    on_disk = {
-        os.path.splitext(name)[0]
-        for name in os.listdir(src_dir)
-        if name.endswith(".py") and name != "__init__.py"
-    }
-    registered = set(_pyproject()["tool"]["setuptools"]["py-modules"])
-    missing = sorted(on_disk - registered)
-    assert not missing, (
-        f"src/ modules missing from pyproject py-modules: {missing}; "
-        "an installed package would omit them"
+    modules = []
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in sorted(files):
+            if not name.endswith(".py"):
+                continue
+            rel = os.path.relpath(os.path.join(root, name), src_dir)
+            parts = list(os.path.splitext(rel)[0].split(os.sep))
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+                if not parts:
+                    continue  # src/__init__.py itself: not a shippable module
+            modules.append(".".join(parts))
+    return modules
+
+
+def test_every_src_module_is_registered_in_packages_or_py_modules():
+    """Every .py under src/ is inside a declared package or a py-module.
+
+    The recursive form of the old flat rule (T2/S2, slice 1): a module counts
+    as registered when it lives under a directory declared in ``packages``
+    (``src/rhizoma/facade.py`` -> package ``rhizoma``) or when its own dotted
+    name is listed in ``py-modules``. Anything else would be omitted from an
+    installed wheel while the tests kept passing against the source tree.
+    """
+    cfg = _setuptools_config()
+    packages = set(cfg.get("packages", []))
+    py_modules = set(cfg.get("py-modules", []))
+    unregistered = []
+    for module in _walk_src_modules():
+        parts = module.split(".")
+        # A declared package is the module its own ``__init__.py`` defines, so
+        # the prefix check runs through the full module name.
+        inside_package = any(
+            ".".join(parts[:i]) in packages for i in range(1, len(parts) + 1)
+        )
+        if inside_package or module in py_modules:
+            continue
+        unregistered.append(module)
+    assert not unregistered, (
+        f"src/ modules missing from pyproject packages/py-modules: "
+        f"{sorted(unregistered)}; an installed package would omit them"
     )
 
 
 def test_py_modules_contains_no_stale_entries():
-    """No registered module may point at a file that no longer exists."""
+    """No registered py-module may point at a file that no longer exists."""
     src_dir = os.path.join(REPO, "src")
-    on_disk = {
-        os.path.splitext(name)[0]
-        for name in os.listdir(src_dir)
-        if name.endswith(".py") and name != "__init__.py"
-    }
-    stale = sorted(set(_pyproject()["tool"]["setuptools"]["py-modules"]) - on_disk)
+    stale = [
+        module
+        for module in _setuptools_config()["py-modules"]
+        if not os.path.isfile(os.path.join(src_dir, module + ".py"))
+    ]
     assert not stale, f"py-modules entries without a src file: {stale}"
+
+
+def test_py_modules_has_no_duplicate_entries():
+    """The py-modules list must not double-list a module (T2/S2, slice 1).
+
+    The list historically double-listed ``jai_context_retrieval`` and
+    ``jai_cli``; duplicates are noise in the packaging contract and are
+    flagged here so the list stays a set.
+    """
+    py_modules = _setuptools_config()["py-modules"]
+    duplicates = sorted({m for m in py_modules if py_modules.count(m) > 1})
+    assert not duplicates, f"py-modules lists these modules more than once: {duplicates}"
 
 
 def test_provider_config_is_shipped_by_the_package():
@@ -125,10 +179,16 @@ def test_rhizoma_cli_is_shipped_by_the_package():
 
 
 def test_rebrand_core_modules_are_shipped_by_the_package():
-    """The T1 rebrand pin: the renamed modules must ship with the wheel."""
-    modules = _pyproject()["tool"]["setuptools"]["py-modules"]
-    for module in ("rhizoma_core", "rhizoma", "rhizoma_cli"):
-        assert module in modules, f"{module} must be a py-module"
+    """The T1 rebrand pin: the renamed modules must ship with the wheel.
+
+    Since the package architecture (T2/S2, slice 1) the ``rhizoma`` facade is
+    the ``rhizoma`` package (``packages``), not a flat py-module; the pin
+    follows what it asserts — the facade ships — to the new declaration.
+    """
+    cfg = _setuptools_config()
+    assert "rhizoma" in cfg.get("packages", []), "rhizoma must be a declared package"
+    for module in ("rhizoma_core", "rhizoma_cli"):
+        assert module in cfg["py-modules"], f"{module} must be a py-module"
 
 
 def test_legacy_rebrand_shims_are_shipped_by_the_package():
