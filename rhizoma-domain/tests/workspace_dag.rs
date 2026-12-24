@@ -23,15 +23,28 @@ fn repo_root() -> PathBuf {
 // Anything outside that subset panics with a descriptive message.
 // ---------------------------------------------------------------------------
 
+/// Which table a key currently belongs to.
+///
+/// A `[table]` header re-opens the same named table (allowing additions, and
+/// still refusing duplicate keys inside it), while every `[[table]]` header
+/// starts a fresh table instance appended to that array of tables.
+enum Section {
+    None,
+    Table(String),
+    ArrayTable { name: String, index: usize },
+}
+
 #[derive(Debug, Default)]
 struct Manifest {
     tables: BTreeMap<String, BTreeMap<String, String>>,
+    array_tables: BTreeMap<String, Vec<BTreeMap<String, String>>>,
 }
 
 impl Manifest {
     fn parse(source: &str, label: &str) -> Self {
         let mut tables: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-        let mut section = String::new();
+        let mut array_tables: BTreeMap<String, Vec<BTreeMap<String, String>>> = BTreeMap::new();
+        let mut section = Section::None;
         let mut lines = source.lines().enumerate();
         while let Some((index, raw_line)) = lines.next() {
             let line_no = index + 1;
@@ -41,21 +54,32 @@ impl Manifest {
                 continue;
             }
             if let Some(rest) = line.strip_prefix('[') {
-                let header = if let Some(inner) = rest.strip_prefix('[') {
-                    inner.strip_suffix("]]").unwrap_or_else(|| {
+                if let Some(inner) = rest.strip_prefix('[') {
+                    let header = inner.strip_suffix("]]").unwrap_or_else(|| {
                         panic!("{label}:{line_no}: unterminated array-of-tables header `{line}`")
-                    })
+                    });
+                    let header = header.trim();
+                    assert!(
+                        !header.is_empty(),
+                        "{label}:{line_no}: empty array-of-tables header `{line}`"
+                    );
+                    let entries = array_tables.entry(header.to_string()).or_default();
+                    entries.push(BTreeMap::new());
+                    section = Section::ArrayTable {
+                        name: header.to_string(),
+                        index: entries.len() - 1,
+                    };
                 } else {
-                    rest.strip_suffix(']').unwrap_or_else(|| {
+                    let header = rest.strip_suffix(']').unwrap_or_else(|| {
                         panic!("{label}:{line_no}: unterminated table header `{line}`")
-                    })
-                };
-                let header = header.trim();
-                assert!(
-                    !header.is_empty(),
-                    "{label}:{line_no}: empty table header `{line}`"
-                );
-                section = header.to_string();
+                    });
+                    let header = header.trim();
+                    assert!(
+                        !header.is_empty(),
+                        "{label}:{line_no}: empty table header `{line}`"
+                    );
+                    section = Section::Table(header.to_string());
+                }
                 continue;
             }
             let (key, value_start) = split_key_value(line)
@@ -69,7 +93,7 @@ impl Manifest {
                 "{label}:{line_no}: missing value for `{key}`"
             );
             assert!(
-                !section.is_empty(),
+                !matches!(section, Section::None),
                 "{label}:{line_no}: key `{key}` appears before any table header"
             );
             let mut value = value_start.trim().to_string();
@@ -87,13 +111,38 @@ impl Manifest {
                 value.push(' ');
                 value.push_str(next);
             }
-            let table = tables.entry(section.clone()).or_default();
+            let (table_label, table) = match &section {
+                Section::None => unreachable!("section presence was asserted above"),
+                Section::Table(name) => (
+                    format!("[{name}]"),
+                    tables.entry(name.clone()).or_default(),
+                ),
+                Section::ArrayTable { name, index } => (
+                    format!("[[{name}]]"),
+                    array_tables
+                        .get_mut(name)
+                        .expect("array-of-tables entries were registered by their header")
+                        .get_mut(*index)
+                        .expect("array-of-tables entry index comes from that registration"),
+                ),
+            };
             assert!(
                 table.insert(key.to_string(), value).is_none(),
-                "{label}:{line_no}: duplicate key `{key}` in table `[{section}]`"
+                "{label}:{line_no}: duplicate key `{key}` in table `{table_label}`"
             );
         }
-        Manifest { tables }
+        Manifest {
+            tables,
+            array_tables,
+        }
+    }
+
+    /// Entries collected under a `[[table]]` array-of-tables header, in source order.
+    fn array_table(&self, table: &str) -> &[BTreeMap<String, String>] {
+        match self.array_tables.get(table) {
+            Some(entries) => entries.as_slice(),
+            None => &[],
+        }
     }
 
     fn require_raw(&self, table: &str, key: &str, label: &str) -> &str {
@@ -637,6 +686,81 @@ fn cycle_detector_flags_an_injected_cycle_and_accepts_a_dag() {
         ],
         "cycle must be reported as a closed walk through all cyclic nodes"
     );
+}
+
+#[test]
+fn manifest_parser_accepts_multiple_bin_targets_without_false_duplicate_keys() {
+    let label = "rhizoma-cli/Cargo.toml";
+    let source = concat!(
+        "[package]\n",
+        "name = \"rhizoma-cli\"\n",
+        "version = \"0.1.0\"\n",
+        "edition.workspace = true\n",
+        "\n",
+        "[[bin]]\n",
+        "name = \"rhiz\"\n",
+        "path = \"src/main.rs\"\n",
+        "\n",
+        "# Audited legacy alias: the same binary under its pre-rename name.\n",
+        "[[bin]]\n",
+        "name = \"jai-ctx\"\n",
+        "path = \"src/main.rs\"\n",
+        "\n",
+        "[dependencies]\n",
+        "rhizoma-domain = { path = \"../rhizoma-domain\" }\n",
+    );
+    let manifest = Manifest::parse(source, label);
+    assert_eq!(
+        manifest.require_string("package", "name", label),
+        "rhizoma-cli",
+        "scalar tables must still parse alongside array-of-tables entries"
+    );
+    let bins = manifest.array_table("bin");
+    assert_eq!(
+        bins.len(),
+        2,
+        "every `[[bin]]` header must start a fresh table instance, got {bins:?}"
+    );
+    let bin_field = |entry: &BTreeMap<String, String>, key: &str| {
+        parse_string(
+            entry
+                .get(key)
+                .unwrap_or_else(|| panic!("{label}: `[[bin]]` entry is missing `{key}`")),
+            label,
+            &format!("bin.{key}"),
+        )
+    };
+    let names: Vec<String> = bins.iter().map(|entry| bin_field(entry, "name")).collect();
+    assert_eq!(
+        names,
+        vec!["rhiz".to_string(), "jai-ctx".to_string()],
+        "each `[[bin]]` entry keeps its own keys"
+    );
+    for entry in bins {
+        assert_eq!(bin_field(entry, "path"), "src/main.rs");
+    }
+    let deps = parse_dependencies(&manifest, label);
+    assert_eq!(
+        deps.len(),
+        1,
+        "tables declared after an array-of-tables section must still be read"
+    );
+    assert_eq!(deps[0].name, "rhizoma-domain");
+    assert_eq!(deps[0].path.as_deref(), Some("../rhizoma-domain"));
+}
+
+#[test]
+#[should_panic(expected = "duplicate key `name` in table `[package]`")]
+fn manifest_parser_still_refuses_duplicate_keys_within_a_scalar_table() {
+    let source = "[package]\nname = \"first\"\nname = \"second\"\n";
+    let _ = Manifest::parse(source, "duplicate-scalar/Cargo.toml");
+}
+
+#[test]
+#[should_panic(expected = "duplicate key `name` in table `[[bin]]`")]
+fn manifest_parser_still_refuses_duplicate_keys_within_one_array_of_tables_entry() {
+    let source = "[[bin]]\nname = \"rhiz\"\nname = \"jai-ctx\"\n";
+    let _ = Manifest::parse(source, "duplicate-bin/Cargo.toml");
 }
 
 #[test]
