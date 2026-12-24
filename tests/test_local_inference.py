@@ -188,12 +188,12 @@ def test_remote_rerank_without_key_still_raises_missing_credential(server, monke
 # --- (d)/(e) is_available() --------------------------------------------------
 
 
-def test_is_available_true_for_loopback_embed_without_key(monkeypatch):
+def test_is_available_true_for_loopback_embed_without_key(server, monkeypatch):
     provider = _provider(monkeypatch, embed_url=LOOPBACK)
     assert provider.is_available() is True
 
 
-def test_is_available_false_for_remote_embed_without_key(monkeypatch):
+def test_is_available_false_for_remote_embed_without_key(server, monkeypatch):
     provider = _provider(monkeypatch, embed_url=REMOTE)
     assert provider.is_available() is False
 
