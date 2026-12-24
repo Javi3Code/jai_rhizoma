@@ -2749,3 +2749,201 @@ def test_index_html_apply_is_two_step_preview_then_confirm():
     assert '"/api/admin/gaia/apply"' in html
     # The self-contained page rule still holds: no network asset crept in.
     assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+# --- explorer proposal item 3: visual timeline + deterministic graph --------------------
+#
+# Item 3 of the explorer proposal, all additive UI over the existing
+# read-only payloads (no route or JSON shape changes): (1) a visual month
+# timeline -- inline-SVG month buckets over the timeline payload, porting
+# the GPUI crate's 12-month strip semantics (state.rs: month buckets with
+# heat counts and closed-month marks), where clicking a bucket filters the
+# episode view to that month with a client-side filter over the loaded
+# page; (2) a deterministic inline-SVG graph layout -- the RadialRings math
+# of gpui-memory-view/src/layout.rs ported closed-form (no RNG, no external
+# libs), nodes positioned by the layout, edges drawn as curves, a node click
+# opening the structured detail through the existing showDetail, and the
+# two tables kept available behind a table/graph toggle.
+
+def _extract_js_function(script, name):
+    """The source of one top-level ``function name(...)`` by brace matching.
+
+    The extracted render functions carry no braces in their strings, regexes
+    or comments, so a plain brace count finds their end.
+    """
+    marker = "function " + name + "("
+    start = script.index(marker)
+    depth = 0
+    for index in range(script.index("{", start), len(script)):
+        char = script[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return script[start:index + 1]
+    raise AssertionError(f"unbalanced braces in function {name}")
+
+
+def _extract_js_const(script, name):
+    """The source of one top-level ``const NAME = ...;`` declaration."""
+    marker = "const " + name + " = "
+    start = script.index(marker)
+    end = script.index(";", start)
+    return script[start:end + 1]
+
+
+def test_index_html_timeline_strip_buckets_months_with_heat_and_closed_marks():
+    html = studio.INDEX_HTML
+    # The month buckets port the GPUI strip semantics (state.rs): 12 month
+    # cells starting at the earliest created month, heat counts, closed
+    # months marked (the × and a dashed outline).
+    assert "function monthKeyOf(value)" in html
+    assert "function monthBuckets(rows, closedKeys)" in html
+    assert "function timelineStrip(cells)" in html
+    # The crate's month names (state.rs MONTH_NAMES).
+    assert '"ene", "feb", "mar", "abr", "may", "jun"' in html
+    # The closed-month mark: the × and the dashed outline.
+    assert "×" in html
+    assert "stroke-dasharray" in html
+    # The strip renders in the timeline view over the existing payloads
+    # (/api/timeline rows + /api/graph edges' invalid_at for closed months).
+    assert "timelineStrip(cells)" in html
+    assert "monthKeyOf(edge.invalid_at)" in html
+    # Month click filters the episode view: the state carries the month and
+    # the episodes view filters the loaded page client-side (the route and
+    # its JSON shape stay unchanged).
+    assert 'data-month="' in html
+    assert 'epState = { q: "", tag: "", offset: 0, month: cell.dataset.month };' in html
+    assert "epState.month" in html
+    assert 'id="ep-month-clear"' in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+def test_timeline_and_graph_payloads_feed_the_month_strip(tmp_path):
+    # Provider-level pin: the strip renders over the existing payloads --
+    # the timeline rows carry created_at (the bucket input) and the graph
+    # edges carry invalid_at (the closed-month input).
+    graph_path = tmp_path / "memory_graph.sqlite3"
+    graph = MemoryGraph(graph_path)
+    graph.add("ep-1", "ep-2", "mentions", weight=0.9,
+              invalid_at="2026-02-15T00:00:00+00:00")
+    graph.close()
+    data = _data(tmp_path, graph_path=graph_path)
+    timeline = data.timeline()
+    assert [row["id"] for row in timeline] == ["ep-1", "ep-2"]
+    assert timeline[0]["created_at"].startswith("2026-01")
+    assert timeline[1]["created_at"].startswith("2026-02")
+    edges = data.graph()["edges"]
+    assert len(edges) == 1
+    assert edges[0]["invalid_at"] == "2026-02-15T00:00:00+00:00"
+
+
+def test_index_html_graph_view_is_a_deterministic_svg_with_a_table_toggle():
+    html = studio.INDEX_HTML
+    # The deterministic layout ports layout.rs RadialRings: the crate's own
+    # constants (artboard 02 centre, ring radii) and formulas (the per-ring
+    # angle spread, the 36%-toward-centre edge control, the node radius).
+    assert "function graphLayout(nodes)" in html
+    assert "function graphEdgeControl(from, to)" in html
+    assert "function graphNodeRadius(salience)" in html
+    assert "function graphSvg(nodes, edges)" in html
+    assert "GRAPH_CENTER = [412, 352]" in html
+    assert "GRAPH_RING_RADIUS = [58, 100, 148, 196, 240, 282]" in html
+    assert "0.36" in html
+    # Node/edge elements: circles for the nodes, quadratic-curve paths for
+    # the edges; the node click opens the structured detail (showDetail).
+    assert 'class="graph-node"' in html
+    assert 'class="graph-edge"' in html
+    assert "showDetail(node.dataset.id)" in html
+    # The tables stay available behind the toggle: nothing is lost.
+    assert 'data-mode="graph"' in html
+    assert 'data-mode="table"' in html
+    assert "graphMode" in html
+    # Determinism: no RNG anywhere in the page script.
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    assert "Math.random" not in script
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+def test_index_html_visualizations_render_deterministically():
+    # The determinism pin: the pure render functions are extracted from the
+    # inline script and run twice over the same payload under node -- the
+    # same payload must render byte-identical markup (closed-form layout,
+    # no RNG, no time-based jitter).
+    import shutil
+    import subprocess
+    import tempfile
+
+    html = studio.INDEX_HTML
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    names = [
+        "esc", "monthKeyOf", "monthBuckets", "timelineStrip",
+        "graphLayout", "graphEdgeControl", "graphNodeRadius", "graphSvg",
+    ]
+    consts = [
+        "MONTH_NAMES", "GRAPH_VIEWBOX", "GRAPH_CENTER", "GRAPH_RING_RADIUS",
+    ]
+    chunks = [_extract_js_const(script, name) for name in consts]
+    chunks += [_extract_js_function(script, name) for name in names]
+    payload = """
+const nodes = [
+  { id: "ep-1", title: "Deployment" },
+  { id: "ep-2", title: "Scaling" },
+  { id: "ep-3", title: "Unparseable" },
+];
+const edges = [
+  { src: "ep-1", dst: "ep-2", kind: "mentions", weight: 0.9,
+    invalid_at: "2026-02-15T00:00:00+00:00" },
+  { src: "ep-2", dst: "ep-3", kind: "cites", weight: 0.4, invalid_at: null },
+];
+const rows = [
+  { id: "ep-1", created_at: "2026-01-05T00:00:00+00:00" },
+  { id: "ep-2", created_at: "2026-02-01T00:00:00+00:00" },
+  { id: "ep-3", created_at: "not-a-date" },
+];
+const closed = new Set(["2026-02"]);
+const cells = monthBuckets(rows, closed);
+const firstStrip = timelineStrip(cells);
+const secondStrip = timelineStrip(monthBuckets(rows, closed));
+const firstGraph = graphSvg(nodes, edges);
+const secondGraph = graphSvg(nodes, edges);
+if (firstStrip !== secondStrip) { console.error("strip render differs"); process.exit(1); }
+if (firstGraph !== secondGraph) { console.error("graph render differs"); process.exit(1); }
+if (!firstGraph.includes("<circle") || !firstGraph.includes("<path")) {
+  console.error("graph svg missing node/edge elements"); process.exit(1);
+}
+if (!firstStrip.includes("month-cell") || !firstStrip.includes("×")) {
+  console.error("strip missing cells or the closed mark"); process.exit(1);
+}
+// The buckets follow the state.rs semantics: 12 cells from the earliest
+// month, heat counts, the unparseable row in no cell, the closed month
+// marked, zeros real zeros.
+if (cells.length !== 12) { console.error("expected 12 cells"); process.exit(1); }
+if (cells[0].key !== "2026-01" || cells[0].count !== 1 || cells[0].closed) {
+  console.error("bucket 2026-01 wrong"); process.exit(1);
+}
+if (cells[1].key !== "2026-02" || cells[1].count !== 1 || !cells[1].closed) {
+  console.error("bucket 2026-02 wrong"); process.exit(1);
+}
+if (cells[11].count !== 0) { console.error("zeros must be real zeros"); process.exit(1); }
+console.log("ok");
+"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not available for the determinism check")
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".js", delete=False
+    ) as handle:
+        handle.write("\n".join(chunks) + "\n" + payload)
+        path = handle.name
+    try:
+        result = subprocess.run(
+            [node, path], capture_output=True, text=True, check=False
+        )
+        assert result.returncode == 0, result.stderr
+        assert "ok" in result.stdout
+    finally:
+        Path(path).unlink(missing_ok=True)

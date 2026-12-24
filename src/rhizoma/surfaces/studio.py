@@ -40,7 +40,16 @@ caretaker's own findings pass, ``store_mutated: False`` -- and the confirmed
 apply stays the allowlisted POST behind the same token; the gaia view
 renders the decision history as an action timeline on a timestamp axis
 (inline SVG, stdlib JS only) and every quarantine row carries a confirmed
-restore button over the same allowlisted admin route.
+restore button over the same allowlisted admin route. The explorer
+proposal's last open item (item 3) grows two deterministic visualizations
+over the existing read-only payloads: the timeline view renders a visual
+month strip -- inline-SVG month buckets porting the GPUI crate's 12-month
+strip semantics (heat counts, closed-month marks), where a bucket click
+filters the episode view to that month with a client-side filter over the
+loaded page -- and the graph view renders a deterministic inline-SVG radial
+layout ported from the gpui-memory-view crate's closed-form layout math (no
+RNG, no external libs), with a node click opening the structured detail and
+the two tables kept available behind a table/graph toggle.
 
 The seam: ``make_server``/``serve`` take a *data provider* -- any object with
 the read methods ``StudioData`` ships: the eleven original read methods
@@ -1474,6 +1483,12 @@ INDEX_HTML = """<!doctype html>
     border-radius: 4px; max-width: 100%; }
   .tl-swatch { display: inline-block; width: 0.6rem; height: 0.6rem;
     border-radius: 2px; margin-right: 0.25rem; vertical-align: middle; }
+  .month-cell { cursor: pointer; }
+  .month-cell rect:hover { stroke: #7fb0d8; }
+  .graph-svg { background: #141a20; border: 1px solid #2a333d;
+    border-radius: 4px; max-width: 100%; }
+  .graph-node { cursor: pointer; }
+  .graph-node:hover { fill: #a8cdea; }
 </style>
 </head>
 <body>
@@ -1523,7 +1538,12 @@ const REFRESH_MS = 5000;
 // The episode explorer's page state: the search, the tag filter and the
 // offset, kept across re-renders so a refresh or a page turn keeps them.
 const EP_LIMIT = 50;
-let epState = { q: "", tag: "", offset: 0 };
+let epState = { q: "", tag: "", offset: 0, month: "" };
+
+// The graph view's display mode (explorer item 3): "graph" (the
+// deterministic SVG layout) or "table" (the two tables, kept so nothing is
+// lost); the toggle state survives re-renders like the episode state.
+let graphMode = "graph";
 
 // The admin token cache (item 6): the token is typed at runtime (the system
 // view's password input or a prompt) and never baked into the source; the
@@ -1628,6 +1648,202 @@ function gaiaTimeline(entries) {
   return svg + '<p class="muted">' + marks.length + " mark(s) on the axis" +
     (skipped ? "; " + skipped + " entr(ies) without a parseable timestamp" +
       " left off" : "") + "</p>" + '<p class="muted">' + legend + "</p>";
+}
+
+// --- explorer proposal item 3: visual timeline + deterministic graph -----------
+//
+// Both visualizations are additive UI over the existing read-only payloads
+// (/api/timeline, /api/graph, /api/episodes): stdlib JS only, no external
+// assets, and fully deterministic -- the layout math is ported closed-form
+// from gpui-memory-view (state.rs month buckets, layout.rs RadialRings),
+// with no RNG and no time-based input, so the same payload always renders
+// the same picture.
+
+// The month names of the GPUI timeline strip (state.rs MONTH_NAMES).
+const MONTH_NAMES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+
+// The ``YYYY-MM`` prefix of an ISO timestamp, or null when it does not parse
+// (state.rs month_of: records with an unparseable date contribute to no cell).
+function monthKeyOf(value) {
+  if (typeof value !== "string") return null;
+  const match = /^(\\d\\d\\d\\d)-(\\d\\d)/.exec(value);
+  if (!match) return null;
+  const month = parseInt(match[2], 10);
+  if (month < 1 || month > 12) return null;
+  return match[1] + "-" + match[2];
+}
+
+// The 12 month cells starting at the earliest created month (state.rs
+// timeline()): heat counts per month, closed months marked (a month is
+// closed when an invalid_at -- here a graph edge's -- falls in it). Zeros
+// are real zeros, never fabricated; an empty corpus yields no cells.
+function monthBuckets(rows, closedKeys) {
+  let start = null;
+  const counts = {};
+  for (const row of rows) {
+    const key = monthKeyOf(row.created_at);
+    if (!key) continue;
+    if (start === null || key < start) start = key;
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  if (start === null) return [];
+  const startYear = parseInt(start.slice(0, 4), 10);
+  const startMonth = parseInt(start.slice(5, 7), 10);
+  const cells = [];
+  for (let i = 0; i < 12; i++) {
+    const total = startYear * 12 + startMonth - 1 + i;
+    const year = Math.floor(total / 12);
+    const month = (total % 12) + 1;
+    const key = year + "-" + (month < 10 ? "0" + month : String(month));
+    cells.push({
+      key: key,
+      label: MONTH_NAMES[month - 1] + " " + String(year % 100).padStart(2, "0"),
+      count: counts[key] || 0,
+      closed: !!(closedKeys && closedKeys.has(key)),
+    });
+  }
+  return cells;
+}
+
+// The month strip: one cell per month bucket -- the fill intensity reflects
+// the count (heat), closed months carry a dashed outline and the ``×`` mark
+// (state.rs MonthCell). Hovering a cell shows its month and count; clicking
+// it filters the episode view to that month (the wiring lives in wireView).
+function timelineStrip(cells) {
+  if (!cells.length) {
+    return '<p class="muted">no dated memories to bucket by month</p>';
+  }
+  const max = cells.reduce((top, cell) => Math.max(top, cell.count), 1);
+  const cellW = 58, cellH = 52, gap = 6, pad = 8;
+  const width = pad * 2 + cells.length * (cellW + gap) - gap;
+  const height = cellH + 30;
+  let svg = '<svg class="month-strip" viewBox="0 0 ' + width + " " + height +
+    '" width="100%" height="' + height + '" xmlns="http://www.w3.org/2000/svg"' +
+    ' role="img" aria-label="month timeline">';
+  cells.forEach((cell, index) => {
+    const x = pad + index * (cellW + gap);
+    const heat = cell.count / max;
+    const fill = cell.count > 0
+      ? "rgba(74, 123, 166, " + (0.2 + 0.8 * heat).toFixed(3) + ")"
+      : "#1a2129";
+    const label = cell.label + " — " + cell.count + " record(s)" +
+      (cell.closed ? " — closed" : "");
+    svg += '<g class="month-cell" data-month="' + esc(cell.key) + '">' +
+      '<rect x="' + x + '" y="6" width="' + cellW + '" height="' + cellH +
+      '" rx="6" fill="' + fill + '"' +
+      (cell.closed ? ' stroke="#e08585" stroke-dasharray="4 3"' : ' stroke="#2a333d"') +
+      '><title>' + esc(label) + "</title></rect>" +
+      '<text x="' + (x + cellW / 2) + '" y="' + (cellH - 6) +
+      '" fill="#d7dee6" font-size="11" text-anchor="middle">' +
+      esc(cell.label) + "</text>" +
+      '<text x="' + (x + cellW / 2) + '" y="' + (cellH + 20) +
+      '" fill="#8494a3" font-size="10" text-anchor="middle">' +
+      esc(cell.count) + (cell.closed ? " ×" : "") + "</text>" +
+      "</g>";
+  });
+  svg += "</svg>";
+  return svg + '<p class="muted">click a month to filter the episode view to it</p>';
+}
+
+// The deterministic graph layout (explorer item 3): the RadialRings math of
+// gpui-memory-view/src/layout.rs (artboard 02), ported closed-form -- no
+// RNG, no simulation, no time input. The studio graph payload carries
+// id/title only (no layer/kind/salience), so the ring index derives
+// deterministically from the id-sorted node order (contiguous chunks of six
+// rings) and the salience offset defaults to 0.5; every formula below is
+// the crate's own (RADIAL_CENTER, RING_RADIUS, the per-ring angle spread,
+// the 36%-toward-centre edge control, node_radius).
+const GRAPH_VIEWBOX = [824, 690];
+const GRAPH_CENTER = [412, 352];
+const GRAPH_RING_RADIUS = [58, 100, 148, 196, 240, 282];
+
+// id -> design-space position, deterministic: nodes sorted by id, each ring
+// a contiguous chunk of that order (ring = floor(i * 6 / n)).
+function graphLayout(nodes) {
+  const sorted = nodes.slice().sort((a, b) => {
+    const left = String(a.id), right = String(b.id);
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  const total = sorted.length;
+  const positions = {};
+  let index = 0;
+  while (index < total) {
+    const ring = Math.min(5, Math.floor((index * 6) / total));
+    let end = index;
+    while (end < total && Math.min(5, Math.floor((end * 6) / total)) === ring) {
+      end += 1;
+    }
+    const size = end - index;
+    const start = -90 + ring * 17;
+    for (let slot = index; slot < end; slot++) {
+      const angle = ((start + (slot - index) * 360 / size) * Math.PI) / 180;
+      // layout.rs: r = ring + (0.5 - salience) * 6; the studio payload
+      // carries no salience, so the offset is its 0.5 default (zero).
+      const radius = GRAPH_RING_RADIUS[ring];
+      positions[String(sorted[slot].id)] = {
+        x: GRAPH_CENTER[0] + radius * Math.cos(angle),
+        y: GRAPH_CENTER[1] + radius * Math.sin(angle),
+      };
+    }
+    index = end;
+  }
+  return positions;
+}
+
+// The radial edge control (layout.rs edge_control, RadialRings): the control
+// point is pulled 36% from the midpoint toward the centre.
+function graphEdgeControl(from, to) {
+  const midX = (from.x + to.x) / 2;
+  const midY = (from.y + to.y) / 2;
+  return {
+    x: midX + (GRAPH_CENTER[0] - midX) * 0.36,
+    y: midY + (GRAPH_CENTER[1] - midY) * 0.36,
+  };
+}
+
+// Node radius encoding (layout.rs node_radius, RadialRings): salience drives
+// the radius; the studio payload carries no salience, so callers pass the
+// 0.5 default.
+function graphNodeRadius(salience) {
+  return 6.5 + salience * 9.0;
+}
+
+// The graph as inline SVG: nodes as circles, edges as quadratic curves with
+// the radial control. Clicking a node opens its structured detail; hovering
+// a node or edge shows its label. Coordinates are rounded to two decimals so
+// the same payload always renders byte-identical markup.
+function graphSvg(nodes, edges) {
+  const positions = graphLayout(nodes);
+  const round = (value) => Math.round(value * 100) / 100;
+  const width = GRAPH_VIEWBOX[0], height = GRAPH_VIEWBOX[1];
+  let svg = '<svg class="graph-svg" viewBox="0 0 ' + width + " " + height +
+    '" width="100%" height="' + height + '" xmlns="http://www.w3.org/2000/svg"' +
+    ' role="img" aria-label="memory graph">';
+  for (const edge of edges) {
+    const from = positions[String(edge.src)];
+    const to = positions[String(edge.dst)];
+    if (!from || !to) continue;
+    const control = graphEdgeControl(from, to);
+    const label = "edge: " + edge.src + " -> " + edge.dst +
+      " | kind: " + edge.kind + " | weight: " + edge.weight;
+    svg += '<path class="graph-edge" d="M ' + round(from.x) + " " +
+      round(from.y) + " Q " + round(control.x) + " " + round(control.y) +
+      " " + round(to.x) + " " + round(to.y) +
+      '" fill="none" stroke="#4a7ba6" stroke-width="1.2"' +
+      ' stroke-opacity="0.7"><title>' + esc(label) + "</title></path>";
+  }
+  for (const node of nodes) {
+    const point = positions[String(node.id)];
+    if (!point) continue;
+    const label = "id: " + node.id + " | title: " + node.title;
+    svg += '<circle class="graph-node" data-id="' + esc(node.id) +
+      '" cx="' + round(point.x) + '" cy="' + round(point.y) +
+      '" r="' + graphNodeRadius(0.5) + '" fill="#7fb0d8"' +
+      ' stroke="#101418" stroke-width="1"><title>' + esc(label) +
+      "</title></circle>";
+  }
+  svg += "</svg>";
+  return svg;
 }
 
 // The admin plan-preview panel (item 6): what the selected apply op would
@@ -1805,8 +2021,21 @@ function table(columns, rows, render) {
 const views = {
   async graph() {
     const graph = await api("/api/graph");
-    return (
-      "<h2>memory graph</h2>" +
+    // The table/graph toggle (explorer item 3): the deterministic SVG is the
+    // default view; the two tables stay one click away, so nothing is lost.
+    const toggle =
+      '<div class="toolbar">' +
+      '<button data-mode="graph"' + (graphMode === "graph" ? ' class="active"' : "") +
+      ">graph</button>" +
+      '<button data-mode="table"' + (graphMode === "table" ? ' class="active"' : "") +
+      ">table</button>" +
+      '<span class="muted">' + graph.nodes.length + " node(s), " +
+      graph.edges.length + " edge(s)" +
+      (graphMode === "graph"
+        ? " &mdash; deterministic radial layout (layout.rs RadialRings)"
+        : "") + "</span>" +
+      "</div>";
+    const tables =
       "<h3>nodes (" + graph.nodes.length + ")</h3>" +
       table(["id", "title"], graph.nodes,
         (n) => "<tr><td>" + esc(n.id) + "</td><td>" + esc(n.title) + "</td></tr>") +
@@ -1814,8 +2043,14 @@ const views = {
       table(["src", "dst", "kind", "weight", "valid_from", "invalid_at"], graph.edges,
         (e) => "<tr><td>" + esc(e.src) + "</td><td>" + esc(e.dst) + "</td><td>" +
           esc(e.kind) + "</td><td>" + esc(e.weight) + "</td><td>" + esc(e.valid_from) +
-          "</td><td>" + esc(e.invalid_at) + "</td></tr>")
-    );
+          "</td><td>" + esc(e.invalid_at) + "</td></tr>");
+    if (graphMode === "table") {
+      return "<h2>memory graph</h2>" + toggle + tables;
+    }
+    return "<h2>memory graph</h2>" + toggle +
+      graphSvg(graph.nodes, graph.edges) +
+      '<p class="muted">click a node to inspect the full memory; hover a node or edge for its label</p>' +
+      '<div id="detail"></div>';
   },
   async episodes() {
     const params = new URLSearchParams();
@@ -1824,14 +2059,23 @@ const views = {
     if (epState.q) params.set("q", epState.q);
     if (epState.tag) params.set("tag", epState.tag);
     const episodes = await api("/api/episodes?" + params.toString());
+    // The month filter (explorer item 3) is client-side over the loaded
+    // page: the /api/episodes route and its JSON shape stay unchanged.
+    const rows = epState.month
+      ? episodes.filter((row) => monthKeyOf(row.created_at) === epState.month)
+      : episodes;
     const html = table(
       ["id", "title", "source", "tags", "salience", "created_at"],
-      episodes,
+      rows,
       (row) => '<tr class="clickable" data-id="' + esc(row.id) + '"><td>' +
         esc(row.id) + "</td><td>" + esc(row.title) + "</td><td>" + esc(row.source) +
         "</td><td>" + esc((row.tags || []).join(", ")) + "</td><td>" +
         esc(row.salience) + "</td><td>" + esc(row.created_at) + "</td></tr>"
     );
+    const monthChip = epState.month
+      ? '<button id="ep-month-clear">month: ' + esc(epState.month) +
+        " (" + rows.length + " shown) &mdash; clear</button>"
+      : "";
     return "<h2>episode explorer</h2>" +
       '<div class="toolbar">' +
       '<input id="ep-q" placeholder="search title/content" size="24" value="' + esc(epState.q) + '">' +
@@ -1839,13 +2083,28 @@ const views = {
       '<button id="ep-search">search</button>' +
       '<button id="ep-prev"' + (epState.offset === 0 ? " disabled" : "") + ">prev</button>" +
       '<button id="ep-next"' + (episodes.length < EP_LIMIT ? " disabled" : "") + ">next</button>" +
-      '<span class="muted">' + episodes.length + " shown (page limit " + EP_LIMIT + ")</span>" +
+      monthChip +
+      '<span class="muted">' + rows.length + " shown (page limit " + EP_LIMIT + ")</span>" +
       "</div>" + html +
       '<p class="muted">click a row to inspect the full memory</p><div id="detail"></div>';
   },
   async timeline() {
-    const timeline = await api("/api/timeline");
-    return "<h2>timeline</h2>" + table(
+    const [timeline, graph] = await Promise.all([
+      api("/api/timeline"),
+      api("/api/graph"),
+    ]);
+    // The closed-month marks (state.rs semantics): a month is closed when a
+    // graph edge's invalid_at falls in it -- the existing read-only payload,
+    // no new route. The strip buckets the timeline rows by created month.
+    const closedKeys = new Set();
+    for (const edge of graph.edges) {
+      const key = monthKeyOf(edge.invalid_at);
+      if (key) closedKeys.add(key);
+    }
+    const cells = monthBuckets(timeline, closedKeys);
+    return "<h2>timeline</h2>" +
+      "<h3>month strip</h3>" + timelineStrip(cells) +
+      "<h3>memories</h3>" + table(
       ["created_at", "id", "title", "valid_from", "updated_at"],
       timeline,
       (row) => "<tr><td>" + esc(row.created_at) + "</td><td>" + esc(row.id) +
@@ -2043,7 +2302,7 @@ function wireView(name, focus) {
     const qInput = main.querySelector("#ep-q");
     const tagInput = main.querySelector("#ep-tag");
     const apply = () => {
-      epState = { q: qInput.value.trim(), tag: tagInput.value.trim(), offset: 0 };
+      epState = { q: qInput.value.trim(), tag: tagInput.value.trim(), offset: 0, month: "" };
       bindView("episodes");
     };
     main.querySelector("#ep-search").addEventListener("click", apply);
@@ -2051,13 +2310,23 @@ function wireView(name, focus) {
     tagInput.addEventListener("keydown", (event) => { if (event.key === "Enter") apply(); });
     main.querySelector("#ep-prev").addEventListener("click", () => {
       epState = { q: epState.q, tag: epState.tag,
-        offset: Math.max(0, epState.offset - EP_LIMIT) };
+        offset: Math.max(0, epState.offset - EP_LIMIT), month: epState.month };
       bindView("episodes");
     });
     main.querySelector("#ep-next").addEventListener("click", () => {
-      epState = { q: epState.q, tag: epState.tag, offset: epState.offset + EP_LIMIT };
+      epState = { q: epState.q, tag: epState.tag, offset: epState.offset + EP_LIMIT,
+        month: epState.month };
       bindView("episodes");
     });
+    // The month chip (explorer item 3): clears the month filter the timeline
+    // strip's bucket click set.
+    const monthClear = main.querySelector("#ep-month-clear");
+    if (monthClear) {
+      monthClear.addEventListener("click", () => {
+        epState = { q: epState.q, tag: epState.tag, offset: epState.offset, month: "" };
+        bindView("episodes");
+      });
+    }
     for (const row of main.querySelectorAll("tr.clickable")) {
       row.addEventListener("click", () => {
         // The row deep-links through the hash (explorer item 8): the
@@ -2068,6 +2337,40 @@ function wireView(name, focus) {
         } else {
           location.hash = target;
         }
+      });
+    }
+  }
+  if (name === "timeline") {
+    // The month strip's cells (explorer item 3): a click filters the episode
+    // view to that month -- the state carries the month and the hash router
+    // opens the episodes view (a client-side filter over the loaded page;
+    // the /api/episodes route stays unchanged).
+    for (const cell of main.querySelectorAll(".month-cell")) {
+      cell.addEventListener("click", () => {
+        epState = { q: "", tag: "", offset: 0, month: cell.dataset.month };
+        const target = "#/episodes";
+        if (location.hash === target) {
+          bindView("episodes");
+        } else {
+          location.hash = target;
+        }
+      });
+    }
+  }
+  if (name === "graph") {
+    // The table/graph toggle (explorer item 3): the mode survives re-renders
+    // like the episode state.
+    for (const button of main.querySelectorAll("button[data-mode]")) {
+      button.addEventListener("click", () => {
+        graphMode = button.dataset.mode;
+        bindView("graph");
+      });
+    }
+    // The node click opens the structured detail through the existing
+    // showDetail seam over the read-only episode route.
+    for (const node of main.querySelectorAll(".graph-node")) {
+      node.addEventListener("click", () => {
+        showDetail(node.dataset.id);
       });
     }
   }
