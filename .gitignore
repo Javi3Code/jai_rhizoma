@@ -68,3 +68,6 @@ pi/rhizoma/settings.local.example.json
 
 # Rust build artifacts: never tracked (Cargo.lock stays committed evidence)
 /target/
+
+# cargo-fuzz build artifacts: kept out of the repository history
+fuzz/target/

@@ -1,8 +1,24 @@
 [workspace]
 resolver = "3"
-members = ["rhizoma-domain", "rhizoma-observability"]
-exclude = ["gpui-memory-view"]
-default-members = ["rhizoma-domain", "rhizoma-observability"]
+members = [
+    "rhizoma-domain",
+    "rhizoma-observability",
+    "rhizoma-storage",
+    "rhizoma-temporal",
+    "rhizoma-index",
+    "rhizoma-vector",
+    "rhizoma-graph"
+]
+exclude = ["gpui-memory-view", "fuzz"]
+default-members = [
+    "rhizoma-domain",
+    "rhizoma-observability",
+    "rhizoma-storage",
+    "rhizoma-temporal",
+    "rhizoma-index",
+    "rhizoma-vector",
+    "rhizoma-graph"
+]
 
 [workspace.package]
 edition = "2024"
@@ -15,6 +31,11 @@ thiserror = "2.0.24"
 anyhow = "1.0.105"
 tracing = "0.1.44"
 proptest = "1.12.0"
+rusqlite = { version = "0.38", features = ["bundled", "modern_sqlite"] }
+flate2 = "1.1"
+unicode-segmentation = "1.12"
+tempfile = "3.27"
+criterion = "0.8"
 
 [profile.dev]
 debug = "line-tables-only"
