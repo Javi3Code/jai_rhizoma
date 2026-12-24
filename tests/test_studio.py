@@ -2372,3 +2372,158 @@ def test_context_token_shares_sum_on_dropped_and_single_item_bundles(tmp_path):
     assert single["dropped"]
     assert single["tokens_used"] == solo_cost
     assert sum(item["tokens"] for item in single["items"]) == single["tokens_used"]
+
+
+# --- explorer proposal item 8: deep-linking + structured memory detail ----------------
+#
+# Item 8 of the explorer proposal, all additive UI over the existing
+# read-only routes (no route or JSON shape changes): (1) hash routing /
+# deep-linking -- nav buttons and episode rows set ``location.hash``
+# (``#/episodes``, ``#/episodes/3``, ``#/timeline``, ``#/gaia``), and on
+# load and on ``hashchange`` the app opens the matching view, with
+# ``#/episodes/<id>`` opening that episode's detail directly; users who
+# never use hashes keep the existing behavior (an empty or unknown hash
+# falls back to the default view). (2) The episode detail grows a
+# structured panel -- title, kind/scope, tags, created/updated,
+# salience/valence, confidence/trust when present -- with the raw JSON
+# kept behind a "raw" toggle so nothing is lost. (3) The detail panel
+# cross-links to the provenance ledger filtered by that id and to the
+# retrieval view pre-filled with a query built from the episode's
+# title/tags ("why retrieved"), so a memory traces to provenance and to
+# retrieval evidence.
+
+def test_index_html_nav_and_rows_deep_link_via_location_hash():
+    html = studio.INDEX_HTML
+    # Nav buttons route through location.hash ("#/graph", "#/episodes", ...).
+    assert 'const target = "#/" + button.dataset.view;' in html
+    assert "location.hash = target;" in html
+    # Episode rows deep-link to the episode's own hash.
+    assert '"#/episodes/" + encodeURIComponent(row.dataset.id)' in html
+    # hashchange (and the initial load) route through the one hash parser.
+    assert 'window.addEventListener("hashchange", routeFromHash)' in html
+    assert "routeFromHash()" in html
+    # The parser falls back to the default view for an empty or unknown
+    # hash: users who never use hashes keep the existing behavior.
+    assert 'route.view || "graph"' in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+def test_index_html_hashchange_opens_the_view_and_the_episode_detail():
+    html = studio.INDEX_HTML
+    # The one hash parser: view name plus the optional focus part.
+    assert "function hashRoute()" in html
+    assert "function routeFromHash()" in html
+    assert "bindView(route.view" in html
+    # #/episodes/<id> opens that episode's detail directly: the focus id
+    # reaches the detail fetch through the episodes view wiring.
+    assert 'if (focus && name === "episodes") showDetail(focus);' in html
+    # The detail still fetches through the existing read-only route.
+    assert 'api("/api/episodes/" + encodeURIComponent(id))' in html
+    # The cross-view focus reaches the provenance and retrieval views too
+    # (the detail panel's links navigate by hash).
+    assert "function wireView(name, focus)" in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+def test_index_html_detail_panel_is_structured_with_a_raw_toggle():
+    html = studio.INDEX_HTML
+    # The structured panel renders the key fields of the episode payload.
+    assert "function detailPanel(memory)" in html
+    for field in (
+        "created_at",
+        "updated_at",
+        "valid_from",
+        "salience",
+        "valence",
+        "scope.",
+        "tags",
+        "has_vector",
+    ):
+        assert field in html, field
+    # confidence/trust render only when present.
+    assert '"confidence"' in html
+    assert '"trust"' in html
+    # The raw JSON stays available behind the "raw" toggle: nothing lost.
+    assert 'id="detail-raw-toggle"' in html
+    assert 'id="detail-raw"' in html
+    assert "JSON.stringify(memory, null, 2)" in html
+    # The toggle flips the raw block's visibility.
+    assert "detail-raw-toggle" in html and "detail-raw" in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+def test_index_html_detail_cross_links_to_provenance_and_retrieval():
+    html = studio.INDEX_HTML
+    # The provenance cross-link filters the ledger by the episode's id.
+    assert '"#/provenance/" + encodeURIComponent(memory.id)' in html
+    assert "provenance ledger" in html
+    # The retrieval cross-link pre-fills "why retrieved" with a query built
+    # from the episode's title and tags.
+    assert '"#/why-retrieved/" + encodeURIComponent(query)' in html
+    assert "why retrieved" in html
+    # The query is built from the title and the tags.
+    assert "[memory.title].concat(memory.tags" in html
+    # The provenance and retrieval views consume the focus part: the
+    # pre-filled input and the auto-run of the existing lookup/explain.
+    assert 'main.querySelector("#prov-id").value = focus' in html
+    assert 'main.querySelector("#why-query").value = focus' in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+def test_episode_payload_carries_the_detail_panel_fields(tmp_path):
+    # Provider-level pin: the payload the structured panel renders over
+    # carries every field it names (the panel is additive UI over the
+    # existing /api/episodes/<id> shape).
+    data = _data(tmp_path)
+    memory = data.episode("ep-1")
+    for field in (
+        "id",
+        "title",
+        "source",
+        "tags",
+        "salience",
+        "valence",
+        "created_at",
+        "updated_at",
+        "metadata",
+        "has_vector",
+    ):
+        assert field in memory, field
+
+
+def test_index_html_inline_script_is_parseable_javascript():
+    # The inline script must be valid JavaScript: the served page carries
+    # the whole app, so one unescaped quote inside a JS string literal kills
+    # every view (the hash router included). The three historical spots --
+    # the agent-network and gaia unavailable notices (double quotes inside a
+    # double-quoted JS string) and the gaia review note (an apostrophe
+    # inside a single-quoted JS string) -- are pinned in their fixed form,
+    # and when node is available the served script is syntax-checked whole.
+    import shutil
+    import subprocess
+
+    html = studio.INDEX_HTML
+    assert '<h2>agent network</h2><p class="muted">' in html
+    assert '<h2>gaia</h2><p class="muted">unavailable: ' in html
+    # The delivered JS escapes the apostrophe ("caretaker\'s"), never a bare
+    # one inside the single-quoted string.
+    assert "caretaker\\'s resumable cursor" in html
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not available for the JS syntax check")
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".js", delete=False
+    ) as handle:
+        handle.write(script)
+        path = handle.name
+    result = subprocess.run(
+        [node, "--check", path], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr

@@ -1419,6 +1419,10 @@ INDEX_HTML = """<!doctype html>
   .bar-fill { background: #4a7ba6; height: 100%; }
   .bar-fill.over { background: #e08585; }
   .row { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.75rem; }
+  a.detail-link { font: inherit; font-size: 0.8rem; padding: 0.3rem 0.7rem;
+    background: #1a2129; color: #7fb0d8; border: 1px solid #2a333d;
+    border-radius: 4px; text-decoration: none; cursor: pointer; }
+  a.detail-link:hover { background: #2c4a63; }
 </style>
 </head>
 <body>
@@ -1535,6 +1539,78 @@ function esc(value) {
   return String(value === null || value === undefined ? "" : value)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+// The structured memory detail (explorer item 8): the episode payload's key
+// fields as a table -- title, source, the scope mapping when the row carries
+// one (kind/agent/project/user/visibility), tags, created/updated/valid_from,
+// salience/valence, confidence/trust when present -- with the raw JSON kept
+// behind a "raw" toggle so nothing is lost. The cross-links trace the memory
+// to its provenance ledger entry and to the retrieval evidence ("why
+// retrieved" pre-filled with a query built from the title and tags).
+function detailPanel(memory) {
+  const meta = (memory.metadata && typeof memory.metadata === "object")
+    ? memory.metadata : {};
+  const scope = (meta.scope && typeof meta.scope === "object") ? meta.scope : null;
+  const fields = [["id", memory.id], ["title", memory.title],
+    ["source", memory.source]];
+  if (scope) {
+    for (const key of ["kind", "agent", "project", "user", "visibility"]) {
+      const value = scope[key];
+      if (value !== undefined && value !== null && value !== "") {
+        fields.push(["scope." + key, value]);
+      }
+    }
+  }
+  fields.push(["tags", (memory.tags || []).join(", ")]);
+  fields.push(["created_at", memory.created_at]);
+  fields.push(["updated_at", memory.updated_at]);
+  fields.push(["valid_from", memory.valid_from]);
+  fields.push(["salience", memory.salience]);
+  fields.push(["valence", memory.valence]);
+  for (const key of ["confidence", "trust"]) {
+    const value = memory[key];
+    if (value !== undefined && value !== null) fields.push([key, value]);
+  }
+  fields.push(["has_vector", memory.has_vector]);
+  const rows = fields.map((pair) => "<tr><td>" + esc(pair[0]) + "</td><td>" +
+    esc(pair[1]) + "</td></tr>").join("");
+  const query = [memory.title].concat(memory.tags || [])
+    .filter((part) => part !== undefined && part !== null &&
+      String(part).trim()).join(" ");
+  const provHref = "#/provenance/" + encodeURIComponent(memory.id);
+  const whyHref = "#/why-retrieved/" + encodeURIComponent(query);
+  return '<div class="detail-panel">' +
+    "<h3>memory detail</h3>" +
+    "<table><tbody>" + rows + "</tbody></table>" +
+    '<div class="row">' +
+    '<a class="detail-link" href="' + esc(provHref) + '">provenance ledger</a>' +
+    '<a class="detail-link" href="' + esc(whyHref) + '">why retrieved</a>' +
+    '<button id="detail-raw-toggle">raw</button>' +
+    "</div>" +
+    '<pre id="detail-raw" style="display:none">' +
+    esc(JSON.stringify(memory, null, 2)) + "</pre>" +
+    "</div>";
+}
+
+// The episode detail fetch: the existing read-only route, rendered through
+// the structured panel; the "raw" toggle flips the raw JSON block.
+async function showDetail(id) {
+  const detail = main.querySelector("#detail");
+  if (!detail) return;
+  try {
+    const memory = await api("/api/episodes/" + encodeURIComponent(id));
+    detail.innerHTML = detailPanel(memory);
+    const toggle = detail.querySelector("#detail-raw-toggle");
+    const pre = detail.querySelector("#detail-raw");
+    if (toggle && pre) {
+      toggle.addEventListener("click", () => {
+        pre.style.display = pre.style.display === "none" ? "block" : "none";
+      });
+    }
+  } catch (error) {
+    detail.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+  }
 }
 
 async function api(path) {
@@ -1661,7 +1737,7 @@ const views = {
   async "agent-network"() {
     const report = await api("/api/agent-network");
     if (!report.available) {
-      return "<h2>agent network</h2><p class=\"muted\">" + esc(report.reason) + "</p>";
+      return '<h2>agent network</h2><p class="muted">' + esc(report.reason) + "</p>";
     }
     const dist = (title, mapping) => "<h3>" + title + "</h3>" + table(
       ["value", "rows"],
@@ -1721,7 +1797,7 @@ const views = {
   async gaia() {
     const status = await api("/api/gaia/status");
     if (status.available === false) {
-      return "<h2>gaia</h2><p class=\"muted\">unavailable: " + esc(status.reason) + "</p>";
+      return '<h2>gaia</h2><p class="muted">unavailable: ' + esc(status.reason) + "</p>";
     }
     let html = "<h2>gaia</h2>" +
       '<p class="muted">state dir: ' + esc(status.state_dir) + " &mdash; " +
@@ -1736,7 +1812,7 @@ const views = {
     const review = await api("/api/gaia/review");
     html += "<h3>review findings (plan preview)</h3>";
     if (review.available) {
-      html += '<p class="muted">findings over the bounded window; the pass never mutates the memory store (store_mutated: false) -- it advances the caretaker\'s resumable cursor</p>' +
+      html += '<p class="muted">findings over the bounded window; the pass never mutates the memory store (store_mutated: false) -- it advances the caretaker\\'s resumable cursor</p>' +
         table(["kind", "count"], Object.entries(review.counts).map(([kind, count]) => ({ kind, count })),
           (row) => "<tr><td>" + esc(row.kind) + "</td><td>" + esc(row.count) + "</td></tr>");
     } else {
@@ -1776,7 +1852,7 @@ const views = {
   },
 };
 
-function bindView(name, saved) {
+function bindView(name, saved, focus) {
   const seq = ++renderSeq;
   currentView = name;
   for (const button of nav.querySelectorAll("button")) {
@@ -1786,7 +1862,8 @@ function bindView(name, saved) {
   views[name]().then((html) => {
     if (seq !== renderSeq) return;  // stale: a newer render superseded this one
     main.innerHTML = html;
-    wireView(name);
+    wireView(name, focus);
+    if (focus && name === "episodes") showDetail(focus);
     restoreState(saved);
     stampUpdated();
   })
@@ -1796,7 +1873,7 @@ function bindView(name, saved) {
     });
 }
 
-function wireView(name) {
+function wireView(name, focus) {
   if (name === "episodes") {
     const qInput = main.querySelector("#ep-q");
     const tagInput = main.querySelector("#ep-tag");
@@ -1817,20 +1894,20 @@ function wireView(name) {
       bindView("episodes");
     });
     for (const row of main.querySelectorAll("tr.clickable")) {
-      row.addEventListener("click", async () => {
-        const detail = main.querySelector("#detail");
-        try {
-          const memory = await api("/api/episodes/" + encodeURIComponent(row.dataset.id));
-          detail.innerHTML = "<h3>" + esc(memory.id) + "</h3><pre>" +
-            esc(JSON.stringify(memory, null, 2)) + "</pre>";
-        } catch (error) {
-          detail.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+      row.addEventListener("click", () => {
+        // The row deep-links through the hash (explorer item 8): the
+        // hashchange router re-renders the view and opens the detail.
+        const target = "#/episodes/" + encodeURIComponent(row.dataset.id);
+        if (location.hash === target) {
+          showDetail(row.dataset.id);
+        } else {
+          location.hash = target;
         }
       });
     }
   }
   if (name === "provenance") {
-    main.querySelector("#prov-go").addEventListener("click", async () => {
+    const lookup = async () => {
       const target = main.querySelector("#prov-result");
       const id = main.querySelector("#prov-id").value.trim();
       if (!id) return;
@@ -1840,7 +1917,13 @@ function wireView(name) {
       } catch (error) {
         target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
       }
-    });
+    };
+    main.querySelector("#prov-go").addEventListener("click", lookup);
+    if (focus) {
+      // The detail panel's cross-link: the ledger filtered by that id.
+      main.querySelector("#prov-id").value = focus;
+      lookup();
+    }
   }
   if (name === "context") {
     main.querySelector("#ctx-go").addEventListener("click", async () => {
@@ -1871,7 +1954,7 @@ function wireView(name) {
     });
   }
   if (name === "why-retrieved") {
-    main.querySelector("#why-go").addEventListener("click", async () => {
+    const explain = async () => {
       const target = main.querySelector("#why-result");
       const query = main.querySelector("#why-query").value.trim();
       if (!query) return;
@@ -1893,7 +1976,14 @@ function wireView(name) {
       } catch (error) {
         target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
       }
-    });
+    };
+    main.querySelector("#why-go").addEventListener("click", explain);
+    if (focus) {
+      // The detail panel's cross-link: the retrieval view pre-filled with
+      // the query built from the episode's title/tags.
+      main.querySelector("#why-query").value = focus;
+      explain();
+    }
   }
   if (name === "system") {
     const apply = main.querySelector("#admin-apply");
@@ -1931,7 +2021,15 @@ nav.addEventListener("click", (event) => {
     // A view navigation change stops live refresh: the timer never outlives
     // the view it re-renders (advisory R3-live-refresh).
     stopRefresh();
-    bindView(button.dataset.view);
+    // The nav deep-links through the hash (explorer item 8): the hashchange
+    // router opens the view; a repeated click on the active view re-renders
+    // it directly, since the hash does not change.
+    const target = "#/" + button.dataset.view;
+    if (location.hash === target) {
+      bindView(button.dataset.view);
+    } else {
+      location.hash = target;
+    }
   }
 });
 
@@ -1979,7 +2077,14 @@ function stopRefresh() {
 liveBox.addEventListener("change", () => {
   if (refreshTimer !== null) { clearInterval(refreshTimer); refreshTimer = null; }
   if (liveBox.checked) {
-    refreshTimer = setInterval(() => { bindView(currentView, captureState()); }, REFRESH_MS);
+    refreshTimer = setInterval(() => {
+      // The refresh re-renders the active view and keeps the deep-linked
+      // focus (an open episode detail, a provenance lookup, a retrieval
+      // explanation) when the hash still names it.
+      const route = hashRoute();
+      bindView(currentView, captureState(),
+        route.view === currentView ? route.focus : null);
+    }, REFRESH_MS);
   }
 });
 
@@ -1990,7 +2095,38 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopRefresh();
 });
 
-bindView("graph");
+// Hash routing / deep-linking (explorer item 8): the nav buttons and the
+// episode rows set location.hash ("#/episodes", "#/episodes/3",
+// "#/timeline", "#/gaia", "#/provenance/<id>", "#/why-retrieved/<query>"),
+// and on load and on hashchange the app opens the matching view. An empty
+// or unknown hash falls back to the default view, so users who never use
+// hashes keep the existing behavior.
+function hashRoute() {
+  let hash = location.hash;
+  if (hash.startsWith("#/")) hash = hash.slice(2);
+  else if (hash.startsWith("#")) hash = hash.slice(1);
+  else return { view: null, focus: null };
+  if (!hash) return { view: null, focus: null };
+  const slash = hash.indexOf("/");
+  const view = slash === -1 ? hash : hash.slice(0, slash);
+  if (!views[view]) return { view: null, focus: null };
+  let focus = null;
+  if (slash !== -1) {
+    const rest = hash.slice(slash + 1);
+    try { focus = decodeURIComponent(rest); } catch (error) { focus = rest; }
+  }
+  return { view, focus };
+}
+
+function routeFromHash() {
+  const route = hashRoute();
+  // A hash navigation stops live refresh like any view change (R3).
+  stopRefresh();
+  bindView(route.view || "graph", null, route.focus);
+}
+
+window.addEventListener("hashchange", routeFromHash);
+routeFromHash();
 </script>
 </body>
 </html>
