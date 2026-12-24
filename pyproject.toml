@@ -35,9 +35,11 @@ late-interaction = []
 
 [tool.setuptools]
 package-dir = { "" = "src" }
-# The ``rhizoma`` package (facade + grouped subpackages, T2/S2); everything
-# else stays a flat top-level py-module until its slice moves it.
-packages = ["rhizoma"]
+# The ``rhizoma`` package (facade + grouped subpackages, T2/S2); ``rhizoma.core``
+# holds the 20 retrieval-engine modules (slice 2). Everything else stays a flat
+# top-level py-module until its slice moves it; the 20 moved names remain listed
+# here as their flat re-export shims.
+packages = ["rhizoma", "rhizoma.core"]
 py-modules = [
   "rhizoma_core",
   "rhizoma_cli",

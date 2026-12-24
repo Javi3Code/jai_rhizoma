@@ -56,7 +56,7 @@ for _path in (
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-import keyword_index as keyword_index_module  # noqa: E402
+import rhizoma.core.keyword_index as keyword_index_module  # noqa: E402
 import rhizoma_mcp as mcp  # noqa: E402  (importing it puts src/ on sys.path)
 from _offline_env import OFFLINE_RETRIEVER_ENV  # noqa: E402
 from fusion import WeightedFusion  # noqa: E402

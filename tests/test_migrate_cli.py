@@ -31,7 +31,7 @@ SRC = REPO / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import local_store  # noqa: E402
+import rhizoma.core.local_store as local_store  # noqa: E402
 import memory_backup  # noqa: E402
 import rhizoma_cli  # noqa: E402
 

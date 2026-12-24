@@ -918,7 +918,7 @@ def test_two_stores_on_different_paths_never_interfere(tmp_path):
 
 
 def test_local_store_never_enables_extension_loading():
-    with open(os.path.join(SRC, "local_store.py"), encoding="utf-8") as fh:
+    with open(os.path.join(SRC, "rhizoma", "core", "local_store.py"), encoding="utf-8") as fh:
         source = fh.read()
     # The call form never appears anywhere: extension loading is not enabled
     # (sqlite-vec stays rejected as a dependency, S23(e)); the prose may name

@@ -69,10 +69,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from dedup import normalize_tokens
-from memory import MemoryFactors
-from sources import TEMPORAL_METADATA_PREFIX
-from stores import CACHE_DISABLE_VALUES
+from rhizoma.core.dedup import normalize_tokens
+from rhizoma.core.memory import MemoryFactors
+from rhizoma.core.sources import TEMPORAL_METADATA_PREFIX
+from rhizoma.core.stores import CACHE_DISABLE_VALUES
 
 __all__ = [
     "EdgeDecision",

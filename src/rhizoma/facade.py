@@ -93,9 +93,9 @@ from contradiction import (
     save_invalidations,
 )
 from context_builder import build_context
-from dedup import normalize_tokens
+from rhizoma.core.dedup import normalize_tokens
 from memory_graph import MemoryGraph, resolve_memory_graph_path
-from rhizoma_core import SmartRetrieval, resolve_keyword_index
+from rhizoma.core.rhizoma_core import SmartRetrieval, resolve_keyword_index
 
 __all__ = [
     "ContextRetrieval",

@@ -70,7 +70,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from stores import CACHE_DISABLE_VALUES
+from rhizoma.core.stores import CACHE_DISABLE_VALUES
 
 __all__ = [
     "DEFAULT_MIN_WEIGHT",

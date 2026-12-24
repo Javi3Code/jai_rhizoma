@@ -412,7 +412,7 @@ def test_importing_the_module_pulls_in_no_forbidden_package():
 
 
 def test_the_module_imports_nothing_but_the_standard_library():
-    source = open(os.path.join(SRC, "late_interaction.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "core", "late_interaction.py"), encoding="utf-8").read()
     for line in source.splitlines():
         stripped = line.strip()
         if stripped.startswith("import ") or stripped.startswith("from "):

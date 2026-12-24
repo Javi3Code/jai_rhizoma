@@ -279,7 +279,7 @@ def test_scope_filter_compiles_once_per_call(monkeypatch):
     build count must not scale with the pool. Before the pass there is no
     compiled filter at all, so the count is zero and this fails.
     """
-    import rhizoma_core
+    import rhizoma.core.rhizoma_core as rhizoma_core
 
     builds = {"n": 0}
     real = getattr(rhizoma_core, "compile_scope_filter", None)

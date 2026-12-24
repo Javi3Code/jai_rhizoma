@@ -30,7 +30,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import metamemory
+import rhizoma.core.metamemory as metamemory
 from metamemory import (
     confidence_from_results,
     expected_calibration_error,

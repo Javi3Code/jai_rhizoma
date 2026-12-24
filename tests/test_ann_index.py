@@ -35,7 +35,7 @@ SRC = str(REPO / "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import ann_index  # noqa: E402  (the module object, for patching its struct)
+import rhizoma.core.ann_index as ann_index  # noqa: E402  (the module object, for patching its struct)
 from ann_index import (  # noqa: E402
     IvfAnnIndex,
     default_cell_count,

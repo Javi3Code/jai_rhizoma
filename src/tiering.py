@@ -1,51 +1,23 @@
-from typing import List
-import heapq
-import math
+"""Flat shim: ``tiering`` moved to ``rhizoma.core.tiering`` (T2/S2, slice 2).
 
-def tiers(scores: List[float], min_results: int = 1) -> List[str]:
-    """
-    Assigns tiers ('smart', 'soft', 'weak') based on per-query statistics.
-    Uses z-score and top-k margin instead of fixed absolute thresholds.
-    """
-    n = len(scores)
-    if n == 0:
-        return []
-    
-    # All scores equal: no z-score or margin is meaningful, and there is no
-    # absolute threshold, so every score is 'weak'.
-    if all(s == scores[0] for s in scores):
-        return ["weak"] * n
+Re-exports the whole module so every existing ``import tiering`` /
+``from tiering import ...`` keeps working, unchanged.
+"""
 
-    mean = sum(scores) / n
-    variance = sum((s - mean) ** 2 for s in scores) / n
-    std = math.sqrt(variance)
+from rhizoma.core import tiering as _tiering_impl
 
-    # Partial selection (T2): the margin reads only the top two scores, so a
-    # two-element partial selection replaces the full O(n log n) sort. The
-    # margin needs the same values in the same order the sort produced --
-    # ``heapq.nlargest(2, scores)`` is the documented equivalent of
-    # ``sorted(scores, reverse=True)[:2]``, ties included -- at O(n).
-    top_two = heapq.nlargest(2, scores)
-    top_score = top_two[0]
-    
-    next_score = top_two[1] if n > 1 else 0.0
-    margin = top_score - next_score
+# Reproduce the old flat module's entire namespace -- the public names and the
+# private ones other modules reach across the boundary (some public names are
+# bound outside ``__all__``, and private helpers are imported by other
+# modules) -- so no name is silently dropped. Dunder attributes stay the
+# shim's own.
+for _name in dir(_tiering_impl):
+    if not _name.startswith("__"):
+        globals()[_name] = getattr(_tiering_impl, _name)
 
-    results = []
-    for s in scores:
-        # Relative tiers only: 'smart' for a clear outlier (z > 1.5, approx
-        # top 7%) or a leading top score with a real margin; 'soft' for
-        # z > 0.5 (approx top 30%); 'weak' otherwise.
-        z = (s - mean) / std if std > 0 else 0
-
-        if z > 1.5 or (s == top_score and margin > 0 and n > 1):
-             label = "smart"
-        elif z > 0.5:
-             label = "soft"
-        else:
-             label = "weak"
-             
-        results.append(label)
-
-    # ``min_results`` floors how many results a query returns, not the tiers.
-    return results
+# The moved module defines no ``__all__``: its full public surface is
+# enumerated explicitly so ``from tiering import *`` binds exactly the names
+# it bound before the move.
+__all__ = [
+    "List", "heapq", "math", "tiers"
+]

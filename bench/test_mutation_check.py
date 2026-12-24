@@ -119,7 +119,7 @@ def test_mutant_ids_encode_module_line_operator():
 
 
 def test_every_generated_mutant_compiles():
-    for rel in ("src/context_builder.py", "src/candidate_store.py", "src/rhizoma_core.py"):
+    for rel in ("src/context_builder.py", "src/rhizoma/core/candidate_store.py", "src/rhizoma/core/rhizoma_core.py"):
         source = (REPO_ROOT / rel).read_text()
         mutants = mc.generate_mutants(source, rel, seed=11, max_mutants=200)
         assert mutants, rel

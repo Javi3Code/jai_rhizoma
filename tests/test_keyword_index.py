@@ -541,26 +541,33 @@ def test_default_retrieval_path_does_not_import_the_index():
 
 def test_keyword_index_is_referenced_only_by_its_opt_in_host():
     """The opt-in contract: the index is referenced only by the retrieval core
-    (``rhizoma_core.py``, the sanctioned host that imports it lazily behind
-    the ``keyword_index`` flag -- the runtime test above pins that importing
+    (``rhizoma/core/rhizoma_core.py``, the sanctioned host that imports it lazily
+    behind the ``keyword_index`` flag -- the runtime test above pins that importing
     the retrieval path never loads the index unless the flag routes a search
-    through it), the facade (``rhizoma.py``, which only
+    through it), the facade (``rhizoma/facade.py``, which only
     forwards the constructor flag and imports nothing), and the candidate
-    store adapters (``candidate_store.py``, the second sanctioned host: the
+    store adapters (``rhizoma/core/candidate_store.py``, the second sanctioned host: the
     store-level opt-in flag imports it lazily inside the opt-in branch, so
     the default candidate path never loads it either -- ontological-perf T1).
     No other module may touch it, so the index stays a construct-the-index
-    tool everywhere else."""
+    tool everywhere else. The walk is recursive since the package architecture
+    (T2/S2, slice 2): the sanctioned hosts live under ``src/rhizoma/`` now."""
     src_dir = os.path.join(REPO, "src")
-    sanctioned = {"rhizoma_core.py", "rhizoma.py", "candidate_store.py"}
+    sanctioned = {
+        os.path.join("rhizoma", "core", "rhizoma_core.py"),
+        os.path.join("rhizoma", "facade.py"),
+        os.path.join("rhizoma", "core", "candidate_store.py"),
+    }
     referencing = []
-    for name in sorted(os.listdir(src_dir)):
-        if not name.endswith(".py") or name == "keyword_index.py":
-            continue
-        with open(os.path.join(src_dir, name), encoding="utf-8") as fh:
-            source = fh.read()
-        if "keyword_index" in source:
-            referencing.append(name)
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in sorted(files):
+            if not name.endswith(".py") or name == "keyword_index.py":
+                continue
+            with open(os.path.join(root, name), encoding="utf-8") as fh:
+                source = fh.read()
+            if "keyword_index" in source:
+                referencing.append(os.path.relpath(os.path.join(root, name), src_dir))
     assert set(referencing) <= sanctioned, (
         "only the sanctioned opt-in host and the forwarding facade may "
         f"reference the index, got: {referencing}"

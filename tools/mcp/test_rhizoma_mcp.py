@@ -1767,7 +1767,7 @@ def test_keyword_index_is_resolved_once_at_the_retriever():
     off.
     """
     import rhizoma_mcp as mcp  # importing it puts src/ on sys.path
-    import rhizoma_core
+    import rhizoma.core.rhizoma_core as rhizoma_core
 
     cases = (
         (None, False),    # unset: the shipped default, byte-identical

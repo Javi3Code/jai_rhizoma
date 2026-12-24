@@ -26,7 +26,7 @@ for _path in (REPO / "src", REPO / "tools" / "mcp", REPO / "tools" / "settings")
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-import capabilities  # noqa: E402
+import rhizoma.core.capabilities as capabilities  # noqa: E402
 
 TOOL_ORDER = (
     "smart_search",

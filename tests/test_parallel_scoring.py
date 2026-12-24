@@ -379,7 +379,7 @@ def test_smart_search_is_byte_identical_with_the_switch_off_and_on(monkeypatch):
         calls.append(kwargs)
         return real(items, fn, **kwargs)
 
-    import rhizoma_core
+    import rhizoma.core.rhizoma_core as rhizoma_core
     monkeypatch.setattr(rhizoma_core, "parallel_map_chunks", spy)
     monkeypatch.setenv(PARALLEL_SCORING_ENV, "4")
     parallel_on = make_retrieval().smart_search(QUERY, keyword_results=pool, top_k=10)
@@ -402,7 +402,7 @@ def test_smart_search_bad_switch_value_warns_and_stays_sequential(monkeypatch):
     monkeypatch.delenv(PARALLEL_SCORING_ENV, raising=False)
     baseline = make_retrieval().smart_search(QUERY, keyword_results=pool, top_k=10)
 
-    import rhizoma_core
+    import rhizoma.core.rhizoma_core as rhizoma_core
     calls = []
     real = parallel_scoring.parallel_map_chunks
 
@@ -427,7 +427,7 @@ def test_smart_search_small_pool_stays_sequential_even_with_the_switch_on(monkey
     monkeypatch.delenv(PARALLEL_SCORING_ENV, raising=False)
     baseline = make_retrieval().smart_search(QUERY, keyword_results=pool, top_k=10)
 
-    import rhizoma_core
+    import rhizoma.core.rhizoma_core as rhizoma_core
     calls = []
     real = parallel_scoring.parallel_map_chunks
 
