@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | Nothing recorded yet — future waves land here |
+| [Unreleased](#unreleased) | — | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
 | [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
 | [0.7.0](#070---2026-12-23) | 2026-12-23 | The consolidation-and-optimization release: conditional undo with a drift guard, recoverable migrations, atomic store creation and the ANN immutability contract, plus opt-in parallel embedding fan-out, rerank cache journaling and the persisted IVF ANN sidecar — defaults byte-identical, ANN stays opt-in |
 | [0.6.7](#067---2026-12-22) | 2026-12-22 | The identity wave: the three agent skills are confirmed local-only (sync-tool installed, deliberately untracked), the README-pinning tests are realigned, and the banner becomes a mycelium-identity SVG (static + animated) |
@@ -31,7 +31,53 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## [Unreleased]
 
-Nothing recorded yet — future waves land here.
+The package-architecture wave: the library becomes the `rhizoma` package,
+comment quality is tightened without losing any durable evidence, and the
+local-inference experience gains its security note and capability switches.
+Suite 3882 passed / 283 subtests / 0 failed.
+
+> **Highlight** — `src/` becomes the `rhizoma` package: the 49 library modules
+> move under `src/rhizoma/` grouped by responsibility (`core/` retrieval
+> engine, `memory/` memory OS, `context/` assembly, `surfaces/` inspector and
+> guardrails), a flat re-export shim keeps every old import surface alive, and
+> the facade loads lazily through the package `__init__` — defaults and the
+> public import surface byte-identical, `dependencies = []` unchanged.
+
+### Added
+
+- **The `rhizoma` package layout** — the library modules move under
+  `src/rhizoma/` grouped by responsibility (`core/`, `memory/`, `context/`,
+  `surfaces/`), with a flat namespace-copy shim per moved module so tests,
+  tools and the legacy shims keep importing the old flat names.
+- **Capability switches in the shipped preset** — `modelPlacement` and
+  `outputGuardrail` ship as `null` in `settings.example.json` (null emits
+  nothing; the literal-1 rule unchanged) and the key-order pin records them.
+
+### Changed
+
+- **Recursive packaging pin** — `tests/test_packaging.py` walks `src/`
+  recursively: every module is inside a declared package or a registered
+  py-module, stale entries and duplicates are flagged.
+- **Comment-quality pass** — nine modules lose thinking-out-loud blocks, code
+  restatements and stale comments; every piece of durable evidence (contract
+  pins, commit SHAs, measured numbers, knob and shim names) is kept.
+- **Bench and tools re-pointed** — the instruments patch, mutate and read the
+  real package modules instead of the shims; the mutation instrument
+  reproduces the recorded candidate_store baseline (11/12 = 0.917) from the
+  real module.
+
+### Fixed
+
+- **Keyless-availability tests scrub the host environment** — the two
+  `is_available()` tests use the scrubbing fixture, so a host `NAN_API_KEY`
+  can no longer make a keyless remote endpoint resolve as available.
+
+### Docs
+
+- **Loopback is not authentication** — the README documents that a loopback
+  endpoint restricts reachability to the local machine but does not
+  authenticate between untrusted processes or users on the same machine, and
+  sharpens the positioning line (hybrid search for agent memory and RAG).
 
 ---
 
