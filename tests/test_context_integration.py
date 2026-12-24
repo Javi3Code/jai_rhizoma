@@ -4,7 +4,7 @@ One feature, four surfaces, one contract: ``ContextRetrieval.context()`` on the
 facade, the ``build_context`` MCP tool, the settings bridge ``--call`` command
 and the Pi extension registration all return the same bundle serialization --
 ``text``, ``items``, ``dropped``, ``tokens_used``, ``max_tokens`` -- built by
-``src/context_builder.py`` over the same retrieval ``smart_search`` runs.
+``src/rhizoma/context/context_builder.py`` over the same retrieval ``smart_search`` runs.
 
 Hermetic by construction: the MCP subprocess and the bridge subprocess get a
 scrubbed environment (no credential, provider pinned to ``keyword``, caches on

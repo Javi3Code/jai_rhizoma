@@ -28,8 +28,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(REPO, "src"))
 sys.path.append(os.path.join(REPO, "tools", "mcp"))
 
-import telemetry  # noqa: E402
-from telemetry import (  # noqa: E402
+import rhizoma.surfaces.telemetry as telemetry  # noqa: E402
+from rhizoma.surfaces.telemetry import (  # noqa: E402
     EVENT_SCHEMA_VERSION,
     EXTRA_FIELDS,
     RULE_ID_VOCABULARY,

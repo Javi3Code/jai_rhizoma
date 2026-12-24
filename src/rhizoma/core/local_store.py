@@ -150,7 +150,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from rhizoma.core.candidate_store import normalize_tag_slug
-from memory_stack import Observation, _validate_affective
+from rhizoma.memory.memory_stack import Observation, _validate_affective
 
 __all__ = [
     "CONTENT_COMPRESSION_MAGIC",

@@ -39,7 +39,7 @@ if str(SRC) not in sys.path:
 
 import local_store  # noqa: E402
 import rhizoma_cli  # noqa: E402
-import studio  # noqa: E402
+import rhizoma.surfaces.studio as studio  # noqa: E402
 from local_store import (  # noqa: E402
     OPTIMIZED_SCHEMA_VERSION,
     SCHEMA_VERSION,

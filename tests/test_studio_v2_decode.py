@@ -36,7 +36,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 import local_store  # noqa: E402
-import studio  # noqa: E402
+import rhizoma.surfaces.studio as studio  # noqa: E402
 from local_store import (  # noqa: E402
     CONTENT_COMPRESSION_MAGIC,
     OPTIMIZED_SCHEMA_VERSION,

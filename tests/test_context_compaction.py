@@ -46,8 +46,8 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-from context_builder import build_context  # noqa: E402
-from context_compaction import (  # noqa: E402
+from rhizoma.context.context_builder import build_context  # noqa: E402
+from rhizoma.context.context_compaction import (  # noqa: E402
     DEFAULT_COMPACTABLE_KINDS,
     MODES,
     TAU_HARD,
@@ -76,7 +76,10 @@ FORBIDDEN_ROOTS = frozenset(
 )
 
 # The shipped siblings context_compaction may compose (and nothing else).
-SHIPPED_COMPOSED = frozenset({"context_builder", "memory_schema", "contradiction"})
+SHIPPED_COMPOSED = frozenset(
+    {"rhizoma.context.context_builder", "rhizoma.memory.memory_schema",
+     "rhizoma.memory.contradiction"}
+)
 
 
 def exact_error(fn, expected):
@@ -632,18 +635,15 @@ def test_non_positive_budget_reports_everything_dropped_with_reason_budget():
 def test_module_is_stdlib_plus_shipped_and_has_no_environment_knob():
     import ast
 
-    source = open(os.path.join(SRC, "context_compaction.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "context", "context_compaction.py"), encoding="utf-8").read()
     tree = ast.parse(source)
-    roots = set()
+    allowed = set(sys.stdlib_module_names) | SHIPPED_COMPOSED
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            roots.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            roots.add(node.module.split(".")[0])
-    allowed = set(sys.stdlib_module_names) | SHIPPED_COMPOSED
-    assert roots <= allowed, (
-        f"non-stdlib, non-shipped import roots: {sorted(roots - allowed)}"
-    )
+            for alias in node.names:
+                assert alias.name in allowed, alias.name
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            assert (node.module or "") in allowed, node.module
     # Inert by default: no environment knob exists, unset or otherwise.
     assert "os.environ" not in source
     assert "getenv" not in source
@@ -652,7 +652,7 @@ def test_module_is_stdlib_plus_shipped_and_has_no_environment_knob():
 def test_module_documents_its_boundaries():
     """Compaction is a composition of shipped surfaces -- never a new engine,
     no model, no deletion."""
-    import context_compaction
+    import rhizoma.context.context_compaction as context_compaction
 
     docstring = (context_compaction.__doc__ or "").lower()
     assert "deterministic" in docstring
@@ -672,7 +672,7 @@ def test_import_pulls_no_external_driver_opens_no_socket_and_writes_nothing():
         "before = dict(os.environ)\n"
         "import sys\n"
         "before_mods = set(sys.modules)\n"
-        "import context_compaction as m\n"
+        "import rhizoma.context.context_compaction as m\n"
         "assert callable(m.compact_context)\n"
         "assert m.TAU_SOFT == 0.9 and m.TAU_HARD == 1.0\n"
         "assert m.MODES == ('deterministic', 'structure_aware')\n"
@@ -698,8 +698,9 @@ def test_import_pulls_no_external_driver_opens_no_socket_and_writes_nothing():
         assert os.listdir(scratch) == [], "import wrote files into the cwd"
     lines = completed.stdout.splitlines()
     assert lines[0] == "ok"
-    new_roots = {name.split(".")[0] for name in lines[1].split(",") if name}
-    assert "context_compaction" in new_roots
+    new_mods = {name for name in lines[1].split(",") if name}
+    new_roots = {name.split(".")[0] for name in new_mods}
+    assert "rhizoma.context.context_compaction" in new_mods
     assert new_roots.isdisjoint(FORBIDDEN_ROOTS)
 
 

@@ -39,7 +39,7 @@ SRC = REPO / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import studio  # noqa: E402
+import rhizoma.surfaces.studio as studio  # noqa: E402
 
 import rhizoma_cli  # noqa: E402
 from memory_backup import create_backup, known_kinds  # noqa: E402
@@ -813,9 +813,9 @@ def test_studio_stays_off_the_default_retrieval_path():
         "import sys\n"
         f"sys.path.insert(0, {str(SRC)!r})\n"
         "import rhizoma_core\n"
-        "assert 'studio' not in sys.modules, 'studio leaked into the default path'\n"
+        "assert 'rhizoma.surfaces.studio' not in sys.modules, 'studio leaked into the default path'\n"
         "import rhizoma\n"
-        "assert 'studio' not in sys.modules, 'studio leaked into the default path'\n"
+        "assert 'rhizoma.surfaces.studio' not in sys.modules, 'studio leaked into the default path'\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, check=False

@@ -44,8 +44,8 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-import wiki_form  # noqa: E402
-from wiki_form import (  # noqa: E402
+import rhizoma.context.wiki_form as wiki_form  # noqa: E402
+from rhizoma.context.wiki_form import (  # noqa: E402
     WIKI_DIR_LEGACY_ENV,
     ContextDelta,
     Digest,
@@ -477,7 +477,7 @@ class TestPathsAndFilesystem:
 
 class TestNeutrality:
     def test_only_stdlib_imports_and_no_forbidden_module(self, tmp_path):
-        source_path = REPO / "src" / "wiki_form.py"
+        source_path = REPO / "src" / "rhizoma" / "context" / "wiki_form.py"
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
         imported = set()
         for node in ast.walk(tree):
@@ -492,7 +492,7 @@ class TestNeutrality:
             "import sys\n"
             f"sys.path.insert(0, {str(REPO / 'src')!r})\n"
             "before = set(sys.modules)\n"
-            "import wiki_form\n"
+            "import rhizoma.context.wiki_form as wiki_form\n"
             "wiki_form.lint((wiki_form.WikiNote('a', 'A', '[[a]]'),))\n"
             "wiki_form.capture([{'slug': 'a', 'item': 'x'}])\n"
             "wiki_form.index_md((wiki_form.WikiNote('a', 'A', ''),))\n"
@@ -503,7 +503,7 @@ class TestNeutrality:
             "non_stdlib = sorted(\n"
             "    name for name in new\n"
             "    if name.split('.')[0] not in sys.stdlib_module_names\n"
-            "    and name != 'wiki_form'\n"
+            "    and not name.startswith('rhizoma')\n"
             ")\n"
             "print(repr({'leaked': leaked, 'non_stdlib': non_stdlib}))\n"
         )

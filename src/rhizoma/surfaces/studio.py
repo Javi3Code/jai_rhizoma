@@ -1,0 +1,2031 @@
+"""Rhizoma Studio: the read-only local web UI (audit backlog B4, S7).
+
+Spec: ``odd/tasks/audit-backlog-impl.md`` S7 -- ``rhiz studio`` serves a local
+web UI over the existing modules: memory graph, episode explorer, timeline,
+contradictions, provenance, context inspector, backups and retrieval stats.
+Read-only views over stored data; no new storage format.
+
+The shape, in one paragraph: a stdlib-only ``http.server`` application that
+binds **loopback only** (``127.0.0.1``, ``localhost``, ``::1`` -- anything
+else is refused before a socket exists), serves one self-contained HTML page
+with inline JS/CSS and no network assets, and answers a closed set of
+**GET-only** JSON endpoints over the stored data. Every write method
+(POST/PUT/DELETE/PATCH) is refused with 405. The process never writes a byte
+to the store, the sidecars or the backups directory: it is a viewer, not a
+curation surface.
+
+The control center (audit-v020 S3): the studio grows read-only Gaia
+visibility -- ``/api/gaia/status``, ``/api/gaia/review``,
+``/api/gaia/quarantine``, ``/api/gaia/trace``, ``/api/gaia/decisions`` and
+``/api/gaia/comparison`` -- over the real caretaker state, reporting an
+honest ``unavailable`` when gaia never ran instead of inventing data, and
+``/api/retrieval-explain``, which explains why each memory is retrieved
+(matched terms, score, rank, component evidence) and discloses the
+keyword-only parity limit. On top of that sits the **opt-in admin mode**
+(``make_server(..., admin=True)``, never default): a per-session random
+token printed by the CLI and sent in ``X-Rhizoma-Admin-Token`` gates the
+only two mutations the admin mode can perform -- applying a Gaia plan
+(``cure``/``reorder``/``purge``, each through the caretaker's own guards:
+reversibility, budgets, the single-flight lock) and restoring a quarantine
+item -- behind a non-loopback Host/Origin refusal on every request. Without
+the flag or a valid token every mutating request stays refused (405/403) and
+the store is unchanged.
+
+The seam: ``make_server``/``serve`` take a *data provider* -- any object with
+the read methods ``StudioData`` ships: the eleven original read methods
+(``graph``, ``episodes``, ``episode``, ``timeline``, ``contradictions``,
+``provenance``, ``context``, ``backups``, ``stats``, ``agent_network``,
+``system``) plus the control-center read methods (``gaia_status``,
+``gaia_review``, ``gaia_quarantine``, ``gaia_trace``, ``gaia_decisions``,
+``gaia_comparison``, ``retrieval_explain``). Tests inject a fake
+provider (or a fake store behind the real provider) without SQLite. ``StudioData`` is the shipped provider: it
+reads the store through ``SqliteStoreView`` (a read-only sqlite view over the
+``LocalStore`` file, refusing an unknown schema version loudly, the shipped
+convention) and the sidecars through their own shipped readers
+(``contradiction.load_invalidations``, ``rhizoma.load_provenance``), with the
+paths resolved cache-style (``NAN_MEMORY_GRAPH_PATH`` /
+``NAN_INVALIDATIONS_PATH`` / the sidecar env chain, else beside the store).
+
+The context inspector is a *preview*: it keyword-ranks the stored rows with
+the shipped ``candidate_store.keyword_score`` (the same scorer the CLI's
+offline path uses) and packs the top rows through ``context_builder.build_context``
+under the requested budget. No semantic provider is consulted and no network
+is touched: the inspector shows what the keyword path would assemble.
+
+The backups view lists the ``.zip`` bundles in the backups directory and the
+sidecar-kind registry the backup module ships (what a bundle can hold); it
+never creates, inspects or restores a bundle. The registry is injected by the
+product CLI (``rhiz studio`` passes the backup module's ``known_kinds()`` in):
+the repository hygiene rule forbids any src module outside the CLI wrapper
+from referencing the backup module, so this module stays inert and the single
+source of truth stays in the CLI.
+
+Deliberate limits, stated so they are not mistaken for coverage:
+
+* read-only by construction: no endpoint writes, and the store view opens
+  every file ``mode=ro``; the UI states plainly that Studio is a read-only
+  memory inspector -- it cannot edit memories, resolve contradictions,
+  restore backups, modify relations or agent memory;
+* the context inspector keyword-ranks the stored rows and says so in the UI:
+  keyword matching over the stored text, not the full semantic pipeline, so
+  it may not match what ``build_context``/``smart_search`` would return;
+* the episode/timeline/graph views read the ``LocalStore`` sqlite file
+  directly (read-only) because ``LocalStore`` ships no list API; the schema
+  constants are reused from ``local_store``, never restated;
+* the graph view's edges come from the ``memory_graph`` sidecar when one
+  exists; a missing sidecar is empty edges, never an error;
+* provenance is the sidecar ledger filtered by id: a memory with no ledger
+  entry reports an empty list, never an invented one;
+* the Agent Network readout derives its distributions only from the stored
+  rows' scope metadata and reports an explicit unavailable state when no row
+  carries any; the System readout reports store shape, tables, backups and
+  static server facts, and never exposes environment variables or
+  credentials;
+* single process, single page, no authentication: it is a loopback tool for
+  one user's own machine, and it refuses to bind anywhere else.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import secrets
+import socket
+import sqlite3
+import urllib.parse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from rhizoma.core.candidate_store import keyword_score, normalize_scope
+from rhizoma.memory.contradiction import load_invalidations, resolve_invalidations_path
+from rhizoma.context.context_builder import build_context
+from rhizoma.memory.gaia import GaiaError, GaiaLockError
+from rhizoma.core.local_store import (
+    OPTIMIZED_SCHEMA_VERSION,
+    SCHEMA_VERSION as STORE_SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_VERSIONS,
+    TABLE_NAME,
+    LocalStore,
+)
+from rhizoma.memory.memory_graph import MEMORY_GRAPH_FILENAME, resolve_memory_graph_path
+from rhizoma.memory.memory_transactive import (
+    KnowsRecord,
+    build_index,
+    owners_for_scope_kind,
+    scope_summary,
+)
+from rhizoma import load_provenance, note_terms
+
+__all__ = [
+    "ADMIN_APPLY_OPS",
+    "ADMIN_MUTATION_ROUTES",
+    "ADMIN_TOKEN_HEADER",
+    "DEFAULT_HOST",
+    "DEFAULT_PORT",
+    "DEFAULT_STORE_PATH",
+    "LOOPBACK_HOSTS",
+    "STORE_SCHEMA_VERSION",
+    "AdminMode",
+    "StudioData",
+    "StudioError",
+    "SqliteStoreView",
+    "build_gaia",
+    "make_server",
+    "new_admin_token",
+    "serve",
+    "validate_host",
+]
+
+# The bind defaults: loopback, one fixed port the documentation names.
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+
+# The store convention the studio reads by default: the documented LocalStore
+# path (``local_store``'s own example), expanded per call.
+DEFAULT_STORE_PATH = "~/.local/share/rhizoma/store.sqlite3"
+
+# The closed list of bindable hosts: loopback only. ``127.0.0.2`` and the rest
+# of 127.0.0.0/8 are refused on purpose -- the tool binds the one address the
+# documentation names, and a wider range is a decision, not a default.
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+# The opt-in admin mode (audit-v020 S3): never default. The client sends the
+# per-session random token in this header; the allowlisted mutations below
+# are the ONLY writes the admin mode can perform, and each one runs through
+# the caretaker's own guards (reversibility, budgets, the single-flight
+# lock). Physical deletion (gaia ``expire``) and undo are never exposed here.
+ADMIN_TOKEN_HEADER = "X-Rhizoma-Admin-Token"
+ADMIN_MUTATION_ROUTES: Tuple[str, ...] = (
+    "/api/admin/gaia/apply",
+    "/api/admin/gaia/restore",
+)
+ADMIN_APPLY_OPS: Tuple[str, ...] = ("cure", "reorder", "purge")
+
+# The bounded shapes of the admin and read surfaces.
+MAX_ADMIN_BODY_BYTES = 64 * 1024
+MAX_RESTORE_KEYS = 100
+MAX_KEY_LENGTH = 256
+MAX_TRACE_LIMIT = 200
+DEFAULT_EXPLAIN_MAX_ITEMS = 20
+MAX_EXPLAIN_MAX_ITEMS = 100
+
+LOOPBACK_CLIENT_ERROR = (
+    "studio serves loopback clients only: the Host/Origin headers must "
+    "name a loopback host"
+)
+
+
+class StudioError(RuntimeError):
+    """A studio contract was violated (a non-loopback bind, a bad option)."""
+
+
+def validate_host(host: Any) -> str:
+    """*host* if it is one of the loopback hosts, else a loud ``StudioError``.
+
+    The refusal happens before a socket exists, so a refused host never binds
+    and never leaves a listener behind.
+    """
+    if not isinstance(host, str) or host.strip().lower() not in LOOPBACK_HOSTS:
+        raise StudioError(
+            f"studio binds loopback only; {host!r} is not a loopback host "
+            f"(allowed: {', '.join(LOOPBACK_HOSTS)})"
+        )
+    return host.strip()
+
+
+# --- the store view ------------------------------------------------------------------
+
+
+def _row_to_dict(row: tuple, version: int) -> Dict[str, Any]:
+    """One ``observations`` row as the JSON shape the views serve.
+
+    The content goes through the store's own decode logic, so a version-2
+    row whose content is a magic-prefixed zlib blob is served as text while
+    a version-1 row passes through byte-identically (the historical plain
+    text); the row markers, never a constructor flag, decide the decode.
+    """
+    return {
+        "id": row[1],
+        "title": row[2],
+        "content": LocalStore._decode_content(row[3], version),
+        "source": row[4],
+        "tags": json.loads(row[5]),
+        "valid_from": row[6],
+        "salience": row[7],
+        "valence": row[8],
+        "metadata": json.loads(row[9]),
+        "has_vector": row[10] is not None,
+        "created_at": row[11],
+        "updated_at": row[12],
+    }
+
+
+_ROW_COLUMNS = (
+    "key, id, title, content, source, tags, valid_from, "
+    "salience, valence, metadata, vector, created_at, updated_at"
+)
+
+
+class SqliteStoreView:
+    """A read-only view over a ``LocalStore`` sqlite file.
+
+    ``LocalStore`` ships no list API, so the studio reads the same file the
+    store writes, ``mode=ro``, and reuses the store's own schema constants
+    (``local_store.TABLE_NAME`` / ``SUPPORTED_SCHEMA_VERSIONS``) instead of
+    restating them. Any version the store build supports (``SCHEMA_VERSION``
+    and ``OPTIMIZED_SCHEMA_VERSION``) reads; an unknown schema version refuses
+    loudly -- the shipped convention, never a silent empty. A missing file is
+    empty and creates nothing: every operation opens the file read-only per
+    call and never writes.
+
+    Version-2 rows are decoded, not served raw: content goes through the
+    store's own ``LocalStore._decode_content`` (a compressed blob becomes
+    text) and ``vector`` through ``LocalStore.vector`` (int8 dequantization
+    included), so the views serve the same values the CLI's search path
+    does. Version-1 rows keep their byte-identical historical behavior.
+    """
+
+    def __init__(self, path: Any) -> None:
+        self._path = Path(str(path)).expanduser()
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _connect(self) -> Optional[Tuple[sqlite3.Connection, int]]:
+        """The read-only connection and the stored version, or ``None``.
+
+        ``None`` when the file is missing; an unknown schema version refuses
+        loudly before the connection is handed out.
+        """
+        if not self._path.is_file():
+            return None
+        conn = sqlite3.connect(
+            f"file:{self._path.resolve()}?mode=ro", uri=True
+        )
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version not in SUPPORTED_SCHEMA_VERSIONS:
+            conn.close()
+            raise ValueError(
+                f"local store file {str(self._path)!r} has unsupported "
+                f"version {version!r}; this build reads versions "
+                f"{', '.join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)}"
+            )
+        return conn, version
+
+    def rows(self) -> List[Dict[str, Any]]:
+        """Every stored row, chronological by ``created_at`` then ``id``."""
+        opened = self._connect()
+        if opened is None:
+            return []
+        conn, version = opened
+        try:
+            cursor = conn.execute(
+                f"SELECT {_ROW_COLUMNS} FROM {TABLE_NAME}"
+                " ORDER BY created_at, key"
+            )
+            return [_row_to_dict(row, version) for row in cursor.fetchall()]
+        finally:
+            conn.close()
+
+    def row(self, id: Any) -> Optional[Dict[str, Any]]:
+        """The row stored under *id*, or ``None``."""
+        opened = self._connect()
+        if opened is None:
+            return None
+        conn, version = opened
+        try:
+            cursor = conn.execute(
+                f"SELECT {_ROW_COLUMNS} FROM {TABLE_NAME} WHERE key = ?",
+                (str(id),),
+            )
+            row = cursor.fetchone()
+            return _row_to_dict(row, version) if row is not None else None
+        finally:
+            conn.close()
+
+    def vector(self, id: Any) -> Optional[Tuple[float, ...]]:
+        """The stored vector for *id*, decoded, or ``None`` when absent.
+
+        The decode goes through the store's own read path, so a version-2
+        blob dequantizes by its stored marker (int8 included, within the
+        quantization grid half-step) and a version-1 blob is the historical
+        raw float32 payload -- the same floats the CLI's search path serves.
+        A missing file or key is ``None`` and creates nothing; an unknown
+        schema version refuses loudly, the shipped gate.
+        """
+        return LocalStore(self._path).vector(str(id))
+
+    def tables(self) -> Dict[str, Any]:
+        """The table names in the store file, read-only; a missing file is
+        ``{"available": False, "names": []}`` and creates nothing."""
+        if not self._path.is_file():
+            return {"available": False, "names": []}
+        conn, _version = self._connect()
+        assert conn is not None
+        try:
+            names = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                    " ORDER BY name"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+        return {"available": True, "names": names}
+
+    def stats(self) -> Dict[str, Any]:
+        """The on-disk shape as data; a missing store reports ``present=False``."""
+        if not self._path.is_file():
+            return {
+                "path": str(self._path),
+                "present": False,
+                "schema_version": None,
+                "size_bytes": 0,
+                "journal_mode": None,
+                "foreign_keys": 1,
+                "rows": 0,
+                "vector_rows": 0,
+            }
+        conn, _version = self._connect()
+        assert conn is not None
+        try:
+            schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
+            journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            rows = conn.execute(f"SELECT COUNT(*) FROM {TABLE_NAME}").fetchone()[0]
+            vector_rows = conn.execute(
+                f"SELECT COUNT(*) FROM {TABLE_NAME} WHERE vector IS NOT NULL"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+        return {
+            "path": str(self._path),
+            "present": True,
+            "schema_version": schema_version,
+            "size_bytes": self._path.stat().st_size,
+            "journal_mode": journal_mode,
+            "foreign_keys": 1,
+            "rows": rows,
+            "vector_rows": vector_rows,
+        }
+
+
+# --- the data provider -----------------------------------------------------------------
+
+# The columns of one ``relations`` row, in the order the graph view reads them
+# (``memory_graph``'s own column set; the ids carry the ``i:``/``s:`` encoding
+# the sidecar stores).
+_RELATION_COLUMNS = "src_id, dst_id, kind, weight, valid_from, invalid_at"
+
+
+def _decode_id(value: str) -> Any:
+    """The id ``memory_graph._encode_id`` encoded, with its original type."""
+    if value.startswith("i:"):
+        return int(value[2:])
+    return value[2:] if value.startswith("s:") else value
+
+
+class StudioData:
+    """The shipped data provider: read-only views over the stored data.
+
+    Every method returns JSON-serializable data and never writes. The store
+    arrives as *store* (any object with ``stats()``/``rows()``/``row(id)``,
+    the ``SqliteStoreView`` surface -- tests inject a fake) or is built from
+    *store_path*; the sidecar paths resolve cache-style when not stated:
+    ``NAN_MEMORY_GRAPH_PATH`` / ``NAN_INVALIDATIONS_PATH`` / the sidecar env
+    chain, else beside the store file.
+    """
+
+    def __init__(
+        self,
+        store: Any = None,
+        *,
+        store_path: Any = None,
+        graph_path: Any = None,
+        invalidations_path: Any = None,
+        provenance_path: Any = None,
+        backups_dir: Any = None,
+        backup_kinds: Any = None,
+        gaia: Any = None,
+    ) -> None:
+        self._store = (
+            store
+            if store is not None
+            else SqliteStoreView(store_path or DEFAULT_STORE_PATH)
+        )
+        if store_path is not None:
+            base = Path(str(store_path)).expanduser()
+        elif getattr(self._store, "path", None) is not None:
+            base = Path(self._store.path)
+        else:
+            base = Path(DEFAULT_STORE_PATH).expanduser()
+        self._graph_path = (
+            str(graph_path)
+            if graph_path is not None
+            else resolve_memory_graph_path(
+                env=os.environ, embedding_cache_path=base
+            )
+            or str(base.parent / MEMORY_GRAPH_FILENAME)
+        )
+        self._invalidations_path = (
+            str(invalidations_path)
+            if invalidations_path is not None
+            else resolve_invalidations_path(
+                env=os.environ, embedding_cache_path=base
+            )
+            or str(base.parent / "invalidations.json")
+        )
+        self._provenance_path = (
+            str(provenance_path)
+            if provenance_path is not None
+            else _first_env(
+                ("RHIZOMA_SIDECAR_PATH", "JAI_CTX_SIDECAR_PATH")
+            )
+            or str(base.parent / "provenance.json")
+        )
+        self._backups_dir = (
+            Path(str(backups_dir)).expanduser()
+            if backups_dir is not None
+            else base.parent / "backups"
+        )
+        # The sidecar-kind registry is injected by the product CLI (the one
+        # module the hygiene rule exempts): this module never references the
+        # backup module itself, so a bare StudioData reports an empty registry
+        # rather than a restated copy that could drift.
+        self._backup_kinds = list(backup_kinds) if backup_kinds else []
+        # The caretaker the gaia views read (audit-v020 S3): injected, never
+        # constructed here -- a provider without it reports the honest
+        # unavailable readouts instead of inventing gaia state.
+        self._gaia = gaia
+
+    @property
+    def gaia(self) -> Any:
+        """The Gaia caretaker this provider reads, or ``None``."""
+        return self._gaia
+
+    def admin_gaia(self) -> Any:
+        """A caretaker engine bound to the calling thread, for admin writes.
+
+        ``LocalStore`` caches its writable sqlite connection in the thread
+        that first writes, and the HTTP server runs requests on worker
+        threads: an admin mutation must therefore run over a freshly built
+        engine -- the same store path, the same caretaker state dir and the
+        same configuration -- constructed in the request thread. The read
+        paths keep using the injected engine, whose reads open short-lived
+        connections; the engine's guards run untouched either way.
+
+        A caretaker whose store exposes no ``.path`` refuses loudly (advisory
+        A1): falling back to ``DEFAULT_STORE_PATH`` would aim admin writes at
+        a store nobody configured, so the rebuild raises instead.
+        """
+        if self._gaia is None:
+            return None
+        store_path = getattr(self._gaia.store, "path", None)
+        if store_path is None:
+            raise RuntimeError(
+                "the studio admin mode rebuilds a thread-bound engine over "
+                "the caretaker store's path, but the injected gaia store "
+                "exposes no .path; refusing to fall back to the default "
+                "store -- admin writes would aim at a store nobody configured"
+            )
+        return build_gaia(store_path, config=self._gaia.config)
+
+    # -- the views ----------------------------------------------------------
+
+    def episodes(self) -> List[Dict[str, Any]]:
+        """The episode list: every stored row without its content."""
+        return [
+            {
+                key: value
+                for key, value in row.items()
+                if key not in ("content", "metadata")
+            }
+            for row in self._store.rows()
+        ]
+
+    def episode(self, id: Any) -> Optional[Dict[str, Any]]:
+        """One memory in full, or ``None`` when the id is unknown."""
+        return self._store.row(id)
+
+    def timeline(self) -> List[Dict[str, Any]]:
+        """The dated memories, chronological by ``created_at``."""
+        rows = sorted(
+            self._store.rows(),
+            key=lambda row: (
+                row.get("created_at") is None,
+                str(row.get("created_at") or ""),
+                str(row.get("id")),
+            ),
+        )
+        return [
+            {
+                "id": row.get("id"),
+                "title": row.get("title"),
+                "created_at": row.get("created_at"),
+                "updated_at": row.get("updated_at"),
+                "valid_from": row.get("valid_from"),
+            }
+            for row in rows
+        ]
+
+    def graph(self) -> Dict[str, Any]:
+        """The memory graph: store nodes plus the sidecar's relation edges."""
+        nodes = [
+            {"id": row.get("id"), "title": row.get("title")}
+            for row in self._store.rows()
+        ]
+        return {"nodes": nodes, "edges": self._relations()}
+
+    def contradictions(self) -> List[Dict[str, Any]]:
+        """The invalidation sidecar's entries; ``[]`` when it is missing."""
+        return load_invalidations(self._invalidations_path)
+
+    def provenance(self, id: Any) -> Dict[str, Any]:
+        """The ledger entries recorded for *id*, plus the memory itself."""
+        entries = [
+            entry
+            for entry in load_provenance(self._provenance_path)
+            if str(entry.get("id")) == str(id)
+        ]
+        return {"id": id, "entries": entries, "memory": self.episode(id)}
+
+    def context(self, query: str, max_tokens: int = 2000) -> Dict[str, Any]:
+        """A ``build_context`` preview: keyword-ranked stored rows, packed.
+
+        The ranking is the shipped keyword scorer over the stored rows -- the
+        same one the CLI's offline path uses -- so the preview is what the
+        keyword path would assemble, with no provider and no network.
+        """
+        terms = note_terms(query)
+        results: List[Dict[str, Any]] = []
+        for row in self._store.rows():
+            results.append(
+                {
+                    "id": row.get("id"),
+                    "title": str(row.get("title") or ""),
+                    "content": str(row.get("content") or ""),
+                    "keyword_score": keyword_score(
+                        terms,
+                        str(row.get("title") or ""),
+                        str(row.get("content") or ""),
+                    ),
+                }
+            )
+        results.sort(key=lambda result: -result["keyword_score"])
+        bundle = build_context(results, max_tokens=max_tokens)
+        return {
+            "query": query,
+            "text": bundle.text,
+            "items": bundle.items,
+            "dropped": bundle.dropped,
+            "tokens_used": bundle.tokens_used,
+            "max_tokens": bundle.max_tokens,
+        }
+
+    def backups(self) -> Dict[str, Any]:
+        """The bundles in the backups directory plus the registry's kinds."""
+        directory = Path(self._backups_dir)
+        bundles: List[Dict[str, Any]] = []
+        if directory.is_dir():
+            for entry in sorted(directory.iterdir()):
+                if entry.is_file() and entry.suffix == ".zip":
+                    stat = entry.stat()
+                    bundles.append(
+                        {
+                            "name": entry.name,
+                            "size_bytes": stat.st_size,
+                            "modified_at": datetime.fromtimestamp(
+                                stat.st_mtime, tz=timezone.utc
+                            ).isoformat(),
+                        }
+                    )
+        return {
+            "backups_dir": str(directory),
+            "bundles": bundles,
+            "known_kinds": self._backup_kinds,
+        }
+
+    def stats(self) -> Dict[str, Any]:
+        """The store's on-disk shape, as data."""
+        return self._store.stats()
+
+    def agent_network(self) -> Dict[str, Any]:
+        """The Agent Network readout: scope distributions and who-knows-what.
+
+        Derived only from the stored rows' ``metadata`` scope mappings (the
+        ``candidate_store.normalize_scope`` contract). When no row carries
+        scope metadata the readout says so honestly -- ``available=False``
+        with a reason -- instead of inventing an agent network. The
+        transactive part reuses the shipped ``memory_transactive`` index over
+        the agent-owned rows (read-only; nothing here authorises anything).
+        """
+        rows = self._store.rows()
+        kinds: Dict[str, int] = {}
+        agents: Dict[str, int] = {}
+        projects: Dict[str, int] = {}
+        users: Dict[str, int] = {}
+        visibility: Dict[str, int] = {}
+        with_scope = 0
+        invalid = 0
+        records: List[KnowsRecord] = []
+        for row in rows:
+            scope = None
+            meta = row.get("metadata")
+            if isinstance(meta, dict):
+                try:
+                    scope = normalize_scope(meta)
+                except (ValueError, TypeError):
+                    # An unknown kind/visibility is data about the row, not
+                    # a crash: it counts as invalid and stays out of the
+                    # distributions.
+                    invalid += 1
+            if scope is None:
+                continue
+            values = {
+                "kind": kinds,
+                "agent": agents,
+                "project": projects,
+                "user": users,
+                "visibility": visibility,
+            }
+            present = False
+            for field, bucket in values.items():
+                value = scope.get(field)
+                if value:
+                    present = True
+                    bucket[value] = bucket.get(value, 0) + 1
+            if not present:
+                continue
+            with_scope += 1
+            agent = scope.get("agent")
+            if agent:
+                records.append(_knows_record(row, agent))
+        available = with_scope > 0
+        report: Dict[str, Any] = {
+            "available": available,
+            "reason": (
+                None
+                if available
+                else "no stored row carries agent/scope metadata; the Agent "
+                "Network readout is unavailable for this store"
+            ),
+            "rows": len(rows),
+            "rows_with_scope": with_scope,
+            "rows_with_invalid_scope": invalid,
+            "kinds": kinds,
+            "agents": agents,
+            "projects": projects,
+            "users": users,
+            "visibility": visibility,
+            "transactive": None,
+        }
+        if records:
+            index = build_index(records)
+            report["transactive"] = {
+                "owners": [
+                    {
+                        "owner": owner,
+                        "memories": sum(
+                            1 for record in records if record.owner == owner
+                        ),
+                        "topics": sorted(
+                            {
+                                topic
+                                for record in records
+                                if record.owner == owner
+                                for topic in record.topics
+                            }
+                        ),
+                        "titles": sorted(
+                            {
+                                record.title
+                                for record in records
+                                if record.owner == owner and record.title
+                            }
+                        ),
+                    }
+                    for owner in owners_for_scope_kind(index, "agent")
+                ],
+                "scope_summary": [
+                    {
+                        "scope_kind": row.scope_kind,
+                        "owners": list(row.owners),
+                        "topics": list(row.topics),
+                    }
+                    for row in scope_summary(index)
+                ],
+            }
+        return report
+
+    def system(self) -> Dict[str, Any]:
+        """The System readout: store shape, tables, backups, server facts.
+
+        Everything here is already available through the read-only store view
+        and the shipped endpoints (``stats``/``backups``) plus static facts
+        about the server itself. It never exposes environment variables,
+        credentials or raw private settings.
+        """
+        tables_fn = getattr(self._store, "tables", None)
+        tables = (
+            tables_fn()
+            if callable(tables_fn)
+            else {
+                "available": False,
+                "names": [],
+                "reason": "the store view does not expose a table listing",
+            }
+        )
+        backups_report = self.backups()
+        return {
+            "store": self.stats(),
+            "tables": tables,
+            "backups": backups_report,
+            "recovery": {
+                "bundles": len(backups_report["bundles"]),
+                "known_kinds": backups_report["known_kinds"],
+                "note": "studio lists backup bundles only; it never creates, "
+                "inspects or restores them -- restoration is ``rhiz restore``.",
+            },
+            "server": {
+                "host": DEFAULT_HOST,
+                "bind": "loopback only",
+                "methods": ["GET"],
+                "read_only": True,
+                "write_methods_refused": ["POST", "PUT", "DELETE", "PATCH"],
+                "stdlib_only": True,
+                "network": "none",
+            },
+        }
+
+    # -- the gaia visibility and the retrieval explanation (audit-v020 S3) ----
+
+    def _gaia_unavailable(self, reason: str) -> Dict[str, Any]:
+        return {"available": False, "reason": reason}
+
+    def _gaia_gate(self) -> Tuple[Any, Optional[Dict[str, Any]]]:
+        """The caretaker, or the honest unavailability when it never ran.
+
+        A read view never creates gaia state: with no state directory the
+        caretaker has never run, and the view reports that instead of
+        inventing data (or creating the very directory it would read).
+        """
+        if self._gaia is None:
+            return None, self._gaia_unavailable(
+                "no gaia caretaker is configured for this studio session; "
+                "the gaia readout is unavailable"
+            )
+        if not self._gaia.root.is_dir():
+            return None, self._gaia_unavailable(
+                "the gaia state directory does not exist yet; gaia has never "
+                "run and read views never create state"
+            )
+        return self._gaia, None
+
+    def gaia_status(self) -> Dict[str, Any]:
+        """The caretaker state readout; ``status()`` creates nothing."""
+        if self._gaia is None:
+            return self._gaia_unavailable(
+                "no gaia caretaker is configured for this studio session; "
+                "the gaia readout is unavailable"
+            )
+        report = self._gaia.status()
+        report["available"] = True
+        return report
+
+    def gaia_review(self) -> Dict[str, Any]:
+        """The read-only findings pass (the plan preview).
+
+        ``gaia.review()`` never mutates the memory store (``store_mutated:
+        False`` is its own contract); it advances the caretaker's resumable
+        cursor and appends to its bounded trace, which is gaia's documented
+        behaviour, reused untouched -- never bypassed or reimplemented.
+        """
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        report = gaia.review()
+        report["available"] = True
+        return report
+
+    def gaia_quarantine(self) -> Dict[str, Any]:
+        """The quarantine listing: record metadata only, never content.
+
+        The shipped reader ``gaia._quarantine_records`` is the one operation
+        that produces the listing (gaia ships no public quarantine list); the
+        view strips the record's content copies -- the store view already
+        serves what the store holds, and the listing never adds a second copy.
+        """
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        records = [
+            {
+                "key": record.get("key"),
+                "reason": record.get("reason"),
+                "created_at": record.get("created_at"),
+                "expires_at": record.get("expires_at"),
+                "restored_at": record.get("restored_at"),
+                "undone_at": record.get("undone_at"),
+                "backup": record.get("backup"),
+                "run_id": record.get("run_id"),
+            }
+            for _, record in gaia._quarantine_records()
+        ]
+        return {
+            "available": True,
+            "count": len(records),
+            "records": records,
+            "note": "the listing carries the record metadata only; the "
+                    "quarantine record's content copies stay inside the "
+                    "caretaker state, and the store view already serves what "
+                    "the store holds",
+        }
+
+    def gaia_trace(self, limit: int = 20) -> Dict[str, Any]:
+        """The bounded recent trace; trace records never carry memory content."""
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        _validate_limit(limit)
+        report = gaia.trace(limit=limit)
+        report["available"] = True
+        return report
+
+    def gaia_decisions(self, limit: int = 50) -> Dict[str, Any]:
+        """The decision visualization payload: why each item was acted on.
+
+        The reasons come from the caretaker's bounded trace (purge reasons,
+        restore sources, cure kinds, reorder actions) -- bounded history only,
+        no full memory content copies beyond what the store already shows.
+        """
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        _validate_limit(limit)
+        trace = gaia.trace(limit=limit)
+        return {
+            "available": True,
+            "note": "decision reasons from the caretaker's bounded trace: "
+                    "why each item was flagged, purged or restored. Bounded "
+                    "history only -- trace records never carry memory content.",
+            "entries": [
+                {
+                    "ts": entry.get("ts"),
+                    "run_id": entry.get("run_id"),
+                    "op": entry.get("op"),
+                    "target": entry.get("target"),
+                    "outcome": entry.get("outcome"),
+                    "detail": entry.get("detail"),
+                }
+                for entry in trace["entries"]
+            ],
+            "summary": trace["summary"],
+        }
+
+    def gaia_comparison(self, key: str) -> Dict[str, Any]:
+        """The before/after comparison for one key: what changes.
+
+        ``before`` is the state the caretaker recorded when it acted (the
+        quarantine record's observation); ``after`` is the row as stored now,
+        through the read-only store view. No content copies beyond what the
+        store already serves.
+        """
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("gaia comparison needs a non-empty memory id")
+        if len(key) > MAX_KEY_LENGTH:
+            raise ValueError(
+                f"comparison keys are limited to {MAX_KEY_LENGTH} characters"
+            )
+        gaia, missing = self._gaia_gate()
+        if missing is not None:
+            return missing
+        before = None
+        quarantine = None
+        found = False
+        for _, record in gaia._quarantine_records():
+            if record.get("key") == key:
+                found = True
+                observation = record.get("observation")
+                before = (
+                    dict(observation)
+                    if isinstance(observation, Mapping)
+                    else {"content": record.get("content")}
+                )
+                quarantine = {
+                    "reason": record.get("reason"),
+                    "created_at": record.get("created_at"),
+                    "expires_at": record.get("expires_at"),
+                    "restored_at": record.get("restored_at"),
+                    "undone_at": record.get("undone_at"),
+                    "backup": record.get("backup"),
+                    "run_id": record.get("run_id"),
+                }
+                break
+        after = self._store.row(key)
+        if not found:
+            status = "in-store" if after is not None else "no-record"
+        elif quarantine.get("undone_at") is not None:
+            status = "undone"
+        elif quarantine.get("restored_at") is not None:
+            status = "restored"
+        else:
+            status = "quarantined"
+        return {
+            "available": True,
+            "key": key,
+            "found": found,
+            "status": status,
+            "before": before,
+            "after": after,
+            "quarantine": quarantine,
+            "explanation": "before is the state the caretaker recorded when "
+                           "it acted; after is the row as stored now (read-only "
+                           "store view); no content copies beyond what the "
+                           "store already serves",
+        }
+
+    def retrieval_explain(
+        self, query: str, max_items: int = DEFAULT_EXPLAIN_MAX_ITEMS
+    ) -> Dict[str, Any]:
+        """Why each memory is retrieved for *query*, with the keyword evidence.
+
+        The explanation is the shipped keyword path itself: ``note_terms``
+        tokenises the query and ``candidate_store.keyword_score`` scores each
+        row (one point per term/column match -- the SQL's own math), so every
+        item names its matched terms and where they matched. It discloses the
+        parity limit plainly: this is the keyword path, not the full semantic
+        pipeline, so Studio's output may differ from what MCP ``smart_search``
+        would actually return.
+        """
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("retrieval explanation needs a non-empty query")
+        if (
+            isinstance(max_items, bool)
+            or not isinstance(max_items, int)
+            or max_items < 1
+            or max_items > MAX_EXPLAIN_MAX_ITEMS
+        ):
+            raise ValueError(
+                "retrieval explanation max_items must be an integer within "
+                f"1..{MAX_EXPLAIN_MAX_ITEMS}, got {max_items!r}"
+            )
+        terms = note_terms(query)
+        scored: List[Dict[str, Any]] = []
+        for row in self._store.rows():
+            title = str(row.get("title") or "")
+            content = str(row.get("content") or "")
+            matched: List[Dict[str, Any]] = []
+            for term in terms:
+                in_title = term in title.lower()
+                in_content = term in content.lower()
+                if in_title or in_content:
+                    matched.append(
+                        {"term": term, "in_title": in_title, "in_content": in_content}
+                    )
+            if not matched:
+                continue
+            scored.append(
+                {
+                    "id": row.get("id"),
+                    "title": title,
+                    "score": keyword_score(terms, title, content),
+                    "matched_terms": matched,
+                }
+            )
+        scored.sort(key=lambda item: (-item["score"], str(item["id"])))
+        total = len(scored)
+        returned = scored[:max_items]
+        return {
+            "query": query,
+            "path": "keyword-only",
+            "disclosure": (
+                "This explanation ranks stored rows with the shipped keyword "
+                "path (note_terms + candidate_store.keyword_score), not the "
+                "full semantic pipeline: no provider is consulted and no "
+                "network is touched, so what Studio shows may differ from the "
+                "context the agent would actually retrieve through MCP "
+                "smart_search."
+            ),
+            "terms": terms,
+            "items": [
+                dict(item, rank=index + 1) for index, item in enumerate(returned)
+            ],
+            "matched": total,
+            "returned": len(returned),
+            "capped": total > len(returned),
+        }
+
+    # -- internals ------------------------------------------------------------
+
+    def _relations(self) -> List[Dict[str, Any]]:
+        """The sidecar's relation rows; ``[]`` when no sidecar exists."""
+        path = Path(self._graph_path) if self._graph_path else None
+        if path is None or not path.is_file():
+            return []
+        conn = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
+        try:
+            cursor = conn.execute(
+                f"SELECT {_RELATION_COLUMNS} FROM relations"
+                " ORDER BY kind, src_id, dst_id"
+            )
+            return [
+                {
+                    "src": _decode_id(row[0]),
+                    "dst": _decode_id(row[1]),
+                    "kind": row[2],
+                    "weight": float(row[3]),
+                    "valid_from": row[4],
+                    "invalid_at": row[5],
+                }
+                for row in cursor.fetchall()
+            ]
+        except sqlite3.Error:
+            # A damaged sidecar costs the graph's edges, never the view.
+            return []
+        finally:
+            conn.close()
+
+
+def _first_env(names: tuple) -> Optional[str]:
+    """The first non-blank value among *names*, or ``None``."""
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is not None and str(raw).strip():
+            return str(raw).strip()
+    return None
+
+
+def _knows_record(row: Dict[str, Any], owner: str) -> KnowsRecord:
+    """One agent-owned stored row as a ``KnowsRecord`` (transactive facts).
+
+    The tags double as topics; an out-of-range or missing salience is carried
+    as ``None`` so the shipped record validation never rejects a stored row.
+    """
+    tags = row.get("tags")
+    topics = (
+        tuple(tag for tag in tags if isinstance(tag, str) and tag.strip())
+        if isinstance(tags, list)
+        else ()
+    )
+    salience = row.get("salience")
+    if (
+        isinstance(salience, bool)
+        or not isinstance(salience, (int, float))
+        or not 0.0 <= salience <= 1.0
+    ):
+        salience = None
+    return KnowsRecord(
+        id=str(row.get("id")),
+        owner=owner,
+        scope_kind="agent",
+        topics=topics,
+        tags=topics,
+        title=str(row.get("title") or ""),
+        content=str(row.get("content") or ""),
+        salience=salience,
+    )
+
+
+def _validate_limit(limit: Any, *, maximum: int = MAX_TRACE_LIMIT) -> int:
+    """A bounded positive integer, or a loud ``ValueError``."""
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 1
+        or limit > maximum
+    ):
+        raise ValueError(
+            f"limit must be an integer within 1..{maximum}, got {limit!r}"
+        )
+    return limit
+
+
+# --- the opt-in admin mode and the caretaker factory (audit-v020 S3) -------------------
+
+
+def new_admin_token() -> str:
+    """A fresh per-session random admin token (URL-safe, 32 bytes)."""
+    return secrets.token_urlsafe(32)
+
+
+class AdminMode:
+    """The opt-in admin session: a per-session random token, never default.
+
+    The product CLI prints the token when it starts an admin-mode server; a
+    client sends it in the ``X-Rhizoma-Admin-Token`` header. Without a valid
+    token every mutating request is refused and the store is untouched. The
+    token is never served by any GET endpoint, never logged and never stored.
+    """
+
+    def __init__(self, token: Any = None) -> None:
+        if token is None:
+            token = new_admin_token()
+        if not isinstance(token, str) or not token.strip():
+            raise StudioError(
+                "the admin token must be a non-empty string or None, got "
+                f"{token!r}"
+            )
+        self.token = token
+
+
+def build_gaia(
+    store_path: Any = None, *, state_dir: Any = None, config: Any = None
+):
+    """The Gaia caretaker the studio's gaia views and admin mutations use.
+
+    Lazy imports: studio stays inert about the caretaker on the default path,
+    and the engine is constructed only when a host (the CLI's admin mode)
+    asks for it. The store is a real ``LocalStore`` over *store_path* and the
+    caretaker state lives under *state_dir* (the documented gaia default when
+    unstated); *config* reuses an existing caretaker configuration instead of
+    building defaults -- every gaia guard (reversibility, budgets, the
+    single-flight lock) runs untouched inside ``gaia`` itself; studio never
+    bypasses them.
+    """
+    from gaia import DEFAULT_STATE_DIR, Gaia, GaiaConfig
+    from local_store import LocalStore
+
+    path = str(store_path) if store_path is not None else DEFAULT_STORE_PATH
+    if config is not None:
+        engine_config = config
+    else:
+        directory = (
+            str(state_dir) if state_dir is not None else DEFAULT_STATE_DIR
+        )
+        engine_config = GaiaConfig(state_dir=directory, store_path=path)
+    store = LocalStore(path)
+    return Gaia(store, config=engine_config)
+
+
+def _admin_apply(gaia: Any, payload: Mapping) -> Dict[str, Any]:
+    """One allowlisted plan apply: the caretaker's own operation, untouched."""
+    op = payload.get("op")
+    if not isinstance(op, str) or op not in ADMIN_APPLY_OPS:
+        raise ValueError(
+            "op must be one of " + ", ".join(ADMIN_APPLY_OPS) + f", got {op!r}"
+        )
+    report = {"cure": gaia.cure, "reorder": gaia.reorder, "purge": gaia.purge}[op]()
+    report = dict(report)
+    report["admin"] = {"applied_via": "studio", "op": op}
+    return report
+
+
+def _admin_restore(gaia: Any, payload: Mapping) -> Dict[str, Any]:
+    """The allowlisted quarantine restore: strictly validated keys, then
+    ``gaia.restore`` -- the record, the trace and the counters are gaia's own,
+    so the decision is recorded by the caretaker itself."""
+    keys = payload.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("keys must be a non-empty list of memory ids")
+    if len(keys) > MAX_RESTORE_KEYS:
+        raise ValueError(f"keys carries more than {MAX_RESTORE_KEYS} ids")
+    cleaned: List[str] = []
+    for key in keys:
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("every restore key must be a non-empty string")
+        if len(key) > MAX_KEY_LENGTH:
+            raise ValueError(
+                f"restore keys are limited to {MAX_KEY_LENGTH} characters"
+            )
+        if any(char in key for char in ("\x00", "/", "\\")):
+            # Quarantine files are sha256-named, so a key can never reach the
+            # filesystem -- the refusal keeps the surface strict anyway.
+            raise ValueError("restore keys carry path characters; refused")
+        if key not in cleaned:
+            cleaned.append(key)
+    return dict(gaia.restore(cleaned))
+
+
+def _admin_report(server: Any) -> Dict[str, Any]:
+    """The admin disclosure for ``/api/system`` -- the mode and the allowlist,
+    never the token itself."""
+    admin = getattr(server, "admin", None)
+    return {
+        "enabled": admin is not None,
+        "token_header": ADMIN_TOKEN_HEADER,
+        "mutation_routes": list(ADMIN_MUTATION_ROUTES),
+        "apply_ops": list(ADMIN_APPLY_OPS),
+        "note": "admin mode is opt-in per session: the CLI prints a random "
+                "token at startup and only the allowlisted Gaia mutations "
+                "above are accepted with it; every other write stays refused.",
+    }
+
+
+# --- the HTTP layer ----------------------------------------------------------------------
+
+INDEX_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rhizoma Studio</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+         margin: 0; background: #101418; color: #d7dee6; }
+  header { padding: 1rem 1.5rem 0.5rem; border-bottom: 1px solid #2a333d; }
+  h1 { font-size: 1.1rem; margin: 0; }
+  header p { margin: 0.25rem 0 0; color: #8494a3; font-size: 0.8rem; }
+  nav { display: flex; flex-wrap: wrap; gap: 0.4rem; padding: 0.75rem 1.5rem; }
+  nav button { font: inherit; font-size: 0.8rem; padding: 0.3rem 0.7rem;
+    background: #1a2129; color: #d7dee6; border: 1px solid #2a333d;
+    border-radius: 4px; cursor: pointer; }
+  nav button.active { background: #2c4a63; border-color: #4a7ba6; }
+  main { padding: 0 1.5rem 2rem; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.8rem; }
+  th, td { text-align: left; padding: 0.3rem 0.6rem; border-bottom: 1px solid #222b34;
+    vertical-align: top; }
+  th { color: #8494a3; font-weight: normal; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td { background: #1a2129; }
+  pre { background: #1a2129; border: 1px solid #2a333d; border-radius: 4px;
+    padding: 0.75rem; overflow-x: auto; font-size: 0.78rem; white-space: pre-wrap; }
+  .muted { color: #8494a3; }
+  input { font: inherit; font-size: 0.8rem; padding: 0.3rem 0.5rem;
+    background: #1a2129; color: #d7dee6; border: 1px solid #2a333d; border-radius: 4px; }
+  .error { color: #e08585; }
+  .row { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.75rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Rhizoma Studio</h1>
+  <p>read-only local view over stored memory &mdash; loopback only, offline, GET only</p>
+  <p>Studio is a read-only memory inspector: it cannot edit memories, resolve contradictions, restore backups, modify relations or agent memory.</p>
+  <p>Gaia review, plan approval, quarantine restore and before/after comparison live behind an opt-in admin mode: a per-session random token in the X-Rhizoma-Admin-Token header, never default; without it every write is refused.</p>
+</header>
+<nav id="nav">
+  <button data-view="graph">graph</button>
+  <button data-view="episodes">episodes</button>
+  <button data-view="timeline">timeline</button>
+  <button data-view="contradictions">contradictions</button>
+  <button data-view="provenance">provenance</button>
+  <button data-view="context">context</button>
+  <button data-view="backups">backups</button>
+  <button data-view="stats">stats</button>
+  <button data-view="agent-network">agent network</button>
+  <button data-view="system">system</button>
+  <button data-view="gaia">gaia</button>
+  <button data-view="why-retrieved">why retrieved</button>
+</nav>
+<main id="view"><p class="muted">loading&hellip;</p></main>
+<script>
+"use strict";
+const main = document.getElementById("view");
+const nav = document.getElementById("nav");
+
+function esc(value) {
+  return String(value === null || value === undefined ? "" : value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function api(path) {
+  const response = await fetch(path);
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error((payload && payload.error) || ("HTTP " + response.status));
+  }
+  return payload;
+}
+
+async function apiPost(path, body, token) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json",
+               "X-Rhizoma-Admin-Token": token },
+    body: JSON.stringify(body)
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error((payload && payload.error) || ("HTTP " + response.status));
+  }
+  return payload;
+}
+
+function table(columns, rows, render) {
+  if (!rows.length) return '<p class="muted">empty</p>';
+  const head = columns.map((c) => "<th>" + esc(c) + "</th>").join("");
+  const body = rows.map((row) => render(row)).join("");
+  return "<table><thead><tr>" + head + "</tr></thead><tbody>" + body + "</tbody></table>";
+}
+
+const views = {
+  async graph() {
+    const graph = await api("/api/graph");
+    return (
+      "<h2>memory graph</h2>" +
+      "<h3>nodes (" + graph.nodes.length + ")</h3>" +
+      table(["id", "title"], graph.nodes,
+        (n) => "<tr><td>" + esc(n.id) + "</td><td>" + esc(n.title) + "</td></tr>") +
+      "<h3>edges (" + graph.edges.length + ")</h3>" +
+      table(["src", "dst", "kind", "weight", "valid_from", "invalid_at"], graph.edges,
+        (e) => "<tr><td>" + esc(e.src) + "</td><td>" + esc(e.dst) + "</td><td>" +
+          esc(e.kind) + "</td><td>" + esc(e.weight) + "</td><td>" + esc(e.valid_from) +
+          "</td><td>" + esc(e.invalid_at) + "</td></tr>")
+    );
+  },
+  async episodes() {
+    const episodes = await api("/api/episodes");
+    const html = table(
+      ["id", "title", "source", "tags", "salience", "created_at"],
+      episodes,
+      (row) => '<tr class="clickable" data-id="' + esc(row.id) + '"><td>' +
+        esc(row.id) + "</td><td>" + esc(row.title) + "</td><td>" + esc(row.source) +
+        "</td><td>" + esc((row.tags || []).join(", ")) + "</td><td>" +
+        esc(row.salience) + "</td><td>" + esc(row.created_at) + "</td></tr>"
+    );
+    return "<h2>episode explorer</h2>" + html +
+      '<p class="muted">click a row to inspect the full memory</p><div id="detail"></div>';
+  },
+  async timeline() {
+    const timeline = await api("/api/timeline");
+    return "<h2>timeline</h2>" + table(
+      ["created_at", "id", "title", "valid_from", "updated_at"],
+      timeline,
+      (row) => "<tr><td>" + esc(row.created_at) + "</td><td>" + esc(row.id) +
+        "</td><td>" + esc(row.title) + "</td><td>" + esc(row.valid_from) +
+        "</td><td>" + esc(row.updated_at) + "</td></tr>"
+    );
+  },
+  async contradictions() {
+    const entries = await api("/api/contradictions");
+    return "<h2>contradictions</h2>" + table(
+      ["id", "kind", "relation", "superseded_by", "weight"],
+      entries,
+      (entry) => "<tr><td>" + esc(entry.id) + "</td><td>" + esc(entry.kind) +
+        "</td><td>" + esc(entry.relation) + "</td><td>" + esc(entry.superseded_by) +
+        "</td><td>" + esc(entry.weight) + "</td></tr>"
+    );
+  },
+  async provenance() {
+    return "<h2>provenance</h2>" +
+      '<div class="row"><input id="prov-id" placeholder="memory id">' +
+      '<button id="prov-go">look up</button></div><div id="prov-result"></div>';
+  },
+  async context() {
+    return "<h2>context inspector</h2>" +
+      '<p class="muted">keyword matching over the stored text, not the full semantic pipeline: this preview may not match what build_context/smart_search would return.</p>' +
+      '<div class="row"><input id="ctx-query" placeholder="query" size="40">' +
+      '<input id="ctx-tokens" placeholder="max tokens" size="8" value="2000">' +
+      '<button id="ctx-go">build preview</button></div><div id="ctx-result"></div>';
+  },
+  async backups() {
+    const report = await api("/api/backups");
+    return "<h2>backups</h2>" +
+      '<p class="muted">directory: ' + esc(report.backups_dir) + "</p>" +
+      table(["name", "size_bytes", "modified_at"], report.bundles,
+        (bundle) => "<tr><td>" + esc(bundle.name) + "</td><td>" +
+          esc(bundle.size_bytes) + "</td><td>" + esc(bundle.modified_at) + "</td></tr>") +
+      '<h3>registry kinds</h3><p class="muted">' +
+      esc(report.known_kinds.join(", ")) + "</p>";
+  },
+  async stats() {
+    const stats = await api("/api/stats");
+    return "<h2>retrieval stats</h2>" + table(
+      ["key", "value"],
+      Object.entries(stats),
+      (pair) => "<tr><td>" + esc(pair[0]) + "</td><td>" + esc(pair[1]) + "</td></tr>"
+    );
+  },
+  async "agent-network"() {
+    const report = await api("/api/agent-network");
+    if (!report.available) {
+      return "<h2>agent network</h2><p class=\"muted\">" + esc(report.reason) + "</p>";
+    }
+    const dist = (title, mapping) => "<h3>" + title + "</h3>" + table(
+      ["value", "rows"],
+      Object.entries(mapping).map(([value, count]) => ({ value, count })),
+      (row) => "<tr><td>" + esc(row.value) + "</td><td>" + esc(row.count) + "</td></tr>"
+    );
+    let transactive = "";
+    if (report.transactive) {
+      transactive = "<h3>transactive memory (who knows what)</h3>" + table(
+        ["owner", "memories", "topics", "titles"],
+        report.transactive.owners,
+        (owner) => "<tr><td>" + esc(owner.owner) + "</td><td>" +
+          esc(owner.memories) + "</td><td>" + esc(owner.topics.join(", ")) +
+          "</td><td>" + esc(owner.titles.join(", ")) + "</td></tr>"
+      );
+    }
+    return "<h2>agent network</h2>" +
+      '<p class="muted">' + report.rows_with_scope + " of " + report.rows +
+      " stored row(s) carry scope metadata; " + report.rows_with_invalid_scope +
+      " invalid</p>" +
+      dist("kinds", report.kinds) + dist("agents", report.agents) +
+      dist("projects", report.projects) + dist("users", report.users) +
+      dist("visibility", report.visibility) + transactive;
+  },
+  async system() {
+    const report = await api("/api/system");
+    const server = report.server;
+    return "<h2>system</h2>" +
+      "<h3>store</h3>" + table(
+        ["key", "value"],
+        Object.entries(report.store),
+        (pair) => "<tr><td>" + esc(pair[0]) + "</td><td>" + esc(pair[1]) + "</td></tr>"
+      ) +
+      "<h3>tables</h3>" + (report.tables.available
+        ? '<p class="muted">' + esc(report.tables.names.join(", ")) + "</p>"
+        : '<p class="muted">' + esc(report.tables.reason) + "</p>") +
+      "<h3>backups and recovery</h3>" +
+      '<p class="muted">' + esc(report.recovery.bundles) + " bundle(s); " +
+      esc(report.recovery.note) + "</p>" +
+      "<h3>server</h3>" + table(
+        ["key", "value"],
+        Object.entries(server),
+        (pair) => "<tr><td>" + esc(pair[0]) + "</td><td>" +
+          esc(Array.isArray(pair[1]) ? pair[1].join(", ") : pair[1]) + "</td></tr>"
+      ) +
+      "<h3>admin mode</h3>" + (report.admin && report.admin.enabled
+        ? '<p class="muted">admin mode is ON for this session: the CLI printed a random token at startup; it is never stored or logged. Only the allowlisted mutations below are accepted with it (' + esc(report.admin.mutation_routes.join(", ")) + ").</p>" +
+          '<div class="row"><input id="admin-token" type="password" placeholder="' + esc(report.admin.token_header) + '" size="32"></div>' +
+          '<div class="row"><select id="admin-op">' +
+            report.admin.apply_ops.map((op) => "<option>" + esc(op) + "</option>").join("") +
+          '</select><button id="admin-apply">apply plan</button></div>' +
+          '<div class="row"><input id="admin-keys" placeholder="quarantine key to restore" size="32">' +
+          '<button id="admin-restore">restore item</button></div>' +
+          '<div id="admin-result"></div>'
+        : '<p class="muted">admin mode is off: this server is the read-only inspector. The opt-in admin flag enables the allowlisted Gaia mutations (plan apply, quarantine restore) behind a per-session token; without it every write is refused.</p>');
+  },
+  async gaia() {
+    const status = await api("/api/gaia/status");
+    if (status.available === false) {
+      return "<h2>gaia</h2><p class=\"muted\">unavailable: " + esc(status.reason) + "</p>";
+    }
+    let html = "<h2>gaia</h2>" +
+      '<p class="muted">state dir: ' + esc(status.state_dir) + " &mdash; " +
+      (status.exists ? "caretaker state present" : "caretaker has never run") + "</p>" +
+      "<h3>status</h3>" + table(["key", "value"], [
+        { key: "cursor", value: JSON.stringify(status.cursor) },
+        { key: "last_run", value: status.last_run ? status.last_run.run_id : "" },
+        { key: "footprint_bytes", value: status.footprint.total_bytes },
+        { key: "quarantine_records", value: status.quarantine.records },
+        { key: "lock_held", value: status.lock.held }
+      ], (row) => "<tr><td>" + esc(row.key) + "</td><td>" + esc(row.value) + "</td></tr>");
+    const review = await api("/api/gaia/review");
+    html += "<h3>review findings (plan preview)</h3>";
+    if (review.available) {
+      html += '<p class="muted">findings over the bounded window; the pass never mutates the memory store (store_mutated: false) -- it advances the caretaker\'s resumable cursor</p>' +
+        table(["kind", "count"], Object.entries(review.counts).map(([kind, count]) => ({ kind, count })),
+          (row) => "<tr><td>" + esc(row.kind) + "</td><td>" + esc(row.count) + "</td></tr>");
+    } else {
+      html += '<p class="muted">unavailable: ' + esc(review.reason) + "</p>";
+    }
+    const quarantine = await api("/api/gaia/quarantine");
+    html += "<h3>quarantine</h3>";
+    if (quarantine.available) {
+      html += table(["key", "reason", "created_at", "expires_at", "restored_at"],
+        quarantine.records,
+        (row) => "<tr><td>" + esc(row.key) + "</td><td>" + esc(row.reason) + "</td><td>" +
+          esc(row.created_at) + "</td><td>" + esc(row.expires_at) + "</td><td>" +
+          esc(row.restored_at) + "</td></tr>");
+    } else {
+      html += '<p class="muted">unavailable: ' + esc(quarantine.reason) + "</p>";
+    }
+    const decisions = await api("/api/gaia/decisions");
+    html += "<h3>decision history (bounded)</h3>";
+    if (decisions.available) {
+      html += '<p class="muted">' + esc(decisions.note) + "</p>" +
+        table(["ts", "op", "target", "outcome", "detail"], decisions.entries,
+          (row) => "<tr><td>" + esc(row.ts) + "</td><td>" + esc(row.op) + "</td><td>" +
+            esc(row.target) + "</td><td>" + esc(row.outcome) + "</td><td>" +
+            esc(JSON.stringify(row.detail)) + "</td></tr>");
+    } else {
+      html += '<p class="muted">unavailable: ' + esc(decisions.reason) + "</p>";
+    }
+    return html + "<h3>before/after comparison</h3>" +
+      '<div class="row"><input id="cmp-key" placeholder="memory id" size="30">' +
+      '<button id="cmp-go">compare</button></div><div id="cmp-result"></div>';
+  },
+  async "why-retrieved"() {
+    return "<h2>why each memory is retrieved</h2>" +
+      '<p class="muted">keyword matching over the stored text, not the full semantic pipeline: this explanation may not match what MCP smart_search would return.</p>' +
+      '<div class="row"><input id="why-query" placeholder="query" size="40">' +
+      '<button id="why-go">explain</button></div><div id="why-result"></div>';
+  },
+};
+
+function bindView(name) {
+  for (const button of nav.querySelectorAll("button")) {
+    button.classList.toggle("active", button.dataset.view === name);
+  }
+  main.innerHTML = '<p class="muted">loading&hellip;</p>';
+  views[name]().then((html) => { main.innerHTML = html; wireView(name); })
+    .catch((error) => { main.innerHTML = '<p class="error">' + esc(error.message) + "</p>"; });
+}
+
+function wireView(name) {
+  if (name === "episodes") {
+    for (const row of main.querySelectorAll("tr.clickable")) {
+      row.addEventListener("click", async () => {
+        const detail = main.querySelector("#detail");
+        try {
+          const memory = await api("/api/episodes/" + encodeURIComponent(row.dataset.id));
+          detail.innerHTML = "<h3>" + esc(memory.id) + "</h3><pre>" +
+            esc(JSON.stringify(memory, null, 2)) + "</pre>";
+        } catch (error) {
+          detail.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+        }
+      });
+    }
+  }
+  if (name === "provenance") {
+    main.querySelector("#prov-go").addEventListener("click", async () => {
+      const target = main.querySelector("#prov-result");
+      const id = main.querySelector("#prov-id").value.trim();
+      if (!id) return;
+      try {
+        const report = await api("/api/provenance/" + encodeURIComponent(id));
+        target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+      } catch (error) {
+        target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+      }
+    });
+  }
+  if (name === "context") {
+    main.querySelector("#ctx-go").addEventListener("click", async () => {
+      const target = main.querySelector("#ctx-result");
+      const query = main.querySelector("#ctx-query").value.trim();
+      const tokens = parseInt(main.querySelector("#ctx-tokens").value, 10) || 2000;
+      if (!query) return;
+      try {
+        const bundle = await api("/api/context?query=" + encodeURIComponent(query) +
+          "&max_tokens=" + tokens);
+        target.innerHTML = "<p class='muted'>tokens_used " + bundle.tokens_used +
+          " / " + bundle.max_tokens + " &mdash; " + bundle.items.length +
+          " item(s), " + bundle.dropped.length + " dropped</p><pre>" +
+          esc(bundle.text) + "</pre><pre>" + esc(JSON.stringify(bundle, null, 2)) + "</pre>";
+      } catch (error) {
+        target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+      }
+    });
+  }
+  if (name === "gaia") {
+    main.querySelector("#cmp-go").addEventListener("click", async () => {
+      const target = main.querySelector("#cmp-result");
+      const key = main.querySelector("#cmp-key").value.trim();
+      if (!key) return;
+      try {
+        const report = await api("/api/gaia/comparison?key=" + encodeURIComponent(key));
+        target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+      } catch (error) {
+        target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+      }
+    });
+  }
+  if (name === "why-retrieved") {
+    main.querySelector("#why-go").addEventListener("click", async () => {
+      const target = main.querySelector("#why-result");
+      const query = main.querySelector("#why-query").value.trim();
+      if (!query) return;
+      try {
+        const report = await api("/api/retrieval-explain?query=" + encodeURIComponent(query));
+        target.innerHTML = '<p class="muted">' + esc(report.disclosure) + "</p>" +
+          table(["rank", "id", "title", "score", "matched terms"], report.items,
+            (item) => "<tr><td>" + esc(item.rank) + "</td><td>" + esc(item.id) + "</td><td>" +
+              esc(item.title) + "</td><td>" + esc(item.score) + "</td><td>" +
+              esc(item.matched_terms.map((m) => m.term + (m.in_title ? " (title)" : "") +
+                (m.in_content ? " (content)" : "")).join(", ")) + "</td></tr>");
+      } catch (error) {
+        target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+      }
+    });
+  }
+  if (name === "system") {
+    const apply = main.querySelector("#admin-apply");
+    if (apply) {
+      apply.addEventListener("click", async () => {
+        const target = main.querySelector("#admin-result");
+        const token = main.querySelector("#admin-token").value.trim();
+        const op = main.querySelector("#admin-op").value;
+        try {
+          const report = await apiPost("/api/admin/gaia/apply", { op }, token);
+          target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+        } catch (error) {
+          target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+        }
+      });
+      main.querySelector("#admin-restore").addEventListener("click", async () => {
+        const target = main.querySelector("#admin-result");
+        const token = main.querySelector("#admin-token").value.trim();
+        const key = main.querySelector("#admin-keys").value.trim();
+        if (!key) return;
+        try {
+          const report = await apiPost("/api/admin/gaia/restore", { keys: [key] }, token);
+          target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+        } catch (error) {
+          target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+        }
+      });
+    }
+  }
+}
+
+nav.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-view]");
+  if (button) bindView(button.dataset.view);
+});
+bindView("graph");
+</script>
+</body>
+</html>
+"""
+
+
+def _make_handler(studio_data: Any):
+    """The request-handler class bound to *studio_data* (the provider seam)."""
+
+    class _Handler(BaseHTTPRequestHandler):
+        server_version = "rhizoma-studio"
+        sys_version = ""
+
+        # -- response helpers ------------------------------------------------
+
+        def _send(self, status: int, content_type: str, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, payload: Any, status: int = 200) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self._send(status, "application/json; charset=utf-8", body)
+
+        def _send_html(self, html: str) -> None:
+            self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
+
+        def _refuse_write(self) -> None:
+            # Read-only by construction: every write method is refused, and
+            # the refusal names the one method the server answers.
+            self.send_response(405)
+            self.send_header("Allow", "GET")
+            body = json.dumps(
+                {"error": "studio is read-only: only GET is served"}
+            ).encode("utf-8")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        # -- the loopback client rule (audit-v020 S3) --------------------------
+
+        def _loopback_client(self) -> bool:
+            """True when the Host (and any Origin) header names a loopback host.
+
+            The refusal is DNS-rebinding defence on every request: a browser
+            page on another origin must not read or mutate the loopback tool
+            by resolving its own hostname to 127.0.0.1.
+            """
+            host_header = self.headers.get("Host")
+            if not host_header:
+                return False
+            value = host_header.strip()
+            if value.startswith("["):
+                end = value.find("]")
+                if end == -1:
+                    return False
+                head = value[1:end]
+                rest = value[end + 1 :]
+                if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+                    return False
+            elif ":" in value:
+                head, _, port = value.rpartition(":")
+                if port and not port.isdigit():
+                    return False
+            else:
+                head = value
+            if head.strip().lower() not in LOOPBACK_HOSTS:
+                return False
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in ("http", "https"):
+                return False
+            hostname = parsed.hostname
+            return bool(hostname) and hostname.strip().lower() in LOOPBACK_HOSTS
+
+        # -- routing ---------------------------------------------------------
+
+        def do_GET(self) -> None:  # noqa: N802 (http.server's name)
+            if not self._loopback_client():
+                self._send_json({"error": LOOPBACK_CLIENT_ERROR}, status=403)
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            try:
+                if path == "/":
+                    self._send_html(INDEX_HTML)
+                elif path == "/api/graph":
+                    self._send_json(studio_data.graph())
+                elif path == "/api/episodes":
+                    self._send_json(studio_data.episodes())
+                elif path.startswith("/api/episodes/"):
+                    self._episode(urllib.parse.unquote(path[len("/api/episodes/"):]))
+                elif path == "/api/timeline":
+                    self._send_json(studio_data.timeline())
+                elif path == "/api/contradictions":
+                    self._send_json(studio_data.contradictions())
+                elif path.startswith("/api/provenance/"):
+                    self._send_json(
+                        studio_data.provenance(
+                            urllib.parse.unquote(path[len("/api/provenance/"):])
+                        )
+                    )
+                elif path == "/api/context":
+                    self._context(parsed.query)
+                elif path == "/api/backups":
+                    self._send_json(studio_data.backups())
+                elif path == "/api/stats":
+                    self._send_json(studio_data.stats())
+                elif path == "/api/agent-network":
+                    self._send_json(studio_data.agent_network())
+                elif path == "/api/system":
+                    report = studio_data.system()
+                    report["admin"] = _admin_report(self.server)
+                    self._send_json(report)
+                elif path == "/api/gaia/status":
+                    self._send_json(studio_data.gaia_status())
+                elif path == "/api/gaia/review":
+                    self._send_json(studio_data.gaia_review())
+                elif path == "/api/gaia/quarantine":
+                    self._send_json(studio_data.gaia_quarantine())
+                elif path == "/api/gaia/trace":
+                    self._gaia_trace(parsed.query)
+                elif path == "/api/gaia/decisions":
+                    self._gaia_decisions(parsed.query)
+                elif path == "/api/gaia/comparison":
+                    self._gaia_comparison(parsed.query)
+                elif path == "/api/retrieval-explain":
+                    self._retrieval_explain(parsed.query)
+                else:
+                    self._send_json({"error": f"no route: {path}"}, status=404)
+            except GaiaError as exc:
+                # A caretaker refusal (the single-flight lock, a budget, a
+                # corrupt state) is data: a 409/500 naming it, never a crash.
+                status = 409 if isinstance(exc, GaiaLockError) else 500
+                self._send_json({"error": str(exc)}, status=status)
+            except (ValueError, OSError) as exc:
+                # A provider failure is data: a 500 naming it, never a crash.
+                self._send_json({"error": str(exc)}, status=500)
+
+        def _episode(self, id: str) -> None:
+            if not id:
+                self._send_json({"error": "missing episode id"}, status=404)
+                return
+            memory = studio_data.episode(id)
+            if memory is None:
+                self._send_json({"error": f"unknown episode: {id}"}, status=404)
+                return
+            self._send_json(memory)
+
+        def _context(self, query_string: str) -> None:
+            params = urllib.parse.parse_qs(query_string)
+            query = (params.get("query") or [""])[0].strip()
+            if not query:
+                self._send_json({"error": "missing query"}, status=400)
+                return
+            raw_tokens = (params.get("max_tokens") or ["2000"])[0]
+            try:
+                max_tokens = int(raw_tokens)
+            except ValueError:
+                self._send_json(
+                    {"error": f"max_tokens must be an integer, got {raw_tokens!r}"},
+                    status=400,
+                )
+                return
+            self._send_json(studio_data.context(query, max_tokens=max_tokens))
+
+        def _bounded_int(
+            self, query_string: str, name: str, default: int, maximum: int
+        ) -> Optional[int]:
+            """A bounded integer query parameter, or ``None`` after a 400."""
+            raw = (urllib.parse.parse_qs(query_string).get(name) or [str(default)])[0]
+            try:
+                value = int(raw)
+            except ValueError:
+                self._send_json(
+                    {"error": f"{name} must be an integer, got {raw!r}"}, status=400
+                )
+                return None
+            if value < 1 or value > maximum:
+                self._send_json(
+                    {"error": f"{name} must be within 1..{maximum}, got {value}"},
+                    status=400,
+                )
+                return None
+            return value
+
+        def _gaia_trace(self, query_string: str) -> None:
+            limit = self._bounded_int(query_string, "limit", 20, MAX_TRACE_LIMIT)
+            if limit is None:
+                return
+            self._send_json(studio_data.gaia_trace(limit=limit))
+
+        def _gaia_decisions(self, query_string: str) -> None:
+            limit = self._bounded_int(query_string, "limit", 50, MAX_TRACE_LIMIT)
+            if limit is None:
+                return
+            self._send_json(studio_data.gaia_decisions(limit=limit))
+
+        def _gaia_comparison(self, query_string: str) -> None:
+            key = (urllib.parse.parse_qs(query_string).get("key") or [""])[0]
+            if not key.strip():
+                self._send_json({"error": "missing key"}, status=400)
+                return
+            if len(key) > MAX_KEY_LENGTH:
+                self._send_json(
+                    {"error": f"key is limited to {MAX_KEY_LENGTH} characters"},
+                    status=400,
+                )
+                return
+            self._send_json(studio_data.gaia_comparison(key))
+
+        def _retrieval_explain(self, query_string: str) -> None:
+            params = urllib.parse.parse_qs(query_string)
+            query = (params.get("query") or [""])[0].strip()
+            if not query:
+                self._send_json({"error": "missing query"}, status=400)
+                return
+            max_items = self._bounded_int(
+                query_string, "max_items", DEFAULT_EXPLAIN_MAX_ITEMS,
+                MAX_EXPLAIN_MAX_ITEMS,
+            )
+            if max_items is None:
+                return
+            self._send_json(
+                studio_data.retrieval_explain(query, max_items=max_items)
+            )
+
+        # -- the opt-in admin mode (audit-v020 S3) ------------------------------
+
+        def _admin_body(self) -> Dict[str, Any]:
+            """The request body as a JSON object, strictly bounded."""
+            length = self.headers.get("Content-Length")
+            try:
+                size = int(length or 0)
+            except ValueError:
+                raise ValueError(
+                    "admin request Content-Length must be an integer"
+                ) from None
+            if size < 0 or size > MAX_ADMIN_BODY_BYTES:
+                raise ValueError(
+                    f"admin request body must be within 0..{MAX_ADMIN_BODY_BYTES} "
+                    f"bytes, got {size}"
+                )
+            raw = self.rfile.read(size) if size > 0 else b""
+            try:
+                payload = json.loads(raw.decode("utf-8")) if raw else None
+            except (ValueError, UnicodeDecodeError):
+                raise ValueError("admin request body must be valid JSON") from None
+            if not isinstance(payload, dict):
+                raise ValueError("admin request body must be a JSON object")
+            return payload
+
+        def do_POST(self) -> None:  # noqa: N802 (http.server's name)
+            if not self._loopback_client():
+                self._send_json({"error": LOOPBACK_CLIENT_ERROR}, status=403)
+                return
+            admin = getattr(self.server, "admin", None)
+            if admin is None:
+                # Read-only by construction: every write method is refused.
+                self._refuse_write()
+                return
+            provided = self.headers.get(ADMIN_TOKEN_HEADER)
+            if not isinstance(provided, str) or not hmac.compare_digest(
+                provided.encode("utf-8"), admin.token.encode("utf-8")
+            ):
+                self._send_json(
+                    {"error": "admin mode requires the per-session token in "
+                              "the " + ADMIN_TOKEN_HEADER + " header"},
+                    status=403,
+                )
+                return
+            path = urllib.parse.urlsplit(self.path).path
+            if path not in ADMIN_MUTATION_ROUTES:
+                self._send_json(
+                    {"error": f"{path} is not an allowlisted admin mutation; "
+                              "allowed: " + ", ".join(ADMIN_MUTATION_ROUTES)},
+                    status=403,
+                )
+                return
+            admin_gaia_fn = getattr(studio_data, "admin_gaia", None)
+            try:
+                if callable(admin_gaia_fn):
+                    gaia = admin_gaia_fn()
+                else:
+                    gaia = getattr(studio_data, "gaia", None)
+            except (ValueError, RuntimeError) as exc:
+                # A misconfigured provider seam fails loudly (advisory A1),
+                # never by aiming admin writes at a store nobody configured.
+                self._send_json({"error": str(exc)}, status=500)
+                return
+            if gaia is None:
+                self._send_json(
+                    {"error": "the gaia caretaker is unavailable for this "
+                              "studio session; admin mutations refuse"},
+                    status=503,
+                )
+                return
+            try:
+                payload = self._admin_body()
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            try:
+                if path == "/api/admin/gaia/apply":
+                    report = _admin_apply(gaia, payload)
+                else:
+                    report = _admin_restore(gaia, payload)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except GaiaLockError as exc:
+                # The single-flight refusal: a live caretaker run holds it.
+                self._send_json({"error": str(exc)}, status=409)
+            except GaiaError as exc:
+                self._send_json({"error": str(exc)}, status=500)
+            else:
+                self._send_json(report)
+
+        # The read-only rule: every write method is refused with 405. The admin
+        # mode adds exactly the two allowlisted POST mutations above; PUT,
+        # DELETE and PATCH stay refused even with a valid token.
+        do_PUT = _refuse_write  # noqa: N815 (http.server's name)
+        do_DELETE = _refuse_write  # noqa: N815
+        do_PATCH = _refuse_write  # noqa: N815
+
+    return _Handler
+
+
+def make_server(
+    studio: Any,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    admin: bool = False,
+    admin_token: Optional[str] = None,
+):
+    """The bound studio server, or a loud ``StudioError`` for a non-loopback host.
+
+    The host is validated before a socket exists, so a refused host never
+    binds. ``port=0`` lets the OS pick an ephemeral port (the tests' route);
+    the bound port is readable from ``server_address[1]``.
+
+    ``admin=True`` turns the opt-in admin mode on for this server session
+    only: a per-session random token (``admin_token`` when stated, else
+    generated) gates the allowlisted Gaia mutations, and without a valid
+    token every mutating request is refused. The token is readable from
+    ``httpd.admin.token`` -- the product CLI prints it at startup and never
+    stores or logs it. Without ``admin`` the server keeps the read-only
+    contract: every write method is refused with 405.
+    """
+    validate_host(host)
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    server_class = type(
+        "_StudioServer",
+        (ThreadingHTTPServer,),
+        {
+            "daemon_threads": True,
+            "allow_reuse_address": True,
+            "address_family": family,
+        },
+    )
+    httpd = server_class((host, port), _make_handler(studio))
+    httpd.admin = AdminMode(admin_token) if admin else None
+    return httpd
+
+
+def serve(
+    studio: Any,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    *,
+    admin: bool = False,
+    admin_token: Optional[str] = None,
+) -> int:
+    """Bind, serve until interrupted, and return the exit code.
+
+    *studio* is the data provider (``StudioData`` or any object with its read
+    methods). The server runs until ``KeyboardInterrupt``; ``finally`` closes
+    the listener, so a refused or interrupted run leaves no socket. The admin
+    mode is opt-in here too; a caller that must print the token uses
+    ``make_server`` directly (the product CLI's route), since the token is
+    only readable from the bound server object.
+    """
+    httpd = make_server(
+        studio, host=host, port=port, admin=admin, admin_token=admin_token
+    )
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0

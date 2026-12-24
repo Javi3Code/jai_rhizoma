@@ -12,7 +12,7 @@ import pytest
 
 sys.path.append(os.path.abspath("src"))
 
-from telemetry import (
+from rhizoma.surfaces.telemetry import (
     Telemetry,
     NullTelemetry,
     event_fields,
@@ -182,7 +182,7 @@ class TestCompact:
              "source": "candidates", "n_candidates": 5, "n_results": 0,
              "top_score": None, "degraded": False, "latency_ms": 120},
         ])
-        from telemetry import report_stats
+        from rhizoma.surfaces.telemetry import report_stats
         stats = report_stats(log)
         assert stats["total_calls"] == 2
         assert stats["degraded_rate"] == 0.0
@@ -198,7 +198,7 @@ class TestCompact:
              "source": "candidates", "n_candidates": 5, "n_results": 3,
              "top_score": 0.8, "degraded": False, "latency_ms": 100, "tiers": {}},
         ])
-        from telemetry import write_compact_archive
+        from rhizoma.surfaces.telemetry import write_compact_archive
         out = write_compact_archive(log, keep_days=0)
         # after compaction with keep_days=0 the live log is emptied
         assert log.read_text().strip() == ""

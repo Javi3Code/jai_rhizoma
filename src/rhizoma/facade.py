@@ -92,7 +92,7 @@ from rhizoma.memory.contradiction import (
     resolve_invalidations_path,
     save_invalidations,
 )
-from context_builder import build_context
+from rhizoma.context.context_builder import build_context
 from rhizoma.core.dedup import normalize_tokens
 from rhizoma.memory.memory_graph import MemoryGraph, resolve_memory_graph_path
 from rhizoma.core.rhizoma_core import SmartRetrieval, resolve_keyword_index

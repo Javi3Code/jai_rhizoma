@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parent.parent
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-import mcp_guardrail  # noqa: E402
+import rhizoma.surfaces.mcp_guardrail as mcp_guardrail  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -261,7 +261,7 @@ def test_importing_the_guardrail_resolves_nothing_and_writes_nothing(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     proc = subprocess.run(
-        [sys.executable, "-c", "import mcp_guardrail; print(mcp_guardrail.MODES)"],
+        [sys.executable, "-c", "import rhizoma.surfaces.mcp_guardrail as mcp_guardrail; print(mcp_guardrail.MODES)"],
         capture_output=True,
         text=True,
         env={"HOME": str(home), "PYTHONPATH": str(REPO / "src")},

@@ -16,7 +16,7 @@ import pytest
 
 sys.path.append(os.path.abspath("src"))
 
-from context_builder import ContextBundle, build_context, estimate_tokens
+from rhizoma.context.context_builder import ContextBundle, build_context, estimate_tokens
 
 
 def item(id=None, content="c", title=None, score=0.0, trust=None, timestamp=None):

@@ -32,7 +32,7 @@ for _path in (REPO_ROOT / "src", REPO_ROOT / "tools" / "mcp"):
 import provider_config  # noqa: E402
 import providers  # noqa: E402
 import rhizoma_core as sr  # noqa: E402
-import telemetry  # noqa: E402
+import rhizoma.surfaces.telemetry as telemetry  # noqa: E402
 
 SETTINGS_DIR = REPO_ROOT / "tools" / "settings"
 SETTINGS_BRIDGE = SETTINGS_DIR / "settings_bridge.py"

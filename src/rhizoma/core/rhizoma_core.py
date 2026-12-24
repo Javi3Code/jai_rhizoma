@@ -41,7 +41,7 @@ from rhizoma.core.parallel_scoring import (
 )
 from rhizoma.core.tiering import tiers
 from rhizoma.core.memory import MemoryFactors
-from memory_graph import (
+from rhizoma.memory.memory_graph import (
     EXPANSION_MIN_WEIGHT,
     EXPANSION_PER_FACT,
     EXPANSION_TOTAL_FACTOR,
