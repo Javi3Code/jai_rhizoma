@@ -7,7 +7,11 @@ members = [
     "rhizoma-temporal",
     "rhizoma-index",
     "rhizoma-vector",
-    "rhizoma-graph"
+    "rhizoma-graph",
+    "rhizoma-intelligence",
+    "rhizoma-memory",
+    "rhizoma-retrieval",
+    "rhizoma-context"
 ]
 exclude = ["gpui-memory-view", "fuzz"]
 default-members = [
@@ -17,7 +21,11 @@ default-members = [
     "rhizoma-temporal",
     "rhizoma-index",
     "rhizoma-vector",
-    "rhizoma-graph"
+    "rhizoma-graph",
+    "rhizoma-intelligence",
+    "rhizoma-memory",
+    "rhizoma-retrieval",
+    "rhizoma-context"
 ]
 
 [workspace.package]

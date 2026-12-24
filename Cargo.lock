@@ -706,6 +706,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rhizoma-context"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rhizoma-domain",
+ "rhizoma-intelligence",
+ "rhizoma-memory",
+ "rhizoma-observability",
+ "rhizoma-retrieval",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "rhizoma-domain"
 version = "0.1.0"
 dependencies = [
@@ -747,6 +763,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhizoma-intelligence"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rhizoma-domain",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "rhizoma-memory"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "proptest",
+ "rhizoma-domain",
+ "rhizoma-intelligence",
+ "rhizoma-observability",
+ "rhizoma-storage",
+ "rhizoma-temporal",
+ "serde",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "rhizoma-observability"
 version = "0.1.0"
 dependencies = [
@@ -755,6 +797,24 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "rhizoma-retrieval"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "proptest",
+ "rhizoma-domain",
+ "rhizoma-graph",
+ "rhizoma-index",
+ "rhizoma-intelligence",
+ "rhizoma-observability",
+ "rhizoma-temporal",
+ "rhizoma-vector",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
