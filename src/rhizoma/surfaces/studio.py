@@ -34,7 +34,13 @@ only two mutations the admin mode can perform -- applying a Gaia plan
 reversibility, budgets, the single-flight lock) and restoring a quarantine
 item -- behind a non-loopback Host/Origin refusal on every request. Without
 the flag or a valid token every mutating request stays refused (405/403) and
-the store is unchanged.
+the store is unchanged. The admin apply flow is two-step (explorer item 6):
+a read-only ``GET /api/admin/gaia/preview`` serves the plan preview -- the
+caretaker's own findings pass, ``store_mutated: False`` -- and the confirmed
+apply stays the allowlisted POST behind the same token; the gaia view
+renders the decision history as an action timeline on a timestamp axis
+(inline SVG, stdlib JS only) and every quarantine row carries a confirmed
+restore button over the same allowlisted admin route.
 
 The seam: ``make_server``/``serve`` take a *data provider* -- any object with
 the read methods ``StudioData`` ships: the eleven original read methods
@@ -971,6 +977,47 @@ class StudioData:
             "summary": trace["summary"],
         }
 
+    def gaia_plan_preview(self, op: str) -> Dict[str, Any]:
+        """The read-only plan preview for one allowlisted admin apply op.
+
+        The preview reuses the caretaker's own findings pass (``gaia.review``
+        -- the shipped plan preview, ``store_mutated: False``: it never
+        mutates the memory store) and reports what the selected op would act
+        on -- the duplicate groups, low-retention items, contradictions and
+        metadata gaps the pass found -- without applying anything. Applying
+        the plan stays the separate, confirmed admin POST behind the opt-in
+        token (explorer proposal item 6).
+        """
+        if not isinstance(op, str) or op not in ADMIN_APPLY_OPS:
+            raise ValueError(
+                "op must be one of " + ", ".join(ADMIN_APPLY_OPS) + f", got {op!r}"
+            )
+        report = self.gaia_review()
+        if not report.get("available"):
+            return {
+                "available": False,
+                "reason": report.get("reason"),
+                "op": op,
+                "preview": True,
+                "store_mutated": False,
+            }
+        return {
+            "available": True,
+            "op": op,
+            "preview": True,
+            "store_mutated": False,
+            "note": "read-only plan preview: the caretaker's findings pass "
+                    "over the bounded window shows what the selected op "
+                    "would act on; applying it is a separate confirmed "
+                    "admin POST behind the opt-in token",
+            "counts": report["counts"],
+            "duplicates": report["duplicates"],
+            "contradictions": report["contradictions"],
+            "low_retention": report["low_retention"],
+            "metadata_gaps": report["metadata_gaps"],
+            "window": report.get("window"),
+        }
+
     def gaia_comparison(self, key: str) -> Dict[str, Any]:
         """The before/after comparison for one key: what changes.
 
@@ -1423,6 +1470,10 @@ INDEX_HTML = """<!doctype html>
     background: #1a2129; color: #7fb0d8; border: 1px solid #2a333d;
     border-radius: 4px; text-decoration: none; cursor: pointer; }
   a.detail-link:hover { background: #2c4a63; }
+  .gaia-timeline { background: #1a2129; border: 1px solid #2a333d;
+    border-radius: 4px; max-width: 100%; }
+  .tl-swatch { display: inline-block; width: 0.6rem; height: 0.6rem;
+    border-radius: 2px; margin-right: 0.25rem; vertical-align: middle; }
 </style>
 </head>
 <body>
@@ -1474,6 +1525,12 @@ const REFRESH_MS = 5000;
 const EP_LIMIT = 50;
 let epState = { q: "", tag: "", offset: 0 };
 
+// The admin token cache (item 6): the token is typed at runtime (the system
+// view's password input or a prompt) and never baked into the source; the
+// cache lets the gaia view's quarantine restore buttons reuse a token the
+// user already typed in this page session.
+let adminTokenCache = "";
+
 function stampUpdated() {
   const el = document.getElementById("last-updated");
   if (el) el.textContent = "last updated " + new Date().toLocaleTimeString();
@@ -1510,6 +1567,108 @@ function scoreBar(value) {
   const pct = Math.max(0, Math.min(100, Math.round((Number(value) || 0) * 100)));
   return '<div class="bar score-bar"><div class="bar-fill" style="width: ' +
     pct + '%"></div></div>';
+}
+
+// The Gaia action timeline (explorer item 6): the decisions payload's
+// entries placed on a timestamp axis as inline SVG marks -- stdlib JS only,
+// no external assets. Each mark hovers (title) with its id, action kind and
+// outcome; entries without a parseable timestamp are counted and left off
+// the axis, honestly.
+function gaiaTimeline(entries) {
+  const marks = [];
+  let skipped = 0;
+  for (const entry of entries) {
+    const t = entry.ts ? Date.parse(entry.ts) : NaN;
+    if (isNaN(t)) { skipped += 1; continue; }
+    marks.push({ t: t, entry: entry });
+  }
+  if (!marks.length) {
+    return '<p class="muted">no timestamped decisions to place on the axis</p>';
+  }
+  marks.sort((a, b) => a.t - b.t);
+  const min = marks[0].t;
+  const max = marks[marks.length - 1].t;
+  const span = max - min;
+  const width = 720, height = 96, pad = 14, axisY = 62;
+  const xOf = (t) => span > 0
+    ? pad + ((t - min) / span) * (width - 2 * pad)
+    : width / 2;
+  const colors = {
+    purge: "#e08585", cure: "#7fb0d8", reorder: "#c9a86a",
+    restore: "#8fc98f", review: "#8494a3"
+  };
+  let svg = '<svg class="gaia-timeline" viewBox="0 0 ' + width + " " + height +
+    '" width="100%" height="' + height + '" xmlns="http://www.w3.org/2000/svg"' +
+    ' role="img" aria-label="gaia action timeline">';
+  svg += '<line x1="' + pad + '" y1="' + axisY + '" x2="' + (width - pad) +
+    '" y2="' + axisY + '" stroke="#2a333d" stroke-width="2"></line>';
+  for (const mark of marks) {
+    const x = xOf(mark.t);
+    const entry = mark.entry;
+    const color = colors[entry.op] || "#4a7ba6";
+    const target = (entry.target === null || entry.target === undefined)
+      ? "-" : entry.target;
+    const label = "id: " + target + " | op: " + entry.op +
+      " | outcome: " + entry.outcome + " | ts: " + entry.ts;
+    svg += '<rect x="' + (x - 4) + '" y="' + (axisY - 22) + '" width="8"' +
+      ' height="22" rx="2" fill="' + color + '"><title>' + esc(label) +
+      "</title></rect>";
+    svg += '<circle cx="' + x + '" cy="' + axisY + '" r="3" fill="' + color +
+      '"></circle>';
+  }
+  svg += '<text x="' + pad + '" y="' + (axisY + 18) + '" fill="#8494a3"' +
+    ' font-size="10">' + esc(new Date(min).toISOString()) + "</text>";
+  svg += '<text x="' + (width - pad) + '" y="' + (axisY + 18) +
+    '" fill="#8494a3" font-size="10" text-anchor="end">' +
+    esc(new Date(max).toISOString()) + "</text>";
+  svg += "</svg>";
+  const legend = Object.keys(colors).map((op) =>
+    '<span class="muted"><span class="tl-swatch" style="background:' +
+    colors[op] + '"></span>' + esc(op) + "</span>").join(" ");
+  return svg + '<p class="muted">' + marks.length + " mark(s) on the axis" +
+    (skipped ? "; " + skipped + " entr(ies) without a parseable timestamp" +
+      " left off" : "") + "</p>" + '<p class="muted">' + legend + "</p>";
+}
+
+// The admin plan-preview panel (item 6): what the selected apply op would
+// change, rendered from the read-only preview route's payload. The preview
+// never mutates (store_mutated: false); the confirmed apply is a separate
+// admin POST.
+function planPreviewPanel(plan) {
+  if (plan.available === false) {
+    return '<p class="muted">unavailable: ' + esc(plan.reason) + "</p>";
+  }
+  let html = '<div class="plan-preview"><h3>plan preview: ' + esc(plan.op) +
+    "</h3>" + '<p class="muted">' + esc(plan.note) + "</p>" +
+    "<h4>what would change</h4>" +
+    table(["finding", "count"],
+      Object.entries(plan.counts).map(([kind, count]) => ({ kind, count })),
+      (row) => "<tr><td>" + esc(row.kind) + "</td><td>" + esc(row.count) +
+        "</td></tr>");
+  if (plan.duplicates && plan.duplicates.length) {
+    html += "<h4>duplicates (cure would supersede)</h4>" +
+      table(["winner", "suppressed", "similarity"], plan.duplicates,
+        (row) => "<tr><td>" + esc(row.winner) + "</td><td>" +
+          esc((row.suppressed || []).join(", ")) + "</td><td>" +
+          esc(row.similarity) + "</td></tr>");
+  }
+  if (plan.low_retention && plan.low_retention.length) {
+    html += "<h4>low retention (purge would quarantine)</h4>" +
+      table(["id", "score"], plan.low_retention,
+        (row) => "<tr><td>" + esc(row.id) + "</td><td>" + esc(row.score) +
+          "</td></tr>");
+  }
+  if (plan.contradictions && plan.contradictions.length) {
+    html += "<h4>contradictions</h4>" +
+      table(["earlier", "later", "verdict", "relation"], plan.contradictions,
+        (row) => "<tr><td>" + esc(row.earlier) + "</td><td>" + esc(row.later) +
+          "</td><td>" + esc(row.verdict) + "</td><td>" + esc(row.relation) +
+          "</td></tr>");
+  }
+  html += '<p class="muted">store_mutated: ' + esc(plan.store_mutated) +
+    " -- the preview never mutates; confirm apply performs the admin POST" +
+    "</p></div>";
+  return html;
 }
 
 function contextResult(bundle) {
@@ -1788,7 +1947,9 @@ const views = {
           '<div class="row"><input id="admin-token" type="password" placeholder="' + esc(report.admin.token_header) + '" size="32"></div>' +
           '<div class="row"><select id="admin-op">' +
             report.admin.apply_ops.map((op) => "<option>" + esc(op) + "</option>").join("") +
-          '</select><button id="admin-apply">apply plan</button></div>' +
+          '</select><button id="admin-preview">preview plan</button>' +
+          '<button id="admin-apply" style="display:none">confirm apply</button></div>' +
+          '<div id="admin-preview-result"></div>' +
           '<div class="row"><input id="admin-keys" placeholder="quarantine key to restore" size="32">' +
           '<button id="admin-restore">restore item</button></div>' +
           '<div id="admin-result"></div>'
@@ -1821,11 +1982,14 @@ const views = {
     const quarantine = await api("/api/gaia/quarantine");
     html += "<h3>quarantine</h3>";
     if (quarantine.available) {
-      html += table(["key", "reason", "created_at", "expires_at", "restored_at"],
+      html += table(["key", "reason", "created_at", "expires_at", "restored_at", "restore"],
         quarantine.records,
         (row) => "<tr><td>" + esc(row.key) + "</td><td>" + esc(row.reason) + "</td><td>" +
           esc(row.created_at) + "</td><td>" + esc(row.expires_at) + "</td><td>" +
-          esc(row.restored_at) + "</td></tr>");
+          esc(row.restored_at) + "</td><td>" +
+          '<button class="quarantine-restore" data-key="' + esc(row.key) +
+          '">restore</button></td></tr>');
+      html += '<div id="quarantine-result"></div>';
     } else {
       html += '<p class="muted">unavailable: ' + esc(quarantine.reason) + "</p>";
     }
@@ -1836,7 +2000,8 @@ const views = {
         table(["ts", "op", "target", "outcome", "detail"], decisions.entries,
           (row) => "<tr><td>" + esc(row.ts) + "</td><td>" + esc(row.op) + "</td><td>" +
             esc(row.target) + "</td><td>" + esc(row.outcome) + "</td><td>" +
-            esc(JSON.stringify(row.detail)) + "</td></tr>");
+            esc(JSON.stringify(row.detail)) + "</td></tr>") +
+        "<h3>action timeline</h3>" + gaiaTimeline(decisions.entries);
     } else {
       html += '<p class="muted">unavailable: ' + esc(decisions.reason) + "</p>";
     }
@@ -1952,6 +2117,31 @@ function wireView(name, focus) {
         target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
       }
     });
+    // The quarantine restore buttons (item 6): the existing opt-in admin
+    // restore route, behind a confirmation step; the token is read at
+    // runtime (the system view's cached input or a prompt), never in source.
+    for (const button of main.querySelectorAll(".quarantine-restore")) {
+      button.addEventListener("click", async () => {
+        const target = main.querySelector("#quarantine-result");
+        const key = button.dataset.key;
+        if (!confirm("restore quarantined item " + key + " back into the store?")) {
+          return;
+        }
+        let token = adminTokenCache;
+        const input = main.querySelector("#admin-token");
+        if (input && input.value.trim()) token = input.value.trim();
+        if (!token) token = (window.prompt("X-Rhizoma-Admin-Token:") || "").trim();
+        if (!token) return;
+        try {
+          const report = await apiPost("/api/admin/gaia/restore", { keys: [key] }, token);
+          adminTokenCache = token;
+          target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+        } catch (error) {
+          if (/token/i.test(error.message)) adminTokenCache = "";
+          target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+        }
+      });
+    }
   }
   if (name === "why-retrieved") {
     const explain = async () => {
@@ -1986,7 +2176,33 @@ function wireView(name, focus) {
     }
   }
   if (name === "system") {
+    // The admin token is typed at runtime (never in the source); the cache
+    // lets the gaia view's quarantine restore buttons reuse it.
+    const tokenInput = main.querySelector("#admin-token");
+    if (tokenInput) {
+      tokenInput.addEventListener("change", () => {
+        adminTokenCache = tokenInput.value.trim();
+      });
+    }
+    // The two-step apply (item 6): the preview button fetches the read-only
+    // plan preview first; the confirm button (hidden until a preview
+    // rendered) performs the admin POST apply.
+    const preview = main.querySelector("#admin-preview");
     const apply = main.querySelector("#admin-apply");
+    if (preview) {
+      preview.addEventListener("click", async () => {
+        const target = main.querySelector("#admin-preview-result");
+        const op = main.querySelector("#admin-op").value;
+        try {
+          const plan = await api("/api/admin/gaia/preview?op=" + encodeURIComponent(op));
+          target.innerHTML = planPreviewPanel(plan);
+          if (apply) apply.style.display = "";
+        } catch (error) {
+          target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+          if (apply) apply.style.display = "none";
+        }
+      });
+    }
     if (apply) {
       apply.addEventListener("click", async () => {
         const target = main.querySelector("#admin-result");
@@ -2259,6 +2475,8 @@ def _make_handler(studio_data: Any):
                     self._gaia_decisions(parsed.query)
                 elif path == "/api/gaia/comparison":
                     self._gaia_comparison(parsed.query)
+                elif path == "/api/admin/gaia/preview":
+                    self._gaia_plan_preview(parsed.query)
                 elif path == "/api/retrieval-explain":
                     self._retrieval_explain(parsed.query)
                 elif path == "/api/export/view":
@@ -2391,6 +2609,24 @@ def _make_handler(studio_data: Any):
             if limit is None:
                 return
             self._send_json(studio_data.gaia_decisions(limit=limit))
+
+        def _gaia_plan_preview(self, query_string: str) -> None:
+            """The read-only plan preview for the admin apply flow (item 6).
+
+            A GET: the preview never mutates, so it stays on the read-only
+            side of the contract (it reports the same findings the shipped
+            ``/api/gaia/review`` serves); the apply itself stays the
+            allowlisted admin POST behind the opt-in token.
+            """
+            op = (urllib.parse.parse_qs(query_string).get("op") or [""])[0]
+            if op not in ADMIN_APPLY_OPS:
+                self._send_json(
+                    {"error": "op must be one of " + ", ".join(ADMIN_APPLY_OPS)
+                              + f", got {op!r}"},
+                    status=400,
+                )
+                return
+            self._send_json(studio_data.gaia_plan_preview(op))
 
         def _gaia_comparison(self, query_string: str) -> None:
             key = (urllib.parse.parse_qs(query_string).get("key") or [""])[0]

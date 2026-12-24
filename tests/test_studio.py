@@ -2527,3 +2527,225 @@ def test_index_html_inline_script_is_parseable_javascript():
         [node, "--check", path], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+# --- explorer proposal item 6: Gaia action timeline + admin UX -------------------------
+#
+# Item 6 of the explorer proposal, all additive over the existing read-only
+# routes and the opt-in admin mode (no route or JSON shape changes, the
+# additive plan-preview GET excepted): (1) the Gaia decisions/trace data
+# renders on a timestamp axis -- inline SVG marks positioned by each
+# decision's timestamp, stdlib JS only, no external assets, with the honest
+# ``unavailable`` behavior kept when Gaia state is absent; (2) every
+# quarantine row grows a "restore" button performing the existing opt-in
+# admin restore (POST /api/admin/gaia/restore with the token header) after a
+# confirmation step -- the token handling stays exactly as shipped and the
+# token never leaks into HTML/JS source; (3) the admin apply action grows a
+# two-step flow -- a read-only GET plan preview first, then a confirm button
+# performs the POST apply behind the same opt-in admin token.
+
+# -- feature 1: the Gaia action timeline ------------------------------------------------
+
+
+def test_index_html_gaia_action_timeline_renders_decision_marks():
+    html = studio.INDEX_HTML
+    # The timeline renders from the decisions payload: a function placing
+    # each entry on a timestamp axis as an inline SVG mark.
+    assert "function gaiaTimeline(entries)" in html
+    assert "Date.parse" in html
+    # Each mark carries its id, action kind and outcome (hover label).
+    assert '"id: "' in html
+    assert '" | op: "' in html
+    assert '" | outcome: "' in html
+    # Inline SVG, stdlib JS only: no external asset crept in (the w3.org
+    # SVG namespace is the one allowed exception, as everywhere else).
+    assert "<svg" in html
+    assert 'xmlns="http://www.w3.org/2000/svg"' in html
+    assert "http://" not in html.replace("http://www.w3.org", "")
+    # The gaia view renders the timeline from the decisions payload, and
+    # only when the decisions readout is available: the honest unavailable
+    # behavior stays (the decisions-unavailable branch is unchanged).
+    assert "gaiaTimeline(decisions.entries)" in html
+    assert "action timeline" in html
+    assert "unavailable: " in html
+
+
+def test_gaia_decisions_payload_carries_the_timeline_fields(tmp_path):
+    # Provider-level pin: the decisions payload the timeline renders over
+    # carries every field the marks need -- ts (a parseable instant), op,
+    # target and outcome -- through the real caretaker.
+    from datetime import datetime
+
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()
+    decisions = data.gaia_decisions(limit=10)
+    assert decisions["available"] is True
+    assert decisions["entries"]
+    for entry in decisions["entries"]:
+        for field in ("ts", "op", "target", "outcome"):
+            assert field in entry, field
+        # The timestamp parses as an ISO instant: the axis can place it.
+        datetime.fromisoformat(entry["ts"])
+    ops = {entry["op"] for entry in decisions["entries"]}
+    assert "purge" in ops
+
+
+# -- feature 2: quarantine restore buttons ----------------------------------------------
+
+
+def test_index_html_quarantine_rows_carry_a_confirmed_restore_button():
+    html = studio.INDEX_HTML
+    # Every quarantine row renders a restore button carrying its key.
+    assert "quarantine-restore" in html
+    assert 'data-key="' in html
+    # The click performs the existing opt-in admin restore route -- the same
+    # POST the admin mode ships, with the token header.
+    assert '"/api/admin/gaia/restore"' in html
+    assert "keys: [key]" in html
+    # The confirmation step: the restore never happens on a single click.
+    assert "confirm(" in html
+    # The token is read at runtime (the system view's input or a prompt),
+    # never baked into the source: the JS reads it from the input/prompt.
+    assert '#admin-token' in html
+    assert "window.prompt(" in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+def test_quarantine_restore_button_route_is_the_opt_in_admin_mutation(tmp_path):
+    # The button's route is the existing allowlisted admin mutation: without
+    # admin mode the POST stays refused (405), and with a valid token the
+    # restore performs the caretaker's own restore -- the button changes no
+    # server behavior, it only wires the existing action into the UI.
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()  # ep-old quarantined
+    httpd, port = _serve(data)  # read-only mode: no admin
+    try:
+        status, payload = _raw_request(
+            port, "POST", "/api/admin/gaia/restore",
+            body='{"keys": ["ep-old"]}',
+        )
+        assert status == 405
+        assert payload["error"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    httpd, port = _serve_admin(data)
+    token = httpd.admin.token
+    try:
+        status, payload = _raw_request(
+            port, "POST", "/api/admin/gaia/restore",
+            headers={"X-Rhizoma-Admin-Token": token},
+            body='{"keys": ["ep-old"]}',
+        )
+        assert status == 200
+        assert payload["restored"] == ["ep-old"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# -- feature 3: the two-step plan preview before apply -----------------------------------
+
+
+def test_gaia_plan_preview_is_read_only_and_names_the_op(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()  # the state dir now exists; ep-old quarantined
+    rows_before = store.stats().rows
+    plan = data.gaia_plan_preview("purge")
+    assert plan["available"] is True
+    assert plan["op"] == "purge"
+    assert plan["preview"] is True
+    assert plan["store_mutated"] is False
+    assert plan["note"]
+    # The plan shows what the op would act on: the review findings.
+    assert "counts" in plan
+    assert "low_retention" in plan["counts"]
+    # Read-only: the store and the caretaker's applied state are unchanged
+    # by the preview itself.
+    assert store.stats().rows == rows_before
+    assert engine.status()["counters"]["purged"] == 1  # only the earlier purge
+    # An op outside the allowlist refuses loudly at the provider seam.
+    with pytest.raises(ValueError):
+        data.gaia_plan_preview("expire")
+
+
+def test_gaia_plan_preview_route_over_http(tmp_path):
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()
+    httpd, port = _serve(data)  # the preview is a read-only GET: no admin needed
+    try:
+        status, payload = _raw_request(port, "GET", "/api/admin/gaia/preview?op=purge")
+        assert status == 200
+        assert payload["available"] is True
+        assert payload["op"] == "purge"
+        assert payload["preview"] is True
+        assert payload["store_mutated"] is False
+        # A missing or unknown op: 400 naming the allowlist.
+        status, payload = _raw_request(port, "GET", "/api/admin/gaia/preview")
+        assert status == 400
+        assert payload["error"]
+        status, payload = _raw_request(port, "GET", "/api/admin/gaia/preview?op=expire")
+        assert status == 400
+        assert "cure" in payload["error"]
+        # The preview is not a mutation: POST stays refused even with a
+        # valid token (the allowlist is unchanged).
+        status, payload = _raw_request(
+            port, "POST", "/api/admin/gaia/preview?op=purge",
+            body='{"op": "purge"}',
+        )
+        assert status == 405
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    # Without gaia state the preview reports the honest unavailable.
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        status, payload = _raw_request(port, "GET", "/api/admin/gaia/preview?op=cure")
+        assert status == 200
+        assert payload["available"] is False
+        assert payload["reason"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_admin_token_never_appears_in_the_served_html_or_js(tmp_path):
+    # The served page carries the whole app (HTML + inline JS): the
+    # per-session admin token must never appear in it -- the UI reads the
+    # token from the password input or a prompt at runtime only. The
+    # existing non-leak pin covers the JSON GET responses; this pins the
+    # page body itself.
+    store, engine, data = _real_provider(tmp_path)
+    engine.purge()
+    httpd, port = _serve_admin(data)
+    token = httpd.admin.token
+    try:
+        status, _content_type, body = _get(port, "/")
+        assert status == 200
+        assert token not in body.decode("utf-8")
+        # The header NAME is documented in the page (it is not a secret);
+        # the token VALUE is not.
+        assert "X-Rhizoma-Admin-Token" in body.decode("utf-8")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_index_html_apply_is_two_step_preview_then_confirm():
+    html = studio.INDEX_HTML
+    # The preview step: a button fetching the read-only plan-preview route.
+    assert 'id="admin-preview"' in html
+    assert "/api/admin/gaia/preview" in html
+    # The confirm step: the apply button performs the POST only after a
+    # preview rendered (the confirm button starts hidden).
+    assert 'id="admin-apply"' in html
+    assert "confirm apply" in html
+    assert 'id="admin-apply" style="display:none"' in html
+    # The preview panel renders the plan and the confirm button appears with
+    # it; the apply POST itself is unchanged (same route, same token header).
+    assert "function planPreviewPanel(plan)" in html
+    assert "store_mutated" in html
+    assert '"/api/admin/gaia/apply"' in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
