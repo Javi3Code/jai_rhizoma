@@ -42,6 +42,7 @@ if str(SRC) not in sys.path:
 import rhizoma.surfaces.studio as studio  # noqa: E402
 
 import rhizoma_cli  # noqa: E402
+import memory_view_export  # noqa: E402
 from memory_backup import create_backup, known_kinds  # noqa: E402
 from memory_graph import MemoryGraph  # noqa: E402
 
@@ -1775,3 +1776,218 @@ def test_index_html_renders_the_token_bar_and_the_dropped_list():
     assert "per-item token share" in html
     assert "dropped" in html
     assert "bundle.dropped" in html
+
+
+# --- the observability batch, slice B: retrieval trace panel + export button ----------
+#
+# Slice B of the studio dashboard observability batch: (1) the retrieval
+# explanation grows a trace panel -- every returned item carries a score bar
+# value, its component evidence (the keyword terms with their per-term
+# scores) and per-stage latency in milliseconds, measured with
+# ``time.perf_counter`` around the existing stages without touching the
+# retrieval semantics or the scores; the store's vector state is disclosed
+# honestly; the keyword-only disclosure pin stays green. (2) A read-only
+# ``GET /api/export/view`` serves the ``rhizoma-view/1`` JSON built from the
+# stored rows through the exporter's own validation, plus a download button
+# in the page (stdlib JS, no external assets); every non-GET stays refused.
+
+_TRACE_ROWS = [
+    {
+        "id": "ep-a",
+        "title": "Wheel",
+        "content": "a note about circles",
+        "source": "wiki",
+        "tags": [],
+        "valid_from": None,
+        "salience": 0.5,
+        "valence": 0.0,
+        "metadata": {},
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "has_vector": False,
+    },
+    {
+        "id": "ep-b",
+        "title": "Wheel again",
+        "content": "the wheel bench spins",
+        "source": "wiki",
+        "tags": [],
+        "valid_from": None,
+        "salience": 0.5,
+        "valence": 0.0,
+        "metadata": {},
+        "created_at": "2026-02-01T00:00:00+00:00",
+        "updated_at": "2026-02-01T00:00:00+00:00",
+        "has_vector": True,
+    },
+]
+
+
+# -- feature 1: the retrieval trace panel ----------------------------------------------
+
+def test_retrieval_explain_items_carry_score_bar_evidence_and_timing(tmp_path):
+    data = _data(tmp_path, rows=_TRACE_ROWS)
+    report = data.retrieval_explain("wheel")
+    # The keyword-only disclosure pin stays green (PRESERVE).
+    assert report["path"] == "keyword-only"
+    assert "keyword" in report["disclosure"]
+    assert "smart_search" in report["disclosure"]
+    assert "semantic" in report["disclosure"]
+    items = {item["id"]: item for item in report["items"]}
+    assert set(items) == {"ep-a", "ep-b"}
+    # The scores are unchanged: the shipped keyword math, byte-identical.
+    assert items["ep-a"]["score"] == 1.0  # title hit only
+    assert items["ep-b"]["score"] == 2.0  # title hit + content hit
+    # The score bar: the score against the top returned score.
+    assert items["ep-a"]["score_bar"] == 0.5
+    assert items["ep-b"]["score_bar"] == 1.0
+    # The component evidence: the keyword terms with their per-term scores.
+    assert items["ep-a"]["evidence"] == [
+        {"term": "wheel", "score": 1, "in_title": True, "in_content": False}
+    ]
+    assert items["ep-b"]["evidence"] == [
+        {"term": "wheel", "score": 2, "in_title": True, "in_content": True}
+    ]
+    # Per-item latency and the per-stage latency, in milliseconds.
+    for item in report["items"]:
+        assert item["timing_ms"]["scoring"] >= 0.0
+    stages = report["timing_ms"]
+    assert set(stages) == {"candidates", "scoring", "ranking"}
+    for value in stages.values():
+        assert value >= 0.0
+    # The honest vector disclosure: ep-b carries a vector.
+    assert report["has_vectors"] is True
+    assert "vector" in report["vector_disclosure"].lower()
+    # The explanation stays slim evidence: no content copies.
+    for item in report["items"]:
+        assert "content" not in item
+
+
+def test_retrieval_explain_discloses_the_vector_state_honestly(tmp_path):
+    # A store whose rows carry no vector: the disclosure says so plainly.
+    no_vectors = [dict(row, has_vector=False) for row in _TRACE_ROWS]
+    report = _data(tmp_path, rows=no_vectors).retrieval_explain("wheel")
+    assert report["has_vectors"] is False
+    assert "no stored row carries" in report["vector_disclosure"].lower()
+    # The keyword-only disclosure pin stays green in both states (PRESERVE).
+    assert report["path"] == "keyword-only"
+    assert "smart_search" in report["disclosure"]
+
+
+def test_retrieval_explain_route_serves_the_trace_panel_over_http(tmp_path):
+    httpd, port = _serve(_data(tmp_path, rows=_TRACE_ROWS))
+    try:
+        status, _, body = _get(port, "/api/retrieval-explain?query=wheel")
+        assert status == 200
+        report = json.loads(body)
+        assert report["path"] == "keyword-only"
+        assert set(report["timing_ms"]) == {"candidates", "scoring", "ranking"}
+        assert "has_vectors" in report
+        assert "vector_disclosure" in report
+        for item in report["items"]:
+            assert 0.0 <= item["score_bar"] <= 1.0
+            assert item["evidence"]
+            assert "scoring" in item["timing_ms"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_index_html_retrieval_panel_renders_scores_latency_and_vectors():
+    html = studio.INDEX_HTML
+    # The score bar, the per-stage latency and the vector disclosure render.
+    assert "score-bar" in html
+    assert "score_bar" in html
+    assert "timing_ms" in html
+    assert "has_vectors" in html
+    assert "vector_disclosure" in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+# -- feature 2: the export button ------------------------------------------------------
+
+def test_export_store_rows_seam_is_additive_and_validates():
+    # The additive seam maps store rows through the exporter's own validation
+    # (rows without valid_from need the documented now= hint, like any export).
+    document = memory_view_export.export_store_rows(
+        _TRACE_ROWS, now="2026-01-01T00:00:00+00:00"
+    )
+    assert document["schema"] == "rhizoma-view/1"
+    assert [node["id"] for node in document["nodes"]] == ["ep-a", "ep-b"]
+    node = document["nodes"][0]
+    assert node["source_path"] == "wiki"  # source lands on source_path
+    assert "source" not in node
+    assert "metadata" not in node
+    # Existing export behavior is untouched (PRESERVE): export_graph still
+    # maps Observation-like records the same way, same schema id.
+    from memory_stack import Observation
+
+    direct = memory_view_export.export_graph(
+        [Observation(id="x", title="t", content="c",
+                     valid_from="2026-01-01T00:00:00+00:00")]
+    )
+    assert direct["schema"] == "rhizoma-view/1"
+    # A row without an id is a loud validation error, never a silent drop.
+    with pytest.raises(ValueError):
+        memory_view_export.export_store_rows([{"title": "t", "content": "c"}])
+
+
+def test_export_view_provider_builds_a_valid_rhizoma_view_document(tmp_path):
+    data = _data(tmp_path)
+    document = data.export_view()
+    assert document["schema"] == "rhizoma-view/1"
+    assert [node["id"] for node in document["nodes"]] == ["ep-1", "ep-2"]
+    # The exporter's own validation: re-exporting the document passes.
+    revalidated = memory_view_export.export_graph(document["nodes"], document["edges"])
+    assert revalidated["schema"] == "rhizoma-view/1"
+    node = next(n for n in document["nodes"] if n["id"] == "ep-1")
+    assert node["source_path"] == "wiki"
+    assert node["valid_from"] == "2026-01-01T00:00:00+00:00"
+    assert node["tags"] == ["deploy"]
+    assert node["salience"] == 0.8
+    # ep-2 stores no valid_from: the now= fallback fills it, never an
+    # invented instant without one.
+    node2 = next(n for n in document["nodes"] if n["id"] == "ep-2")
+    assert node2["valid_from"]
+
+
+def test_export_route_serves_valid_rhizoma_view_json_over_http(tmp_path):
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        status, content_type, body = _get(port, "/api/export/view")
+        assert status == 200
+        assert "json" in content_type
+        document = json.loads(body)
+        assert document["schema"] == "rhizoma-view/1"
+        # The exporter's own validation accepts the served document.
+        memory_view_export.export_graph(document["nodes"], document["edges"])
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_export_route_refuses_non_get_methods_with_405(tmp_path):
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        for method in ("POST", "PUT", "DELETE", "PATCH"):
+            status, _body = _request_method(port, "/api/export/view", method)
+            assert status == 405, method
+        # The read-only contract holds: the route still serves its GET.
+        status, _, body = _get(port, "/api/export/view")
+        assert status == 200
+        assert json.loads(body)["schema"] == "rhizoma-view/1"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_index_html_has_the_export_download_button():
+    html = studio.INDEX_HTML
+    # The download button exists and names the read-only export route.
+    assert 'id="export-view"' in html
+    assert "/api/export/view" in html
+    assert "download" in html
+    assert "rhizoma-view-1.json" in html
+    # Stdlib JS only: no external asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")

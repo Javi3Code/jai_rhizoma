@@ -98,6 +98,7 @@ __all__ = [
     "SCHEMA_ID",
     "STATES",
     "export_graph",
+    "export_store_rows",
     "graph_to_json",
     "write_graph",
 ]
@@ -483,6 +484,44 @@ def export_graph(
     exported_edges.sort(key=lambda e: (e["from"], e["to"], e["rel"], e["id"]))
 
     return {"schema": SCHEMA_ID, "nodes": exported_nodes, "edges": exported_edges}
+
+
+def export_store_rows(rows: Iterable[Any], *, now: Optional[Any] = None) -> dict:
+    """The studio's stored rows as a ``rhizoma-view/1`` document.
+
+    An additive seam for the studio's read-only export route: each stored row
+    (the ``SqliteStoreView`` row shape -- ``id``/``title``/``content``/
+    ``source``/``tags``/``valid_from``/``salience``/``valence``/
+    ``created_at``) maps onto the crate's node fields -- ``id`` stringifies
+    (the crate's ids are strings), ``source`` lands on ``source_path`` (the
+    same mapping the ``Observation`` path uses), ``created_at`` on ``created``
+    -- and the nodes go through ``export_graph``'s own validation and
+    canonical ordering, so the document is the same validated schema with the
+    same id. Existing export behavior is untouched: this function only feeds
+    ``export_graph``; a row that cannot validate is a loud ``ValueError`` from
+    it, never a silent drop.
+    """
+    nodes = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(
+                "store row must be a mapping, got " + type(row).__name__
+            )
+        node: dict = {}
+        if row.get("id") is not None:
+            node["id"] = str(row["id"])
+        for name in ("title", "content", "valid_from", "salience", "valence"):
+            if row.get(name) is not None:
+                node[name] = row[name]
+        if row.get("created_at") is not None:
+            node["created"] = row["created_at"]
+        if row.get("tags"):
+            node["tags"] = list(row["tags"])
+        source = row.get("source")
+        if source:
+            node["source_path"] = source
+        nodes.append(node)
+    return export_graph(nodes, (), now=now)
 
 
 def graph_to_json(

@@ -21,7 +21,12 @@ visibility -- ``/api/gaia/status``, ``/api/gaia/review``,
 honest ``unavailable`` when gaia never ran instead of inventing data, and
 ``/api/retrieval-explain``, which explains why each memory is retrieved
 (matched terms, score, rank, component evidence) and discloses the
-keyword-only parity limit. On top of that sits the **opt-in admin mode**
+keyword-only parity limit. Observability slice B grows the retrieval trace
+panel -- every item carries a score bar value, its component evidence and
+per-stage latency in milliseconds, and the store's vector state is disclosed
+honestly -- plus the read-only ``/api/export/view``, which serves the
+``rhizoma-view/1`` export document built from the stored rows through the
+exporter's own validation. On top of that sits the **opt-in admin mode**
 (``make_server(..., admin=True)``, never default): a per-session random
 token printed by the CLI and sent in ``X-Rhizoma-Admin-Token`` gates the
 only two mutations the admin mode can perform -- applying a Gaia plan
@@ -93,6 +98,7 @@ import os
 import secrets
 import socket
 import sqlite3
+import time
 import urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -115,6 +121,7 @@ from rhizoma.core.local_store import (
     LocalStore,
 )
 from rhizoma.memory.memory_graph import MEMORY_GRAPH_FILENAME, resolve_memory_graph_path
+from rhizoma.memory.memory_view_export import export_store_rows
 from rhizoma.memory.memory_transactive import (
     KnowsRecord,
     build_index,
@@ -1052,8 +1059,14 @@ class StudioData:
                 f"1..{MAX_EXPLAIN_MAX_ITEMS}, got {max_items!r}"
             )
         terms = note_terms(query)
-        scored: List[Dict[str, Any]] = []
-        for row in self._store.rows():
+        rows = self._store.rows()
+        # Stage 1 -- candidate build: the stored rows matching at least one
+        # term, with their per-term evidence (the shipped keyword math). The
+        # timing is additive metadata: the retrieval semantics and the scores
+        # are untouched (observability slice B).
+        started = time.perf_counter()
+        candidates: List[Dict[str, Any]] = []
+        for row in rows:
             title = str(row.get("title") or "")
             content = str(row.get("content") or "")
             matched: List[Dict[str, Any]] = []
@@ -1066,17 +1079,39 @@ class StudioData:
                     )
             if not matched:
                 continue
-            scored.append(
+            candidates.append(
                 {
                     "id": row.get("id"),
                     "title": title,
-                    "score": keyword_score(terms, title, content),
+                    "_title": title,
+                    "_content": content,
                     "matched_terms": matched,
                 }
             )
-        scored.sort(key=lambda item: (-item["score"], str(item["id"])))
+        candidates_ms = (time.perf_counter() - started) * 1000.0
+        # Stage 2 -- scoring: the shipped keyword scorer, per row (the same
+        # call the previous single loop made); the per-row latency is the
+        # item's own timing metadata.
+        started = time.perf_counter()
+        for candidate in candidates:
+            row_started = time.perf_counter()
+            candidate["score"] = keyword_score(
+                terms, candidate["_title"], candidate["_content"]
+            )
+            candidate["timing_ms"] = {
+                "scoring": round((time.perf_counter() - row_started) * 1000.0, 3)
+            }
+        scoring_ms = (time.perf_counter() - started) * 1000.0
+        # Stage 3 -- ranking: the same stable order the previous sort made.
+        started = time.perf_counter()
+        scored = sorted(
+            candidates, key=lambda item: (-item["score"], str(item["id"]))
+        )
+        ranking_ms = (time.perf_counter() - started) * 1000.0
         total = len(scored)
         returned = scored[:max_items]
+        top_score = max((item["score"] for item in returned), default=0.0)
+        has_vectors = any(bool(row.get("has_vector")) for row in rows)
         return {
             "query": query,
             "path": "keyword-only",
@@ -1088,14 +1123,62 @@ class StudioData:
                 "context the agent would actually retrieve through MCP "
                 "smart_search."
             ),
+            "has_vectors": has_vectors,
+            "vector_disclosure": (
+                "the store holds embedding vectors for some rows, so the "
+                "semantic pipeline is available to the agent; this "
+                "explanation is still the keyword-only path"
+                if has_vectors
+                else "no stored row carries an embedding vector; this store "
+                "has no semantic embeddings and the explanation is the "
+                "keyword-only path"
+            ),
             "terms": terms,
             "items": [
-                dict(item, rank=index + 1) for index, item in enumerate(returned)
+                {
+                    "id": item["id"],
+                    "title": item["title"],
+                    "score": item["score"],
+                    "score_bar": (
+                        round(item["score"] / top_score, 3) if top_score else 0.0
+                    ),
+                    "matched_terms": item["matched_terms"],
+                    "evidence": [
+                        {
+                            "term": entry["term"],
+                            "score": int(entry["in_title"])
+                            + int(entry["in_content"]),
+                            "in_title": entry["in_title"],
+                            "in_content": entry["in_content"],
+                        }
+                        for entry in item["matched_terms"]
+                    ],
+                    "timing_ms": item["timing_ms"],
+                    "rank": index + 1,
+                }
+                for index, item in enumerate(returned)
             ],
+            "timing_ms": {
+                "candidates": round(candidates_ms, 3),
+                "scoring": round(scoring_ms, 3),
+                "ranking": round(ranking_ms, 3),
+            },
             "matched": total,
             "returned": len(returned),
             "capped": total > len(returned),
         }
+
+    def export_view(self) -> Dict[str, Any]:
+        """The ``rhizoma-view/1`` export document built from the stored rows.
+
+        Read-only: the rows go through the exporter's additive store-row seam
+        (``memory_view_export.export_store_rows``) and its own validation, so
+        the document is the same validated schema with the same id; nothing is
+        written and the store is untouched.
+        """
+        return export_store_rows(
+            self._store.rows(), now=datetime.now(timezone.utc)
+        )
 
     # -- internals ------------------------------------------------------------
 
@@ -1328,6 +1411,9 @@ INDEX_HTML = """<!doctype html>
   .error { color: #e08585; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;
     margin-bottom: 0.75rem; }
+  .toolbar button { font: inherit; font-size: 0.8rem; padding: 0.3rem 0.7rem;
+    background: #1a2129; color: #d7dee6; border: 1px solid #2a333d;
+    border-radius: 4px; cursor: pointer; }
   .bar { background: #1a2129; border: 1px solid #2a333d; border-radius: 4px;
     height: 1rem; max-width: 32rem; overflow: hidden; }
   .bar-fill { background: #4a7ba6; height: 100%; }
@@ -1343,6 +1429,7 @@ INDEX_HTML = """<!doctype html>
   <p>Gaia review, plan approval, quarantine restore and before/after comparison live behind an opt-in admin mode: a per-session random token in the X-Rhizoma-Admin-Token header, never default; without it every write is refused.</p>
   <div class="toolbar">
     <label><input type="checkbox" id="live-refresh"> live refresh (every 5s)</label>
+    <button id="export-view">export view (rhizoma-view/1 JSON)</button>
     <span id="last-updated" class="muted"></span>
   </div>
 </header>
@@ -1406,6 +1493,14 @@ function tokenBar(used, max) {
     (used > max ? " over" : "") + '" style="width: ' + pct + '%"></div></div></div>' +
     '<p class="muted">tokens_used ' + used + " / " + max + " (" + pct +
     "% of budget)</p>";
+}
+
+// The retrieval trace panel's score bar: the item's score against the top
+// returned score, as a 0..1 fraction rendered as a fill width.
+function scoreBar(value) {
+  const pct = Math.max(0, Math.min(100, Math.round((Number(value) || 0) * 100)));
+  return '<div class="bar score-bar"><div class="bar-fill" style="width: ' +
+    pct + '%"></div></div>';
 }
 
 function contextResult(bundle) {
@@ -1773,11 +1868,18 @@ function wireView(name) {
       try {
         const report = await api("/api/retrieval-explain?query=" + encodeURIComponent(query));
         target.innerHTML = '<p class="muted">' + esc(report.disclosure) + "</p>" +
-          table(["rank", "id", "title", "score", "matched terms"], report.items,
+          '<p class="muted">' + esc(report.vector_disclosure) + "</p>" +
+          '<p class="muted">store has vectors: ' + esc(report.has_vectors) +
+          " &mdash; stage latency (ms): candidates " + esc(report.timing_ms.candidates) +
+          ", scoring " + esc(report.timing_ms.scoring) +
+          ", ranking " + esc(report.timing_ms.ranking) + "</p>" +
+          table(["rank", "id", "title", "score", "score bar", "evidence", "scoring (ms)"], report.items,
             (item) => "<tr><td>" + esc(item.rank) + "</td><td>" + esc(item.id) + "</td><td>" +
               esc(item.title) + "</td><td>" + esc(item.score) + "</td><td>" +
-              esc(item.matched_terms.map((m) => m.term + (m.in_title ? " (title)" : "") +
-                (m.in_content ? " (content)" : "")).join(", ")) + "</td></tr>");
+              scoreBar(item.score_bar) + "</td><td>" +
+              esc(item.evidence.map((e) => e.term + ":" + e.score +
+                (e.in_title ? " (title)" : "") + (e.in_content ? " (content)" : "")).join(", ")) +
+              "</td><td>" + esc(item.timing_ms.scoring) + "</td></tr>");
       } catch (error) {
         target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
       }
@@ -1817,6 +1919,33 @@ nav.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-view]");
   if (button) bindView(button.dataset.view);
 });
+
+// The export button: downloads the rhizoma-view/1 document the exporter
+// builds from the stored rows -- a read-only GET, stdlib JS only, no
+// external assets.
+const exportButton = document.getElementById("export-view");
+if (exportButton) {
+  exportButton.addEventListener("click", async () => {
+    const stamp = document.getElementById("last-updated");
+    try {
+      const response = await fetch("/api/export/view");
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const text = await response.text();
+      const blob = new Blob([text], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "rhizoma-view-1.json";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      if (stamp) stamp.textContent = "export downloaded " + new Date().toLocaleTimeString();
+    } catch (error) {
+      if (stamp) stamp.textContent = "export failed: " + error.message;
+    }
+  });
+}
 
 // The live-refresh toggle: opt-in, default OFF. Checked, it re-renders the
 // active view on an interval (preserving the input state); unchecked, the
@@ -1964,6 +2093,8 @@ def _make_handler(studio_data: Any):
                     self._gaia_comparison(parsed.query)
                 elif path == "/api/retrieval-explain":
                     self._retrieval_explain(parsed.query)
+                elif path == "/api/export/view":
+                    self._send_json(studio_data.export_view())
                 else:
                     self._send_json({"error": f"no route: {path}"}, status=404)
             except GaiaError as exc:
