@@ -7,8 +7,8 @@
 //! forgetting (6.4, off by default), working-memory TTL, metamemory facts
 //! (kind H), the [`MemoryRepository`](rhizoma_domain::MemoryRepository)
 //! persistence port, the derived-index rebuild coordinator, the opt-in
-//! spreading-activation/priming surface (inert by default) and the procedural
-//! memory / success-feedback surface (explicit curation only).
+//! spreading-activation/priming surface (inert by default) and the procedural,
+//! prospective and transactive memory surfaces (explicit curation only).
 //!
 //! **Boundaries (ADR-003).** This crate depends on `domain`, `observability`,
 //! `storage`, `temporal` and `intelligence` only. It never depends on
@@ -29,9 +29,11 @@ pub mod error;
 pub mod lifecycle;
 pub mod metamemory;
 pub mod procedural_feedback;
+pub mod prospective;
 pub mod rebuild;
 pub mod repository;
 pub mod retention;
+pub mod transactive;
 
 pub use activation::{
     ActivationConfig, ActivationEdge, ActivationParams, DEFAULT_DECAY_PER_HOP,
@@ -50,8 +52,18 @@ pub use procedural_feedback::{
 };
 pub use rebuild::{DerivedIndexHook, RebuildContext, RebuildReport};
 pub use repository::StoreRepository;
+pub use prospective::{
+    Intention, IntentionDraft, IntentionStatus, ProspectiveMemory, STATUSES, TRIGGER_KINDS,
+    TriggerKind, cancel_intention, complete_intention, due_intentions, pending_intentions,
+    trigger_event, upcoming_intentions,
+};
 pub use retention::{
     DEFAULT_IMPORTANCE_FLOOR, RetentionConfig, RetentionDecision, RetentionEntry,
     RetentionPolicyEngine, RetentionReport,
 };
 pub use rhizoma_domain::RetentionClass;
+pub use transactive::{
+    KnowsRecord, OVERLAP_POINT_PER_TOKEN, SCOPE_KINDS, SCORE_CAP_POINTS, ScopeKind, ScopeSummaryRow,
+    TAG_EXACT_POINTS, TOPIC_EXACT_POINTS, TransactiveIndex, build_index, owners_for_scope_kind,
+    scope_summary, topic_holders, who_knows,
+};
