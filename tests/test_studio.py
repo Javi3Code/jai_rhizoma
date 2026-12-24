@@ -1991,3 +1991,384 @@ def test_index_html_has_the_export_download_button():
     assert "rhizoma-view-1.json" in html
     # Stdlib JS only: no external asset crept in.
     assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+# --- the observability review hardening: advisory findings R2-001/R2-002 and the
+# --- R3 studio pins (lineage review-9f70b0b6261218e0)
+#
+# Eight non-blocking advisory findings from the native review of the Studio
+# observability slice A, closed as hardening on the read-only surface: the
+# public context-builder seam (R2-001), the uniform bounded guards (R2-002),
+# the tag filter proven against the real store schema, the fake/SQL parity
+# pin, the LIKE wildcard escape pins, the live-refresh race/teardown fix, and
+# the token-share sum pinned on structurally different bundles.
+
+# -- R2-001: the studio binds the public context-builder seam -------------------------
+
+
+def test_studio_binds_the_public_context_builder_seam():
+    # The additive public seam ``item_token_share`` exists and is exported,
+    # the studio module imports no underscore name from context_builder, and
+    # the token share goes through the public function -- so a future
+    # internal refactor of context_builder cannot take the studio module down
+    # via ImportError.
+    import ast
+    import inspect
+
+    from rhizoma.context import context_builder
+
+    assert "item_token_share" in context_builder.__all__
+    item = {"id": "x", "title": "T", "content": "hello world"}
+    assert context_builder.item_token_share(item) == (
+        context_builder.estimate_tokens(
+            context_builder._render_section(item, True)
+        )
+    )
+    source = inspect.getsource(studio)
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == (
+            "rhizoma.context.context_builder"
+        ):
+            for alias in node.names:
+                assert not alias.name.startswith("_"), alias.name
+    # The context view's per-item share is the public seam itself.
+    assert studio.item_token_share is context_builder.item_token_share
+    assert "item_token_share(item)" in source
+
+
+# -- R2-002: the route's guards are uniform, with the exact messages ------------------
+
+
+def test_episodes_route_guards_are_uniform_and_their_messages_exact(tmp_path):
+    # The offset and the filter-length bounds run through the shared
+    # bounded-int / bounded-text helpers, so every 400 carries the one
+    # uniform shape -- pinned exactly here (the fold must not change any
+    # message or bound).
+    httpd, port = _serve(_data(tmp_path, rows=_many_rows(5)))
+    try:
+        expected = {
+            "offset=-1": "offset must be within 0..1000000, got -1",
+            "offset=abc": "offset must be an integer, got 'abc'",
+            "offset=1000001": "offset must be within 0..1000000, got 1000001",
+            "limit=0": "limit must be within 1..500, got 0",
+            "limit=501": "limit must be within 1..500, got 501",
+            "q=" + "x" * 257: "q is limited to 256 characters",
+            "tag=" + "y" * 257: "tag is limited to 256 characters",
+        }
+        for query, message in expected.items():
+            try:
+                _get(port, "/api/episodes?" + query)
+                assert False, f"expected a 400 for {query!r}"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400, query
+                assert json.loads(exc.read())["error"] == message, query
+        # The valid bounds still serve: offset=0 and a bounded limit.
+        status, _, body = _get(port, "/api/episodes?offset=0&limit=2")
+        assert status == 200
+        assert [row["id"] for row in json.loads(body)] == ["ep-000", "ep-001"]
+        # A maximum-length filter is accepted at the bound.
+        status, _, body = _get(port, "/api/episodes?q=" + "z" * 256)
+        assert status == 200
+        assert json.loads(body) == []
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# -- R3: the tag filter, the fake/SQL parity, and the LIKE wildcard escapes ------------
+
+def _parity_rows():
+    """The shared fixture for the parity pin and the wildcard pins: mixed
+    case, tags, a literal ``%``, a literal backslash and a literal
+    underscore, in chronological id order."""
+    return [
+        ("p-1", "Deploy Notes", "the deploy bench runs", '["deploy"]'),
+        ("p-2", "Scaling", "the scaling bench", "[]"),
+        ("p-3", "Mixed CASE", "DEPLOY mixed case", '["Deploy"]'),
+        ("p-4", "Plain", "nothing special", '["other"]'),
+        ("p-5", "Percent", "100% pure cotton", "[]"),
+        ("p-6", "Pct two", "100abc pure", "[]"),
+        ("p-7", "Slash path", "back\\slash path", "[]"),
+        ("p-8", "Plain slash", "backslash path", "[]"),
+        ("p-9", "Under", "a_c and more", "[]"),
+        ("p-10", "Under two", "abc and more", "[]"),
+    ]
+
+
+def _seed_parity_store_db(path):
+    """Seed the documented store shape with the parity fixture, directly."""
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE observations ("
+        " key TEXT PRIMARY KEY NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL,"
+        " content TEXT NOT NULL, source TEXT NOT NULL DEFAULT '',"
+        " tags TEXT NOT NULL, valid_from TEXT, salience REAL NOT NULL DEFAULT 0.0,"
+        " valence REAL NOT NULL DEFAULT 0.0, metadata TEXT NOT NULL DEFAULT '{}',"
+        " vector BLOB, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    conn.execute(f"PRAGMA user_version={studio.STORE_SCHEMA_VERSION}")
+    for index, (key, title, content, tags) in enumerate(_parity_rows()):
+        created = f"2026-01-{index + 1:02d}T00:00:00+00:00"
+        conn.execute(
+            "INSERT INTO observations (key, id, title, content, source, tags,"
+            " valid_from, salience, valence, metadata, vector, created_at,"
+            " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (key, key, title, content, "wiki", tags, None, 0.5, 0.0, "{}",
+             None, created, created),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _fake_parity_rows():
+    """The same fixture as the fake store's row dicts: the ids, titles,
+    contents and tags the SQL side stores."""
+    return [
+        {
+            "id": key,
+            "title": title,
+            "content": content,
+            "source": "wiki",
+            "tags": json.loads(tags),
+            "valid_from": None,
+            "salience": 0.5,
+            "valence": 0.0,
+            "metadata": {},
+            "created_at": f"2026-01-{index + 1:02d}T00:00:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "has_vector": False,
+        }
+        for index, (key, title, content, tags) in enumerate(_parity_rows())
+    ]
+
+
+def test_fake_store_and_sql_view_agree_on_the_same_queries(tmp_path):
+    # The fake's ``rows`` is a test seam for the provider's shape -- it
+    # lowercases in Python while the SQL view uses SQLite's ASCII LIKE
+    # folding -- so this pin runs the same q/tag/limit/offset queries through
+    # BOTH seams over the same seeded fixture and asserts identical result
+    # ids and order. Any divergence between the fake and the production SQL
+    # semantics fails here.
+    db = tmp_path / "parity.sqlite3"
+    _seed_parity_store_db(db)
+    fake = _data(tmp_path, rows=_fake_parity_rows())
+    real = studio.StudioData(
+        store=studio.SqliteStoreView(db),
+        store_path=db,
+        graph_path=tmp_path / "absent-graph.sqlite3",
+        invalidations_path=tmp_path / "absent-invalidations.json",
+        provenance_path=tmp_path / "absent-provenance.json",
+        backups_dir=tmp_path / "absent-backups",
+    )
+    queries = (
+        {},
+        {"limit": 3},
+        {"limit": 2, "offset": 2},
+        {"limit": 10, "offset": 10},
+        {"q": "deploy"},
+        {"q": "DEPLOY"},
+        {"q": "bench"},
+        {"q": "no-such-term"},
+        {"q": "100%"},
+        {"q": "100abc"},
+        {"q": "%"},
+        {"q": "back\\slash"},
+        {"q": "backslash"},
+        {"q": "a_c"},
+        {"q": "abc"},
+        {"tag": "deploy"},
+        {"tag": "Deploy"},
+        {"tag": "other"},
+        {"tag": "nope"},
+        {"q": "deploy", "tag": "deploy", "limit": 2, "offset": 1},
+        {"q": "bench", "tag": "deploy", "limit": 1},
+    )
+    for kwargs in queries:
+        fake_ids = [row["id"] for row in fake.episodes(**kwargs)]
+        real_ids = [row["id"] for row in real.episodes(**kwargs)]
+        assert fake_ids == real_ids, kwargs
+
+
+def test_like_pattern_escapes_percent_and_backslash_literals(tmp_path):
+    # ``_like_pattern`` escapes ``\\``, ``%`` and ``_``; the underscore case
+    # was already pinned, so this seeds the literal ``%`` and backslash rows
+    # and proves the escapes hold in the real SQL view (the fake agrees via
+    # the parity pin above).
+    db = tmp_path / "parity.sqlite3"
+    _seed_parity_store_db(db)
+    view = studio.SqliteStoreView(db)
+    # A literal ``%`` matches only the row that carries it: unescaped, the
+    # pattern "%100%%" would also match the "100abc" row.
+    assert [row["id"] for row in view.rows(q="100%")] == ["p-5"]
+    assert [row["id"] for row in view.rows(q="%")] == ["p-5"]
+    # A literal backslash matches only the row that carries it.
+    assert [row["id"] for row in view.rows(q="back\\slash")] == ["p-7"]
+    assert [row["id"] for row in view.rows(q="backslash")] == ["p-8"]
+    # The underscore escape stays pinned alongside (PRESERVE): "a_c" matches
+    # only the literal-underscore row, and "abc" the plain rows (p-6 carries
+    # "100abc", p-10 "abc and more").
+    assert [row["id"] for row in view.rows(q="a_c")] == ["p-9"]
+    assert [row["id"] for row in view.rows(q="abc")] == ["p-6", "p-10"]
+
+
+def test_tag_filter_runs_against_the_real_store_schema(tmp_path):
+    # The tag filter's ``EXISTS (SELECT 1 FROM json_each(tags) ...)`` runs
+    # against a database produced by the real store class (LocalStore), not
+    # only a hand-seeded table or the fake: the production schema stores tags
+    # as a JSON array and JSON1 works there.
+    import sqlite3
+
+    from local_store import LocalStore
+    from memory_stack import Observation
+
+    store = LocalStore(tmp_path / "store.sqlite3")
+    store.write(
+        [
+            Observation(
+                id="ep-tag",
+                title="Tagged",
+                content="carries the deploy tag",
+                source="wiki",
+                tags=("deploy",),
+                valid_from="2026-01-01T00:00:00+00:00",
+            ),
+            Observation(
+                id="ep-plain",
+                title="Plain",
+                content="carries no tags",
+                source="wiki",
+                tags=(),
+                valid_from="2026-01-01T00:00:00+00:00",
+            ),
+        ]
+    )
+    data = studio.StudioData(
+        store=studio.SqliteStoreView(store.path),
+        store_path=store.path,
+        graph_path=tmp_path / "absent-graph.sqlite3",
+        invalidations_path=tmp_path / "absent-invalidations.json",
+        provenance_path=tmp_path / "absent-provenance.json",
+        backups_dir=tmp_path / "absent-backups",
+    )
+    httpd, port = _serve(data)
+    try:
+        status, _, body = _get(port, "/api/episodes?tag=deploy")
+        assert status == 200
+        assert [row["id"] for row in json.loads(body)] == ["ep-tag"]
+        status, _, body = _get(port, "/api/episodes?tag=nope")
+        assert status == 200
+        assert json.loads(body) == []
+        # The production schema really stores the tags as a JSON array.
+        conn = sqlite3.connect(f"file:{store.path}?mode=ro", uri=True)
+        stored = conn.execute(
+            "SELECT tags FROM observations WHERE id = 'ep-tag'"
+        ).fetchone()[0]
+        conn.close()
+        assert json.loads(stored) == ["deploy"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# -- R3: the live-refresh race and teardown (inline JS pins, default OFF) --------------
+
+
+def test_index_html_serializes_renders_and_stops_the_refresh_timer():
+    # The inline JS serializes renders with a monotonically increasing
+    # request id (a stale response is discarded, so a slow render can never
+    # land after a newer one) and stops the interval on view navigation
+    # change and on pagehide/visibility teardown. The toggle stays default
+    # OFF.
+    html = studio.INDEX_HTML
+    # Render serialization: a request id per render, stale responses dropped.
+    assert "renderSeq" in html
+    assert "seq !== renderSeq" in html
+    # The timer stops when the page goes away or the tab is hidden.
+    assert 'window.addEventListener("pagehide", stopRefresh)' in html
+    assert '"visibilitychange"' in html
+    assert "document.hidden" in html
+    # The shared stop path clears the interval and syncs the checkbox.
+    assert "function stopRefresh" in html
+    assert "clearInterval(refreshTimer)" in html
+    # A view navigation change stops the timer before the new view renders.
+    nav_handler = html.split('nav.addEventListener("click"')[1]
+    assert "stopRefresh()" in nav_handler[: nav_handler.index("});")]
+    # Default OFF stays: the markup carries no ``checked`` attribute.
+    assert 'id="live-refresh" checked' not in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+# -- R3: the token-share sum pinned on structurally different bundles ------------------
+
+_SHARE_ROWS = [
+    {
+        "id": "dup-a",
+        "title": "Alpha",
+        "content": "identical duplicated content",
+        "source": "wiki",
+        "tags": [],
+        "valid_from": None,
+        "salience": 0.5,
+        "valence": 0.0,
+        "metadata": {},
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "updated_at": "2026-01-01T00:00:00+00:00",
+        "has_vector": False,
+    },
+    {
+        "id": "dup-b",
+        "title": "Beta",
+        "content": "identical duplicated content",
+        "source": "wiki",
+        "tags": [],
+        "valid_from": None,
+        "salience": 0.5,
+        "valence": 0.0,
+        "metadata": {},
+        "created_at": "2026-01-02T00:00:00+00:00",
+        "updated_at": "2026-01-02T00:00:00+00:00",
+        "has_vector": False,
+    },
+    {
+        "id": "solo",
+        "title": "Solo",
+        "content": "unique content here",
+        "source": "wiki",
+        "tags": [],
+        "valid_from": None,
+        "salience": 0.5,
+        "valence": 0.0,
+        "metadata": {},
+        "created_at": "2026-01-03T00:00:00+00:00",
+        "updated_at": "2026-01-03T00:00:00+00:00",
+        "has_vector": False,
+    },
+]
+
+
+def test_context_token_shares_sum_on_dropped_and_single_item_bundles(tmp_path):
+    # The shares-sum-to-tokens_used identity is pinned on structurally
+    # different bundles too: one with dropped items (a dedup duplicate) and
+    # one that packs a single item.
+    from rhizoma.context.context_builder import item_token_share
+
+    data = _data(tmp_path, rows=_SHARE_ROWS)
+    # A generous budget: the duplicate content is dropped, and the shares of
+    # the included items still sum to tokens_used exactly.
+    bundle = data.context("identical duplicated unique", max_tokens=1000)
+    assert bundle["dropped"], "the fixture must exercise a dropped item"
+    assert bundle["items"]
+    assert sum(item["tokens"] for item in bundle["items"]) == bundle["tokens_used"]
+    # A single-item bundle: a budget that fits exactly one section.
+    solo_cost = item_token_share(
+        {"id": "solo", "title": "Solo", "content": "unique content here"}
+    )
+    single = data.context("identical duplicated unique", max_tokens=solo_cost)
+    assert [item["id"] for item in single["items"]] == ["solo"]
+    assert single["dropped"]
+    assert single["tokens_used"] == solo_cost
+    assert sum(item["tokens"] for item in single["items"]) == single["tokens_used"]

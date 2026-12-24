@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
-__all__ = ["ContextBundle", "build_context", "estimate_tokens"]
+__all__ = ["ContextBundle", "build_context", "estimate_tokens", "item_token_share"]
 
 # Keys consulted, in order, for each priority dimension.
 _SCORE_KEYS = ("score", "hybrid_score", "fusion_score")
@@ -128,6 +128,20 @@ def _render_section(result: Mapping[str, Any], include_ids: bool) -> str:
     content = result.get("content") or ""
     lines.append(str(content))
     return "\n".join(lines)
+
+
+def item_token_share(item: Mapping[str, Any], include_header: bool = True) -> int:
+    """The token cost :func:`build_context` charges for one item's section.
+
+    An additive public seam (studio observability advisory R2-001): the same
+    rendering and counter ``build_context`` runs for an included item, so a
+    caller can recompute a per-item share without reaching into the module's
+    private helpers -- an internal refactor of the rendering cannot take a
+    caller down via ``ImportError``. *include_header* mirrors
+    :func:`build_context`'s ``include_ids``: when true the section carries
+    the item's ``id`` line, exactly as the bundle's own cost did.
+    """
+    return estimate_tokens(_render_section(item, include_header))
 
 
 def build_context(

@@ -108,9 +108,8 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from rhizoma.core.candidate_store import keyword_score, normalize_scope
 from rhizoma.memory.contradiction import load_invalidations, resolve_invalidations_path
 from rhizoma.context.context_builder import (
-    _render_section,
     build_context,
-    estimate_tokens,
+    item_token_share,
 )
 from rhizoma.memory.gaia import GaiaError, GaiaLockError
 from rhizoma.core.local_store import (
@@ -656,10 +655,11 @@ class StudioData:
         results.sort(key=lambda result: -result["keyword_score"])
         bundle = build_context(results, max_tokens=max_tokens)
         # Each included item carries the token cost build_context charged for
-        # its section -- the same rendering and counter the bundle ran, so
-        # the shares sum to ``tokens_used`` exactly (observability slice A).
+        # its section -- the same rendering and counter the bundle ran, through
+        # the module's public seam, so the shares sum to ``tokens_used``
+        # exactly (observability slice A; advisory R2-001).
         items = [
-            dict(item, tokens=estimate_tokens(_render_section(item, True)))
+            dict(item, tokens=item_token_share(item))
             for item in bundle.items
         ]
         return {
@@ -1458,6 +1458,11 @@ const nav = document.getElementById("nav");
 // re-render; every render stamps the last-updated time. Stdlib JS only.
 let currentView = "graph";
 let refreshTimer = null;
+// Render serialization (advisory R3-live-refresh): every bindView stamps a
+// monotonically increasing request id; a response whose id is no longer the
+// newest is stale and is discarded, so a slow render can never land after a
+// newer one.
+let renderSeq = 0;
 const REFRESH_MS = 5000;
 
 // The episode explorer's page state: the search, the tag filter and the
@@ -1772,18 +1777,23 @@ const views = {
 };
 
 function bindView(name, saved) {
+  const seq = ++renderSeq;
   currentView = name;
   for (const button of nav.querySelectorAll("button")) {
     button.classList.toggle("active", button.dataset.view === name);
   }
   main.innerHTML = '<p class="muted">loading&hellip;</p>';
   views[name]().then((html) => {
+    if (seq !== renderSeq) return;  // stale: a newer render superseded this one
     main.innerHTML = html;
     wireView(name);
     restoreState(saved);
     stampUpdated();
   })
-    .catch((error) => { main.innerHTML = '<p class="error">' + esc(error.message) + "</p>"; });
+    .catch((error) => {
+      if (seq !== renderSeq) return;
+      main.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+    });
 }
 
 function wireView(name) {
@@ -1917,7 +1927,12 @@ function wireView(name) {
 
 nav.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-view]");
-  if (button) bindView(button.dataset.view);
+  if (button) {
+    // A view navigation change stops live refresh: the timer never outlives
+    // the view it re-renders (advisory R3-live-refresh).
+    stopRefresh();
+    bindView(button.dataset.view);
+  }
 });
 
 // The export button: downloads the rhizoma-view/1 document the exporter
@@ -1951,11 +1966,28 @@ if (exportButton) {
 // active view on an interval (preserving the input state); unchecked, the
 // interval is cleared and nothing re-fetches.
 const liveBox = document.getElementById("live-refresh");
+
+// The timer lifecycle (advisory R3-live-refresh): the interval stops whenever
+// the view it re-renders goes away -- a navigation change, a page hide, or the
+// tab becoming hidden -- and the checkbox follows the real state, so a checked
+// box always means a running timer.
+function stopRefresh() {
+  if (refreshTimer !== null) { clearInterval(refreshTimer); refreshTimer = null; }
+  if (liveBox.checked) liveBox.checked = false;
+}
+
 liveBox.addEventListener("change", () => {
   if (refreshTimer !== null) { clearInterval(refreshTimer); refreshTimer = null; }
   if (liveBox.checked) {
     refreshTimer = setInterval(() => { bindView(currentView, captureState()); }, REFRESH_MS);
   }
+});
+
+// Pagehide / visibility teardown: a hidden or leaving page never keeps
+// polling the loopback server.
+window.addEventListener("pagehide", stopRefresh);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopRefresh();
 });
 
 bindView("graph");
@@ -2138,41 +2170,31 @@ def _make_handler(studio_data: Any):
 
             ``limit``/``offset`` page the rows (bounded default so the route
             never returns the whole store unbounded); ``q``/``tag`` filter
-            them. Bad values are a 400 naming the parameter -- the read-only
-            contract is untouched.
+            them. Every bound runs through the shared bounded-int /
+            bounded-text helpers (advisory R2-002), so the guards are uniform
+            and auditable; bad values are a 400 naming the parameter -- the
+            read-only contract is untouched.
             """
-            params = urllib.parse.parse_qs(query_string)
             limit = self._bounded_int(
                 query_string, "limit", DEFAULT_EPISODE_LIMIT, MAX_EPISODE_LIMIT
             )
             if limit is None:
                 return
-            raw_offset = (params.get("offset") or ["0"])[0]
+            offset = self._bounded_int(
+                query_string, "offset", 0, MAX_EPISODE_OFFSET, minimum=0
+            )
+            if offset is None:
+                return
             try:
-                offset = int(raw_offset)
-            except ValueError:
-                self._send_json(
-                    {"error": f"offset must be an integer, got {raw_offset!r}"},
-                    status=400,
+                q = self._bounded_text(
+                    query_string, "q", MAX_EPISODE_FILTER_LENGTH
                 )
-                return
-            if offset < 0 or offset > MAX_EPISODE_OFFSET:
-                self._send_json(
-                    {"error": f"offset must be within 0..{MAX_EPISODE_OFFSET}, "
-                              f"got {offset}"},
-                    status=400,
+                tag = self._bounded_text(
+                    query_string, "tag", MAX_EPISODE_FILTER_LENGTH
                 )
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
                 return
-            q = (params.get("q") or [""])[0].strip()
-            tag = (params.get("tag") or [""])[0].strip()
-            for name, value in (("q", q), ("tag", tag)):
-                if len(value) > MAX_EPISODE_FILTER_LENGTH:
-                    self._send_json(
-                        {"error": f"{name} is limited to "
-                                  f"{MAX_EPISODE_FILTER_LENGTH} characters"},
-                        status=400,
-                    )
-                    return
             self._send_json(
                 studio_data.episodes(
                     limit=limit, offset=offset, q=q or None, tag=tag or None
@@ -2180,9 +2202,19 @@ def _make_handler(studio_data: Any):
             )
 
         def _bounded_int(
-            self, query_string: str, name: str, default: int, maximum: int
+            self,
+            query_string: str,
+            name: str,
+            default: int,
+            maximum: int,
+            minimum: int = 1,
         ) -> Optional[int]:
-            """A bounded integer query parameter, or ``None`` after a 400."""
+            """A bounded integer query parameter, or ``None`` after a 400.
+
+            The one bounded-int path every route shares (advisory R2-002):
+            *minimum* defaults to 1 (a page size), and the episode offset
+            passes 0.
+            """
             raw = (urllib.parse.parse_qs(query_string).get(name) or [str(default)])[0]
             try:
                 value = int(raw)
@@ -2191,12 +2223,25 @@ def _make_handler(studio_data: Any):
                     {"error": f"{name} must be an integer, got {raw!r}"}, status=400
                 )
                 return None
-            if value < 1 or value > maximum:
+            if value < minimum or value > maximum:
                 self._send_json(
-                    {"error": f"{name} must be within 1..{maximum}, got {value}"},
+                    {"error": f"{name} must be within {minimum}..{maximum}, got {value}"},
                     status=400,
                 )
                 return None
+            return value
+
+        def _bounded_text(self, query_string: str, name: str, maximum: int) -> str:
+            """A bounded filter string, or a loud ``ValueError`` naming the
+            parameter.
+
+            The one bounded-string path the route's filters share (advisory
+            R2-002): the value is stripped, and an over-long value refuses
+            with the exact message the route served before the fold.
+            """
+            value = (urllib.parse.parse_qs(query_string).get(name) or [""])[0].strip()
+            if len(value) > maximum:
+                raise ValueError(f"{name} is limited to {maximum} characters")
             return value
 
         def _gaia_trace(self, query_string: str) -> None:
