@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The dashboard observability batch: Studio gains memory browsing with paging/filters/search, an opt-in live refresh, a token-budget visualization, a retrieval trace with scores and per-stage latency, and a read-only `rhizoma-view/1` export button |
+| [Unreleased](#unreleased) | — | The dashboard observability batch: Studio gains memory browsing with paging/filters/search, an opt-in live refresh, a token-budget visualization, a retrieval trace with scores and per-stage latency, a read-only `rhizoma-view/1` export button, hash deep-linking with a structured memory detail, a Gaia action timeline with two-step admin UX, and visual month timeline + deterministic radial graph |
 | [0.9.0](#090---2026-12-24) | 2026-12-24 | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
 | [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
 | [0.7.0](#070---2026-12-23) | 2026-12-23 | The consolidation-and-optimization release: conditional undo with a drift guard, recoverable migrations, atomic store creation and the ANN immutability contract, plus opt-in parallel embedding fan-out, rerank cache journaling and the persisted IVF ANN sidecar — defaults byte-identical, ANN stays opt-in |
@@ -43,15 +43,19 @@ The dashboard observability batch turns the Studio inspector into a real observa
 - Token-budget visualization: budget bar, per-item token share table (shares sum exactly to `tokens_used`), dropped-items list.
 - Retrieval trace panel: per-item score bar, per-term component evidence, per-item scoring latency and top-level per-stage latency; honest `has_vectors`/`vector_disclosure` line; keyword-only disclosure preserved.
 - Read-only `GET /api/export/view` serving the `rhizoma-view/1` document via the additive `export_store_rows()` seam in `memory_view_export.py` (schema id and existing export behavior untouched) plus a stdlib-JS download button.
+- Hash deep-linking (`#/<view>`, `#/episodes/<id>`, `#/provenance/<id>`, `#/why-retrieved/<query>`) with a structured memory detail panel (raw JSON behind a toggle) and provenance / retrieval cross-links.
+- Gaia action timeline: inline-SVG timestamp axis over `/api/gaia/decisions` with hover labels and an op-colored legend; quarantine rows gain restore buttons behind a confirm step; admin apply becomes two-step (read-only `GET /api/admin/gaia/preview` plan, then confirm).
+- Visual month timeline (12-month heat strip with closed-month marks, month-click filters the episodes view) and a deterministic radial graph SVG ported closed-form from the GPUI crate's layout, behind a graph/table toggle.
 
 ### Changed
 
 - `SqliteStoreView.rows` gained the paging/filter seam; the in-repo `FakeStore` mirrors the same semantics in its provider-seam pins.
-- Suite baseline moved 3882 → 3901 passed (283 subtests unchanged), 0 failed, observed at every slice and in the final spot-check.
+- Suite baseline moved 3882 → 3926 passed (283 subtests unchanged), 0 failed, observed at every slice and in the final spot-check.
 
 ### Fixed
 
 - Hardening pass closing all eight advisory findings of the slice-A review: the studio now binds the additive public `item_token_share()` seam in `context_builder` instead of private helpers; `/api/episodes` guards fold into the shared bounded helpers with byte-identical messages; the tag filter is pinned against a real LocalStore-seeded database; a 21-query parity pin ties the FakeStore seam to the real SQL view; LIKE `%`/backslash escapes are pinned; the live-refresh JS serializes renders and stops its timer on navigation/pagehide/visibility; token-share sums are pinned on dropped-items and single-item bundles too.
+- Three pre-existing inline-JS syntax errors (unescaped quotes) that made the served studio script unparseable in a browser are repaired; a pin runs `node --check` on the served script.
 
 ### Docs
 
