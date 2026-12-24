@@ -1,0 +1,554 @@
+//! Contract tests of the diagnostic and local-first verbs: `doctor`, `init`,
+//! `capabilities` and the `gaia` caretaker surface (explicit unavailability
+//! until FASE 5, no simulated caretaker action).
+
+mod common;
+
+use std::fs;
+
+use common::{Sandbox, run as rhiz_run, run_env};
+
+fn remember(sandbox: &Sandbox) {
+    let store = sandbox.store_str();
+    let run = rhiz_run(
+        sandbox,
+        &[
+            "remember",
+            "--store",
+            &store,
+            "--content",
+            "a stored record",
+            "--type",
+            "long_term",
+            "--id",
+            "mem-doctor",
+        ],
+    );
+    assert_eq!(run.code, 0, "seed failed: {}", run.stderr);
+}
+
+#[test]
+fn doctor_reports_the_resolved_provider_configuration() {
+    let sandbox = Sandbox::new("doctor");
+    let run = rhiz_run(&sandbox, &["doctor", "--no-probe"]);
+    let report = run.expect_ok();
+    assert_eq!(report["command"], "doctor");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["local_only"], false);
+    assert_eq!(report["embed"]["base_url"], "https://api.nan.builders/v1");
+    assert_eq!(report["embed"]["loopback"], false);
+    assert_eq!(report["embed"]["reachable"], serde_json::Value::Null);
+    assert_eq!(report["embed"]["detail"], "probe skipped (--no-probe)");
+    assert_eq!(report["rerank"]["loopback"], false);
+    assert_eq!(report["local_store"]["configured"], false);
+    assert!(report["issues"].as_array().is_some_and(|issues| !issues.is_empty()));
+}
+
+#[test]
+fn doctor_reports_loopback_endpoints_and_a_readable_store() {
+    let sandbox = Sandbox::new("doctor-ready");
+    remember(&sandbox);
+    let store = sandbox.store_str();
+    let run = run_env(
+        &sandbox,
+        &["doctor", "--no-probe"],
+        &[
+            ("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1"),
+            ("RHIZOMA_RERANK_BASE_URL", "http://localhost:8082/v1"),
+            ("RHIZOMA_LOCAL_STORE_PATH", &store),
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["embed"]["loopback"], true);
+    assert_eq!(report["embed"]["base_url"], "http://127.0.0.1:8082/v1");
+    assert_eq!(report["rerank"]["loopback"], true);
+    assert_eq!(report["local_store"]["configured"], true);
+    assert_eq!(report["local_store"]["source"], "env");
+    assert_eq!(report["local_store"]["available"], true);
+    assert!(
+        report["local_store"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("schema version 1")),
+        "{report}"
+    );
+}
+
+#[test]
+fn doctor_rejects_a_non_loopback_endpoint_under_the_local_only_guard() {
+    let sandbox = Sandbox::new("doctor-guard");
+    let run = run_env(
+        &sandbox,
+        &["doctor", "--no-probe"],
+        &[
+            ("RHIZOMA_LOCAL_ONLY", "1"),
+            ("RHIZOMA_EMBED_BASE_URL", "http://example.com/v1"),
+            ("RHIZOMA_RERANK_BASE_URL", "http://127.0.0.1:8082/v1"),
+        ],
+    );
+    assert_eq!(run.code, 1, "the guard rejects with exit 1");
+    let report: serde_json::Value =
+        serde_json::from_str(run.stdout.trim()).expect("the report is still emitted");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["local_only"], true);
+    assert_eq!(report["embed"]["loopback"], false);
+    assert_eq!(report["rerank"]["loopback"], true);
+    assert!(
+        run.stderr.starts_with(
+            "local-only mode (RHIZOMA_LOCAL_ONLY) requires a loopback endpoint for embed: \
+             embed_base_url is 'http://example.com/v1' (set by RHIZOMA_EMBED_BASE_URL); \
+             local-only mode accepts only localhost, 127.0.0.1 or ::1. Set \
+             RHIZOMA_EMBED_BASE_URL to a loopback endpoint, or unset RHIZOMA_LOCAL_ONLY."
+        ),
+        "the audited sentence rides on stderr verbatim: {:?}",
+        run.stderr
+    );
+    assert!(
+        report["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .any(|issue| issue.as_str().is_some_and(|issue| issue.starts_with("local-only mode"))),
+        "{report}"
+    );
+}
+
+#[test]
+fn doctor_reports_a_configured_but_unavailable_store_loudly() {
+    let sandbox = Sandbox::new("doctor-missing-store");
+    let missing = sandbox.path("absent.sqlite3");
+    let run = run_env(
+        &sandbox,
+        &["doctor", "--no-probe"],
+        &[("RHIZOMA_LOCAL_STORE_PATH", missing.to_str().expect("utf-8 path"))],
+    );
+    assert_eq!(run.code, 1);
+    let report: serde_json::Value =
+        serde_json::from_str(run.stdout.trim()).expect("the report is still emitted");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["local_store"]["configured"], true);
+    assert_eq!(report["local_store"]["available"], false);
+    assert!(run.stderr.starts_with("rhiz: "), "{:?}", run.stderr);
+    assert!(run.stderr.contains("unavailable"), "{:?}", run.stderr);
+}
+
+#[test]
+fn doctor_refuses_a_malformed_settings_file() {
+    let sandbox = Sandbox::new("doctor-malformed");
+    let bad = sandbox.write("bad.json", "{ not json");
+    let run = run_env(
+        &sandbox,
+        &["doctor", "--no-probe"],
+        &[("RHIZOMA_SETTINGS", bad.to_str().expect("utf-8 path"))],
+    );
+    let stderr = run.expect_error();
+    assert!(stderr.contains("malformed settings file"), "{stderr}");
+}
+
+#[test]
+fn init_writes_the_local_first_settings_file_and_refuses_to_overwrite() {
+    let sandbox = Sandbox::new("init");
+    let path = sandbox.path("settings/rhizoma.json");
+    let target = path.to_str().expect("utf-8 path");
+    let run = rhiz_run(&sandbox, &["init", "--path", target]);
+    let report = run.expect_ok();
+    assert_eq!(report["command"], "init");
+    assert_eq!(report["path"], target);
+    assert_eq!(report["embed"]["base_url"], "http://127.0.0.1:8082/v1");
+    assert_eq!(report["embed"]["model"], "Qwen3-Embedding-8B-4bit-DWQ");
+    assert_eq!(report["rerank"]["base_url"], "http://127.0.0.1:8082/v1");
+    assert_eq!(report["rerank"]["model"], serde_json::Value::Null);
+    assert_eq!(report["local_only"], false);
+
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("settings file")).expect("json");
+    assert_eq!(written["embedBaseUrl"], "http://127.0.0.1:8082/v1");
+    assert_eq!(written["rerankModel"], serde_json::Value::Null);
+    assert!(written.get("localOnly").is_none());
+
+    let again = rhiz_run(&sandbox, &["init", "--path", target]);
+    let stderr = again.expect_error();
+    assert!(stderr.contains("settings file already exists"), "{stderr}");
+
+    let forced = rhiz_run(&sandbox, &["init", "--path", target, "--force"]);
+    assert_eq!(forced.expect_ok()["local_only"], false);
+}
+
+#[test]
+fn init_local_only_durably_writes_the_guard_and_refuses_a_remote_endpoint() {
+    let sandbox = Sandbox::new("init-local-only");
+    let path = sandbox.path("local.json");
+    let target = path.to_str().expect("utf-8 path");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "init",
+            "--path",
+            target,
+            "--local-only",
+            "--embed-model",
+            "custom-embed",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["local_only"], true);
+    assert_eq!(report["wrote_local_only"], true);
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("settings file")).expect("json");
+    assert_eq!(written["localOnly"], true);
+    assert_eq!(written["localStorePath"], "~/.local/share/rhizoma/store.sqlite3");
+    assert_eq!(written["embedModel"], "custom-embed");
+
+    let remote_path = sandbox.path("remote.json");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "init",
+            "--path",
+            remote_path.to_str().expect("utf-8 path"),
+            "--local-only",
+            "--embed-url",
+            "http://example.com/v1",
+        ],
+    );
+    assert_eq!(run.code, 1);
+    assert!(
+        run.stderr.contains("local-only mode (RHIZOMA_LOCAL_ONLY) requires a loopback endpoint"),
+        "{:?}",
+        run.stderr
+    );
+    assert!(run.stdout.is_empty());
+    assert!(
+        !remote_path.exists(),
+        "a refused init writes no settings file before any byte"
+    );
+
+    // Without the guard the same remote endpoint is written verbatim.
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "init",
+            "--path",
+            remote_path.to_str().expect("utf-8 path"),
+            "--embed-url",
+            "http://example.com/v1",
+        ],
+    );
+    assert_eq!(run.expect_ok()["embed"]["base_url"], "http://example.com/v1");
+
+    // The guard from the environment refuses the same endpoint too.
+    let env_path = sandbox.path("env-guard.json");
+    let run = run_env(
+        &sandbox,
+        &[
+            "init",
+            "--path",
+            env_path.to_str().expect("utf-8 path"),
+            "--embed-url",
+            "http://example.com/v1",
+        ],
+        &[("RHIZOMA_LOCAL_ONLY", "1")],
+    );
+    assert_eq!(run.code, 1);
+    assert!(!env_path.exists());
+}
+
+#[test]
+fn init_refuses_a_url_carrying_a_credential() {
+    let sandbox = Sandbox::new("init-credential");
+    let path = sandbox.path("cred.json");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "init",
+            "--path",
+            path.to_str().expect("utf-8 path"),
+            "--embed-url",
+            "http://user:secretpass@example.com/v1",
+        ],
+    );
+    let stderr = run.expect_error();
+    assert!(stderr.contains("must not carry a credential"), "{stderr}");
+    assert!(!stderr.contains("secretpass"), "{stderr}");
+    assert!(!path.exists());
+}
+
+#[test]
+fn init_honours_the_settings_override_variable() {
+    let sandbox = Sandbox::new("init-env-path");
+    let path = sandbox.path("from-env.json");
+    let run = run_env(
+        &sandbox,
+        &["init"],
+        &[("RHIZOMA_SETTINGS", path.to_str().expect("utf-8 path"))],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["path"], path.to_str().expect("utf-8 path"));
+    assert!(path.is_file());
+}
+
+#[test]
+fn capabilities_reads_the_resolved_catalogue() {
+    let sandbox = Sandbox::new("capabilities");
+    let workspace = sandbox.path("workspace");
+    fs::create_dir_all(&workspace).expect("workspace dir");
+    let first = rhiz_run(
+        &sandbox,
+        &[
+            "capabilities",
+            "--workspace",
+            workspace.to_str().expect("utf-8 path"),
+        ],
+    )
+    .expect_ok();
+    assert_eq!(first["command"], "capabilities");
+    assert_eq!(first["kind"], "rhizoma-capabilities/1");
+    assert_eq!(first["offline"], true);
+    assert_eq!(first["exit_codes"]["ok"], 0);
+    assert_eq!(first["exit_codes"]["error"], 1);
+    assert_eq!(first["exit_codes"]["usage"], 2);
+    assert_eq!(first["scope"]["workspace_root"], workspace.to_str().expect("utf-8 path"));
+    let published = first["tools_published"].as_array().expect("published");
+    assert_eq!(published.len(), 6, "the six frozen tools are published by default");
+    for tool in [
+        "smart_search",
+        "find_related",
+        "build_context",
+        "prospective_due",
+        "transactive_who_knows",
+        "schema_derive",
+    ] {
+        assert!(published.iter().any(|entry| entry == tool), "{tool} is published");
+    }
+    assert!(first["denied"].as_array().is_some_and(Vec::is_empty));
+    let fingerprint = first["contract_fingerprint"].as_str().expect("fingerprint");
+    assert!(fingerprint.starts_with("crc32:"), "{fingerprint}");
+
+    let second = rhiz_run(
+        &sandbox,
+        &[
+            "capabilities",
+            "--workspace",
+            workspace.to_str().expect("utf-8 path"),
+        ],
+    )
+    .expect_ok();
+    assert_eq!(
+        first["contract_fingerprint"], second["contract_fingerprint"],
+        "the readout is deterministic for identical inputs"
+    );
+    assert_eq!(first["capabilities"], second["capabilities"]);
+}
+
+#[test]
+fn capabilities_honours_a_workspace_tool_switch() {
+    let sandbox = Sandbox::new("capabilities-switch");
+    let workspace = sandbox.path("workspace");
+    fs::create_dir_all(&workspace).expect("workspace dir");
+    fs::write(workspace.join(".rhizoma.json"), "{\"enableSmartSearch\": false}")
+        .expect("workspace settings");
+    let report = rhiz_run(
+        &sandbox,
+        &[
+            "capabilities",
+            "--workspace",
+            workspace.to_str().expect("utf-8 path"),
+        ],
+    )
+    .expect_ok();
+    assert_eq!(report["capabilities"]["smart_search"]["enabled"], false);
+    assert_eq!(report["capabilities"]["schema_derive"]["enabled"], true);
+    let denied = report["denied"].as_array().expect("denied");
+    assert!(denied.iter().any(|entry| entry == "smart_search"));
+    assert_eq!(report["tools_published"].as_array().map(Vec::len), Some(5));
+}
+
+#[test]
+fn capabilities_refuses_a_malformed_settings_file_and_a_missing_workspace() {
+    let sandbox = Sandbox::new("capabilities-bad");
+    let workspace = sandbox.path("bad-workspace");
+    fs::create_dir_all(&workspace).expect("workspace dir");
+    fs::write(workspace.join(".rhizoma.json"), "{ broken").expect("broken settings");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "capabilities",
+            "--workspace",
+            workspace.to_str().expect("utf-8 path"),
+        ],
+    );
+    let stderr = run.expect_error();
+    assert!(stderr.contains("malformed settings file"), "{stderr}");
+    assert!(stderr.contains(".rhizoma.json"), "{stderr}");
+
+    let missing = sandbox.path("absent");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "capabilities",
+            "--workspace",
+            missing.to_str().expect("utf-8 path"),
+        ],
+    );
+    let stderr = run.expect_error();
+    assert!(stderr.contains("is not a directory"), "{stderr}");
+}
+
+#[test]
+fn gaia_provision_writes_the_settings_keys_non_destructively() {
+    let sandbox = Sandbox::new("gaia-provision");
+    let path = sandbox.write("settings.json", "{\"keep\": true}");
+    let target = path.to_str().expect("utf-8 path");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "gaia",
+            "provision",
+            "--path",
+            target,
+            "--store-path",
+            "/tmp/gaia-store.sqlite3",
+            "--state-dir",
+            "/tmp/gaia-state",
+            "--batch-size",
+            "25",
+            "--schedule",
+            "0 * * * *",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["operation"], "provision");
+    assert_eq!(report["written"], true);
+    assert_eq!(report["available"], false, "the caretaker is not available in this build");
+    assert!(
+        report["reason"].as_str().is_some_and(|reason| reason.contains("FASE 5")),
+        "{report}"
+    );
+    assert!(
+        report["cron"].as_str().is_some_and(|line| line.starts_with("0 * * * *")),
+        "{report}"
+    );
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("settings")).expect("json");
+    assert_eq!(written["keep"], true, "existing keys are preserved");
+    assert_eq!(written["gaiaEnabled"], true);
+    assert_eq!(written["gaiaStorePath"], "/tmp/gaia-store.sqlite3");
+    assert_eq!(written["gaiaStateDir"], "/tmp/gaia-state");
+    assert_eq!(written["gaiaBatchSize"], 25);
+
+    // A dry run never writes.
+    let dry_path = sandbox.path("dry.json");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "gaia",
+            "provision",
+            "--path",
+            dry_path.to_str().expect("utf-8 path"),
+            "--dry-run",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["written"], false);
+    assert_eq!(report["dry_run"], true);
+    assert!(!dry_path.exists());
+}
+
+#[test]
+fn gaia_provision_refuses_a_credential_carrying_agent_url() {
+    let sandbox = Sandbox::new("gaia-provision-credential");
+    let path = sandbox.write("settings.json", "{}");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "gaia",
+            "provision",
+            "--path",
+            path.to_str().expect("utf-8 path"),
+            "--agent-base-url",
+            "http://user:supersecret@example.com/v1",
+        ],
+    );
+    let stderr = run.expect_error();
+    assert!(stderr.contains("must not carry a credential"), "{stderr}");
+    assert!(!stderr.contains("supersecret"), "{stderr}");
+    let written = fs::read_to_string(&path).expect("settings");
+    assert!(!written.contains("gaiaAgentBaseUrl"), "{written}");
+}
+
+#[test]
+fn gaia_cron_prints_a_scheduler_line_and_never_installs_it() {
+    let sandbox = Sandbox::new("gaia-cron");
+    let store = sandbox.store_str();
+    let run = rhiz_run(&sandbox, &["gaia", "cron", "--print", "--store", &store]);
+    let report = run.expect_ok();
+    assert_eq!(report["operation"], "cron");
+    assert_eq!(report["schedule"], "*/30 * * * *");
+    assert_eq!(report["installed"], false);
+    let line = report["line"].as_str().expect("line");
+    assert!(line.starts_with("*/30 * * * * "), "{line}");
+    assert!(line.contains("gaia run"), "{line}");
+    assert!(line.contains(&store), "{line}");
+    assert!(line.contains("--json"), "{line}");
+}
+
+#[test]
+fn gaia_readouts_report_an_explicit_unavailability() {
+    let sandbox = Sandbox::new("gaia-readouts");
+    let store = sandbox.store_str();
+    for (operation, extra) in [
+        ("status", vec![]),
+        ("trace", vec!["--limit", "5"]),
+        ("review", vec![]),
+    ] {
+        let mut args = vec!["gaia", operation, "--store", &store];
+        args.extend(extra);
+        let run = rhiz_run(&sandbox, &args);
+        let report = run.expect_ok();
+        assert_eq!(report["operation"], operation);
+        assert_eq!(report["available"], false, "{report}");
+        assert!(
+            report["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("FASE 5")),
+            "{report}"
+        );
+        assert_eq!(report["store"], store);
+    }
+}
+
+#[test]
+fn gaia_caretaker_operations_refuse_without_a_simulated_action() {
+    let sandbox = Sandbox::new("gaia-unavailable");
+    let store = sandbox.store_str();
+    for operation in ["run", "cure", "reorder", "purge", "restore", "expire"] {
+        let run = rhiz_run(&sandbox, &["gaia", operation, "--store", &store]);
+        let stderr = run.expect_error();
+        assert!(
+            stderr.contains("FASE 5"),
+            "{operation} reports the caretaker's unavailability: {stderr}"
+        );
+        assert!(
+            !sandbox.store.exists(),
+            "{operation} never creates or mutates a store"
+        );
+    }
+}
+
+#[test]
+fn gaia_option_values_are_validated_as_usage_errors() {
+    let sandbox = Sandbox::new("gaia-usage");
+    let store = sandbox.store_str();
+    let run = rhiz_run(&sandbox, &["gaia", "trace", "--store", &store, "--limit", "0"]);
+    let stderr = run.expect_usage();
+    assert!(stderr.contains("within 1..=200"), "{stderr}");
+    let run = rhiz_run(
+        &sandbox,
+        &["gaia", "run", "--store", &store, "--batch-size", "0"],
+    );
+    let stderr = run.expect_usage();
+    assert!(stderr.contains("--batch-size"), "{stderr}");
+    let run = rhiz_run(&sandbox, &["gaia", "status", "--store", &store, "--batch-size", "x"]);
+    let stderr = run.expect_usage();
+    assert!(stderr.contains("must be an integer"), "{stderr}");
+}
