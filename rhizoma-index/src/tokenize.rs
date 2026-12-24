@@ -1,43 +1,53 @@
 //! Deterministic Unicode-aware tokenisation.
 //!
-//! [`tokenize`] is the single tokenizer of the lexical layer. It splits text on
-//! Unicode word boundaries (`unicode-segmentation`), lowercases, folds Latin
-//! diacritics to their base letters and keeps only alphanumeric runs — the same
-//! token shape the bundled SQLite `unicode61` FTS5 tokenizer produces after
-//! diacritic removal, so the exact inverted index and the FTS5 derived table
-//! speak one vocabulary and agree on substring-safe declines.
+//! [`tokenize`] is the single tokenizer of the lexical layer. It lowercases,
+//! folds Latin diacritics to their base letters and keeps maximal runs of
+//! Unicode alphanumeric characters plus `_` — the word shape of the audited
+//! Python reference, where `dedup._WORD = re.compile(r"\w+", re.UNICODE)` and
+//! `keyword_index.TOKEN_RE = re.compile(r"[a-z0-9_]+")` both treat `_` as a
+//! word character. The exact inverted index and the FTS5 derived projection are
+//! built from these tokens and decline substrings the same way.
 //!
 //! * **Deterministic**: the same input always yields the same token vector, in
 //!   text order and keeping duplicates (positions and term frequencies depend on
 //!   the full stream, not a set).
 //! * **Tag handling**: tags are ordinary words once punctuation is stripped, so
-//!   `#Rust`, `tag:Rust` and `RUST` all tokenize to `rust`. [`normalize_tag`]
-//!   produces the canonical key used by tag facets.
+//!   `#Rust`, `tag:Rust` and `RUST` all tokenize to `rust`, and `#rust_lang`
+//!   keeps its underscore token. [`normalize_tag`] produces the canonical key
+//!   used by tag facets.
 
 use std::collections::BTreeSet;
 
-use unicode_segmentation::UnicodeSegmentation;
-
-/// Tokenizes `text` into lowercase, diacritic-folded alphanumeric tokens.
+/// Tokenizes `text` into lowercase, diacritic-folded word tokens.
 ///
-/// The token stream preserves text order and duplicates; punctuation,
-/// underscores, combining marks and whitespace are separators. Tag markers
-/// (`#tag`, `tag:value`) contribute their value as a plain token.
+/// A word is a maximal run of Unicode alphanumeric characters or `_` (Python's
+/// `\w`), folded and lowercased; the token stream preserves text order and
+/// duplicates. Punctuation, combining marks, whitespace and tag markers
+/// (`#tag`, `tag:value`) are separators that contribute their value as a plain
+/// token.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
-    for word in text.unicode_words() {
-        let lowered: String = word.chars().flat_map(char::to_lowercase).collect();
-        for part in lowered.split(|ch: char| !ch.is_alphanumeric()) {
-            if part.is_empty() {
-                continue;
-            }
-            let folded: String = part.chars().map(fold_diacritic).collect();
-            if !folded.is_empty() {
-                tokens.push(folded);
+    let mut current = String::new();
+    for ch in text.chars() {
+        for lowered in ch.to_lowercase() {
+            let folded = fold_diacritic(lowered);
+            if is_word_char(folded) {
+                current.push(folded);
+            } else if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
             }
         }
     }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
     tokens
+}
+
+/// Python's `\w` word class as used by `dedup._WORD = r"\w+"` and
+/// `keyword_index.TOKEN_RE = r"[a-z0-9_]+"`: Unicode alphanumeric or `_`.
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 /// The distinct tokens of `text`, in first-occurrence order.

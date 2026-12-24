@@ -12,7 +12,9 @@
 //! The indexed text is the record's tokenised projection (content tokens then
 //! tag tokens, joined by spaces), so FTS5 `MATCH` sees exactly the vocabulary of
 //! [`crate::tokenize`] and declines substrings the same way the in-memory index
-//! does.
+//! does. The FTS5 `unicode61` tokenizer is declared with `tokenchars '_'` so
+//! underscore identifiers (`nan_api_key`) stay one token, exactly as
+//! [`crate::tokenize`] keeps them.
 
 use std::collections::BTreeMap;
 
@@ -36,26 +38,49 @@ pub const FTS_META_TABLE: &str = "derived_fts_meta";
 const FTS_ID_MAP_TABLE: &str = "derived_fts_id_map";
 /// Generation stamp of the derived FTS5 layout.
 ///
-/// Version 2 added [`FTS_ID_MAP_TABLE`]; a legacy version 1 layout is migrated
-/// once by [`ensure_fts5_schema`] by backfilling the mapping from the FTS rows.
-pub const FTS_INDEX_VERSION: u32 = 2;
+/// * Version 2 added [`FTS_ID_MAP_TABLE`].
+/// * Version 3 declares `tokenchars '_'` so FTS5 keeps underscore identifiers
+///   (`nan_api_key`) as one token, like [`crate::tokenize`]. An older layout is
+///   migrated once by [`ensure_fts5_schema`]: the derived FTS5 table is
+///   recreated under the new tokenizer with every stored projection re-inserted
+///   at its original `rowid` (so [`FTS_ID_MAP_TABLE`] and `verify_index` stay
+///   valid) and `derived_fts_meta` records `rebuild_required = 'true'` until a
+///   full [`rebuild_from`] clears it.
+///
+/// Derived artifacts are rebuildable by ADR-007: a migrated layout whose stored
+/// projections predate the tokenizer change is only guaranteed canonical parity
+/// after [`rebuild_from`] runs against the canonical records.
+pub const FTS_INDEX_VERSION: u32 = 3;
+
+/// Metadata key holding [`FTS_INDEX_VERSION`] in [`FTS_META_TABLE`].
+const INDEX_VERSION_KEY: &str = "index_version";
+/// Metadata key flagging that a migrated layout needs a canonical rebuild.
+///
+/// Set to `'true'` by the v2 -> v3 migration and cleared to `'false'` by
+/// [`rebuild_from`].
+const REBUILD_REQUIRED_KEY: &str = "rebuild_required";
+
+/// FTS5 tokenizer declaration for [`FTS_TABLE`].
+///
+/// `unicode61 remove_diacritics 2` matches the Latin diacritic folding of
+/// [`crate::tokenize`]; `tokenchars '_'` keeps underscore identifiers such as
+/// `nan_api_key` as one token instead of splitting on `_`.
+const FTS_TOKENIZE_OPTION: &str = "'unicode61 remove_diacritics 2 tokenchars ''_'''";
 
 const FTS_SAVEPOINT: &str = "rhizoma_index_fts";
 
 /// Creates the derived FTS5 table and its metadata table when absent.
 ///
 /// Idempotent. Only `derived_fts_*` objects are created: the canonical schema
-/// stays owned by `rhizoma-storage` (ADR-003 rule 1).
+/// stays owned by `rhizoma-storage` (ADR-003 rule 1). A pre-existing layout
+/// stamped with an older [`FTS_INDEX_VERSION`] is migrated once to the current
+/// tokenizer by [`migrate_layout_to_current_version`].
 pub fn ensure_fts5_schema(conn: &Connection) -> IndexResult<()> {
+    let had_fts_table = table_exists(conn, FTS_TABLE)?;
+    let stored_version = read_stored_version(conn)?;
+
     conn.execute_batch(&format!(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS {FTS_TABLE} USING fts5(
-            record_id UNINDEXED,
-            content,
-            tags,
-            updated_at_ms UNINDEXED,
-            fingerprint UNINDEXED,
-            tokenize = 'unicode61 remove_diacritics 2'
-        );
+        "{};
         CREATE TABLE IF NOT EXISTS {FTS_META_TABLE} (
             key TEXT PRIMARY KEY NOT NULL,
             value TEXT NOT NULL
@@ -65,39 +90,120 @@ pub fn ensure_fts5_schema(conn: &Connection) -> IndexResult<()> {
             fts_rowid INTEGER NOT NULL UNIQUE
         );
         INSERT OR IGNORE INTO {FTS_META_TABLE} (key, value)
-            VALUES ('index_version', '{FTS_INDEX_VERSION}');"
+            VALUES ('{INDEX_VERSION_KEY}', '{FTS_INDEX_VERSION}');
+        INSERT OR IGNORE INTO {FTS_META_TABLE} (key, value)
+            VALUES ('{REBUILD_REQUIRED_KEY}', 'false');",
+        create_fts_table_sql()
     ))?;
-    migrate_id_map_if_needed(conn)
+
+    let current = stored_version.unwrap_or(0);
+    if had_fts_table && current < FTS_INDEX_VERSION {
+        return migrate_layout_to_current_version(conn);
+    }
+    if stored_version.is_some() && stored_version != Some(FTS_INDEX_VERSION) {
+        // The derived table was absent and has just been created under the
+        // current tokenizer, so only the stale stamp needs replacing.
+        conn.execute(
+            &format!("INSERT OR REPLACE INTO {FTS_META_TABLE} (key, value) VALUES (?1, ?2)"),
+            params![INDEX_VERSION_KEY, FTS_INDEX_VERSION.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
-/// Backfills [`FTS_ID_MAP_TABLE`] once on a legacy (version 1) derived layout.
-///
-/// Runs a single bulk `INSERT ... SELECT` over the existing FTS rows and stamps
-/// the new version, so subsequent calls observe the stored version and skip it.
-fn migrate_id_map_if_needed(conn: &Connection) -> IndexResult<()> {
+fn create_fts_table_sql() -> String {
+    format!(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS {FTS_TABLE} USING fts5(
+            record_id UNINDEXED,
+            content,
+            tags,
+            updated_at_ms UNINDEXED,
+            fingerprint UNINDEXED,
+            tokenize = {FTS_TOKENIZE_OPTION}
+        )"
+    )
+}
+
+fn read_stored_version(conn: &Connection) -> IndexResult<Option<u32>> {
+    if !table_exists(conn, FTS_META_TABLE)? {
+        return Ok(None);
+    }
     let stored: Option<String> = conn
         .query_row(
-            &format!("SELECT value FROM {FTS_META_TABLE} WHERE key = 'index_version'"),
+            &format!("SELECT value FROM {FTS_META_TABLE} WHERE key = '{INDEX_VERSION_KEY}'"),
             [],
             |row| row.get(0),
         )
         .optional()?;
-    let current = stored
-        .as_deref()
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(0);
-    if current >= FTS_INDEX_VERSION {
-        return Ok(());
-    }
+    Ok(stored.as_deref().and_then(|value| value.parse::<u32>().ok()))
+}
+
+/// Migrates a pre-v3 derived layout to the current tokenizer.
+///
+/// SQLite FTS5 stores its tokenizer configuration in the virtual table
+/// definition and cannot change it in place, so the derived [`FTS_TABLE`] (and
+/// its FTS5 shadow tables) is dropped and recreated with
+/// [`FTS_TOKENIZE_OPTION`]. Every stored projection is re-inserted with its
+/// original `rowid`, which keeps [`FTS_ID_MAP_TABLE`] valid and leaves the
+/// `verify_index` fingerprints untouched; a legacy version 1 layout without a
+/// mapping table gets it backfilled from the preserved rowids.
+///
+/// The migration never reads or writes canonical tables (ADR-003 rule 1).
+/// Because a pre-v3 layout may hold projections produced by the earlier
+/// tokenizer (before `_` became a word character), the migration records
+/// `rebuild_required = 'true'` in [`FTS_META_TABLE`]; [`rebuild_from`] restores
+/// canonical parity and clears the marker (ADR-007: derived artifacts are
+/// rebuildable). The whole migration runs inside one savepoint.
+fn migrate_layout_to_current_version(conn: &Connection) -> IndexResult<()> {
     with_savepoint(conn, || {
+        let rows = read_derived_rows(conn)?;
+        conn.execute_batch(&format!("DROP TABLE {FTS_TABLE}"))?;
+        conn.execute_batch(&create_fts_table_sql())?;
+        for (rowid, record_id, content, tags, updated_at_ms, fingerprint) in rows {
+            conn.execute(
+                &format!(
+                    "INSERT INTO {FTS_TABLE} (rowid, record_id, content, tags, updated_at_ms, fingerprint)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                ),
+                params![rowid, record_id, content, tags, updated_at_ms, fingerprint],
+            )?;
+        }
         conn.execute_batch(&format!(
             "INSERT OR IGNORE INTO {FTS_ID_MAP_TABLE} (record_id, fts_rowid)
                  SELECT record_id, rowid FROM {FTS_TABLE};
              INSERT OR REPLACE INTO {FTS_META_TABLE} (key, value)
-                 VALUES ('index_version', '{FTS_INDEX_VERSION}');"
+                 VALUES ('{INDEX_VERSION_KEY}', '{FTS_INDEX_VERSION}');
+             INSERT OR REPLACE INTO {FTS_META_TABLE} (key, value)
+                 VALUES ('{REBUILD_REQUIRED_KEY}', 'true');"
         ))?;
         Ok(())
     })
+}
+
+/// One stored derived FTS5 row:
+/// `(rowid, record_id, content, tags, updated_at_ms, fingerprint)`.
+type DerivedRow = (i64, String, String, String, i64, i64);
+
+fn read_derived_rows(conn: &Connection) -> IndexResult<Vec<DerivedRow>> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT rowid, record_id, content, tags, updated_at_ms, fingerprint
+         FROM {FTS_TABLE} ORDER BY rowid"
+    ))?;
+    let mapped = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    let mut rows = Vec::new();
+    for row in mapped {
+        rows.push(row?);
+    }
+    Ok(rows)
 }
 
 /// Indexes (or re-indexes) one canonical record in the derived FTS5 table.
@@ -186,8 +292,11 @@ pub fn rebuild_from(conn: &Connection, records: &[MemoryRecord]) -> IndexResult<
     ensure_fts5_schema(conn)?;
     with_savepoint(conn, || {
         // Bulk clear (no per-row WHERE over the UNINDEXED record_id column).
+        // A full canonical rebuild satisfies any pending rebuild requirement.
         conn.execute_batch(&format!(
-            "DELETE FROM {FTS_TABLE}; DELETE FROM {FTS_ID_MAP_TABLE};"
+            "DELETE FROM {FTS_TABLE}; DELETE FROM {FTS_ID_MAP_TABLE};
+             INSERT OR REPLACE INTO {FTS_META_TABLE} (key, value)
+                 VALUES ('{REBUILD_REQUIRED_KEY}', 'false');"
         ))?;
         let mut terms: BTreeMap<String, u32> = BTreeMap::new();
         let mut postings = 0usize;

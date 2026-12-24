@@ -7,6 +7,45 @@ use rhizoma_index::{
     IndexReport, InvertedIndex, Posting, RebuildReport, ScoredHit, TagFacet, keyword_score,
 };
 
+#[test]
+fn underscore_identifiers_index_as_one_term_and_decline_word_substrings() {
+    let records = vec![
+        record("doc-env", "definida en NAN_API_KEY del proyecto", &[], 100),
+        record("doc-other", "otro texto distinto", &[], 200),
+    ];
+    let index = InvertedIndex::build(&records);
+
+    assert_eq!(
+        index.postings("nan_api_key"),
+        &[Posting {
+            doc_id: "doc-env".to_string(),
+            term_freq: 1,
+            positions: vec![2],
+        }]
+    );
+    assert!(index.postings("nan").is_empty());
+    assert!(index.postings("api").is_empty());
+    assert!(index.postings("key").is_empty());
+
+    let hit_ids = |query: &str| -> Vec<String> {
+        index
+            .search_exact_keyword(query, None)
+            .into_iter()
+            .map(|hit| hit.doc_id)
+            .collect()
+    };
+    assert_eq!(hit_ids("NAN_API_KEY"), vec!["doc-env"]);
+    assert_eq!(hit_ids("nan_api_key"), vec!["doc-env"]);
+    assert!(
+        hit_ids("nan").is_empty(),
+        "a word inside an underscore identifier must not match"
+    );
+    assert_eq!(
+        keyword_score("NAN_API_KEY", "definida en NAN_API_KEY del proyecto"),
+        1.0
+    );
+}
+
 fn snapshot(index: &InvertedIndex) -> Vec<(String, Vec<Posting>)> {
     index
         .terms()
