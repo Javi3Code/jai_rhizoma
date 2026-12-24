@@ -32,7 +32,13 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## [Unreleased]
 
-The dashboard observability batch turns the Studio inspector into a real observability surface while keeping every hard constraint: zero dependencies, loopback-only, read-only by default, admin opt-in untouched.
+Nothing recorded yet — future waves land here.
+
+---
+
+## [0.10.0] - 2026-12-24
+
+The dashboard observability wave turns the Studio inspector into a real observability surface while keeping every hard constraint: zero dependencies, loopback-only, read-only by default, admin opt-in untouched.
 
 > **Highlight**: `/api/episodes` now pages and filters at the SQL level (`limit`/`offset`/`q`/`tag`, bounded default page of 50, max 500) with search/tag/prev/next controls in the UI; an opt-in live-refresh toggle (default OFF) re-renders the active view with a last-updated stamp; the context view shows a token-budget bar whose per-item shares sum exactly to `tokens_used` plus the dropped-items list; `/api/retrieval-explain` items carry score bars, per-term component evidence and per-stage latency (candidates/scoring/ranking) with scores and order byte-identical and an honest vector disclosure; and a read-only `GET /api/export/view` serves the `rhizoma-view/1` document through a new additive `export_store_rows()` seam with a download button in the header.
 
