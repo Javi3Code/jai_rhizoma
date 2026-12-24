@@ -1219,6 +1219,16 @@ def _cmd_export_view(args: argparse.Namespace) -> int:
                 "configured localStorePath (RHIZOMA_LOCAL_STORE_PATH or the "
                 "settings chain)"
             )
+        # A mistyped --store path must not be indistinguishable from an
+        # empty store at the CLI surface (the empty-document convention
+        # itself stays): warn loudly, and the receipt carries the additive
+        # `store_existed` key.
+        store_existed = os.path.exists(store_path)
+        if not store_existed:
+            sys.stderr.write(
+                f"warning: store {store_path} does not exist; "
+                "exporting an empty document\n"
+            )
         from studio import SqliteStoreView
 
         rows = SqliteStoreView(store_path).rows()
@@ -1243,6 +1253,7 @@ def _cmd_export_view(args: argparse.Namespace) -> int:
     }
     if store_path is not None:
         receipt["store"] = store_path
+        receipt["store_existed"] = store_existed
     _emit(receipt)
     return EXIT_OK
 

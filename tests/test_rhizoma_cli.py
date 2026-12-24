@@ -101,12 +101,15 @@ def test_export_view_store_flag_writes_the_store_document(isolated_env, tmp_path
     assert code == 0
     assert err == ""
     receipt = json.loads(out)
-    assert set(receipt) == {"out", "schema", "nodes", "edges", "store"}
+    assert set(receipt) == {
+        "out", "schema", "nodes", "edges", "store", "store_existed",
+    }
     assert receipt["out"] == str(target)
     assert receipt["schema"] == SCHEMA_ID
     assert receipt["nodes"] == 2
     assert receipt["edges"] == 0
     assert receipt["store"] == str(db)
+    assert receipt["store_existed"] is True
     document = json.loads(target.read_text(encoding="utf-8"))
     # The document the exporter wrote must re-validate through the exporter's
     # own entry point -- the round trip the GPUI host relies on.
@@ -130,6 +133,7 @@ def test_export_view_store_mode_uses_the_configured_store(
     assert err == ""
     receipt = json.loads(out)
     assert receipt["store"] == str(db)
+    assert receipt["store_existed"] is True
     assert receipt["nodes"] == 2
     document = json.loads(target.read_text(encoding="utf-8"))
     assert document["schema"] == SCHEMA_ID
@@ -185,7 +189,9 @@ def test_export_view_store_mode_html(isolated_env, tmp_path):
     receipt = json.loads(out)
     assert receipt["nodes"] == 2
     # The report keeps the same frozen keys with or without --html.
-    assert set(receipt) == {"out", "schema", "nodes", "edges", "store"}
+    assert set(receipt) == {
+        "out", "schema", "nodes", "edges", "store", "store_existed",
+    }
     assert html.is_file()
     assert "Deployment" in html.read_text(encoding="utf-8")
 
@@ -195,14 +201,37 @@ def test_export_view_store_missing_file_writes_an_empty_document(
 ):
     # The seam's documented convention (SqliteStoreView): a missing file is
     # empty and creates nothing -- the bridge writes an empty valid document
-    # and never seeds a store at the named path.
+    # and never seeds a store at the named path. A mistyped path must not
+    # look like an empty store at the CLI surface: the warning names the
+    # path, and the receipt carries the additive `store_existed` key.
     db = tmp_path / "absent.sqlite3"
     target = tmp_path / "view.json"
     code, out, err = _run(["export-view", "--out", str(target), "--store", str(db)])
     assert code == 0
+    assert "warning" in err
+    assert str(db) in err
     receipt = json.loads(out)
+    assert receipt["store_existed"] is False
     assert receipt["nodes"] == 0 and receipt["edges"] == 0
     document = json.loads(target.read_text(encoding="utf-8"))
     assert document["schema"] == SCHEMA_ID
     assert document["nodes"] == [] and document["edges"] == []
     assert not db.exists()
+
+
+def test_export_view_configured_store_missing_warns_too(
+    isolated_env, tmp_path, monkeypatch
+):
+    # The same additive warning/key on the configured-store fallback: the
+    # exit code and the empty-document convention stay unchanged.
+    absent = tmp_path / "absent.sqlite3"
+    monkeypatch.setenv("RHIZOMA_LOCAL_STORE_PATH", str(absent))
+    target = tmp_path / "view.json"
+    code, out, err = _run(["export-view", "--out", str(target)])
+    assert code == 0
+    assert "warning" in err
+    assert str(absent) in err
+    receipt = json.loads(out)
+    assert receipt["store_existed"] is False
+    assert receipt["nodes"] == 0 and receipt["edges"] == 0
+    assert not absent.exists()

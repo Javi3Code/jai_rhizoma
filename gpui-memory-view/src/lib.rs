@@ -65,7 +65,9 @@
 //!   and the populated/loading/no-match/empty states.
 //! - No network by default: the crate reads JSON from disk only. The
 //!   optional `live` feature adds the blocking HTTP loader
-//!   ([`fetch_view_document`]) for the Studio bridge; the pure modules
+//!   ([`fetch_view_document`]) for the Studio bridge — plain HTTP with
+//!   bounded connect/read timeouts and a capped response body; loopback
+//!   is the documented endpoint — while the pure modules
 //!   (model, layout, theme, state) stay network-free and build without
 //!   `ui` and without `live`.
 //! - The Python packaging surface (`pyproject.toml`, `tests/`) is untouched
@@ -81,6 +83,10 @@ pub mod theme;
 pub mod view;
 
 use std::fmt;
+#[cfg(feature = "live")]
+use std::io::Read;
+#[cfg(feature = "live")]
+use std::time::Duration;
 
 pub use layout::{
     Band, KindBand, LayoutMode, Point, Transform, Viewport, compute_layout, layout_design,
@@ -139,15 +145,144 @@ pub fn parse_view_document(json: &str) -> Result<MemoryGraphModel, LoadError> {
     MemoryGraphModel::from_json_str(json).map_err(LoadError::from)
 }
 
+/// Failure of the demo's source-flag validation: two mutually exclusive
+/// sources named together. The demo prints the message and exits 2 —
+/// mirroring the Python CLI's mutual-exclusion wording.
+#[derive(Debug, Clone)]
+pub struct UsageError {
+    pub message: String,
+}
+
+impl UsageError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+/// Validate the demo's source flags: `--url` (the live endpoint) and
+/// `--fixture` (a local document) are mutually exclusive — naming both is
+/// a usage error, never a silent precedence. Feature-independent: pure
+/// validation, no I/O.
+pub fn validate_source_flags(url: Option<&str>, fixture: Option<&str>) -> Result<(), UsageError> {
+    if url.is_some() && fixture.is_some() {
+        return Err(UsageError::new(
+            "--url and --fixture are mutually exclusive: name the live endpoint or the fixture file, not both",
+        ));
+    }
+    Ok(())
+}
+
+/// True when *url* is a plain-HTTP (`http://`) URL whose host is the local
+/// machine — `localhost`, any `127.0.0.0/8` address, or `::1`. Any other
+/// URL (remote host, another scheme, unparseable authority) is not
+/// loopback. The demo warns on non-loopback `http://` URLs: the `live`
+/// loader speaks plain HTTP (no TLS), and loopback is the documented
+/// endpoint.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    // The authority runs to the first path/query/fragment delimiter.
+    let authority = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .map_or(rest, |i| &rest[..i]);
+    // Drop userinfo (`user:pass@`), then the port.
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        // Bracketed IPv6 literal: the host is up to `]`.
+        rest.split_once(']')
+            .map_or(host_port, |(h, _)| h)
+            .to_ascii_lowercase()
+    } else {
+        host_port
+            .split_once(':')
+            .map_or(host_port, |(h, _)| h)
+            .to_ascii_lowercase()
+    };
+    host == "localhost"
+        || host == "::1"
+        || host == "0:0:0:0:0:0:0:1"
+        || host.starts_with("127.")
+}
+
+/// Bounded connect timeout for the live loader (review R3-001/R4-001): a
+/// stalling server fails the fetch instead of hanging the demo forever.
+#[cfg(feature = "live")]
+pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounded read timeout for the live loader (review R3-001/R4-001): a
+/// server that accepts and then stalls fails the fetch instead of hanging
+/// the demo forever.
+#[cfg(feature = "live")]
+pub const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Cap on the response body (review R1-unbounded-body-read): `--url`
+/// accepts any URL, so a hostile server must not be able to exhaust
+/// memory. An over-cap body is an honest [`LoadError`], never a partial
+/// document.
+#[cfg(feature = "live")]
+pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The live loader's agent: bounded connect and read timeouts applied
+/// (review R3-001/R4-001). Exposed so the timeout configuration is
+/// testable without a flaky live stall on connect.
+#[cfg(feature = "live")]
+pub fn build_agent() -> ureq::Agent {
+    agent_with_timeouts(HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT)
+}
+
+#[cfg(feature = "live")]
+fn agent_with_timeouts(connect_timeout: Duration, read_timeout: Duration) -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(connect_timeout))
+            // A server that accepts and never answers stalls on the
+            // response headers; a stalling body stalls per read. Both are
+            // bounded by the read timeout.
+            .timeout_recv_response(Some(read_timeout))
+            .timeout_per_read(Some(read_timeout))
+            .build(),
+    )
+}
+
 /// Fetch a view document over HTTP — the Studio endpoint
 /// `GET /api/export/view` — and return its raw body. Blocking; available
 /// with the `live` feature only (plain HTTP; https needs ureq's `rustls`
-/// feature). Transport failures and non-2xx answers are honest errors
-/// naming the reason: the caller renders them, never falls back to the
-/// seed fixture.
+/// feature — loopback is the documented endpoint, and the demo warns on
+/// non-loopback hosts). The connect and read timeouts are bounded
+/// ([`HTTP_CONNECT_TIMEOUT`]/[`HTTP_READ_TIMEOUT`]) and the body is
+/// capped at [`MAX_BODY_BYTES`], so a stalling or hostile server is an
+/// honest error, never a hang or an exhausted memory. Transport failures,
+/// non-2xx answers, over-cap bodies and validation failures are honest
+/// errors naming the reason: the caller renders them, never falls back to
+/// the seed fixture.
 #[cfg(feature = "live")]
 pub fn fetch_view_document(url: &str) -> Result<String, LoadError> {
-    let response = ureq::agent()
+    fetch_view_document_with_limits(url, HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, MAX_BODY_BYTES)
+}
+
+/// [`fetch_view_document`] with the timeouts and body cap as parameters —
+/// the seam the tests use to pin the over-cap and timeout paths over a
+/// real listener without a 64 MiB payload or a 30-second wait.
+#[cfg(feature = "live")]
+pub fn fetch_view_document_with_limits(
+    url: &str,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    max_body_bytes: u64,
+) -> Result<String, LoadError> {
+    let agent = agent_with_timeouts(connect_timeout, read_timeout);
+    let response = agent
         .get(url)
         .call()
         .map_err(|e| LoadError::new(format!("GET {url}: {e}")))?;
@@ -157,7 +292,19 @@ pub fn fetch_view_document(url: &str) -> Result<String, LoadError> {
             "GET {url}: unexpected status {status}"
         )));
     }
+    // Bounded read (review R1-unbounded-body-read): one byte past the cap
+    // is enough to know the body is over it; the over-cap answer is an
+    // honest error, never a truncated document.
     let mut body = response.into_body();
-    body.read_to_string()
-        .map_err(|e| LoadError::new(format!("GET {url}: reading body: {e}")))
+    let mut reader = body.as_reader().take(max_body_bytes.saturating_add(1));
+    let mut text = String::new();
+    reader
+        .read_to_string(&mut text)
+        .map_err(|e| LoadError::new(format!("GET {url}: reading body: {e}")))?;
+    if text.len() as u64 > max_body_bytes {
+        return Err(LoadError::new(format!(
+            "GET {url}: response body exceeds the {max_body_bytes}-byte limit"
+        )));
+    }
+    Ok(text)
 }

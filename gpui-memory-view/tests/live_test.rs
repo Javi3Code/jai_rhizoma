@@ -8,8 +8,12 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
+use std::time::Duration;
 
-use rhizoma_view::{MemoryGraphModel, fetch_view_document, parse_view_document};
+use rhizoma_view::{
+    HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, MAX_BODY_BYTES, MemoryGraphModel, build_agent,
+    fetch_view_document, fetch_view_document_with_limits, parse_view_document,
+};
 
 const FIXTURE: &str = include_str!("../fixtures/sample-graph.json");
 
@@ -78,4 +82,66 @@ fn invalid_json_body_is_an_honest_error() {
         err.message.contains("invalid memory graph"),
         "unexpected message: {err}"
     );
+}
+
+/// The timeout/cap constants are the documented ones and the agent
+/// builder applies them (configuration-level pin: a live connect-stall
+/// test would need a blackholed address and is environment-dependent,
+/// so the connect timeout is pinned here while the read timeout gets the
+/// functional stall test below).
+#[test]
+fn timeout_and_cap_constants_are_the_documented_ones() {
+    assert_eq!(HTTP_CONNECT_TIMEOUT, Duration::from_secs(10));
+    assert_eq!(HTTP_READ_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(MAX_BODY_BYTES, 64 * 1024 * 1024);
+    let agent = build_agent();
+    let url = serve("HTTP/1.1 200 OK", FIXTURE.as_bytes());
+    let response = agent.get(&url).call().expect("built agent fetches");
+    assert!(response.status().is_success());
+}
+
+/// A server that accepts and then stalls past the read timeout is an
+/// honest timeout error — the demo never hangs forever.
+#[test]
+fn stalling_server_hits_the_read_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let url = format!("http://{}/api/export/view", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        // Accept, stall past the client's read timeout, then answer. The
+        // write may fail once the client gives up; that is the point.
+        thread::sleep(Duration::from_secs(2));
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    });
+    let err = fetch_view_document_with_limits(
+        &url,
+        Duration::from_millis(500),
+        Duration::from_millis(250),
+        MAX_BODY_BYTES,
+    )
+    .expect_err("stalled server times out");
+    assert!(err.message.contains("timeout"), "unexpected message: {err}");
+}
+
+/// A body over the cap is an honest error naming the cap; a body at or
+/// under the cap loads (the cap is a parameter, so the over-cap path is
+/// pinned over the real listener without a 64 MiB payload).
+#[test]
+fn oversized_body_is_an_honest_error() {
+    let big = vec![b'a'; 200];
+    let over_url = serve("HTTP/1.1 200 OK", &big);
+    let err =
+        fetch_view_document_with_limits(&over_url, HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, 64)
+            .expect_err("200-byte body over a 64-byte cap is an error");
+    assert!(err.message.contains("64"), "unexpected message: {err}");
+    // The same bytes under the cap load fine.
+    let under_url = serve("HTTP/1.1 200 OK", &big);
+    let doc = fetch_view_document_with_limits(
+        &under_url,
+        HTTP_CONNECT_TIMEOUT,
+        HTTP_READ_TIMEOUT,
+        200,
+    )
+    .expect("a 200-byte body under a 200-byte cap loads");
+    assert_eq!(doc.len(), 200);
 }

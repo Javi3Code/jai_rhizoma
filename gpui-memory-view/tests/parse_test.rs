@@ -5,7 +5,8 @@
 //! semantics (`rhizoma-view/1`, legacy `jai-memory-view/1` accepted).
 
 use rhizoma_view::{
-    LEGACY_SCHEMA_ID, LoadError, MemoryGraphModel, SCHEMA_ID, parse_view_document,
+    LEGACY_SCHEMA_ID, LoadError, MemoryGraphModel, SCHEMA_ID, is_loopback_url, parse_view_document,
+    validate_source_flags,
 };
 
 const FIXTURE: &str = include_str!("../fixtures/sample-graph.json");
@@ -103,4 +104,47 @@ fn validation_errors_are_the_models_existing_ones() {
 fn load_error_displays_the_reason() {
     let err = LoadError::from(MemoryGraphModel::from_json_str("{").unwrap_err());
     assert!(err.to_string().contains("invalid memory graph"));
+}
+
+/// `--url` and `--fixture` are mutually exclusive (the demo's usage error,
+/// exit 2 — never a silent precedence); either alone, or neither, is fine.
+#[test]
+fn validate_source_flags_rejects_url_and_fixture_together() {
+    let err = validate_source_flags(Some("http://127.0.0.1:1/api/export/view"), Some("graph.json"))
+        .expect_err("both sources named is a usage error");
+    assert!(
+        err.message.contains("mutually exclusive"),
+        "unexpected message: {err}"
+    );
+    assert!(validate_source_flags(Some("http://127.0.0.1:1/x"), None).is_ok());
+    assert!(validate_source_flags(None, Some("graph.json")).is_ok());
+    assert!(validate_source_flags(None, None).is_ok());
+}
+
+/// Loopback detection for the plain-HTTP warning: `localhost`, `127.0.0.0/8`
+/// and `::1` are loopback; a remote host, another scheme, or an
+/// unparseable authority is not.
+#[test]
+fn is_loopback_url_pins_the_documented_endpoints() {
+    for url in [
+        "http://127.0.0.1:8080/api/export/view",
+        "http://127.1.2.3/x",
+        "http://localhost/x",
+        "http://LOCALHOST:80/x",
+        "http://[::1]:80/x",
+    ] {
+        assert!(is_loopback_url(url), "expected loopback: {url}");
+    }
+    for url in [
+        "http://10.0.0.5/x",
+        "http://example.com",
+        "http://128.0.0.1/x",
+        "https://127.0.0.1/x",
+        "ftp://127.0.0.1/x",
+        "http:///x",
+        "not a url",
+        "",
+    ] {
+        assert!(!is_loopback_url(url), "expected non-loopback: {url}");
+    }
 }

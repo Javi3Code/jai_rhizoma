@@ -17,8 +17,11 @@
 //! The demo owns the window chrome only; the view owns header, rail,
 //! canvas, inspector, timeline and status bar. Closing the last window
 //! quits. States are data-driven: `--state` forces an initial display
-//! state. A live-load failure (`--url`) prints the reason and exits —
-//! the demo never silently falls back to the seed fixture. `nomatch`/`empty`
+//! state. `--url` and `--fixture` are mutually exclusive (a usage error,
+//! exit 2 — never a silent precedence). A live-load failure (`--url`)
+//! prints the reason and exits — the demo never silently falls back to
+//! the seed fixture; a non-loopback `--url` host also draws a loud stderr
+//! warning that the transport is plain HTTP (no TLS). `nomatch`/`empty`
 //! are also reachable in-app through the search box and an empty fixture.
 
 use gpui_kit::*;
@@ -151,13 +154,30 @@ fn load_from_fixture(fixture: Option<&str>) -> MemoryGraphModel {
 fn main() {
     let args = parse_args();
     #[cfg(feature = "live")]
+    if let Err(e) =
+        rhizoma_view::validate_source_flags(args.url.as_deref(), args.fixture.as_deref())
+    {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
+    #[cfg(feature = "live")]
     let model = match args.url.as_deref() {
-        Some(url) => rhizoma_view::fetch_view_document(url)
-            .and_then(|doc| rhizoma_view::parse_view_document(&doc))
-            .unwrap_or_else(|e| {
-                eprintln!("error loading {url}: {e}");
-                std::process::exit(1);
-            }),
+        Some(url) => {
+            // Plain HTTP only (no TLS dependency): a non-loopback host is
+            // loud about it; loopback is the documented endpoint and stays
+            // silent.
+            if !rhizoma_view::is_loopback_url(url) {
+                eprintln!(
+                    "warning: {url} is not a loopback endpoint — the `live` loader speaks plain HTTP (no TLS); loopback (127.0.0.1/localhost) is the documented endpoint"
+                );
+            }
+            rhizoma_view::fetch_view_document(url)
+                .and_then(|doc| rhizoma_view::parse_view_document(&doc))
+                .unwrap_or_else(|e| {
+                    eprintln!("error loading {url}: {e}");
+                    std::process::exit(1);
+                })
+        }
         None => load_from_fixture(args.fixture.as_deref()),
     };
     #[cfg(not(feature = "live"))]
