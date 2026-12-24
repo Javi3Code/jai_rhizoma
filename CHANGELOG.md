@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | Nothing recorded yet — future waves land here |
+| [Unreleased](#unreleased) | — | The dashboard observability batch: Studio gains memory browsing with paging/filters/search, an opt-in live refresh, a token-budget visualization, a retrieval trace with scores and per-stage latency, and a read-only `rhizoma-view/1` export button |
 | [0.9.0](#090---2026-12-24) | 2026-12-24 | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
 | [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
 | [0.7.0](#070---2026-12-23) | 2026-12-23 | The consolidation-and-optimization release: conditional undo with a drift guard, recoverable migrations, atomic store creation and the ANN immutability contract, plus opt-in parallel embedding fan-out, rerank cache journaling and the persisted IVF ANN sidecar — defaults byte-identical, ANN stays opt-in |
@@ -32,7 +32,30 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## [Unreleased]
 
-Nothing recorded yet — future waves land here.
+The dashboard observability batch turns the Studio inspector into a real observability surface while keeping every hard constraint: zero dependencies, loopback-only, read-only by default, admin opt-in untouched.
+
+> **Highlight**: `/api/episodes` now pages and filters at the SQL level (`limit`/`offset`/`q`/`tag`, bounded default page of 50, max 500) with search/tag/prev/next controls in the UI; an opt-in live-refresh toggle (default OFF) re-renders the active view with a last-updated stamp; the context view shows a token-budget bar whose per-item shares sum exactly to `tokens_used` plus the dropped-items list; `/api/retrieval-explain` items carry score bars, per-term component evidence and per-stage latency (candidates/scoring/ranking) with scores and order byte-identical and an honest vector disclosure; and a read-only `GET /api/export/view` serves the `rhizoma-view/1` document through a new additive `export_store_rows()` seam with a download button in the header.
+
+### Added
+
+- Studio memory browsing: SQL-level paging and filters on `/api/episodes` (escaped `LIKE` for `q`, `json_each` exact-tag match, `LIMIT`/`OFFSET`), bounded default page, search/tag/prev/next UI controls.
+- Opt-in live-refresh toggle with last-updated stamp (default OFF, stdlib JS only).
+- Token-budget visualization: budget bar, per-item token share table (shares sum exactly to `tokens_used`), dropped-items list.
+- Retrieval trace panel: per-item score bar, per-term component evidence, per-item scoring latency and top-level per-stage latency; honest `has_vectors`/`vector_disclosure` line; keyword-only disclosure preserved.
+- Read-only `GET /api/export/view` serving the `rhizoma-view/1` document via the additive `export_store_rows()` seam in `memory_view_export.py` (schema id and existing export behavior untouched) plus a stdlib-JS download button.
+
+### Changed
+
+- `SqliteStoreView.rows` gained the paging/filter seam; the in-repo `FakeStore` mirrors the same semantics in its provider-seam pins.
+- Suite baseline moved 3882 → 3901 passed (283 subtests unchanged), 0 failed, observed at every slice and in the final spot-check.
+
+### Fixed
+
+- Nothing user-visible; the batch is additive on the read-only surface.
+
+### Docs
+
+- The master skill gained the «Local installation workflow (full power, with or without Engram)» section: install, keyless local-inference preset, full-power opt-in knobs (`RHIZOMA_ANN`, `RHIZOMA_KEYWORD_INDEX`, `RHIZOMA_ENGRAM_BOUND`, `RHIZOMA_EMBED_PARALLEL`), verification chain and the loopback-is-not-authentication note.
 
 ---
 
