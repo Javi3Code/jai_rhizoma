@@ -64,14 +64,11 @@ def should_use_semantics(
     if len(keyword_scores) <= 1:
         return False
 
-    # Calculate margin: top_score - mean(all_others)
     sum_others = sum(keyword_scores) - top_score
     mean_others = sum_others / (len(keyword_scores) - 1)
-    
+
     margin = top_score - mean_others
-    
-    # Rule: Use semantics if (top_score is low) OR (margin is low)
-    # We want to stick to keyword if (top_score is high) AND (margin is high).
+
     is_confident = (top_score >= min_top_score) and (margin >= min_margin)
     
     return not is_confident

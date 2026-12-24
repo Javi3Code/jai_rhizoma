@@ -44,8 +44,7 @@ class MemoryFactors:
     The instant comes from the candidate's ``_temporal`` projection (``updated_at``
     first, then ``created_at``) and falls back to the pre-existing bare
     ``timestamp`` key, so an older caller keeps its numbers. Without any of them
-    the factor is neutral — which was the whole bug: the projection did not exist,
-    so every real candidate took that branch and the decay never ran.
+    the factor is neutral.
 
     ``trust_weight`` in ``[0, 1]`` interpolates the *effective* half-life:
 
@@ -54,13 +53,12 @@ class MemoryFactors:
     so ``trust_weight=0.0`` (the default) ignores ``trust`` entirely and
     reproduces the pre-existing numbers exactly, while ``1.0`` spans from a
     collapsed half-life at ``trust=0.0`` to twice the configured value at
-    ``trust=1.0``. ``trust`` defaults to ``0.0`` when the item carries none, which
-    only matters once ``trust_weight`` is non-zero.
+    ``trust=1.0``. ``trust`` defaults to ``0.0`` when the item carries none.
 
-    The clock is injectable because reading it inside ``boost`` gave every item of
-    one search its own instant: the decay could not be pinned by a test, and two
-    runs over the same data could legitimately order differently. ``now`` is
-    resolved once per search (``SmartRetrieval.smart_search``) and passed down.
+    The clock is injectable so one search resolves a single instant: reading it
+    inside ``boost`` gave every item its own instant and made the decay
+    unpinnable by tests. ``now`` is resolved once per search
+    (``SmartRetrieval.smart_search``) and passed down.
     """
 
     def __init__(
@@ -96,10 +94,8 @@ class MemoryFactors:
         if isinstance(ts, (int, float)):
             return float(ts)
         try:
-            # Try ISO format
             return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
         except (ValueError, TypeError):
-            # Fallback to epoch if it's a numeric string
             try:
                 return float(ts)
             except (ValueError, TypeError):
@@ -171,5 +167,4 @@ class MemoryFactors:
         else:
             factor = math.pow(0.5, max(0.0, days_old) / effective_half_life)
 
-        # The documented invariant: 0 <= boost <= 1, whatever the metadata said.
         return max(0.0, min(1.0, factor))

@@ -284,10 +284,8 @@ class EngramSource:
             return False
         
         try:
-            # Try to open in read-only mode
             conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
             cursor = conn.cursor()
-            # Check if 'observations' table exists
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='observations';")
             if not cursor.fetchone():
                 return False
@@ -303,7 +301,6 @@ class EngramSource:
         
         try:
             conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
-            # Set row_factory to access columns by name
             conn.row_factory = lambda cursor, row: {
                 col[0]: row[idx] for idx, col in enumerate(cursor.description)
             }

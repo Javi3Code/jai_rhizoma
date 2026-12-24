@@ -683,7 +683,6 @@ def write_compact_archive(log_path: Any, keep_days: int = 30,
     # Truncate the live log: its content is now archived.
     with open(path, "w", encoding="utf-8") as f:
         f.write("")
-    # Purge stale archives.
     if keep_days >= 0:
         cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
         prefix = f"{stem}.compact."

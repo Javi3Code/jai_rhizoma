@@ -16,22 +16,13 @@ Shape, and why each piece is here:
   always yields the same output, byte for byte, so a migration run is
   reproducible and diffable. ``hashlib`` (stable, unlike the salted builtin
   ``hash()``) derives the id when the external record carries none.
-* **Tag slugs reuse ``candidate_store.normalize_tag_slug``.** It is importable
-  from the same package and is the canonical slug shared by the transactive
-  tag surface and the derived ``#tag`` facet index; reusing it guarantees a
-  migrated tag matches the same ``#tag`` queries a native tag would. The
-  fallback local slug function below exists only for the (unshipped) case of
-  this module being used outside the package; the import is preferred and
-  documented as the choice.
-* **Batch collapse reuses ``dedup``.** ``find_duplicates`` proposes and decides
-  near-duplicate paraphrases with the same MinHash/LSH/jaccard rule the
-  retrieval pool uses; the migration layer only decides *which* member of a
-  group survives (the newer ``valid_from``, ties to the later arrival) and
-  reports the rest.
+* **Canonical reuse.** Tag slugs go through ``candidate_store.normalize_tag_slug``
+  and near-duplicate collapse through ``dedup.find_duplicates`` — the same
+  rules the retrieval pool uses, so a migrated tag or paraphrase cannot
+  disagree with a later native search (see ``_slug_tags`` and ``adapt_batch``).
 * **Invalidation, never deletion.** A superseded record is not dropped: it is
   returned in the ``invalidated`` list with its full adapted record and a
-  contradiction-shaped entry (``kind``/``superseded_by``), mirroring
-  ``contradiction.invalidations_from_decisions`` conceptually. The sidecar I/O
+  contradiction-shaped entry (``kind``/``superseded_by``). The sidecar I/O
   stays out of this module; the caller decides how to persist the marks.
 * **Defensive by contract.** Unknown keys ride into ``metadata`` and never
   raise; the only refusal is a record with no content

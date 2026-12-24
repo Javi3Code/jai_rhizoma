@@ -502,9 +502,8 @@ class NaNProvider(Provider):
         if not texts:
             return []
 
-        # API accepts arrays, but we chunk to be safe if needed (though 32K
-        # input is large). The chunk geometry is fixed: the parallel knob
-        # changes *who* sends a chunk, never *how many* chunks exist.
+        # The chunk geometry is fixed: the parallel knob changes *who* sends a
+        # chunk, never *how many* chunks exist.
         bounds = [
             (start, min(start + EMBED_CHUNK_SIZE, len(texts)))
             for start in range(0, len(texts), EMBED_CHUNK_SIZE)
@@ -559,7 +558,7 @@ class NaNProvider(Provider):
     def rerank(self, query: str, docs: List[str]) -> List[Dict[str, Any]]:
         if not docs:
             return []
-        
+
         body = {
             "model": self.rerank_model,
             "query": query,
@@ -574,7 +573,7 @@ class NaNProvider(Provider):
             capability="rerank",
         )
 
-        # Parsing tolerance: accept 'results' or 'data', each item with 'index'/'document_index' 
+        # Parsing tolerance: accept 'results' or 'data', each item with 'index'/'document_index'
         # and a score under 'relevance_score'/'score'.
         results_raw = resp.get("results") or resp.get("data")
         if not results_raw:
@@ -583,10 +582,9 @@ class NaNProvider(Provider):
         parsed_results = []
         if isinstance(results_raw, list):
             for item in results_raw:
-                # Extract index and score
                 idx = item.get("index") if item.get("index") is not None else item.get("document_index")
                 score = item.get("relevance_score") if item.get("relevance_score") is not None else item.get("score")
-                
+
                 if idx is not None and score is not None:
                     parsed_results.append({"index": int(idx), "score": float(score)})
         
@@ -634,13 +632,14 @@ class NaNProvider(Provider):
 
 
 class KeywordProvider(Provider):
-    """
-    Fallback: keyword-based similarity (pure Python, no deps).
-    Uses weighted word overlap for similarity scoring.
+    """Null fallback provider: no usable vectors, no rerank scores.
+
+    It exists so the semantic layer stays selectable and then bypassed: the
+    retrieval path falls back to keyword ordering when this provider is in
+    play, and no behaviour depends on the vectors it returns.
     """
 
     def _tokenize(self, text: str) -> set[str]:
-        # Simple tokenizer: lowercase, alphanumeric only
         import re
         return set(re.findall(r"\w+", text.lower()))
 
@@ -649,14 +648,9 @@ class KeywordProvider(Provider):
     ) -> List[List[float]]:
         # The role is accepted and ignored: this provider produces no vectors, so
         # there is no text to instruct. It stays in the signature so the two
-        # providers remain interchangeable.
-        #
-        # KeywordProvider doesn't return dense vectors. 
-        # Returning sparse-like representation or empty is tricky for cosine sim.
-        # However, the SmartRetrieval class will handle the logic.
-        # For consistency with the interface, we might return a dummy/constant vector 
-        # but semantic search will be bypassed if this provider is used.
-        # Instead, we'll use this as a "null" embedding provider.
+        # providers remain interchangeable. The constant zero vector is a null
+        # embedding: cosine over it carries no signal, and the retrieval path
+        # bypasses the semantic layer when this provider is used.
         return [[0.0] * 4096 for _ in texts]
 
     def rerank(self, query: str, docs: List[str]) -> List[Dict[str, Any]]:
@@ -731,12 +725,12 @@ class OpenAIProvider(Provider):
         return [data.embedding for data in resp.data]
 
     def rerank(self, query: str, docs: List[str]) -> List[Dict[str, Any]]:
-        # OpenAI doesn't have a native rerank endpoint in the standard SDK common usage, 
-        # but many providers do. We'll implement if rerank_model is set via generic POST.
+        # OpenAI has no native rerank endpoint in the standard SDK; this is a
+        # generic fallback for OpenAI-compatible rerankers, used only when a
+        # rerank_model is set.
         if not self.rerank_model:
             return []
-        
-        # Note: This is a fallback implementation for OpenAI-compatible rerankers
+
         import urllib.request
         import json
         url = f"{self.base_url}/rerank"

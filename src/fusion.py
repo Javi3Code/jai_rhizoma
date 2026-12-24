@@ -21,9 +21,7 @@ class RRFFusion:
         self.k = k
 
     def fuse(self, keyword_scores: List[float], semantic_scores: List[float], rerank_scores: List[float]) -> List[float]:
-        """
-        Returns RRF scores. Note: RRF is rank-based.
-        """
+        """Returns RRF scores: ``1 / (k + rank)`` summed over the signals that carry one."""
         n = len(keyword_scores)
         if n == 0:
             return []
