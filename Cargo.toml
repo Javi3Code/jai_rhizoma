@@ -12,7 +12,10 @@ members = [
     "rhizoma-ai",
     "rhizoma-memory",
     "rhizoma-retrieval",
-    "rhizoma-context"
+    "rhizoma-context",
+    "rhizoma-server",
+    "rhizoma-mcp",
+    "rhizoma-cli"
 ]
 exclude = ["gpui-memory-view", "fuzz"]
 default-members = [
@@ -27,7 +30,10 @@ default-members = [
     "rhizoma-ai",
     "rhizoma-memory",
     "rhizoma-retrieval",
-    "rhizoma-context"
+    "rhizoma-context",
+    "rhizoma-server",
+    "rhizoma-mcp",
+    "rhizoma-cli"
 ]
 
 [workspace.package]

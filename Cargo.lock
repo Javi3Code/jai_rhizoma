@@ -715,6 +715,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhizoma-cli"
+version = "0.1.0"
+dependencies = [
+ "rhizoma-domain",
+ "rhizoma-observability",
+ "rhizoma-server",
+ "rhizoma-storage",
+ "serde_json",
+]
+
+[[package]]
 name = "rhizoma-context"
 version = "0.1.0"
 dependencies = [
@@ -782,6 +793,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhizoma-mcp"
+version = "0.1.0"
+dependencies = [
+ "rhizoma-context",
+ "rhizoma-domain",
+ "rhizoma-memory",
+ "rhizoma-observability",
+ "rhizoma-retrieval",
+ "rhizoma-server",
+ "rhizoma-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "rhizoma-memory"
 version = "0.1.0"
 dependencies = [
@@ -823,6 +851,28 @@ dependencies = [
  "rhizoma-vector",
  "serde",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "rhizoma-server"
+version = "0.1.0"
+dependencies = [
+ "rhizoma-ai",
+ "rhizoma-context",
+ "rhizoma-domain",
+ "rhizoma-graph",
+ "rhizoma-index",
+ "rhizoma-intelligence",
+ "rhizoma-memory",
+ "rhizoma-observability",
+ "rhizoma-retrieval",
+ "rhizoma-storage",
+ "rhizoma-temporal",
+ "rhizoma-vector",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

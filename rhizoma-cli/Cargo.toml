@@ -1,0 +1,25 @@
+[package]
+name = "rhizoma-cli"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "rhiz"
+path = "src/main.rs"
+
+# Audited legacy alias: the same binary under its pre-rename name.
+[[bin]]
+name = "jai-ctx"
+path = "src/main.rs"
+
+[dependencies]
+rhizoma-domain = { path = "../rhizoma-domain" }
+rhizoma-observability = { path = "../rhizoma-observability" }
+rhizoma-server = { path = "../rhizoma-server" }
+rhizoma-storage = { path = "../rhizoma-storage" }
+serde_json = { workspace = true }
+
+[lints.cargo]
+unused_dependencies = "allow"
