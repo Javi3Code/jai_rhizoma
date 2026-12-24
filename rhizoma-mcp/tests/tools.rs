@@ -418,6 +418,40 @@ fn find_related_returns_ranked_neighbourhood_rows_with_frozen_keys() {
 }
 
 #[test]
+fn find_related_returns_ranked_rows_with_similarity_desc() {
+    let harness = Harness::plain();
+    harness.seed("1", "git worktree isolation notes");
+    harness.seed("2", "worktree dataset isolation");
+    harness.seed("3", "worktree unrelated jargon");
+
+    let response = harness.call(1, "find_related", json!({"obs_id": 1}));
+    let rows = harness.payload(&response);
+    let rows = rows
+        .as_array()
+        .unwrap_or_else(|| panic!("find_related returns the ranked array: {rows}"));
+    assert!(!rows.is_empty(), "ranked rows are returned: {rows:?}");
+    for row in rows {
+        assert_eq!(
+            sorted_keys(row),
+            ["content", "id", "similarity", "title"],
+            "row keys: {row}"
+        );
+        assert!(row["id"].is_string(), "{row}");
+        assert!(row["title"].is_string(), "{row}");
+        assert!(row["content"].is_string(), "{row}");
+        assert!(row["similarity"].as_f64().is_some(), "{row}");
+    }
+    let scores: Vec<f64> = rows
+        .iter()
+        .map(|row| row["similarity"].as_f64().expect("numeric similarity"))
+        .collect();
+    assert!(
+        scores.windows(2).all(|pair| pair[0] >= pair[1]),
+        "similarity descending: {scores:?}"
+    );
+}
+
+#[test]
 fn find_related_degrades_to_the_empty_list_and_never_fabricates_rows() {
     let harness = Harness::plain();
     harness.seed("1", "git worktree isolation notes");

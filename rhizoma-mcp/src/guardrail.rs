@@ -34,6 +34,14 @@
 //! the payload; `strip` replaces every matched span with [`STRIP_TOKEN`];
 //! `flag` never alters the text.
 //!
+//! **Controlled vocabulary stays verbatim.** A whole-payload guard walks every
+//! string field, but the system-controlled identifier, closed-enum and
+//! structural-metadata keys listed in [`CONTROLLED_KEYS`] are never rewritten
+//! under any mode: they are still scanned for findings, while only untrusted
+//! content fields (`content`, `title`, `gist`, `text`, …) are fenced or
+//! redacted. This keeps the frozen vocabulary contracts (`id`,
+//! `degraded_reason`, `provider`, `tier`, …) intact.
+//!
 //! **Inert by default.** Importing this module reads no environment, writes no
 //! file and performs no work; every scan happens inside an explicit call.
 
@@ -68,6 +76,41 @@ pub const MODES: [&str; 3] = ["flag", "wrap", "strip"];
 /// The bound on a flag's excerpt: the matched text, truncated to this many
 /// characters.
 pub const EXCERPT_LIMIT: usize = 120;
+
+/// The closed set of system-controlled identifier, closed-enum and structural
+/// metadata keys that [`guard_result`] scans for findings but never rewrites
+/// under any mode.
+///
+/// Wrapping these keys would break frozen vocabulary contracts: a client
+/// compares `id`, `degraded_reason`, `provider`, `tier`, `plan_id`, `status`,
+/// `kind`, `schema_version` and the other names below verbatim. Every string
+/// field outside this set is untrusted content and stays sanitized.
+pub const CONTROLLED_KEYS: [&str; 24] = [
+    "id",
+    "obs_id",
+    "owner",
+    "provider",
+    "tier",
+    "degraded_reason",
+    "plan_id",
+    "status",
+    "kind",
+    "layer",
+    "source",
+    "source_ids",
+    "scope",
+    "scope_kind",
+    "trigger_kind",
+    "schema_version",
+    "version",
+    "mode",
+    "rule",
+    "tool",
+    "due",
+    "pending",
+    "upcoming",
+    "triggered",
+];
 
 /// The credential key hints, reused verbatim from the audited redaction list.
 const CREDENTIAL_KEY_HINTS: [&str; 11] = [
@@ -892,10 +935,14 @@ fn child_path(parent: &str, key: &str) -> String {
 /// Guards every string field of `value` under `mode`, deterministically: the
 /// walk keeps object key order and array index order, and the input is never
 /// mutated.
+///
+/// Keys in [`CONTROLLED_KEYS`] and everything under them are scanned for
+/// findings but left byte for byte unchanged under every mode; every other
+/// string field is sanitized under `mode`.
 #[must_use]
 pub fn guard_result(value: &Value, mode: GuardMode) -> Guarded {
     let mut flags = Vec::new();
-    let guarded = walk(value, "", mode, &mut flags);
+    let guarded = walk(value, "", mode, true, &mut flags);
     Guarded {
         value: guarded,
         metadata: GuardMetadata {
@@ -905,7 +952,13 @@ pub fn guard_result(value: &Value, mode: GuardMode) -> Guarded {
     }
 }
 
-fn walk(node: &Value, path: &str, mode: GuardMode, flags: &mut Vec<FieldFlag>) -> Value {
+fn walk(
+    node: &Value,
+    path: &str,
+    mode: GuardMode,
+    sanitize_field: bool,
+    flags: &mut Vec<FieldFlag>,
+) -> Value {
     match node {
         Value::String(text) => {
             let sanitized = sanitize(text, mode);
@@ -917,19 +970,39 @@ fn walk(node: &Value, path: &str, mode: GuardMode, flags: &mut Vec<FieldFlag>) -
                     excerpt: flag.excerpt.clone(),
                 });
             }
-            Value::String(sanitized.text)
+            if sanitize_field {
+                Value::String(sanitized.text)
+            } else {
+                Value::String(text.clone())
+            }
         }
         Value::Array(items) => Value::Array(
             items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| walk(item, &format!("{path}[{index}]"), mode, flags))
+                .map(|(index, item)| {
+                    walk(
+                        item,
+                        &format!("{path}[{index}]"),
+                        mode,
+                        sanitize_field,
+                        flags,
+                    )
+                })
                 .collect(),
         ),
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, item) in map {
-                let next = walk(item, &child_path(path, key), mode, flags);
+                let child_sanitized =
+                    sanitize_field && !CONTROLLED_KEYS.contains(&key.as_str());
+                let next = walk(
+                    item,
+                    &child_path(path, key),
+                    mode,
+                    child_sanitized,
+                    flags,
+                );
                 out.insert(key.clone(), next);
             }
             Value::Object(out)
