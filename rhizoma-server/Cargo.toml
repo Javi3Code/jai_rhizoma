@@ -18,6 +18,7 @@ rhizoma-ai = { path = "../rhizoma-ai" }
 rhizoma-memory = { path = "../rhizoma-memory" }
 rhizoma-retrieval = { path = "../rhizoma-retrieval" }
 rhizoma-context = { path = "../rhizoma-context" }
+rhizoma-consolidation = { path = "../rhizoma-consolidation" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

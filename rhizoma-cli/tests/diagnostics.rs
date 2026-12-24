@@ -1,6 +1,7 @@
 //! Contract tests of the diagnostic and local-first verbs: `doctor`, `init`,
-//! `capabilities` and the `gaia` caretaker surface (explicit unavailability
-//! until FASE 5, no simulated caretaker action).
+//! `capabilities` and the `gaia` caretaker surface (real provision, run,
+//! review, cure, reorder, purge, restore, expire, status, trace and cron
+//! outcomes; no simulated caretaker action).
 
 mod common;
 
@@ -394,11 +395,36 @@ fn capabilities_refuses_a_malformed_settings_file_and_a_missing_workspace() {
     assert!(stderr.contains("is not a directory"), "{stderr}");
 }
 
+/// Seeds two duplicate records into the sandbox store through `rhiz remember`.
+fn gaia_seeded(sandbox: &Sandbox) -> String {
+    let store = sandbox.store_str();
+    for id in ["dup-1", "dup-2"] {
+        let run = rhiz_run(
+            sandbox,
+            &[
+                "remember",
+                "--store",
+                &store,
+                "--content",
+                "el usuario configura el proyecto rhizoma en el servidor local cada lunes",
+                "--type",
+                "long_term",
+                "--id",
+                id,
+            ],
+        );
+        assert_eq!(run.code, 0, "seed failed: {}", run.stderr);
+    }
+    store
+}
+
 #[test]
-fn gaia_provision_writes_the_settings_keys_non_destructively() {
+fn gaia_provision_writes_the_settings_keys_and_provisions_the_state_dir() {
     let sandbox = Sandbox::new("gaia-provision");
     let path = sandbox.write("settings.json", "{\"keep\": true}");
     let target = path.to_str().expect("utf-8 path");
+    let store = sandbox.path("store.sqlite3");
+    let state_dir = sandbox.path("gaia-state");
     let run = rhiz_run(
         &sandbox,
         &[
@@ -407,9 +433,9 @@ fn gaia_provision_writes_the_settings_keys_non_destructively() {
             "--path",
             target,
             "--store-path",
-            "/tmp/gaia-store.sqlite3",
+            store.to_str().expect("utf-8 path"),
             "--state-dir",
-            "/tmp/gaia-state",
+            state_dir.to_str().expect("utf-8 path"),
             "--batch-size",
             "25",
             "--schedule",
@@ -419,25 +445,35 @@ fn gaia_provision_writes_the_settings_keys_non_destructively() {
     let report = run.expect_ok();
     assert_eq!(report["operation"], "provision");
     assert_eq!(report["written"], true);
-    assert_eq!(report["available"], false, "the caretaker is not available in this build");
+    assert_eq!(report["available"], true, "the caretaker is wired in this build");
+    assert_eq!(report["created"], true);
+    assert_eq!(report["installed"], false);
     assert!(
-        report["reason"].as_str().is_some_and(|reason| reason.contains("FASE 5")),
+        report["state_file"]
+            .as_str()
+            .is_some_and(|file| file.ends_with("state.json")),
         "{report}"
     );
     assert!(
         report["cron"].as_str().is_some_and(|line| line.starts_with("0 * * * *")),
         "{report}"
     );
+    assert!(state_dir.join("state.json").is_file(), "the checkpoint was provisioned");
+    assert!(state_dir.join("ephemeral").is_dir());
+    assert!(state_dir.join("quarantine").is_dir());
+    assert!(state_dir.join("backups").is_dir());
+    assert!(!store.exists(), "provision never creates the canonical store");
     let written: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("settings")).expect("json");
     assert_eq!(written["keep"], true, "existing keys are preserved");
     assert_eq!(written["gaiaEnabled"], true);
-    assert_eq!(written["gaiaStorePath"], "/tmp/gaia-store.sqlite3");
-    assert_eq!(written["gaiaStateDir"], "/tmp/gaia-state");
+    assert_eq!(written["gaiaStorePath"], store.to_str().expect("utf-8 path"));
+    assert_eq!(written["gaiaStateDir"], state_dir.to_str().expect("utf-8 path"));
     assert_eq!(written["gaiaBatchSize"], 25);
 
-    // A dry run never writes.
+    // A dry run never writes the settings nor provisions the state dir.
     let dry_path = sandbox.path("dry.json");
+    let dry_state = sandbox.path("dry-state");
     let run = rhiz_run(
         &sandbox,
         &[
@@ -445,13 +481,17 @@ fn gaia_provision_writes_the_settings_keys_non_destructively() {
             "provision",
             "--path",
             dry_path.to_str().expect("utf-8 path"),
+            "--state-dir",
+            dry_state.to_str().expect("utf-8 path"),
             "--dry-run",
         ],
     );
     let report = run.expect_ok();
     assert_eq!(report["written"], false);
     assert_eq!(report["dry_run"], true);
+    assert_eq!(report["available"], true);
     assert!(!dry_path.exists());
+    assert!(!dry_state.exists(), "a dry run provisions nothing");
 }
 
 #[test]
@@ -485,54 +525,200 @@ fn gaia_cron_prints_a_scheduler_line_and_never_installs_it() {
     assert_eq!(report["operation"], "cron");
     assert_eq!(report["schedule"], "*/30 * * * *");
     assert_eq!(report["installed"], false);
+    assert_eq!(report["written"], false);
     let line = report["line"].as_str().expect("line");
     assert!(line.starts_with("*/30 * * * * "), "{line}");
     assert!(line.contains("gaia run"), "{line}");
     assert!(line.contains(&store), "{line}");
     assert!(line.contains("--json"), "{line}");
+    assert_eq!(report["cron_line"], line);
+    assert!(!sandbox.store.exists(), "cron --print writes nothing");
+    assert!(
+        !sandbox.path("gaia-state").exists(),
+        "cron --print never creates caretaker state"
+    );
 }
 
 #[test]
-fn gaia_readouts_report_an_explicit_unavailability() {
+fn gaia_status_and_trace_are_real_readouts() {
     let sandbox = Sandbox::new("gaia-readouts");
-    let store = sandbox.store_str();
-    for (operation, extra) in [
-        ("status", vec![]),
-        ("trace", vec!["--limit", "5"]),
-        ("review", vec![]),
-    ] {
-        let mut args = vec!["gaia", operation, "--store", &store];
-        args.extend(extra);
-        let run = rhiz_run(&sandbox, &args);
-        let report = run.expect_ok();
-        assert_eq!(report["operation"], operation);
-        assert_eq!(report["available"], false, "{report}");
-        assert!(
-            report["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("FASE 5")),
-            "{report}"
-        );
-        assert_eq!(report["store"], store);
-    }
+    let store = gaia_seeded(&sandbox);
+    let state_dir = sandbox.path("gaia-state");
+    let state = state_dir.to_str().expect("utf-8 path");
+
+    // `status` needs no opt-in and creates no caretaker state.
+    let run = rhiz_run(&sandbox, &["gaia", "status", "--store", &store, "--state-dir", state]);
+    let status = run.expect_ok();
+    assert_eq!(status["operation"], "status");
+    assert_eq!(status["op"], "status");
+    assert_eq!(status["available"], true);
+    assert_eq!(status["exists"], false);
+    assert_eq!(status["counters"]["runs"], 0);
+    assert_eq!(status["store_rows"], 2);
+    assert_eq!(status["store"], store);
+    assert!(!state_dir.exists(), "a readout never creates caretaker state");
+
+    // `run` without the opt-in refuses loudly, naming the remedy.
+    let run = rhiz_run(&sandbox, &["gaia", "run", "--store", &store, "--state-dir", state]);
+    let stderr = run.expect_error();
+    assert!(stderr.contains("gaia is not enabled"), "{stderr}");
+    assert!(stderr.contains("provision"), "{stderr}");
+    assert!(!state_dir.exists());
+
+    // The environment opt-in approves this invocation: one bounded cycle.
+    let enabled = [("RHIZOMA_GAIA_ENABLED", "1")];
+    let run = run_env(
+        &sandbox,
+        &["gaia", "run", "--store", &store, "--state-dir", state, "--batch-size", "1"],
+        &enabled,
+    );
+    let first = run.expect_ok();
+    assert_eq!(first["op"], "run");
+    assert_eq!(first["operation"], "run");
+    assert_eq!(first["available"], true);
+    assert_eq!(first["window"]["count"], 1, "the cycle is bounded by batch_size");
+    assert!(first["cursor_after"].is_string(), "the cursor advanced");
+    assert!(
+        first["footprint_bytes"].as_u64().is_some_and(|bytes| bytes > 0),
+        "the observed footprint is reported: {first}"
+    );
+    assert_eq!(first["ops"]["reorder"]["planner"], "deterministic");
+    assert_eq!(first["ops"]["reorder"]["model_calls"], 0);
+
+    let run = run_env(
+        &sandbox,
+        &["gaia", "run", "--store", &store, "--state-dir", state, "--batch-size", "1"],
+        &enabled,
+    );
+    let second = run.expect_ok();
+    assert_eq!(
+        second["cursor_before"], first["cursor_after"],
+        "the durable cursor resumes the next cycle"
+    );
+    assert_ne!(second["run_id"], first["run_id"]);
+
+    let run = rhiz_run(&sandbox, &["gaia", "status", "--store", &store, "--state-dir", state]);
+    let status = run.expect_ok();
+    assert_eq!(status["exists"], true);
+    assert!(status["counters"]["runs"].as_u64().is_some_and(|runs| runs >= 2));
+    assert!(status["footprint"]["total_bytes"].as_u64().is_some_and(|bytes| bytes > 0));
+
+    let run = rhiz_run(
+        &sandbox,
+        &["gaia", "trace", "--store", &store, "--state-dir", state, "--limit", "5"],
+    );
+    let trace = run.expect_ok();
+    assert_eq!(trace["op"], "trace");
+    assert_eq!(trace["operation"], "trace");
+    assert_eq!(trace["available"], true);
+    assert!(trace["entry_count"].as_u64().is_some_and(|n| (1..=5).contains(&n)));
+    assert!(trace["footprint_bytes"].as_u64().is_some_and(|bytes| bytes > 0));
+    assert!(trace["timeline"]["total_recorded"].as_u64().is_some_and(|n| n >= 1));
+
+    let run = run_env(
+        &sandbox,
+        &["gaia", "review", "--store", &store, "--state-dir", state],
+        &enabled,
+    );
+    let review = run.expect_ok();
+    assert_eq!(review["op"], "review");
+    assert_eq!(review["available"], true);
+    assert_eq!(review["store_mutated"], false, "review never mutates the store");
+    assert!(review["counts"].is_object(), "{review}");
+    assert!(review["window"].is_object(), "{review}");
 }
 
 #[test]
-fn gaia_caretaker_operations_refuse_without_a_simulated_action() {
-    let sandbox = Sandbox::new("gaia-unavailable");
+fn gaia_caretaker_operations_refuse_without_the_opt_in() {
+    let sandbox = Sandbox::new("gaia-gate");
     let store = sandbox.store_str();
-    for operation in ["run", "cure", "reorder", "purge", "restore", "expire"] {
-        let run = rhiz_run(&sandbox, &["gaia", operation, "--store", &store]);
+    let state_dir = sandbox.path("gaia-state");
+    let state = state_dir.to_str().expect("utf-8 path");
+    for operation in ["run", "review", "cure", "reorder", "purge", "restore", "expire"] {
+        let run = rhiz_run(&sandbox, &["gaia", operation, "--store", &store, "--state-dir", state]);
         let stderr = run.expect_error();
-        assert!(
-            stderr.contains("FASE 5"),
-            "{operation} reports the caretaker's unavailability: {stderr}"
-        );
+        assert!(stderr.contains("gaia is not enabled"), "{operation}: {stderr}");
+        assert!(stderr.contains("provision"), "{operation}: {stderr}");
         assert!(
             !sandbox.store.exists(),
             "{operation} never creates or mutates a store"
         );
+        assert!(
+            !state_dir.exists(),
+            "{operation} never creates caretaker state"
+        );
     }
+}
+
+#[test]
+fn gaia_cure_reorder_purge_restore_and_expire_run_the_real_caretaker() {
+    let sandbox = Sandbox::new("gaia-ops");
+    let store = gaia_seeded(&sandbox);
+    let state_dir = sandbox.path("gaia-state");
+    let state = state_dir.to_str().expect("utf-8 path");
+    let enabled = [("RHIZOMA_GAIA_ENABLED", "1")];
+
+    let run = run_env(
+        &sandbox,
+        &["gaia", "cure", "--store", &store, "--state-dir", state],
+        &enabled,
+    );
+    let cured = run.expect_ok();
+    assert_eq!(cured["op"], "cure");
+    assert_eq!(cured["available"], true);
+    assert!(
+        cured["counts"]["superseded"].as_u64().is_some_and(|n| n >= 1),
+        "the duplicate pair collapses by supersession: {cured}"
+    );
+    assert!(cured["plan_id"].is_string(), "{cured}");
+
+    let run = run_env(
+        &sandbox,
+        &["gaia", "reorder", "--store", &store, "--state-dir", state],
+        &enabled,
+    );
+    let reordered = run.expect_ok();
+    assert_eq!(reordered["op"], "reorder");
+    assert_eq!(reordered["planner"], "deterministic");
+    assert_eq!(reordered["model_calls"], 0);
+    assert!(reordered["ranking"].as_array().is_some_and(|rows| !rows.is_empty()));
+
+    let run = run_env(
+        &sandbox,
+        &["gaia", "purge", "--store", &store, "--state-dir", state],
+        &enabled,
+    );
+    let purged = run.expect_ok();
+    assert_eq!(purged["op"], "purge");
+    assert!(purged["quarantined"].is_array());
+    assert!(purged["counts"]["quarantined"].as_u64().is_some());
+
+    let run = run_env(
+        &sandbox,
+        &["gaia", "restore", "--store", &store, "--state-dir", state],
+        &enabled,
+    );
+    let restored = run.expect_ok();
+    assert_eq!(restored["op"], "restore");
+    assert!(restored["restored"].is_array());
+    assert!(restored["unknown"].is_array());
+
+    let run = run_env(
+        &sandbox,
+        &["gaia", "restore", "--store", &store, "--state-dir", state, "--key", "absent-row"],
+        &enabled,
+    );
+    let restored = run.expect_ok();
+    assert_eq!(restored["unknown"], serde_json::json!(["absent-row"]));
+
+    let run = run_env(
+        &sandbox,
+        &["gaia", "expire", "--store", &store, "--state-dir", state],
+        &enabled,
+    );
+    let expired = run.expect_ok();
+    assert_eq!(expired["op"], "expire");
+    assert_eq!(expired["counts"]["deleted"], 0, "nothing has reached its expiry");
 }
 
 #[test]

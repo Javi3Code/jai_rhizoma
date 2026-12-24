@@ -70,6 +70,47 @@ fn global_help_lists_every_audited_subcommand() {
 }
 
 #[test]
+fn help_documents_the_gaia_caretaker_surface_and_its_opt_in_gate() {
+    let sandbox = Sandbox::new("help-gaia-gate");
+    for args in [vec!["--help"], vec!["gaia", "--help"]] {
+        let run = rhiz_run(&sandbox, &args);
+        assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+        let help = &run.stdout;
+        assert!(
+            !help.contains("unavailability in this build"),
+            "the stale Gaia unavailability note must be gone:\n{help}"
+        );
+        assert!(
+            !help.contains("land in FASE 5"),
+            "the stale FASE 5 deferral must be gone:\n{help}"
+        );
+        assert!(
+            help.contains("gaiaEnabled") && help.contains("RHIZOMA_GAIA_ENABLED"),
+            "the help must state the gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in gate:\n{help}"
+        );
+        for operation in [
+            "provision",
+            "run",
+            "review",
+            "cure",
+            "reorder",
+            "purge",
+            "restore",
+            "expire",
+            "status",
+            "trace",
+            "cron",
+        ] {
+            assert!(
+                help.contains(&format!("rhiz gaia {operation}"))
+                    || (help.contains("provision") && help.contains(operation)),
+                "the help must describe `rhiz gaia {operation}`:\n{help}"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_verb_has_its_own_help() {
     let sandbox = Sandbox::new("verb-help");
     for verb in VERBS {

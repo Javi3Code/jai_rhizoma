@@ -108,6 +108,55 @@ pub const OUTPUT_GUARDRAIL_ENV: &str = "RHIZOMA_OUTPUT_GUARDRAIL";
 /// The model-placement planner head.
 pub const MODEL_PLACEMENT_ENV: &str = "RHIZOMA_MODEL_PLACEMENT";
 
+/// The Gaia opt-in chain, most specific first (literal-`1` rule).
+pub const GAIA_ENABLED_ENV_CHAIN: [&str; 3] = [
+    "RHIZOMA_GAIA_ENABLED",
+    "JAI_CTX_GAIA_ENABLED",
+    "NAN_GAIA_ENABLED",
+];
+
+/// The Gaia store-path chain, most specific first.
+pub const GAIA_STORE_PATH_ENV_CHAIN: [&str; 3] = [
+    "RHIZOMA_GAIA_STORE_PATH",
+    "JAI_CTX_GAIA_STORE_PATH",
+    "NAN_GAIA_STORE_PATH",
+];
+
+/// The Gaia state-directory chain, most specific first.
+pub const GAIA_STATE_DIR_ENV_CHAIN: [&str; 3] = [
+    "RHIZOMA_GAIA_STATE_DIR",
+    "JAI_CTX_GAIA_STATE_DIR",
+    "NAN_GAIA_STATE_DIR",
+];
+
+/// The Gaia bounded window size chain, most specific first.
+pub const GAIA_BATCH_SIZE_ENV_CHAIN: [&str; 3] = [
+    "RHIZOMA_GAIA_BATCH_SIZE",
+    "JAI_CTX_GAIA_BATCH_SIZE",
+    "NAN_GAIA_BATCH_SIZE",
+];
+
+/// The Gaia state-budget chain, most specific first.
+pub const GAIA_MAX_STATE_BYTES_ENV_CHAIN: [&str; 3] = [
+    "RHIZOMA_GAIA_MAX_STATE_BYTES",
+    "JAI_CTX_GAIA_MAX_STATE_BYTES",
+    "NAN_GAIA_MAX_STATE_BYTES",
+];
+
+/// The Gaia agent-model chain, most specific first.
+pub const GAIA_AGENT_MODEL_ENV_CHAIN: [&str; 3] = [
+    "RHIZOMA_GAIA_AGENT_MODEL",
+    "JAI_CTX_GAIA_AGENT_MODEL",
+    "NAN_GAIA_AGENT_MODEL",
+];
+
+/// The Gaia agent-endpoint chain, most specific first.
+pub const GAIA_AGENT_BASE_URL_ENV_CHAIN: [&str; 3] = [
+    "RHIZOMA_GAIA_AGENT_BASE_URL",
+    "JAI_CTX_GAIA_AGENT_BASE_URL",
+    "NAN_GAIA_AGENT_BASE_URL",
+];
+
 /// The settings key behind each published tool switch — the same key in the
 /// workspace and global files.
 pub const TOOL_SETTINGS_KEYS: [(&str, &str); 6] = [
@@ -154,6 +203,16 @@ pub enum ConfigError {
         /// The rejected raw value.
         value: String,
     },
+    /// A numeric environment knob carried a value that is not a strictly
+    /// positive integer (only ASCII digits whose value is at least `1`).
+    /// Never silently a default.
+    #[error("invalid integer for {key}: {value:?} (expected a positive integer)")]
+    InvalidInteger {
+        /// The environment key that carried the rejected value.
+        key: String,
+        /// The rejected raw value.
+        value: String,
+    },
 }
 
 /// The typed settings snapshot every surface reads.
@@ -184,6 +243,28 @@ pub struct RhizomaSettings {
     /// Retrieval mode (`RHIZOMA_MODE`, legacy `JAI_CTX_MODE`, settings
     /// `rhizomaMode` / legacy `jaiContextMode`), when configured.
     pub mode: Option<String>,
+    /// Gaia caretaker opt-in approval (`RHIZOMA_GAIA_ENABLED`, settings
+    /// `gaiaEnabled`; default `false`).
+    pub gaia_enabled: bool,
+    /// Gaia conventional store path (`RHIZOMA_GAIA_STORE_PATH`, settings
+    /// `gaiaStorePath`), when configured.
+    pub gaia_store_path: Option<String>,
+    /// Gaia state directory (`RHIZOMA_GAIA_STATE_DIR`, settings
+    /// `gaiaStateDir`), when configured.
+    pub gaia_state_dir: Option<String>,
+    /// Gaia bounded window size (`RHIZOMA_GAIA_BATCH_SIZE`, settings
+    /// `gaiaBatchSize`), a strict positive integer, when configured.
+    pub gaia_batch_size: Option<usize>,
+    /// Gaia total state budget in bytes (`RHIZOMA_GAIA_MAX_STATE_BYTES`,
+    /// settings `gaiaMaxStateBytes`), a strict positive integer, when
+    /// configured.
+    pub gaia_max_state_bytes: Option<u64>,
+    /// Gaia agent model identity (`RHIZOMA_GAIA_AGENT_MODEL`, settings
+    /// `gaiaAgentModel`), when configured.
+    pub gaia_agent_model: Option<String>,
+    /// Gaia agent endpoint (`RHIZOMA_GAIA_AGENT_BASE_URL`, settings
+    /// `gaiaAgentBaseUrl`), when configured.
+    pub gaia_agent_base_url: Option<String>,
     /// One resolved switch per published tool, keyed by tool name.
     pub tool_switches: BTreeMap<String, bool>,
 }
@@ -207,6 +288,13 @@ impl Default for RhizomaSettings {
             output_guardrail: false,
             model_placement: None,
             mode: None,
+            gaia_enabled: false,
+            gaia_store_path: None,
+            gaia_state_dir: None,
+            gaia_batch_size: None,
+            gaia_max_state_bytes: None,
+            gaia_agent_model: None,
+            gaia_agent_base_url: None,
             tool_switches,
         }
     }
@@ -331,6 +419,45 @@ pub fn resolve_settings(
         Some(value) => Some(value),
         None => layer_string(&layers, &["rhizomaMode", "jaiContextMode"])?,
     };
+    let gaia_enabled = match env_bool(env, &GAIA_ENABLED_ENV_CHAIN)? {
+        Some(value) => value,
+        None => layer_bool(&layers, &["gaiaEnabled"])?.unwrap_or(false),
+    };
+    let gaia_store_path = match env_string(env, &GAIA_STORE_PATH_ENV_CHAIN) {
+        Some(value) => Some(value),
+        None => layer_string(&layers, &["gaiaStorePath"])?,
+    };
+    let gaia_state_dir = match env_string(env, &GAIA_STATE_DIR_ENV_CHAIN) {
+        Some(value) => Some(value),
+        None => layer_string(&layers, &["gaiaStateDir"])?,
+    };
+    let gaia_batch_size = match env_positive_int(env, &GAIA_BATCH_SIZE_ENV_CHAIN)? {
+        Some((key, value)) => Some(usize::try_from(value).map_err(|_| ConfigError::InvalidInteger {
+            key,
+            value: value.to_string(),
+        })?),
+        None => match layer_positive_int(&layers, &["gaiaBatchSize"])? {
+            Some(value) => Some(
+                usize::try_from(value).map_err(|_| ConfigError::InvalidInteger {
+                    key: "gaiaBatchSize".to_string(),
+                    value: value.to_string(),
+                })?,
+            ),
+            None => None,
+        },
+    };
+    let gaia_max_state_bytes = match env_positive_int(env, &GAIA_MAX_STATE_BYTES_ENV_CHAIN)? {
+        Some((_key, value)) => Some(value),
+        None => layer_positive_int(&layers, &["gaiaMaxStateBytes"])?,
+    };
+    let gaia_agent_model = match env_string(env, &GAIA_AGENT_MODEL_ENV_CHAIN) {
+        Some(value) => Some(value),
+        None => layer_string(&layers, &["gaiaAgentModel"])?,
+    };
+    let gaia_agent_base_url = match env_string(env, &GAIA_AGENT_BASE_URL_ENV_CHAIN) {
+        Some(value) => Some(value),
+        None => layer_string(&layers, &["gaiaAgentBaseUrl"])?,
+    };
 
     let mut tool_switches = BTreeMap::new();
     for (tool, settings_key) in TOOL_SETTINGS_KEYS {
@@ -356,6 +483,13 @@ pub fn resolve_settings(
         output_guardrail,
         model_placement,
         mode,
+        gaia_enabled,
+        gaia_store_path,
+        gaia_state_dir,
+        gaia_batch_size,
+        gaia_max_state_bytes,
+        gaia_agent_model,
+        gaia_agent_base_url,
         tool_switches,
     })
 }
@@ -390,6 +524,40 @@ impl Layer {
                         path: path.clone(),
                         reason: format!(
                             "{key} must be a boolean, got {}",
+                            json_type_name(other)
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first strictly positive integer among `keys` that is a decision,
+    /// `None` when every key is absent or `null`. A value of the wrong type,
+    /// a non-integer or a non-positive number is a loud refusal naming the
+    /// key.
+    fn positive_int(&self, keys: &[&str]) -> Result<Option<u64>, ConfigError> {
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        for key in keys {
+            match self.data.get(*key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::Number(number)) => {
+                    if let Some(value) = number.as_u64().filter(|value| *value >= 1) {
+                        return Ok(Some(value));
+                    }
+                    return Err(ConfigError::MalformedFile {
+                        path: path.clone(),
+                        reason: format!("{key} must be a positive integer, got {number}"),
+                    });
+                }
+                Some(other) => {
+                    return Err(ConfigError::MalformedFile {
+                        path: path.clone(),
+                        reason: format!(
+                            "{key} must be a positive integer, got {}",
                             json_type_name(other)
                         ),
                     });
@@ -559,6 +727,46 @@ fn env_bool(env: &dyn Env, chain: &[&str]) -> Result<Option<bool>, ConfigError> 
     Ok(None)
 }
 
+/// The strict positive-integer rule: only an all-ASCII-digit string whose
+/// value is at least `1` is accepted; a sign, a decimal point or any other
+/// character is refused.
+fn parse_positive_int(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value: u64 = raw.parse().ok()?;
+    if value >= 1 {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// The strict positive-integer environment rule: blank is absence, any other
+/// non-positive-integer value is a loud [`ConfigError::InvalidInteger`] naming
+/// the key. Returns the deciding key and its parsed value.
+fn env_positive_int(
+    env: &dyn Env,
+    chain: &[&str],
+) -> Result<Option<(String, u64)>, ConfigError> {
+    for key in chain {
+        if let Some(raw) = env.get(key) {
+            let value = raw.trim();
+            if value.is_empty() {
+                continue;
+            }
+            return match parse_positive_int(value) {
+                Some(parsed) => Ok(Some(((*key).to_string(), parsed))),
+                None => Err(ConfigError::InvalidInteger {
+                    key: (*key).to_string(),
+                    value: raw,
+                }),
+            };
+        }
+    }
+    Ok(None)
+}
+
 fn env_string(env: &dyn Env, chain: &[&str]) -> Option<String> {
     for key in chain {
         if let Some(raw) = env.get(key) {
@@ -583,6 +791,15 @@ fn layer_bool(layers: &[&Layer], keys: &[&str]) -> Result<Option<bool>, ConfigEr
 fn layer_string(layers: &[&Layer], keys: &[&str]) -> Result<Option<String>, ConfigError> {
     for layer in layers {
         if let Some(value) = layer.string(keys)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn layer_positive_int(layers: &[&Layer], keys: &[&str]) -> Result<Option<u64>, ConfigError> {
+    for layer in layers {
+        if let Some(value) = layer.positive_int(keys)? {
             return Ok(Some(value));
         }
     }

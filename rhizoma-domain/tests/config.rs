@@ -103,6 +103,13 @@ fn defaults_are_the_typed_contract() {
         output_guardrail: false,
         model_placement: None,
         mode: None,
+        gaia_enabled: false,
+        gaia_store_path: None,
+        gaia_state_dir: None,
+        gaia_batch_size: None,
+        gaia_max_state_bytes: None,
+        gaia_agent_model: None,
+        gaia_agent_base_url: None,
         tool_switches: expected_switches,
     };
     assert_eq!(settings, expected);
@@ -617,6 +624,261 @@ fn optional_strings_and_planner_resolve_from_env_and_settings() {
         Some("/workspace/store.sqlite3")
     );
     assert_eq!(settings_only.model_placement.as_deref(), Some("rules"));
+}
+
+#[test]
+fn gaia_defaults_are_off_and_unset() {
+    let settings = resolve(&MapEnv::new(), &MemFs::new(), "/repo").expect("defaults resolve");
+    assert!(!settings.gaia_enabled);
+    assert_eq!(settings.gaia_store_path, None);
+    assert_eq!(settings.gaia_state_dir, None);
+    assert_eq!(settings.gaia_batch_size, None);
+    assert_eq!(settings.gaia_max_state_bytes, None);
+    assert_eq!(settings.gaia_agent_model, None);
+    assert_eq!(settings.gaia_agent_base_url, None);
+}
+
+#[test]
+fn gaia_env_head_beats_legacy_nan_and_both_settings_layers() {
+    let env = MapEnv::new()
+        .set("RHIZOMA_GAIA_ENABLED", "1")
+        .set("RHIZOMA_GAIA_STORE_PATH", "/head/store.db")
+        .set("RHIZOMA_GAIA_STATE_DIR", "/head/gaia")
+        .set("RHIZOMA_GAIA_BATCH_SIZE", "7")
+        .set("RHIZOMA_GAIA_MAX_STATE_BYTES", "700")
+        .set("RHIZOMA_GAIA_AGENT_MODEL", "head-model")
+        .set("RHIZOMA_GAIA_AGENT_BASE_URL", "http://head/v1")
+        .set("JAI_CTX_GAIA_ENABLED", "1")
+        .set("JAI_CTX_GAIA_STORE_PATH", "/legacy/store.db")
+        .set("JAI_CTX_GAIA_STATE_DIR", "/legacy/gaia")
+        .set("JAI_CTX_GAIA_BATCH_SIZE", "8")
+        .set("JAI_CTX_GAIA_MAX_STATE_BYTES", "800")
+        .set("JAI_CTX_GAIA_AGENT_MODEL", "legacy-model")
+        .set("JAI_CTX_GAIA_AGENT_BASE_URL", "http://legacy/v1")
+        .set("NAN_GAIA_STORE_PATH", "/nan/store.db")
+        .set("NAN_GAIA_STATE_DIR", "/nan/gaia")
+        .set("NAN_GAIA_BATCH_SIZE", "9")
+        .set("NAN_GAIA_MAX_STATE_BYTES", "900")
+        .set("NAN_GAIA_AGENT_MODEL", "nan-model")
+        .set("NAN_GAIA_AGENT_BASE_URL", "http://nan/v1");
+    let fs = MemFs::new()
+        .with_home("/home/u")
+        .file(
+            "/repo/.rhizoma.json",
+            r#"{"gaiaEnabled": false, "gaiaStorePath": "/workspace/store.db", "gaiaStateDir": "/workspace/gaia", "gaiaBatchSize": 11, "gaiaMaxStateBytes": 111, "gaiaAgentModel": "workspace-model", "gaiaAgentBaseUrl": "http://workspace/v1"}"#,
+        )
+        .file(
+            "/home/u/.pi/agent/rhizoma.json",
+            r#"{"gaiaEnabled": false, "gaiaStorePath": "/global/store.db", "gaiaStateDir": "/global/gaia", "gaiaBatchSize": 12, "gaiaMaxStateBytes": 222, "gaiaAgentModel": "global-model", "gaiaAgentBaseUrl": "http://global/v1"}"#,
+        );
+    let settings = resolve(&env, &fs, "/repo").expect("resolves");
+    assert!(settings.gaia_enabled);
+    assert_eq!(settings.gaia_store_path.as_deref(), Some("/head/store.db"));
+    assert_eq!(settings.gaia_state_dir.as_deref(), Some("/head/gaia"));
+    assert_eq!(settings.gaia_batch_size, Some(7));
+    assert_eq!(settings.gaia_max_state_bytes, Some(700));
+    assert_eq!(settings.gaia_agent_model.as_deref(), Some("head-model"));
+    assert_eq!(
+        settings.gaia_agent_base_url.as_deref(),
+        Some("http://head/v1")
+    );
+}
+
+#[test]
+fn gaia_legacy_and_nan_env_chains_precede_settings_layers() {
+    let fs = MemFs::new()
+        .with_home("/home/u")
+        .file(
+            "/repo/.rhizoma.json",
+            r#"{"gaiaStorePath": "/workspace/store.db", "gaiaStateDir": "/workspace/gaia", "gaiaBatchSize": 11, "gaiaMaxStateBytes": 111, "gaiaAgentModel": "workspace-model", "gaiaAgentBaseUrl": "http://workspace/v1"}"#,
+        )
+        .file(
+            "/home/u/.pi/agent/rhizoma.json",
+            r#"{"gaiaStorePath": "/global/store.db"}"#,
+        );
+
+    let legacy = MapEnv::new()
+        .set("JAI_CTX_GAIA_STORE_PATH", "/legacy/store.db")
+        .set("NAN_GAIA_STATE_DIR", "/nan/gaia")
+        .set("JAI_CTX_GAIA_BATCH_SIZE", "8")
+        .set("NAN_GAIA_MAX_STATE_BYTES", "900")
+        .set("JAI_CTX_GAIA_AGENT_MODEL", "legacy-model")
+        .set("NAN_GAIA_AGENT_BASE_URL", "http://nan/v1");
+    let settings = resolve(&legacy, &fs, "/repo").expect("resolves");
+    assert_eq!(settings.gaia_store_path.as_deref(), Some("/legacy/store.db"));
+    assert_eq!(settings.gaia_state_dir.as_deref(), Some("/nan/gaia"));
+    assert_eq!(settings.gaia_batch_size, Some(8));
+    assert_eq!(settings.gaia_max_state_bytes, Some(900));
+    assert_eq!(settings.gaia_agent_model.as_deref(), Some("legacy-model"));
+    assert_eq!(settings.gaia_agent_base_url.as_deref(), Some("http://nan/v1"));
+}
+
+#[test]
+fn gaia_settings_layers_workspace_beats_global_and_blank_env_is_absence() {
+    let fs = MemFs::new()
+        .with_home("/home/u")
+        .file(
+            "/repo/.rhizoma.json",
+            r#"{"gaiaEnabled": true, "gaiaStorePath": "/workspace/store.db", "gaiaStateDir": "/workspace/gaia", "gaiaBatchSize": 11, "gaiaMaxStateBytes": 111, "gaiaAgentModel": "workspace-model", "gaiaAgentBaseUrl": "http://workspace/v1"}"#,
+        )
+        .file(
+            "/home/u/.pi/agent/rhizoma.json",
+            r#"{"gaiaEnabled": false, "gaiaStorePath": "/global/store.db", "gaiaStateDir": "/global/gaia", "gaiaBatchSize": 12, "gaiaMaxStateBytes": 222, "gaiaAgentModel": "global-model", "gaiaAgentBaseUrl": "http://global/v1"}"#,
+        );
+    let settings = resolve(&MapEnv::new(), &fs, "/repo").expect("resolves");
+    assert!(settings.gaia_enabled);
+    assert_eq!(
+        settings.gaia_store_path.as_deref(),
+        Some("/workspace/store.db")
+    );
+    assert_eq!(settings.gaia_state_dir.as_deref(), Some("/workspace/gaia"));
+    assert_eq!(settings.gaia_batch_size, Some(11));
+    assert_eq!(settings.gaia_max_state_bytes, Some(111));
+    assert_eq!(
+        settings.gaia_agent_model.as_deref(),
+        Some("workspace-model")
+    );
+    assert_eq!(
+        settings.gaia_agent_base_url.as_deref(),
+        Some("http://workspace/v1")
+    );
+
+    let global_only = MemFs::new().with_home("/home/u").file(
+        "/home/u/.pi/agent/rhizoma.json",
+        r#"{"gaiaStateDir": "/global/gaia", "gaiaBatchSize": 12}"#,
+    );
+    let settings = resolve(&MapEnv::new(), &global_only, "/repo").expect("resolves");
+    assert!(!settings.gaia_enabled);
+    assert_eq!(settings.gaia_state_dir.as_deref(), Some("/global/gaia"));
+    assert_eq!(settings.gaia_batch_size, Some(12));
+
+    let blank = MapEnv::new()
+        .set("RHIZOMA_GAIA_STATE_DIR", "   ")
+        .set("JAI_CTX_GAIA_STATE_DIR", "")
+        .set("RHIZOMA_GAIA_BATCH_SIZE", "  ");
+    let settings = resolve(&blank, &fs, "/repo").expect("resolves");
+    assert_eq!(settings.gaia_state_dir.as_deref(), Some("/workspace/gaia"));
+    assert_eq!(settings.gaia_batch_size, Some(11));
+
+    let nulls = MemFs::new()
+        .file(
+            "/repo/.rhizoma.json",
+            r#"{"gaiaEnabled": null, "gaiaStateDir": null, "gaiaBatchSize": null}"#,
+        )
+        .with_home("/home/u")
+        .file(
+            "/home/u/.pi/agent/rhizoma.json",
+            r#"{"gaiaEnabled": true, "gaiaStateDir": "/global/gaia", "gaiaBatchSize": 12}"#,
+        );
+    let settings = resolve(&MapEnv::new(), &nulls, "/repo").expect("resolves");
+    assert!(settings.gaia_enabled);
+    assert_eq!(settings.gaia_state_dir.as_deref(), Some("/global/gaia"));
+    assert_eq!(settings.gaia_batch_size, Some(12));
+}
+
+#[test]
+fn gaia_enabled_keeps_the_literal_one_rule() {
+    let padded = MapEnv::new().set("RHIZOMA_GAIA_ENABLED", " 1 ");
+    let settings = resolve(&padded, &MemFs::new(), "/repo").expect("resolves");
+    assert!(settings.gaia_enabled);
+
+    let legacy = MapEnv::new().set("JAI_CTX_GAIA_ENABLED", "1");
+    let settings = resolve(&legacy, &MemFs::new(), "/repo").expect("resolves");
+    assert!(settings.gaia_enabled);
+
+    let nan = MapEnv::new().set("NAN_GAIA_ENABLED", "1");
+    let settings = resolve(&nan, &MemFs::new(), "/repo").expect("resolves");
+    assert!(settings.gaia_enabled);
+
+    for key in [
+        "RHIZOMA_GAIA_ENABLED",
+        "JAI_CTX_GAIA_ENABLED",
+        "NAN_GAIA_ENABLED",
+    ] {
+        for value in ["yes", "true", "0", "on", "off", "2", "tru"] {
+            let env = MapEnv::new().set(key, value);
+            let err = resolve(&env, &MemFs::new(), "/repo")
+                .expect_err("non-literal value must be a loud error");
+            assert_eq!(
+                err,
+                ConfigError::InvalidLiteral {
+                    key: key.to_string(),
+                    value: value.to_string(),
+                },
+                "unexpected error for {key}={value}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gaia_integer_knobs_require_strict_positive_integers() {
+    let padded = MapEnv::new()
+        .set("RHIZOMA_GAIA_BATCH_SIZE", " 50 ")
+        .set("RHIZOMA_GAIA_MAX_STATE_BYTES", "1048576");
+    let settings = resolve(&padded, &MemFs::new(), "/repo").expect("resolves");
+    assert_eq!(settings.gaia_batch_size, Some(50));
+    assert_eq!(settings.gaia_max_state_bytes, Some(1_048_576));
+
+    for (key, value) in [
+        ("RHIZOMA_GAIA_BATCH_SIZE", "0"),
+        ("RHIZOMA_GAIA_BATCH_SIZE", "-1"),
+        ("RHIZOMA_GAIA_BATCH_SIZE", "1.5"),
+        ("RHIZOMA_GAIA_BATCH_SIZE", "abc"),
+        ("RHIZOMA_GAIA_BATCH_SIZE", "+5"),
+        ("JAI_CTX_GAIA_BATCH_SIZE", "0"),
+        ("NAN_GAIA_MAX_STATE_BYTES", "0"),
+        ("JAI_CTX_GAIA_MAX_STATE_BYTES", "1.5"),
+        ("NAN_GAIA_MAX_STATE_BYTES", "nope"),
+    ] {
+        let env = MapEnv::new().set(key, value);
+        let err = resolve(&env, &MemFs::new(), "/repo")
+            .expect_err("non-positive-integer value must be a loud error");
+        assert_eq!(
+            err,
+            ConfigError::InvalidInteger {
+                key: key.to_string(),
+                value: value.to_string(),
+            },
+            "unexpected error for {key}={value}"
+        );
+        assert!(
+            err.to_string().contains(key),
+            "error text must name the key: {err}"
+        );
+    }
+}
+
+#[test]
+fn gaia_settings_values_of_the_wrong_shape_are_refused_naming_path_and_key() {
+    let cases = [
+        (r#"{"gaiaEnabled": "yes"}"#, "gaiaEnabled"),
+        (r#"{"gaiaEnabled": 1}"#, "gaiaEnabled"),
+        (r#"{"gaiaStateDir": 7}"#, "gaiaStateDir"),
+        (r#"{"gaiaStorePath": true}"#, "gaiaStorePath"),
+        (r#"{"gaiaAgentModel": 3}"#, "gaiaAgentModel"),
+        (r#"{"gaiaAgentBaseUrl": []}"#, "gaiaAgentBaseUrl"),
+        (r#"{"gaiaBatchSize": "50"}"#, "gaiaBatchSize"),
+        (r#"{"gaiaBatchSize": 0}"#, "gaiaBatchSize"),
+        (r#"{"gaiaBatchSize": -1}"#, "gaiaBatchSize"),
+        (r#"{"gaiaBatchSize": 1.5}"#, "gaiaBatchSize"),
+        (r#"{"gaiaMaxStateBytes": 0}"#, "gaiaMaxStateBytes"),
+        (r#"{"gaiaMaxStateBytes": "big"}"#, "gaiaMaxStateBytes"),
+    ];
+    for (content, key) in cases {
+        let fs = MemFs::new().file("/repo/.rhizoma.json", content);
+        let err = resolve(&MapEnv::new(), &fs, "/repo").expect_err("wrong shape is loud");
+        match &err {
+            ConfigError::MalformedFile { path, reason } => {
+                assert_eq!(path, &PathBuf::from("/repo/.rhizoma.json"));
+                assert!(
+                    reason.contains(key),
+                    "reason must name the key {key}: {reason}"
+                );
+            }
+            other => panic!("unexpected error for {content}: {other:?}"),
+        }
+    }
 }
 
 #[test]

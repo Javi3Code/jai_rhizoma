@@ -28,9 +28,11 @@
 //!   bundle, read-only by default, with the opt-in admin mode whose per-session
 //!   token is printed to the local console (stderr) only;
 //! * `gaia`: the caretaker surface. `provision` writes the caretaker's settings
-//!   keys, `cron` prints the scheduler line, and every readout or mutation goes
-//!   through the server's Gaia seam, which reports an explicit `available:
-//!   false` (the caretaker lands in FASE 5): nothing is simulated.
+//!   keys and provisions the state directory layout, `cron --print` prints the
+//!   scheduler line (never the user's crontab), and every readout or mutation
+//!   runs the real `rhizoma-consolidation` caretaker through the server's Gaia
+//!   seam with the `gaiaEnabled` / `RHIZOMA_GAIA_ENABLED` opt-in gate for the
+//!   writing operations: nothing is simulated.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -48,10 +50,10 @@ use rhizoma_domain::{
     TemporalBody, TemporalState, Timestamp, WorkingBody, resolve_settings,
 };
 use rhizoma_server::config::{
-    DEFAULT_AGENT, GAIA_UNAVAILABLE_REASON, LOOPBACK_HOSTS, ServerFacts,
+    DEFAULT_AGENT, GAIA_AGENT_BASE_URL_ENV, GAIA_AGENT_MODEL_ENV, GAIA_BATCH_SIZE_ENV,
+    GAIA_ENABLED_ENV, GAIA_MAX_STATE_BYTES_ENV, GAIA_STATE_DIR_ENV, GAIA_STORE_PATH_ENV,
+    GaiaSettings, LOOPBACK_HOSTS,
 };
-use rhizoma_server::params::QueryParams;
-use rhizoma_server::routes::{Reply, dispatch_get, dispatch_post};
 use rhizoma_server::studio::{VIEW_SCHEMA_ID, iso8601_utc};
 use rhizoma_server::{AppState, Server, ServerConfig};
 use rhizoma_storage::import::{ImportConfig, ImportSource, SidecarKind, import, resume_import};
@@ -3579,10 +3581,28 @@ fn cmd_studio(invocation: &Invocation) -> Result<Outcome, CliError> {
     }
     let admin = invocation.flag("admin");
     let settings = settings_snapshot(&cwd())?;
+    // The caretaker seam: configured when the session states a state dir
+    // (`--gaia-state-dir`) or the settings document already carries the gaia
+    // keys (provisioned); otherwise the session stays caretaker-less and the
+    // Studio read views report the honest unavailability.
+    let document = gaia_settings_document(invocation)?;
+    let gaia = GaiaSettings::from_document(&document).map_err(runtime)?;
+    let gaia = if let Some(raw) = invocation.value("gaia-state-dir") {
+        gaia.with_state_dir(expand_tilde(raw.trim()))
+    } else if gaia.is_configured() {
+        let state_dir = match &gaia.state_dir {
+            Some(dir) => expand_tilde(&dir.display().to_string()),
+            None => expand_tilde(DEFAULT_GAIA_STATE_DIR),
+        };
+        gaia.with_state_dir(state_dir)
+    } else {
+        GaiaSettings::default()
+    };
     let config = ServerConfig::new(&store_path)
         .with_settings(settings)
         .with_host(host.clone())
         .with_port(port)
+        .with_gaia(gaia)
         .admin(admin);
     let state = AppState::open(&config).map_err(runtime)?;
     let mut server = match Server::bind(config, state) {
@@ -3629,57 +3649,50 @@ fn cmd_studio(invocation: &Invocation) -> Result<Outcome, CliError> {
 
 // --- gaia -----------------------------------------------------------------------------
 
-fn gaia_store_choice(invocation: &Invocation) -> Result<PathBuf, CliError> {
-    if let Some(raw) = invocation.value("store") {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(CliError::usage("--store must be a non-empty path"));
-        }
-        return Ok(expand_tilde(trimmed));
-    }
-    if let Some(raw) = env_nonblank("RHIZOMA_GAIA_STORE_PATH") {
-        return Ok(expand_tilde(&raw));
-    }
-    if let Some(raw) = env_nonblank(LOCAL_STORE_PATH_ENV) {
-        return Ok(expand_tilde(&raw));
-    }
-    let settings = settings_snapshot(&cwd())?;
-    if let Some(configured) = settings.local_store_path {
-        let trimmed = configured.trim();
-        if !trimmed.is_empty() {
-            return Ok(expand_tilde(trimmed));
-        }
-    }
-    Ok(expand_tilde(DEFAULT_STORE_PATH))
+/// The spellings that turn the Gaia opt-in on (the audited truthy set).
+const GAIA_TRUTHY: [&str; 4] = ["1", "true", "yes", "on"];
+
+/// The operations that write Gaia state and therefore require the opt-in
+/// approval (audited `GAIA_GATE_OPS`): `status`, `trace` and `cron` never gate
+/// and `provision` is the act of approving itself.
+const GAIA_GATE_OPS: [&str; 7] = [
+    "review",
+    "cure",
+    "reorder",
+    "purge",
+    "restore",
+    "expire",
+    "run",
+];
+
+fn gaia_truthy(raw: &str) -> bool {
+    GAIA_TRUTHY.contains(&raw.to_ascii_lowercase().as_str())
 }
 
-fn gaia_state_dir(invocation: &Invocation) -> PathBuf {
-    if let Some(raw) = invocation.value("state-dir") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return expand_tilde(trimmed);
-        }
+/// A positive integer environment knob of the Gaia family: blank is absence,
+/// a non-integer or non-positive value is a loud refusal naming the variable.
+fn gaia_env_number(name: &str) -> Result<Option<u64>, CliError> {
+    let Some(raw) = env_nonblank(name) else {
+        return Ok(None);
+    };
+    let value: i64 = raw
+        .parse()
+        .map_err(|_| CliError::runtime(format!("{name} must be an integer, got {raw:?}")))?;
+    if value < 1 {
+        return Err(CliError::runtime(format!(
+            "{name} must be a positive integer, got {value}"
+        )));
     }
-    if let Some(raw) = env_nonblank("RHIZOMA_GAIA_STATE_DIR") {
-        return expand_tilde(&raw);
-    }
-    expand_tilde(DEFAULT_GAIA_STATE_DIR)
+    Ok(Some(value as u64))
 }
 
-fn crontab_line(schedule: &str, store: &Path, state_dir: &Path) -> String {
-    let binary = std::env::current_exe()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| "rhiz".to_string());
-    format!(
-        "{schedule} {binary} gaia run --store {} --state-dir {} --json",
-        store.display(),
-        state_dir.display()
-    )
-}
-
-fn gaia_provision(invocation: &Invocation) -> Result<Outcome, CliError> {
+/// The settings document the Gaia keys live in (the same file the settings
+/// chain reads): `--path`, else `RHIZOMA_SETTINGS`, else the documented
+/// default. A missing file reads as `{}`; a malformed one is a loud refusal
+/// naming the path.
+fn gaia_settings_document(invocation: &Invocation) -> Result<Map<String, Value>, CliError> {
     let path = settings_path(invocation.value("path"));
-    let existing = match fs::read_to_string(&path) {
+    match fs::read_to_string(&path) {
         Ok(text) => {
             let value: Value = serde_json::from_str(&text).map_err(|error| {
                 CliError::runtime(format!(
@@ -3688,24 +3701,194 @@ fn gaia_provision(invocation: &Invocation) -> Result<Outcome, CliError> {
                 ))
             })?;
             match value {
-                Value::Object(object) => object,
-                _ => {
-                    return Err(CliError::runtime(format!(
-                        "malformed settings file {}: the document must be a JSON object",
-                        path.display()
-                    )));
-                }
+                Value::Object(object) => Ok(object),
+                _ => Err(CliError::runtime(format!(
+                    "malformed settings file {}: the document must be a JSON object",
+                    path.display()
+                ))),
             }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
-        Err(error) => {
-            return Err(CliError::runtime(format!(
-                "could not read the settings file {}: {error}",
-                path.display()
-            )));
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(error) => Err(CliError::runtime(format!(
+            "could not read the settings file {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// One Gaia agent endpoint: http(s), never a credential (the refused value is
+/// never echoed).
+fn validate_gaia_agent_url(url: &str, origin: &str) -> Result<String, CliError> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(CliError::usage(
+            "the gaia agent endpoint must be a non-empty URL",
+        ));
+    }
+    if url_has_userinfo(trimmed) {
+        return Err(CliError::runtime(format!(
+            "gaia agent endpoint ({origin}) must not carry a credential: put the key in the environment instead"
+        )));
+    }
+    if url_host(trimmed).is_none() {
+        return Err(CliError::runtime(format!(
+            "gaia agent endpoint ({origin}) must be an http(s) URL"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// The store chain: flag > `RHIZOMA_GAIA_STORE_PATH` > the settings
+/// `gaiaStorePath` > `RHIZOMA_LOCAL_STORE_PATH` > the settings
+/// `localStorePath` > the documented default.
+fn gaia_store_choice(
+    invocation: &Invocation,
+    gaia_store: Option<&PathBuf>,
+    settings: &RhizomaSettings,
+) -> Result<PathBuf, CliError> {
+    if let Some(raw) = invocation.value("store") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage("--store must be a non-empty path"));
         }
+        return Ok(expand_tilde(trimmed));
+    }
+    if let Some(raw) = env_nonblank(GAIA_STORE_PATH_ENV) {
+        return Ok(expand_tilde(&raw));
+    }
+    if let Some(path) = gaia_store {
+        return Ok(expand_tilde(&path.display().to_string()));
+    }
+    if let Some(raw) = env_nonblank(LOCAL_STORE_PATH_ENV) {
+        return Ok(expand_tilde(&raw));
+    }
+    if let Some(configured) = settings.local_store_path.as_deref() {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return Ok(expand_tilde(trimmed));
+        }
+    }
+    Ok(expand_tilde(DEFAULT_STORE_PATH))
+}
+
+/// One caretaker resolution: the Gaia settings (flag > env > settings >
+/// documented default), the canonical store the caretaker maintains and the
+/// state directory.
+fn gaia_resolve(
+    invocation: &Invocation,
+    document: &Map<String, Value>,
+) -> Result<(GaiaSettings, PathBuf, PathBuf), CliError> {
+    let gaia = GaiaSettings::from_document(document).map_err(runtime)?;
+    let settings = settings_snapshot(&cwd())?;
+    let enabled = match env_nonblank(GAIA_ENABLED_ENV) {
+        Some(raw) => gaia_truthy(&raw),
+        None => gaia.enabled,
     };
-    let mut document = existing;
+    let state_dir = if let Some(raw) = invocation.value("state-dir") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage("--state-dir must be a non-empty path"));
+        }
+        expand_tilde(trimmed)
+    } else if let Some(raw) = env_nonblank(GAIA_STATE_DIR_ENV) {
+        expand_tilde(&raw)
+    } else if let Some(dir) = &gaia.state_dir {
+        expand_tilde(&dir.display().to_string())
+    } else {
+        expand_tilde(DEFAULT_GAIA_STATE_DIR)
+    };
+    let store = gaia_store_choice(invocation, gaia.store_path.as_ref(), &settings)?;
+    let batch_size = match invocation.bounded_int("batch-size", 1, 1_000_000)? {
+        Some(value) => Some(value as usize),
+        None => match gaia_env_number(GAIA_BATCH_SIZE_ENV)? {
+            Some(value) => Some(usize::try_from(value).map_err(|_| {
+                CliError::runtime(format!("{GAIA_BATCH_SIZE_ENV} is out of range"))
+            })?),
+            None => gaia.batch_size,
+        },
+    };
+    let max_actions_per_run = invocation
+        .bounded_int("max-actions-per-run", 1, 1_000_000)?
+        .map(|value| value as usize);
+    let max_state_bytes = match invocation.bounded_int("max-state-bytes", 1, i64::MAX)? {
+        Some(value) => Some(value as u64),
+        None => match gaia_env_number(GAIA_MAX_STATE_BYTES_ENV)? {
+            Some(value) => Some(value),
+            None => gaia.max_state_bytes,
+        },
+    };
+    let agent_model = invocation
+        .value("agent-model")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| env_nonblank(GAIA_AGENT_MODEL_ENV))
+        .or_else(|| gaia.agent_model.clone());
+    let agent_base_url = match invocation.value("agent-base-url") {
+        Some(raw) => Some(validate_gaia_agent_url(
+            raw,
+            "stated explicitly as --agent-base-url",
+        )?),
+        None => match env_nonblank(GAIA_AGENT_BASE_URL_ENV) {
+            Some(raw) => Some(validate_gaia_agent_url(
+                &raw,
+                &format!("set by {GAIA_AGENT_BASE_URL_ENV}"),
+            )?),
+            None => match gaia.agent_base_url.clone() {
+                Some(raw) => Some(validate_gaia_agent_url(&raw, "set by gaiaAgentBaseUrl")?),
+                None => None,
+            },
+        },
+    };
+    let mut resolved = GaiaSettings::default()
+        .with_enabled(enabled)
+        .with_state_dir(state_dir.clone())
+        .with_store_path(store.clone());
+    if let Some(value) = batch_size {
+        resolved = resolved.with_batch_size(value);
+    }
+    if let Some(value) = max_actions_per_run {
+        resolved = resolved.with_max_actions_per_run(value);
+    }
+    if let Some(value) = max_state_bytes {
+        resolved = resolved.with_max_state_bytes(value);
+    }
+    if let Some(value) = agent_model {
+        resolved = resolved.with_agent_model(value);
+    }
+    if let Some(value) = agent_base_url {
+        resolved = resolved.with_agent_base_url(value);
+    }
+    Ok((resolved, store, state_dir))
+}
+
+/// Opens the shared server state with the resolved caretaker settings: every
+/// operation goes through the server's Gaia seam.
+fn gaia_open(store: &Path, gaia: GaiaSettings) -> Result<Arc<AppState>, CliError> {
+    let settings = settings_snapshot(&cwd())?;
+    let config = ServerConfig::new(store)
+        .with_settings(settings)
+        .with_gaia(gaia);
+    AppState::open(&config).map_err(runtime)
+}
+
+/// Wraps one caretaker report in the CLI's one-JSON-document envelope.
+fn gaia_document(report: Value, operation: &str, store: &Path, state_dir: &Path) -> Value {
+    let mut document = match report {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    document.insert("command".to_string(), json!("gaia"));
+    document.insert("operation".to_string(), json!(operation));
+    document.insert("available".to_string(), json!(true));
+    document.insert("store".to_string(), json!(store.display().to_string()));
+    document.insert("state_dir".to_string(), json!(state_dir.display().to_string()));
+    Value::Object(document)
+}
+
+fn gaia_provision(invocation: &Invocation) -> Result<Outcome, CliError> {
+    let path = settings_path(invocation.value("path"));
+    let mut document = gaia_settings_document(invocation)?;
     let mut changed: Vec<String> = Vec::new();
     document.insert("gaiaEnabled".to_string(), json!(true));
     changed.push("gaiaEnabled".to_string());
@@ -3745,10 +3928,13 @@ fn gaia_provision(invocation: &Invocation) -> Result<Outcome, CliError> {
     }
     let dry_run = invocation.flag("dry-run");
     if !dry_run {
-        atomic_write(&path, &pretty_json(&Value::Object(document)))?;
+        atomic_write(&path, &pretty_json(&Value::Object(document.clone())))?;
     }
-    let store = gaia_store_choice(invocation)?;
-    let state_dir = gaia_state_dir(invocation);
+    let (gaia, store, state_dir) = gaia_resolve(invocation, &document)?;
+    let gaia = gaia
+        .with_enabled(true)
+        .with_state_dir(state_dir.clone())
+        .with_store_path(store.clone());
     let mut report = json!({
         "command": "gaia",
         "operation": "provision",
@@ -3758,11 +3944,29 @@ fn gaia_provision(invocation: &Invocation) -> Result<Outcome, CliError> {
         "changed": changed,
         "store": store.display().to_string(),
         "state_dir": state_dir.display().to_string(),
-        "available": false,
-        "reason": GAIA_UNAVAILABLE_REASON,
+        "available": true,
+        "installed": false,
     });
+    if !dry_run {
+        // The caretaker's own provision approves the opt-in and ensures the
+        // state directory layout (an existing checkpoint is kept as is).
+        let provisioned =
+            rhizoma_server::gaia::gaia_provision_for(&gaia, &store).map_err(runtime)?;
+        for key in ["state_file", "schema_version", "created", "directories"] {
+            report[key] = provisioned.get(key).cloned().unwrap_or(Value::Null);
+        }
+    }
     if let Some(schedule) = invocation.value("schedule") {
-        report["cron"] = json!(crontab_line(schedule.trim(), &store, &state_dir));
+        let schedule = schedule.trim();
+        let schedule = if schedule.is_empty() {
+            GAIA_DEFAULT_SCHEDULE
+        } else {
+            schedule
+        };
+        let cron = rhizoma_server::gaia::gaia_cron_for(&gaia, &store, Some(schedule))
+            .map_err(runtime)?;
+        report["schedule"] = json!(schedule);
+        report["cron"] = cron.get("line").cloned().unwrap_or(Value::Null);
     }
     Ok(Outcome::Json(report))
 }
@@ -3774,24 +3978,29 @@ fn gaia_cron(invocation: &Invocation) -> Result<Outcome, CliError> {
         .filter(|value| !value.is_empty())
         .unwrap_or(GAIA_DEFAULT_SCHEDULE)
         .to_string();
-    let store = gaia_store_choice(invocation)?;
-    let state_dir = gaia_state_dir(invocation);
+    let document = gaia_settings_document(invocation)?;
+    let (gaia, store, state_dir) = gaia_resolve(invocation, &document)?;
+    let gaia = gaia
+        .with_state_dir(state_dir.clone())
+        .with_store_path(store.clone());
+    let cron =
+        rhizoma_server::gaia::gaia_cron_for(&gaia, &store, Some(&schedule)).map_err(runtime)?;
+    let line = cron
+        .get("line")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     Ok(Outcome::Json(json!({
         "command": "gaia",
         "operation": "cron",
         "schedule": schedule,
-        "line": crontab_line(&schedule, &store, &state_dir),
+        "line": line,
+        "cron_line": line,
         "store": store.display().to_string(),
         "state_dir": state_dir.display().to_string(),
         "installed": false,
+        "written": false,
     })))
-}
-
-fn server_facts(admin: bool) -> ServerFacts {
-    ServerFacts {
-        host: "127.0.0.1".to_string(),
-        admin: rhizoma_server::AdminReport::new(admin),
-    }
 }
 
 fn cmd_gaia(invocation: &Invocation) -> Result<Outcome, CliError> {
@@ -3812,56 +4021,77 @@ fn cmd_gaia(invocation: &Invocation) -> Result<Outcome, CliError> {
     match operation {
         "provision" => gaia_provision(invocation),
         "cron" => gaia_cron(invocation),
-        "status" | "trace" | "review" => {
-            let store = gaia_store_choice(invocation)?;
-            let state_dir = gaia_state_dir(invocation);
-            let path = match operation {
-                "status" => "/api/gaia/status",
-                "review" => "/api/gaia/review",
-                _ => "/api/gaia/trace",
-            };
-            let mut params = QueryParams::parse(None);
-            if operation == "trace" {
-                let limit = invocation.bounded_int("limit", 1, 200)?.unwrap_or(20);
-                params = QueryParams::parse(Some(&format!("limit={limit}")));
-            }
-            let body = if store.is_file() {
-                // The server's own Gaia seam owns the readout.
-                let state = app_state(&store)?;
-                let facts = server_facts(false);
-                match dispatch_get(&state, path, &params, &facts).map_err(runtime)? {
-                    Reply::Json { body, .. } => body,
-                    _ => json!({"available": false, "reason": GAIA_UNAVAILABLE_REASON}),
-                }
-            } else {
-                json!({"available": false, "reason": GAIA_UNAVAILABLE_REASON})
-            };
-            Ok(Outcome::Json(json!({
-                "command": "gaia",
-                "operation": operation,
-                "available": body.get("available").and_then(Value::as_bool).unwrap_or(false),
-                "reason": body.get("reason").and_then(Value::as_str).unwrap_or(GAIA_UNAVAILABLE_REASON),
-                "store": store.display().to_string(),
-                "state_dir": state_dir.display().to_string(),
-            })))
-        }
-        "run" | "cure" | "reorder" | "purge" | "restore" | "expire" => {
-            let store = gaia_store_choice(invocation)?;
-            let _state_dir = gaia_state_dir(invocation);
-            let path = "/api/admin/gaia/apply";
-            if !store.is_file() {
-                return Err(CliError::runtime(GAIA_UNAVAILABLE_REASON));
-            }
-            let state = app_state(&store)?;
-            let body = Map::new();
-            match dispatch_post(&state, path, &body) {
-                Ok(_) => Err(CliError::runtime(format!(
-                    "gaia {operation} reported success without a caretaker; this build refuses to \
-                     claim a simulated action"
-                ))),
-                Err(error) => Err(CliError::runtime(error.to_string())),
-            }
-        }
-        other => Err(CliError::usage(format!("unknown gaia operation {other:?}"))),
+        other => gaia_operation(invocation, other),
     }
+}
+
+/// One caretaker operation over the resolved store and state directory through
+/// the server's Gaia seam: the opt-in gate first, then the engine's own
+/// operation (its guards, its reports) as the CLI's one JSON document.
+fn gaia_operation(invocation: &Invocation, operation: &str) -> Result<Outcome, CliError> {
+    match operation {
+        "run" | "review" | "cure" | "reorder" | "purge" | "restore" | "expire" | "status"
+        | "trace" => {}
+        other => return Err(CliError::usage(format!("unknown gaia operation {other:?}"))),
+    }
+    let document = gaia_settings_document(invocation)?;
+    let (gaia, store, state_dir) = gaia_resolve(invocation, &document)?;
+    if GAIA_GATE_OPS.contains(&operation) && !gaia.enabled {
+        return Err(CliError::runtime(
+            "gaia is not enabled: run 'rhiz gaia provision' to approve the opt-in \
+             (or set RHIZOMA_GAIA_ENABLED=1 for this invocation)",
+        ));
+    }
+    if let Some(url) = gaia.agent_base_url.clone() {
+        if local_only_guard() && !is_local_endpoint(&url) {
+            return Err(CliError::runtime(local_only_rejection(
+                "gaia-agent",
+                "gaiaAgentBaseUrl",
+                &url,
+                "set by gaiaAgentBaseUrl",
+                "RHIZOMA_GAIA_AGENT_BASE_URL",
+            )));
+        }
+    }
+    let state = gaia_open(&store, gaia)?;
+    let report = match operation {
+        "run" => state.gaia_run(),
+        "review" => state.gaia_review(),
+        "cure" | "reorder" | "purge" => state.gaia_apply(operation),
+        "restore" => {
+            let keys: Option<Vec<String>> = match invocation.value("key") {
+                Some(raw) => {
+                    let key = raw.trim();
+                    if key.is_empty() {
+                        return Err(CliError::usage(
+                            "--key must be a non-empty quarantined key",
+                        ));
+                    }
+                    Some(vec![key.to_string()])
+                }
+                None => None,
+            };
+            let backup_path = match invocation.value("backup-path") {
+                Some(raw) if raw.trim().is_empty() => {
+                    return Err(CliError::usage("--backup-path must be a non-empty path"));
+                }
+                Some(raw) => Some(raw.trim()),
+                None => None,
+            };
+            state.gaia_restore(keys.as_deref(), backup_path)
+        }
+        "expire" => state.gaia_expire(),
+        "status" => state.gaia_status(),
+        _ => {
+            let limit = invocation.bounded_int("limit", 1, 200)?.unwrap_or(20) as usize;
+            state.gaia_trace(limit)
+        }
+    }
+    .map_err(runtime)?;
+    Ok(Outcome::Json(gaia_document(
+        report,
+        operation,
+        &store,
+        &state_dir,
+    )))
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use rhizoma_domain::{AgentId, Clock, RhizomaSettings};
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::error::ServerError;
 
@@ -85,14 +86,37 @@ pub const READ_ONLY_REFUSAL_MESSAGE: &str = "studio is read-only: only GET is se
 pub const ADMIN_TOKEN_REQUIRED_ERROR: &str =
     "admin mode requires the per-session token in the X-Rhizoma-Admin-Token header";
 
-/// The honest refusal of an admin mutation while the caretaker lands in FASE 5.
+/// The honest refusal when no Gaia caretaker is configured for this session:
+/// the admin mutations refuse and the read views report the same reason
+/// (audited `gaia is None` refusal of the Python Studio).
 pub const GAIA_UNAVAILABLE_ADMIN_ERROR: &str =
     "the gaia caretaker is unavailable for this studio session; admin mutations refuse";
 
-/// The honest unavailability reason of the Gaia read views in FASE 4.
+/// The honest unavailability reason of the Gaia read views when the session
+/// carries no configured caretaker.
 pub const GAIA_UNAVAILABLE_REASON: &str =
-    "the gaia caretaker lands in FASE 5 and is not available in this build; the gaia readout \
-is unavailable";
+    "no gaia caretaker is configured for this studio session; the gaia readout is unavailable";
+
+/// The honest unavailability reason of the Gaia read views when the state
+/// directory does not exist yet: a read view never creates caretaker state.
+pub const GAIA_STATE_MISSING_REASON: &str =
+    "the gaia state directory does not exist yet; gaia has never run and read views never create \
+state";
+
+/// The environment head of the Gaia opt-in approval.
+pub const GAIA_ENABLED_ENV: &str = "RHIZOMA_GAIA_ENABLED";
+/// The environment head of the Gaia state directory.
+pub const GAIA_STATE_DIR_ENV: &str = "RHIZOMA_GAIA_STATE_DIR";
+/// The environment head of the Gaia store path.
+pub const GAIA_STORE_PATH_ENV: &str = "RHIZOMA_GAIA_STORE_PATH";
+/// The environment head of the bounded window size.
+pub const GAIA_BATCH_SIZE_ENV: &str = "RHIZOMA_GAIA_BATCH_SIZE";
+/// The environment head of the total state budget in bytes.
+pub const GAIA_MAX_STATE_BYTES_ENV: &str = "RHIZOMA_GAIA_MAX_STATE_BYTES";
+/// The environment head of the optional agent model identity.
+pub const GAIA_AGENT_MODEL_ENV: &str = "RHIZOMA_GAIA_AGENT_MODEL";
+/// The environment head of the optional agent endpoint.
+pub const GAIA_AGENT_BASE_URL_ENV: &str = "RHIZOMA_GAIA_AGENT_BASE_URL";
 
 /// Validates the bind host against the closed loopback list, before any socket.
 pub fn validate_host(host: &str) -> Result<String, ServerError> {
@@ -135,10 +159,234 @@ impl AdminReport {
             note: "admin mode is opt-in per session: the per-session token is printed only to \
 the local console, never stored, never logged and never served by any GET endpoint; only \
 the allowlisted Gaia admin mutations and the REST API write routes accept it, and every \
-other write stays refused. The Gaia caretaker lands in FASE 5, so the Gaia admin \
-mutations report unavailable in this build.",
+other write stays refused. The Gaia admin mutations run the caretaker's own operations \
+through the caretaker's guards.",
         }
     }
+}
+
+/// The Gaia caretaker settings the host resolved (flag > env > settings >
+/// default): the audited `gaiaEnabled`, `gaiaStateDir`, `gaiaStorePath`,
+/// `gaiaBatchSize`, `gaiaMaxStateBytes`, `gaiaAgentModel` and
+/// `gaiaAgentBaseUrl` keys plus the flag-only action cap. `None` means "not
+/// stated here": the engine's documented default decides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GaiaSettings {
+    /// The opt-in approval (`gaiaEnabled` / `RHIZOMA_GAIA_ENABLED`).
+    pub enabled: bool,
+    /// State directory (`gaiaStateDir`).
+    pub state_dir: Option<PathBuf>,
+    /// Conventional store path named by the printed scheduler line.
+    pub store_path: Option<PathBuf>,
+    /// Bounded window size (`gaiaBatchSize`).
+    pub batch_size: Option<usize>,
+    /// Mutating-action cap per cycle (flag only; no settings key ships).
+    pub max_actions_per_run: Option<usize>,
+    /// Total state-directory budget in bytes (`gaiaMaxStateBytes`).
+    pub max_state_bytes: Option<u64>,
+    /// Optional agent model identity (`gaiaAgentModel`).
+    pub agent_model: Option<String>,
+    /// Optional agent endpoint (`gaiaAgentBaseUrl`), validated, never a
+    /// credential and never a client constructed inside the engine.
+    pub agent_base_url: Option<String>,
+}
+
+impl GaiaSettings {
+    /// Whether this session carries a caretaker at all: an opt-in approval or
+    /// an explicit state directory. `false` keeps the read views on the
+    /// honest unavailability and the admin mutations on the 503 refusal.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.enabled || self.state_dir.is_some()
+    }
+
+    /// Sets the opt-in approval.
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets the state directory.
+    #[must_use]
+    pub fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
+    /// Sets the conventional store path.
+    #[must_use]
+    pub fn with_store_path(mut self, store_path: impl Into<PathBuf>) -> Self {
+        self.store_path = Some(store_path.into());
+        self
+    }
+
+    /// Sets the bounded window size.
+    #[must_use]
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = Some(batch_size);
+        self
+    }
+
+    /// Sets the mutating-action cap per cycle.
+    #[must_use]
+    pub fn with_max_actions_per_run(mut self, max_actions_per_run: usize) -> Self {
+        self.max_actions_per_run = Some(max_actions_per_run);
+        self
+    }
+
+    /// Sets the total state budget in bytes.
+    #[must_use]
+    pub fn with_max_state_bytes(mut self, max_state_bytes: u64) -> Self {
+        self.max_state_bytes = Some(max_state_bytes);
+        self
+    }
+
+    /// Sets the optional agent model identity.
+    #[must_use]
+    pub fn with_agent_model(mut self, agent_model: impl Into<String>) -> Self {
+        self.agent_model = Some(agent_model.into());
+        self
+    }
+
+    /// Sets the optional agent endpoint.
+    #[must_use]
+    pub fn with_agent_base_url(mut self, agent_base_url: impl Into<String>) -> Self {
+        self.agent_base_url = Some(agent_base_url.into());
+        self
+    }
+
+    /// Reads the audited `gaia*` keys of one settings document with their
+    /// documented shapes: booleans, strings, positive integers. A wrong shape
+    /// is a loud refusal naming the key, never a silent fall back to the
+    /// default; an absent or `null` key means "not stated here".
+    pub fn from_document(document: &Map<String, Value>) -> Result<Self, ServerError> {
+        let mut settings = Self::default();
+        if let Some(value) = document.get("gaiaEnabled") {
+            match value {
+                Value::Null => {}
+                Value::Bool(enabled) => settings.enabled = *enabled,
+                other => {
+                    return Err(ServerError::Configuration(format!(
+                        "settings key 'gaiaEnabled' must be bool, got {}",
+                        json_type_name(other)
+                    )));
+                }
+            }
+        }
+        for (key, slot) in [
+            ("gaiaStateDir", 0_usize),
+            ("gaiaStorePath", 1),
+            ("gaiaAgentModel", 2),
+            ("gaiaAgentBaseUrl", 3),
+        ] {
+            let Some(value) = document.get(key) else {
+                continue;
+            };
+            match value {
+                Value::Null => {}
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match slot {
+                        0 => settings.state_dir = Some(PathBuf::from(trimmed)),
+                        1 => settings.store_path = Some(PathBuf::from(trimmed)),
+                        2 => settings.agent_model = Some(trimmed.to_string()),
+                        _ => {
+                            validate_agent_endpoint(trimmed, &format!("settings key '{key}'"))?;
+                            settings.agent_base_url = Some(trimmed.to_string());
+                        }
+                    }
+                }
+                other => {
+                    return Err(ServerError::Configuration(format!(
+                        "settings key '{key}' must be string, got {}",
+                        json_type_name(other)
+                    )));
+                }
+            }
+        }
+        for (key, slot) in [("gaiaBatchSize", 0_usize), ("gaiaMaxStateBytes", 1)] {
+            let Some(value) = document.get(key) else {
+                continue;
+            };
+            match value {
+                Value::Null => {}
+                Value::Number(number) => {
+                    let parsed = number.as_u64().filter(|value| *value >= 1);
+                    let Some(parsed) = parsed else {
+                        return Err(ServerError::Configuration(format!(
+                            "settings key '{key}' must be a positive integer, got {number}"
+                        )));
+                    };
+                    if slot == 0 {
+                        settings.batch_size = Some(usize::try_from(parsed).map_err(|_| {
+                            ServerError::Configuration(format!(
+                                "settings key '{key}' must be a positive integer, got {number}"
+                            ))
+                        })?);
+                    } else {
+                        settings.max_state_bytes = Some(parsed);
+                    }
+                }
+                other => {
+                    return Err(ServerError::Configuration(format!(
+                        "settings key '{key}' must be a positive integer, got {}",
+                        render_json_value(other)
+                    )));
+                }
+            }
+        }
+        Ok(settings)
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+fn render_json_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => format!("'{text}'"),
+        other => other.to_string(),
+    }
+}
+
+/// Validates an http(s) endpoint that must never carry a credential: user
+/// info in the URL is refused without echoing the rejected value.
+pub fn validate_agent_endpoint(url: &str, origin: &str) -> Result<(), ServerError> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+        ServerError::Configuration(format!(
+            "gaia agent endpoint ({origin}) must be an http(s) URL"
+        ))
+    })?;
+    if !matches!(scheme, "http" | "https") {
+        return Err(ServerError::Configuration(format!(
+            "gaia agent endpoint ({origin}) must be an http(s) URL"
+        )));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(ServerError::Configuration(format!(
+            "gaia agent endpoint ({origin}) must name a host"
+        )));
+    }
+    if authority.contains('@') {
+        return Err(ServerError::Configuration(format!(
+            "gaia agent endpoint ({origin}) must not carry a credential"
+        )));
+    }
+    Ok(())
 }
 
 /// Server facts the service layer discloses without touching transport state.
@@ -178,6 +426,10 @@ pub struct ServerConfig {
     pub write_timeout: Duration,
     /// The injected clock; `None` uses the system clock.
     pub clock: Option<Arc<dyn Clock>>,
+    /// The resolved Gaia caretaker settings; the default carries no caretaker
+    /// (the Studio read views report the honest unavailability and the admin
+    /// mutations refuse with 503).
+    pub gaia: GaiaSettings,
 }
 
 impl ServerConfig {
@@ -196,6 +448,7 @@ impl ServerConfig {
             read_timeout: DEFAULT_READ_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             clock: None,
+            gaia: GaiaSettings::default(),
         }
     }
 
@@ -244,6 +497,12 @@ impl ServerConfig {
     /// Injects the clock (deterministic tests).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    /// Sets the resolved Gaia caretaker settings.
+    pub fn with_gaia(mut self, gaia: GaiaSettings) -> Self {
+        self.gaia = gaia;
         self
     }
 

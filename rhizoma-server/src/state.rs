@@ -34,6 +34,7 @@ use rhizoma_storage::{Store, StoreConfig};
 
 use crate::config::ServerConfig;
 use crate::error::ServerError;
+use crate::gaia::GaiaRuntime;
 
 /// The in-memory record provider: builds the deterministic [`RecordSet`] from
 /// the canonical store on each request and delegates the candidate selection
@@ -433,6 +434,8 @@ pub struct AppState {
     similarity: Option<Arc<dyn SimilarityPort>>,
     local_agent: AgentId,
     backups_dir: PathBuf,
+    /// The composed Gaia caretaker runtime, when the session configures one.
+    pub(crate) gaia_runtime: Option<GaiaRuntime>,
 }
 
 impl AppState {
@@ -461,15 +464,27 @@ impl AppState {
         }
         let providers = RetrievalProviders::keyword_only(Arc::clone(&store));
         let backups_dir = config.resolved_backups_dir();
-        Ok(Self::compose(AppParts {
-            store,
-            settings,
-            clock,
-            observer,
-            providers,
-            local_agent: config.local_agent.clone(),
-            backups_dir,
-        }))
+        let gaia = GaiaRuntime::compose(
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            &settings,
+            &config.gaia,
+            &config.store_path,
+            &config.local_agent,
+        )?;
+        Ok(Self::compose_inner(
+            AppParts {
+                store,
+                settings,
+                clock,
+                observer,
+                providers,
+                local_agent: config.local_agent.clone(),
+                backups_dir,
+            },
+            Some(Arc::new(LocalHashSimilarity::new())),
+            gaia,
+        ))
     }
 
     /// Composes the shared state over explicit parts with the deterministic
@@ -484,6 +499,14 @@ impl AppState {
     pub fn compose_with_similarity(
         parts: AppParts,
         similarity: Option<Arc<dyn SimilarityPort>>,
+    ) -> Arc<Self> {
+        Self::compose_inner(parts, similarity, None)
+    }
+
+    fn compose_inner(
+        parts: AppParts,
+        similarity: Option<Arc<dyn SimilarityPort>>,
+        gaia_runtime: Option<GaiaRuntime>,
     ) -> Arc<Self> {
         let engine = MemoryEngine::new(
             Arc::clone(&parts.store),
@@ -502,6 +525,7 @@ impl AppState {
             similarity,
             local_agent: parts.local_agent,
             backups_dir: parts.backups_dir,
+            gaia_runtime,
         })
     }
 

@@ -31,9 +31,13 @@
 //!   by construction; query strings are never recorded and the admin token is
 //!   never logged, stored or served by any GET endpoint.
 //!
-//! **Gaia (FASE 5).** The caretaker lands in FASE 5: the Gaia read views
-//! report an explicit `available: false` with a reason and the Gaia admin
-//! mutations report `503 unavailable`; nothing is simulated.
+//! **Gaia (FASE 5).** The caretaker (`rhizoma_consolidation::gaia`) is wired
+//! through [`gaia`]: the Gaia read views serve the caretaker's real state when
+//! a caretaker is configured and its state directory exists (and the audited
+//! honest `available: false` payload naming the reason otherwise), and the
+//! Gaia admin mutations run the caretaker's own operations behind the admin
+//! token, the closed allowlist and the Host/Origin gate; a session with no
+//! configured caretaker keeps the audited `503` refusal.
 //!
 //! **Route checklist.** REST: `GET /api/records/{id}`, `POST /api/records`,
 //! `GET /api/search`, `GET|POST /api/context`, `GET /api/config`,
@@ -48,6 +52,7 @@
 
 pub mod config;
 pub mod error;
+pub mod gaia;
 pub mod guard;
 pub mod http;
 pub mod params;
@@ -59,11 +64,17 @@ pub mod studio_assets;
 
 pub use config::{
     ADMIN_APPLY_OPS, ADMIN_MUTATION_ROUTES, ADMIN_TOKEN_HEADER, ADMIN_TOKEN_REQUIRED_ERROR,
-    API_WRITE_ROUTES, AdminReport, DEFAULT_HOST, DEFAULT_PORT, GAIA_UNAVAILABLE_ADMIN_ERROR,
-    GAIA_UNAVAILABLE_REASON, LOOPBACK_CLIENT_ERROR, LOOPBACK_HOSTS, MAX_ADMIN_BODY_BYTES,
-    READ_ONLY_REFUSAL_MESSAGE, ServerConfig, ServerFacts, new_admin_token, validate_host,
+    API_WRITE_ROUTES, AdminReport, DEFAULT_HOST, DEFAULT_PORT, GAIA_AGENT_BASE_URL_ENV,
+    GAIA_AGENT_MODEL_ENV, GAIA_BATCH_SIZE_ENV, GAIA_ENABLED_ENV, GAIA_MAX_STATE_BYTES_ENV,
+    GAIA_STATE_DIR_ENV, GAIA_STATE_MISSING_REASON, GAIA_STORE_PATH_ENV,
+    GAIA_UNAVAILABLE_ADMIN_ERROR, GAIA_UNAVAILABLE_REASON, GaiaSettings,
+    LOOPBACK_CLIENT_ERROR, LOOPBACK_HOSTS, MAX_ADMIN_BODY_BYTES, READ_ONLY_REFUSAL_MESSAGE,
+    ServerConfig, ServerFacts, new_admin_token, validate_agent_endpoint, validate_host,
 };
 pub use error::{ServerError, ServerResult};
+pub use gaia::{
+    GaiaRuntime, gaia_config_from_settings, gaia_cron_for, gaia_provision_for, map_gaia_error,
+};
 pub use http::Server;
 pub use routes::Reply;
 pub use state::{AppParts, AppState, ContextAssembler, RetrievalProviders, StoreRecordProvider};

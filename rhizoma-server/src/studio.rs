@@ -3,8 +3,11 @@
 //! retrieval explanation and the `rhizoma-view/1` export document.
 //!
 //! Every view returns real data read from the store, the engine or the
-//! injected clock; the Gaia views report an explicit honest unavailability
-//! because the caretaker lands in FASE 5.
+//! injected clock. The Gaia read views serve the caretaker's real state
+//! (`rhizoma_consolidation::gaia`): the raw caretaker readouts when a
+//! caretaker is configured and its state directory exists, and the audited
+//! honest `available: false` payload naming the reason when the session has no
+//! caretaker or the caretaker has never run (a read view never creates state).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,8 +17,11 @@ use rhizoma_domain::{MemoryKind, MemoryRecord, MemoryStatus, RecordQuery, Scope}
 use rhizoma_retrieval::SearchRequest;
 use serde_json::{Value, json};
 
-use crate::config::MAX_EXPLAIN_MAX_ITEMS;
+use crate::config::{
+    GAIA_STATE_MISSING_REASON, GAIA_UNAVAILABLE_REASON, MAX_EXPLAIN_MAX_ITEMS,
+};
 use crate::error::ServerError;
+use crate::gaia::PREVIEW_NOTE;
 use crate::state::{AppState, display_title, is_active_record};
 
 /// The closed set of function words the audited `note_terms` drops.
@@ -647,6 +653,138 @@ impl AppState {
             "edges": [],
         }))
     }
+
+    // --- the Gaia read views (FASE 5, T3b) -----------------------------------
+
+    /// The audited honest unavailability of a read view: the reason names what
+    /// is missing instead of inventing data (and a read view never creates the
+    /// caretaker state directory it would read).
+    fn gaia_read_gate(&self) -> Result<(), Value> {
+        if !self.gaia_configured() {
+            return Err(gaia_unavailable(GAIA_UNAVAILABLE_REASON));
+        }
+        if !self.gaia_state_exists() {
+            return Err(gaia_unavailable(GAIA_STATE_MISSING_REASON));
+        }
+        Ok(())
+    }
+
+    /// The caretaker state readout (`status()` creates nothing, so the state
+    /// directory need not exist yet).
+    pub fn gaia_status_view(&self) -> Result<Value, ServerError> {
+        if !self.gaia_configured() {
+            return Ok(gaia_unavailable(GAIA_UNAVAILABLE_REASON));
+        }
+        let mut report = self.gaia_status()?;
+        report["available"] = json!(true);
+        Ok(report)
+    }
+
+    /// The read-only findings pass (the plan preview). The engine's own
+    /// `review()` advances the caretaker cursor and appends to its bounded
+    /// trace; the memory store is never mutated (`store_mutated: false`).
+    pub fn gaia_review_view(&self) -> Result<Value, ServerError> {
+        if let Err(missing) = self.gaia_read_gate() {
+            return Ok(missing);
+        }
+        match self.gaia_review() {
+            Ok(mut report) => {
+                report["available"] = json!(true);
+                Ok(report)
+            }
+            Err(ServerError::Unavailable(reason)) => Ok(gaia_unavailable(&reason)),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The quarantine listing: record metadata only, never the content copy.
+    pub fn gaia_quarantine_view(&self) -> Result<Value, ServerError> {
+        if let Err(missing) = self.gaia_read_gate() {
+            return Ok(missing);
+        }
+        let mut report = self.gaia_quarantine()?;
+        report["available"] = json!(true);
+        Ok(report)
+    }
+
+    /// The bounded recent trace, the audit action timeline and the audit
+    /// metrics; trace records never carry memory content.
+    pub fn gaia_trace_view(&self, limit: usize) -> Result<Value, ServerError> {
+        if let Err(missing) = self.gaia_read_gate() {
+            return Ok(missing);
+        }
+        let mut report = self.gaia_trace(limit)?;
+        report["available"] = json!(true);
+        Ok(report)
+    }
+
+    /// The decision visualization payload: why each item was acted on, from
+    /// the caretaker's bounded trace.
+    pub fn gaia_decisions_view(&self, limit: usize) -> Result<Value, ServerError> {
+        if let Err(missing) = self.gaia_read_gate() {
+            return Ok(missing);
+        }
+        let mut report = self.gaia_decisions(limit)?;
+        report["available"] = json!(true);
+        Ok(report)
+    }
+
+    /// The before/after comparison for one key: the state the caretaker
+    /// recorded when it acted and the row as stored now.
+    pub fn gaia_comparison_view(&self, key: &str) -> Result<Value, ServerError> {
+        if let Err(missing) = self.gaia_read_gate() {
+            return Ok(missing);
+        }
+        let mut report = self.gaia_comparison(key)?;
+        report["available"] = json!(true);
+        Ok(report)
+    }
+
+    /// The read-only plan preview for one allowlisted admin apply operation:
+    /// the caretaker's own findings pass, never a mutation. Applying the plan
+    /// stays the separate, confirmed admin POST behind the opt-in token.
+    pub fn gaia_preview_view(&self, op: &str) -> Result<Value, ServerError> {
+        let unavailable = |reason: &str| {
+            json!({
+                "available": false,
+                "reason": reason,
+                "op": op,
+                "preview": true,
+                "store_mutated": false,
+            })
+        };
+        if let Err(missing) = self.gaia_read_gate() {
+            let reason = missing
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or(GAIA_UNAVAILABLE_REASON);
+            return Ok(unavailable(reason));
+        }
+        match self.gaia_review() {
+            Ok(report) => {
+                let field = |name: &str| report.get(name).cloned().unwrap_or(Value::Null);
+                Ok(json!({
+                    "available": true,
+                    "op": op,
+                    "preview": true,
+                    "store_mutated": false,
+                    "note": PREVIEW_NOTE,
+                    "counts": field("counts"),
+                    "duplicates": field("duplicates"),
+                    "contradictions": field("contradictions"),
+                    "low_retention": field("low_retention"),
+                    "metadata_gaps": field("metadata_gaps"),
+                    "window": field("window"),
+                }))
+            }
+            Err(ServerError::Unavailable(reason)) => Ok(unavailable(&reason)),
+            Err(other) => Err(other),
+        }
+    }
+}
+
+fn gaia_unavailable(reason: &str) -> Value {
+    json!({ "available": false, "reason": reason })
 }
 
 fn view_kind(kind: MemoryKind) -> &'static str {

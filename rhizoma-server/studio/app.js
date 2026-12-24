@@ -1,7 +1,8 @@
 // Rhizoma Studio frontend: stdlib JS only, no external request, no RNG, no
 // time-based input in any layout or score computation. Every screen renders
-// real data from the local read-only API; the Gaia views report honest
-// unavailability until the caretaker lands in FASE 5.
+// real data from the local read-only API; the Gaia views render the
+// caretaker's real readouts and report the server's own honest unavailability
+// payload whenever the caretaker is unconfigured or has never run.
 "use strict";
 
 const main = document.getElementById("view");
@@ -269,9 +270,9 @@ function graphSvg(nodes, edges) {
 function gaiaTimeline(entries) {
   const marks = [];
   let skipped = 0;
-  for (const entry of entries) {
-    const t = entry.ts ? Date.parse(entry.ts) : NaN;
-    if (isNaN(t)) { skipped += 1; continue; }
+  for (const entry of entries || []) {
+    const t = typeof entry.ts === "number" ? entry.ts : Date.parse(entry.ts);
+    if (!isFinite(t)) { skipped += 1; continue; }
     marks.push({ t: t, entry: entry });
   }
   if (!marks.length) return '<p class="muted">no timestamped decisions to place on the axis</p>';
@@ -652,23 +653,44 @@ const views = {
     const status = await api("/api/gaia/status");
     if (status.available === false) {
       return "<h2>gaia</h2>" + '<p class="muted">unavailable: ' + esc(status.reason) + "</p>" +
-        '<p class="muted">the caretaker lands in FASE 5; no gaia state is invented here</p>';
+        '<p class="muted">provision the caretaker with `rhiz gaia provision` (the opt-in ' +
+        "approval) and restart the studio with `--admin` or `--gaia-state-dir`; no gaia state " +
+        "is ever invented here</p>";
     }
+    const lastRun = status.last_run || {};
     let html = "<h2>gaia</h2>" +
       '<p class="muted">state dir: ' + esc(status.state_dir) + " - " +
-      (status.exists ? "caretaker state present" : "caretaker has never run") + "</p>" +
-      "<h3>status</h3>" + kvTable([["cursor", status.cursor], ["last_run", status.last_run],
+      (status.exists ? "caretaker state present" : "caretaker has never run") +
+      " - opt-in " + (status.gaia_enabled ? "approved" : "not approved") + "</p>" +
+      "<h3>status</h3>" + kvTable([["schema_version", status.schema_version],
+        ["cursor", JSON.stringify(status.cursor || {})],
+        ["last_run_id", lastRun.run_id],
+        ["last_run_window", lastRun.window_count],
+        ["last_run_actions", lastRun.actions],
         ["footprint_bytes", status.footprint && status.footprint.total_bytes],
         ["quarantine_records", status.quarantine && status.quarantine.records],
-        ["lock_held", status.lock && status.lock.held]]);
+        ["quarantine_bytes", status.quarantine && status.quarantine.bytes],
+        ["lock_held", status.lock && status.lock.held],
+        ["store_rows", status.store_rows]]) +
+      "<h3>counters</h3>" + kvTable(Object.entries(status.counters || {})) +
+      "<h3>caps</h3>" + kvTable(Object.entries(status.caps || {})) +
+      "<h3>audit metrics</h3>" + kvTable(Object.entries(status.audit || {}));
     const trace = await api("/api/gaia/trace?limit=20");
     html += "<h3>decision trace</h3>";
     if (trace.available === false) {
       html += '<p class="muted">unavailable: ' + esc(trace.reason) + "</p>";
     } else {
-      html += table(["ts", "event", "detail"], trace.entries || [],
-        (row) => "<tr><td>" + esc(row.ts) + "</td><td>" + esc(row.event) +
-          "</td><td>" + esc(JSON.stringify(row.detail)) + "</td></tr>");
+      html += table(["ts", "op", "target", "outcome", "detail"], trace.entries || [],
+        (row) => "<tr><td>" + esc(row.ts) + "</td><td>" + esc(row.op) + "</td><td>" +
+          esc(row.target) + "</td><td>" + esc(row.outcome) + "</td><td>" +
+          esc(JSON.stringify(row.detail)) + "</td></tr>") +
+        '<p class="muted">trace bytes: ' +
+        esc(trace.bytes && trace.bytes.total) + " of the bounded budget; recorded actions: " +
+        esc(trace.timeline && trace.timeline.total_recorded) + "</p>" +
+        (trace.metrics && trace.metrics.validation
+          ? "<h3>30-day validation metrics</h3>" +
+            kvTable(Object.entries(trace.metrics.validation))
+          : "");
     }
     const review = await api("/api/gaia/review");
     html += "<h3>review findings (plan preview)</h3>";
@@ -677,26 +699,36 @@ const views = {
     } else {
       html += table(["kind", "count"], Object.entries(review.counts || {}).map(([kind, count]) =>
         ({ kind, count })), (row) => "<tr><td>" + esc(row.kind) + "</td><td>" +
-        esc(row.count) + "</td></tr>");
+        esc(row.count) + "</td></tr>") +
+        '<p class="muted">store mutated: ' + esc(review.store_mutated) +
+        "; window: " + esc(JSON.stringify(review.window || {})) + "</p>" +
+        table(["low-retention id", "score"], review.low_retention || [],
+          (row) => "<tr><td>" + esc(row.id) + "</td><td>" + esc(row.score) +
+            "</td></tr>") +
+        table(["duplicate winner", "suppressed", "similarity"], review.duplicates || [],
+          (row) => "<tr><td>" + esc(row.winner) + "</td><td>" +
+            esc((row.suppressed || []).join(", ")) + "</td><td>" + esc(row.similarity) +
+            "</td></tr>");
     }
     const quarantine = await api("/api/gaia/quarantine");
     html += "<h3>quarantine</h3>";
     if (quarantine.available === false) {
       html += '<p class="muted">unavailable: ' + esc(quarantine.reason) + "</p>";
     } else {
-      html += table(["key", "reason", "created_at", "expires_at", "restored_at", "restore"],
-        quarantine.records, (row) => "<tr><td>" + esc(row.key) + "</td><td>" +
-          esc(row.reason) + "</td><td>" + esc(row.created_at) + "</td><td>" +
-          esc(row.expires_at) + "</td><td>" + esc(row.restored_at) + "</td><td>" +
-          '<button class="quarantine-restore" data-key="' + esc(row.key) +
-          '">restore</button></td></tr>') + '<div id="quarantine-result"></div>';
+      html += '<p class="muted">' + esc(quarantine.note) + "</p>" +
+        table(["key", "reason", "created_at", "expires_at", "restored_at", "restore"],
+          quarantine.records || [], (row) => "<tr><td>" + esc(row.key) + "</td><td>" +
+            esc(row.reason) + "</td><td>" + esc(row.created_at) + "</td><td>" +
+            esc(row.expires_at) + "</td><td>" + esc(row.restored_at) + "</td><td>" +
+            '<button class="quarantine-restore" data-key="' + esc(row.key) +
+            '">restore</button></td></tr>') + '<div id="quarantine-result"></div>';
     }
     const decisions = await api("/api/gaia/decisions");
     html += "<h3>decision history (bounded)</h3>";
     if (decisions.available === false) {
       html += '<p class="muted">unavailable: ' + esc(decisions.reason) + "</p>";
     } else {
-      html += table(["ts", "op", "target", "outcome", "detail"], decisions.entries,
+      html += table(["ts", "op", "target", "outcome", "detail"], decisions.entries || [],
         (row) => "<tr><td>" + esc(row.ts) + "</td><td>" + esc(row.op) + "</td><td>" +
           esc(row.target) + "</td><td>" + esc(row.outcome) + "</td><td>" +
           esc(JSON.stringify(row.detail)) + "</td></tr>") +
@@ -704,7 +736,14 @@ const views = {
     }
     return html + "<h3>before/after comparison</h3>" +
       '<div class="row"><input id="cmp-key" placeholder="memory id" size="30">' +
-      '<button id="cmp-go">compare</button></div><div id="cmp-result"></div>';
+      '<button id="cmp-go">compare</button></div><div id="cmp-result"></div>' +
+      "<h3>caretaker admin (opt-in two-step: preview, then confirm apply)</h3>" +
+      '<div class="row"><input id="gaia-admin-token" type="password" ' +
+      'placeholder="X-Rhizoma-Admin-Token" size="32"><select id="gaia-admin-op">' +
+      "<option>cure</option><option>reorder</option><option>purge</option></select>" +
+      '<button id="gaia-admin-preview">preview plan</button>' +
+      '<button id="gaia-admin-apply" style="display:none">confirm apply</button></div>' +
+      '<div id="gaia-admin-preview-result"></div><div id="gaia-admin-result"></div>';
   },
   async "why-retrieved"() {
     return "<h2>why each memory is retrieved</h2>" +
@@ -867,6 +906,38 @@ function wireView(name, focus) {
     });
   }
   if (name === "gaia") {
+    const gaiaPreview = main.querySelector("#gaia-admin-preview");
+    const gaiaApply = main.querySelector("#gaia-admin-apply");
+    if (gaiaPreview && gaiaApply) {
+      gaiaPreview.addEventListener("click", async () => {
+        const target = main.querySelector("#gaia-admin-preview-result");
+        const op = main.querySelector("#gaia-admin-op").value;
+        try {
+          const plan = await api("/api/admin/gaia/preview?op=" + encodeURIComponent(op));
+          target.innerHTML = planPreviewPanel(plan);
+          gaiaApply.style.display = plan.available === false ? "none" : "";
+        } catch (error) {
+          target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+          gaiaApply.style.display = "none";
+        }
+      });
+      gaiaApply.addEventListener("click", async () => {
+        const target = main.querySelector("#gaia-admin-result");
+        const token = (main.querySelector("#gaia-admin-token").value ||
+          adminTokenCache || (window.prompt("X-Rhizoma-Admin-Token:") || "")).trim();
+        const op = main.querySelector("#gaia-admin-op").value;
+        if (!token) return;
+        try {
+          const report = await apiPost("/api/admin/gaia/apply", { op: op }, token);
+          adminTokenCache = token;
+          target.innerHTML = "<pre>" + esc(JSON.stringify(report, null, 2)) + "</pre>";
+          gaiaApply.style.display = "none";
+        } catch (error) {
+          if (/token/i.test(error.message)) adminTokenCache = "";
+          target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
+        }
+      });
+    }
     const cmp = main.querySelector("#cmp-go");
     if (cmp) {
       cmp.addEventListener("click", async () => {
