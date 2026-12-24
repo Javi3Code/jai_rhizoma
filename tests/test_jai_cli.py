@@ -639,8 +639,10 @@ LOOPBACK_PRESET_MODEL = "Qwen3-Embedding-8B-4bit-DWQ"
 # carries the audit-2026-12 S2 addition -- `localOnly` after `maxRetries`, the
 # Local-First guard the shipped preset sets -- and the audit-2026-12 S4
 # addition -- `localStorePath` after `useEngramCandidates`, the standalone
-# LocalStore path the preset exposes as null -- so the pin still refuses any
-# other key move.
+# LocalStore path the preset exposes as null -- and the audit-2026-12 S3
+# addition -- `modelPlacement` and `outputGuardrail` after `engramBound`, the
+# two capability switches the shipped preset exposes as null -- so the pin
+# still refuses any other key move.
 EXAMPLE_KEY_ORDER = [
     "enabled", "transport", "repoRoot", "enableSmartSearch", "enableFindRelated",
     "provider", "fusion", "rerankDepth", "topK", "cachePath", "rerankCachePath",
@@ -657,6 +659,9 @@ EXAMPLE_KEY_ORDER = [
     # The Engram bound opt-in (s6-backlog T1/S4), null: the shipped default
     # is off and `null` emits nothing.
     "engramBound",
+    # The two capability switches (audit-2026-12 S3), null: the shipped
+    # default is off and `null` emits nothing.
+    "modelPlacement", "outputGuardrail",
     "embedBaseUrl", "embedModel", "embedInstruction", "embedMaxChars",
     "rerankBaseUrl", "rerankModel", "reviewMode", "rhizomaMode",
     "jaiContextMode", "jaiWikiPath", "jaiSidecarPath",
