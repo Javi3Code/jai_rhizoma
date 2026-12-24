@@ -58,6 +58,7 @@
 pub mod contradiction;
 pub mod engine;
 pub mod error;
+pub mod gaia;
 pub mod journal;
 pub mod merge;
 pub mod patterns;
@@ -80,6 +81,21 @@ pub use error::{
     REASON_BELOW_THRESHOLD, REASON_MISSING_EVIDENCE, REASON_MISSING_JUSTIFICATION,
     REASON_MISSING_RECORD, REASON_RECORD_ALREADY_TOUCHED, REASON_RECORD_CLOSED,
     REASON_RECORD_EXISTS, REASON_SELF_SUPERSEDE,
+};
+pub use gaia::{
+    AgentSummary, BackupReport, BackupRestoreReport, CapsReport, ContradictionRow, CronReport,
+    CureActionRow, CureCounts, CureReport, DuplicateRow, ExpireCounts, ExpireReport,
+    FALLBACK_INVALID_PLAN, FALLBACK_LOCAL_ONLY, FALLBACK_PROVIDER_ERROR,
+    FALLBACK_UNPARSEABLE_OUTPUT, Footprint, GAIA_DEFAULT_SCHEDULE, GaiaAction, GaiaAuditCounters,
+    GaiaConfig, GaiaCounters, GaiaCursor, GaiaError, GaiaLayout, GaiaMetricsReport, GaiaOp,
+    GaiaReport, GaiaResult, GaiaService, GaiaState, GaiaValidationMetrics, InvalidationEntry,
+    LockPayload, LockStatus, LowRetentionRow, MetadataGapRow, PlacementAction, PlacementEntry,
+    PlacementPlan, ProvisionReport, PurgeCounts, PurgeReport, PurgeRow, QuarantineEntry,
+    QuarantineStatus, QuarantinedRow, RUN_OPS, RankingRow, ReorderEntry, ReorderReport,
+    RestoreReport, ReviewCounts, ReviewReport, RunOps, RunReport, STATE_SCHEMA_VERSION,
+    ARCHIVED_TAG, PROMOTED_TAG, SUPERSEDED_TAG,
+    ScoreRow, StatusReport, StoredQuarantine, TimelineReport, TraceBytes, TraceReport,
+    UndoEntry, UndoKind, UndoReport, UndoRevertedRow, WindowReport,
 };
 pub use journal::{AppliedPlan, JournalAction, PlanJournal, SupersededSnapshot};
 pub use merge::{
