@@ -1,12 +1,14 @@
 //! Standalone host for the memory view: opens a window with the graph
 //! loaded from `--fixture <path>` (or a legacy positional path argument),
-//! or from the built-in seeded fixture (`fixtures/sample-graph.json`)
-//! when none is given.
+//! from the Studio live endpoint with `--url <http://127.0.0.1:PORT/api/export/view>`
+//! (requires the crate's `live` feature), or from the built-in seeded
+//! fixture (`fixtures/sample-graph.json`) when none is given.
 //!
 //! Usage:
 //!
 //! ```text
-//! memory-view-demo [--fixture <path>] [--layout <columns|radial|swimlanes>]
+//! memory-view-demo [--fixture <path>] [--url <http://127.0.0.1:PORT/api/export/view>]
+//!                  [--layout <columns|radial|swimlanes>]
 //!                  [--theme <observatory|cortex|graphite>]
 //!                  [--state <populated|loading|nomatch|empty>] [--compact]
 //!                  [legacy positional path]
@@ -15,8 +17,9 @@
 //! The demo owns the window chrome only; the view owns header, rail,
 //! canvas, inspector, timeline and status bar. Closing the last window
 //! quits. States are data-driven: `--state` forces an initial display
-//! state (the demo has no live loader), `nomatch`/`empty` are also
-//! reachable in-app through the search box and an empty fixture.
+//! state. A live-load failure (`--url`) prints the reason and exits —
+//! the demo never silently falls back to the seed fixture. `nomatch`/`empty`
+//! are also reachable in-app through the search box and an empty fixture.
 
 use gpui_kit::*;
 use rhizoma_view::{DisplayState, LayoutMode, MemoryGraphModel, MemoryView, Palette};
@@ -25,7 +28,8 @@ const SEED_FIXTURE: &str = include_str!("../../fixtures/sample-graph.json");
 
 fn usage() -> ! {
     eprintln!(
-        "usage: memory-view-demo [--fixture <path>] [--layout <columns|radial|swimlanes>]\n\
+        "usage: memory-view-demo [--fixture <path>] [--url <http://127.0.0.1:PORT/api/export/view>]\n\
+         \x20                        [--layout <columns|radial|swimlanes>]\n\
          \x20                        [--theme <observatory|cortex|graphite>]\n\
          \x20                        [--state <populated|loading|nomatch|empty>] [--compact]\n\
          \x20                        [legacy positional path]"
@@ -35,6 +39,8 @@ fn usage() -> ! {
 
 struct Args {
     fixture: Option<String>,
+    #[cfg(feature = "live")]
+    url: Option<String>,
     layout: LayoutMode,
     palette: Palette,
     state: Option<DisplayState>,
@@ -44,6 +50,8 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         fixture: None,
+        #[cfg(feature = "live")]
+        url: None,
         layout: LayoutMode::LayerColumns,
         palette: Palette::observatory(),
         state: None,
@@ -96,6 +104,21 @@ fn parse_args() -> Args {
                 }
             }
             "--compact" => args.compact = true,
+            #[cfg(feature = "live")]
+            "--url" => {
+                let value = argv.next().unwrap_or_else(|| {
+                    eprintln!("error: --url needs a value");
+                    std::process::exit(2);
+                });
+                args.url = Some(value);
+            }
+            #[cfg(not(feature = "live"))]
+            "--url" => {
+                eprintln!(
+                    "error: --url requires the `live` feature; rebuild with `cargo build --features live`"
+                );
+                std::process::exit(2);
+            }
             "--help" | "-h" => usage(),
             other if other.starts_with("--") => {
                 eprintln!("error: unknown flag {other}");
@@ -114,16 +137,31 @@ fn parse_args() -> Args {
     args
 }
 
-fn main() {
-    let args = parse_args();
-    let model = match args.fixture.as_deref() {
+fn load_from_fixture(fixture: Option<&str>) -> MemoryGraphModel {
+    match fixture {
         Some(p) => MemoryGraphModel::from_json_path(p).unwrap_or_else(|e| {
             eprintln!("error reading {p}: {e}");
             std::process::exit(1);
         }),
         None => MemoryGraphModel::from_json_str(SEED_FIXTURE)
             .expect("the built-in seeded fixture validates"),
+    }
+}
+
+fn main() {
+    let args = parse_args();
+    #[cfg(feature = "live")]
+    let model = match args.url.as_deref() {
+        Some(url) => rhizoma_view::fetch_view_document(url)
+            .and_then(|doc| rhizoma_view::parse_view_document(&doc))
+            .unwrap_or_else(|e| {
+                eprintln!("error loading {url}: {e}");
+                std::process::exit(1);
+            }),
+        None => load_from_fixture(args.fixture.as_deref()),
     };
+    #[cfg(not(feature = "live"))]
+    let model = load_from_fixture(args.fixture.as_deref());
     let palette = args.palette;
     let layout = args.layout;
     let state = args.state;

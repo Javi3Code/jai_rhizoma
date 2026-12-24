@@ -25,11 +25,18 @@ default = ["ui"]
 # default features of the Kit (component + assets) are off — this view
 # paints with native canvas primitives only (S3).
 ui = ["dep:gpui-kit"]
+# `live` pulls the small blocking HTTP client (ureq, pinned minor) used
+# by the demo's `--url` loader against the Studio endpoint
+# `GET /api/export/view`. Default features stay off (plain HTTP only;
+# https would need ureq's `rustls` feature). The pure modules (model,
+# layout, theme, state) build and test without `ui` and without `live`.
+live = ["dep:ureq"]
 
 [dependencies]
 gpui-kit = { version = "=0.9.0", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "~3.5", default-features = false, optional = true }
 
 # Standalone package: never adopt a parent workspace.
 [workspace]

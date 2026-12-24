@@ -282,7 +282,7 @@ impl From<serde_json::Error> for ModelError {
 /// Nodes are ordered by `(layer, kind order, salience desc, id asc)` — the
 /// layout 01 sort — and edges by `(from, to, rel, id)`. Two parses of the
 /// same document, in any input order, produce identical ordering.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemoryGraphModel {
     nodes: Vec<Node>,
     edges: Vec<Edge>,

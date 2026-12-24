@@ -19,8 +19,10 @@
 //! container (panel, tab, docked pane). See the [`view`] module docs for
 //! the embedding snippet (available with the `ui` feature) and
 //! `src/bin/memory-view-demo.rs` for a standalone host:
-//! `cargo run --bin memory-view-demo [path/to/graph.json]` (falls back to
-//! the seeded fixture in `fixtures/sample-graph.json`).
+//! `cargo run --bin memory-view-demo [--fixture path/to/graph.json |
+//! --url http://127.0.0.1:PORT/api/export/view]` (the `--url` live
+//! loader needs the `live` feature; with neither flag the demo falls
+//! back to the seeded fixture in `fixtures/sample-graph.json`).
 //!
 //! ## JSON schema (`rhizoma-view/1`)
 //!
@@ -42,6 +44,7 @@
 //! | [`layout`] | deterministic layouts (columns 01, radial 02, swimlane×time 03), fit, radii, edge controls | no |
 //! | [`theme`] | `0xRRGGBB` tokens + kind/layer/state/edge mappings (observatory, cortex, graphite) | no |
 //! | [`state`] | pure interaction session: display states, filters, inspector, timeline | no |
+//! | crate root | live loader: [`parse_view_document`] (pure), [`fetch_view_document`] (`live` feature) | no |
 //! | [`view`] | the embeddable `MemoryView` GPUI entity (`ui` feature) | yes |
 //!
 //! ## Stated limits (T43)
@@ -60,7 +63,11 @@
 //!   incident-edge navigation, timeline strip, layout/theme switchers,
 //!   compact rail toggle, click-to-focus search + arrow-key node cycling,
 //!   and the populated/loading/no-match/empty states.
-//! - No network at runtime; the crate reads JSON from disk only.
+//! - No network by default: the crate reads JSON from disk only. The
+//!   optional `live` feature adds the blocking HTTP loader
+//!   ([`fetch_view_document`]) for the Studio bridge; the pure modules
+//!   (model, layout, theme, state) stay network-free and build without
+//!   `ui` and without `live`.
 //! - The Python packaging surface (`pyproject.toml`, `tests/`) is untouched
 //!   by this crate; the exporter that produces this schema is T44
 //!   (`src/memory_view_export.py`).
@@ -72,6 +79,8 @@ pub mod theme;
 
 #[cfg(feature = "ui")]
 pub mod view;
+
+use std::fmt;
 
 pub use layout::{
     Band, KindBand, LayoutMode, Point, Transform, Viewport, compute_layout, layout_design,
@@ -87,3 +96,68 @@ pub use theme::{NodePaint, Palette};
 
 #[cfg(feature = "ui")]
 pub use view::{Camera, MemoryView};
+
+/// Failure of the live view-document loader: the fetch failed, the
+/// server answered non-2xx, or the document failed validation. The
+/// message is the reason the demo renders — there is no silent fallback
+/// to the seed fixture.
+#[derive(Debug, Clone)]
+pub struct LoadError {
+    pub message: String,
+}
+
+impl LoadError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "view document load failed: {}", self.message)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl From<ModelError> for LoadError {
+    fn from(e: ModelError) -> Self {
+        // Keep the model's full message (its Display carries the
+        // "invalid memory graph" prefix) so the demo's reason is complete.
+        LoadError::new(e.to_string())
+    }
+}
+
+/// Parse and validate a view document — the `rhizoma-view/1` contract,
+/// legacy `jai-memory-view/1` accepted — into the model the demo and the
+/// view consume. Feature-independent: pure validation, no I/O, no
+/// network. Validation failures carry the model's existing error
+/// messages ([`ModelError`]).
+pub fn parse_view_document(json: &str) -> Result<MemoryGraphModel, LoadError> {
+    MemoryGraphModel::from_json_str(json).map_err(LoadError::from)
+}
+
+/// Fetch a view document over HTTP — the Studio endpoint
+/// `GET /api/export/view` — and return its raw body. Blocking; available
+/// with the `live` feature only (plain HTTP; https needs ureq's `rustls`
+/// feature). Transport failures and non-2xx answers are honest errors
+/// naming the reason: the caller renders them, never falls back to the
+/// seed fixture.
+#[cfg(feature = "live")]
+pub fn fetch_view_document(url: &str) -> Result<String, LoadError> {
+    let response = ureq::agent()
+        .get(url)
+        .call()
+        .map_err(|e| LoadError::new(format!("GET {url}: {e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(LoadError::new(format!(
+            "GET {url}: unexpected status {status}"
+        )));
+    }
+    let mut body = response.into_body();
+    body.read_to_string()
+        .map_err(|e| LoadError::new(format!("GET {url}: reading body: {e}")))
+}
