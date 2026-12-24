@@ -2,7 +2,7 @@
 improve retrieval on our own scenario? (perf-040 S5)
 
 Why this exists (S5: «Comprender si generar un sistema 'parecido' a obsidian
-podría darnos valor»): ``src/wiki_form.py`` ships the Markdown wiki surface
+podría darnos valor»): ``src/rhizoma/context/wiki_form.py`` ships the Markdown wiki surface
 (``[[wikilinks]]``, backlinks) and ``src/rhizoma/memory/memory_graph.py`` ships the one
 budgeted expansion hop over recorded relations, but nothing has ever measured
 whether the link layer actually improves retrieval. This instrument measures
@@ -88,13 +88,13 @@ REPO_ROOT = BENCH_DIR.parent
 sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from context_builder import estimate_tokens  # noqa: E402
+from rhizoma.context.context_builder import estimate_tokens  # noqa: E402
 from memory_graph import MemoryGraph  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
 from rhizoma_core import SmartRetrieval  # noqa: E402
 from run_benchmark import keyword_score, tokenize  # noqa: E402
 from sources import TEMPORAL_METADATA_PREFIX, TemporalFields  # noqa: E402
-from wiki_form import (  # noqa: E402
+from rhizoma.context.wiki_form import (  # noqa: E402
     WikiNote,
     derive_backlinks,
     emit_wikilink,

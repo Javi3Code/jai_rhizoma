@@ -126,7 +126,7 @@ A typo never hides a tool: an unrecognised value for a switch is reported on std
 
 ### Output guardrail metadata
 
-When the `outputGuardrail` capability (`RHIZOMA_OUTPUT_GUARDRAIL`, default off) is on, the MCP server runs the shipped stdlib guardrail (`src/mcp_guardrail.py`) over a tool result's untrusted text: every string field is fenced in the documented delimiters `<<RHIZOMA-UNTRUSTED>> … <<RHIZOMA-UNTRUSTED-END>>` and the findings are recorded in a `guardrail` metadata key added to the result (the content keys become `content` + `guardrail`). With the capability off — the default — the result is exactly what it was: no `guardrail` key, byte-identical to the pre-guardrail server. A scan never raises into the tool path.
+When the `outputGuardrail` capability (`RHIZOMA_OUTPUT_GUARDRAIL`, default off) is on, the MCP server runs the shipped stdlib guardrail (`src/rhizoma/surfaces/mcp_guardrail.py`) over a tool result's untrusted text: every string field is fenced in the documented delimiters `<<RHIZOMA-UNTRUSTED>> … <<RHIZOMA-UNTRUSTED-END>>` and the findings are recorded in a `guardrail` metadata key added to the result (the content keys become `content` + `guardrail`). With the capability off — the default — the result is exactly what it was: no `guardrail` key, byte-identical to the pre-guardrail server. A scan never raises into the tool path.
 
 ## Installed extension copies are generated artifacts
 

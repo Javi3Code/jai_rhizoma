@@ -65,7 +65,7 @@ Usage (from the repository root, with the dev venv so ``sys.executable`` has
 pytest):
 
     .venv/bin/python bench/mutation_check.py \
-        --module src/context_builder.py \
+        --module src/rhizoma/context/context_builder.py \
         --test-target tests/test_context_builder.py
 
 JSON goes to stdout or to ``--out``. A low mutation score is a finding, not a
@@ -91,8 +91,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 BENCH_DIR = Path(__file__).resolve().parent
 DEFAULT_REPO_ROOT = BENCH_DIR.parent
 DEFAULT_MODULES: Tuple[str, ...] = (
-    "src/context_builder.py",
-    "src/candidate_store.py",
+    "src/rhizoma/context/context_builder.py",
+    "src/rhizoma/core/candidate_store.py",
 )
 DEFAULT_MAX_MUTANTS = 12
 DEFAULT_SEED = 42
@@ -152,7 +152,7 @@ class Candidate:
 @dataclass(frozen=True)
 class Mutant:
     id: str
-    module: str  # repo-relative path, e.g. ``src/context_builder.py``
+    module: str  # repo-relative path, e.g. ``src/rhizoma/context/context_builder.py``
     line: int
     col: int
     operator: str

@@ -1662,7 +1662,7 @@ def test_guardrail_on_wraps_and_flags_the_untrusted_payload():
     documented delimiters and the finding is recorded in the ``guardrail``
     metadata, with the field path and the rule token."""
     import rhizoma_mcp as mcp
-    import mcp_guardrail
+    import rhizoma.surfaces.mcp_guardrail as mcp_guardrail
 
     with tempfile.TemporaryDirectory() as work:
         home, workspace, _ = _isolated_setup(work)

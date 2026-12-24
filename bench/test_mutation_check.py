@@ -94,17 +94,17 @@ def test_operator_set_is_small_and_clear():
 
 
 def test_generation_is_deterministic_for_a_fixed_seed():
-    source = (REPO_ROOT / "src" / "context_builder.py").read_text()
-    a = mc.generate_mutants(source, "src/context_builder.py", seed=7, max_mutants=40)
-    b = mc.generate_mutants(source, "src/context_builder.py", seed=7, max_mutants=40)
+    source = (REPO_ROOT / "src" / "rhizoma" / "context" / "context_builder.py").read_text()
+    a = mc.generate_mutants(source, "src/rhizoma/context/context_builder.py", seed=7, max_mutants=40)
+    b = mc.generate_mutants(source, "src/rhizoma/context/context_builder.py", seed=7, max_mutants=40)
     assert len(a) > 0
     assert [m.id for m in a] == [m.id for m in b]
     assert [m.source for m in b] == [m.source for m in a]
 
 
 def test_mutant_ids_encode_module_line_operator():
-    source = (REPO_ROOT / "src" / "context_builder.py").read_text()
-    mutants = mc.generate_mutants(source, "src/context_builder.py", seed=3, max_mutants=100)
+    source = (REPO_ROOT / "src" / "rhizoma" / "context" / "context_builder.py").read_text()
+    mutants = mc.generate_mutants(source, "src/rhizoma/context/context_builder.py", seed=3, max_mutants=100)
     assert mutants
     pattern = re.compile(
         r"^context_builder:(\d+):(\d+):(" + "|".join(mc.OPERATORS) + r")(#[0-9]+)?$"
@@ -119,7 +119,7 @@ def test_mutant_ids_encode_module_line_operator():
 
 
 def test_every_generated_mutant_compiles():
-    for rel in ("src/context_builder.py", "src/rhizoma/core/candidate_store.py", "src/rhizoma/core/rhizoma_core.py"):
+    for rel in ("src/rhizoma/context/context_builder.py", "src/rhizoma/core/candidate_store.py", "src/rhizoma/core/rhizoma_core.py"):
         source = (REPO_ROOT / rel).read_text()
         mutants = mc.generate_mutants(source, rel, seed=11, max_mutants=200)
         assert mutants, rel
@@ -148,7 +148,7 @@ def g(a, b, c):
 
 CMP_FLIP_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)
 MEMBERSHIP_FLIP_OPS = (ast.In, ast.NotIn)
-_REAL_MODULES = ("src/context_builder.py", "src/candidate_store.py")
+_REAL_MODULES = ("src/rhizoma/context/context_builder.py", "src/rhizoma/core/candidate_store.py")
 
 
 def _nodes_at(tree, line, col, kind):
@@ -532,10 +532,10 @@ def test_summarize_splits_survivors_and_reports_both_scores():
     allowlisted survivor as survived (never killed), the adjusted score
     removes it from the denominator only."""
     results = [
-        _synth_result("src/candidate_store.py", 1, 0, "cmp_flip", "killed"),
-        _synth_result("src/candidate_store.py", 2, 0, "cmp_flip", "killed"),
-        _synth_result("src/candidate_store.py", 440, 7, "cmp_flip", "survived"),
-        _synth_result("src/candidate_store.py", 99, 3, "bool_swap", "survived"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 1, 0, "cmp_flip", "killed"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 2, 0, "cmp_flip", "killed"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 440, 7, "cmp_flip", "survived"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 99, 3, "bool_swap", "survived"),
     ]
     summary = mc.summarize(results, allowlist=mc.ALLOWED_EQUIVALENTS)
     assert summary["killed"] == 2
@@ -550,8 +550,8 @@ def test_summarize_without_allowlist_keeps_the_previous_shape():
     """Preservation: ``summarize`` with no allowlist emits exactly the old
     fields -- no adjusted keys, no split."""
     results = [
-        _synth_result("src/candidate_store.py", 440, 7, "cmp_flip", "survived"),
-        _synth_result("src/candidate_store.py", 1, 0, "cmp_flip", "killed"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 440, 7, "cmp_flip", "survived"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 1, 0, "cmp_flip", "killed"),
     ]
     summary = mc.summarize(results)
     assert set(summary) == {
@@ -565,8 +565,8 @@ def test_non_allowlisted_survivor_still_counts_as_true():
     """A survivor at a site the allowlist does not name stays a true survivor
     and keeps dragging the raw score down."""
     results = [
-        _synth_result("src/candidate_store.py", 1, 0, "cmp_flip", "killed"),
-        _synth_result("src/candidate_store.py", 500, 2, "cmp_flip", "survived"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 1, 0, "cmp_flip", "killed"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 500, 2, "cmp_flip", "survived"),
     ]
     summary = mc.summarize(results, allowlist=mc.ALLOWED_EQUIVALENTS)
     assert summary["adjusted_scored"] == 2
@@ -577,20 +577,20 @@ def test_non_allowlisted_survivor_still_counts_as_true():
 def test_allowlist_is_keyed_exactly():
     """A different line, col or operator at the same site is NOT covered, and
     the same site in a different module is NOT covered."""
-    exact = _synth_result("src/candidate_store.py", 440, 7, "cmp_flip", "survived")
-    assert mc.is_documented_equivalent("src/candidate_store.py", exact.mutant)
+    exact = _synth_result("src/rhizoma/core/candidate_store.py", 440, 7, "cmp_flip", "survived")
+    assert mc.is_documented_equivalent("src/rhizoma/core/candidate_store.py", exact.mutant)
     for line, col, op in ((440, 8, "cmp_flip"), (441, 7, "cmp_flip"),
                           (440, 7, "bool_swap"), (251, 42, "cmp_flip")):
-        other = _synth_result("src/candidate_store.py", line, col, op, "survived")
-        assert not mc.is_documented_equivalent("src/candidate_store.py", other.mutant), \
+        other = _synth_result("src/rhizoma/core/candidate_store.py", line, col, op, "survived")
+        assert not mc.is_documented_equivalent("src/rhizoma/core/candidate_store.py", other.mutant), \
             (line, col, op)
     # Same site key, different module stem: not covered.
     twin = _synth_result("src/other_store.py", 440, 7, "cmp_flip", "survived")
     assert not mc.is_documented_equivalent("src/other_store.py", twin.mutant)
     # summarize agrees: the near-miss survivor is not split out.
     summary = mc.summarize(
-        [_synth_result("src/candidate_store.py", 440, 8, "cmp_flip", "survived"),
-         _synth_result("src/candidate_store.py", 1, 0, "cmp_flip", "killed")],
+        [_synth_result("src/rhizoma/core/candidate_store.py", 440, 8, "cmp_flip", "survived"),
+         _synth_result("src/rhizoma/core/candidate_store.py", 1, 0, "cmp_flip", "killed")],
         allowlist=mc.ALLOWED_EQUIVALENTS,
     )
     assert summary["adjusted_scored"] == 2
@@ -602,8 +602,8 @@ def test_all_survivors_allowlisted_adjusted_score_is_none():
     denominator is 0 and the adjusted score is None -- never a division by
     zero and never a fabricated 1.0."""
     results = [
-        _synth_result("src/candidate_store.py", 440, 7, "cmp_flip", "survived"),
-        _synth_result("src/candidate_store.py", 251, 41, "cmp_flip", "survived"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 440, 7, "cmp_flip", "survived"),
+        _synth_result("src/rhizoma/core/candidate_store.py", 251, 41, "cmp_flip", "survived"),
     ]
     summary = mc.summarize(results, allowlist=mc.ALLOWED_EQUIVALENTS)
     assert summary["mutation_score"] == 0.0

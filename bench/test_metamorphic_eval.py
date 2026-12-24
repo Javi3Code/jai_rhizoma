@@ -141,7 +141,7 @@ def test_mr3_passes_on_healthy_fixture():
 
 def test_mr3_detects_a_non_monotonic_token_report():
     """A builder that reports fewer tokens for a larger budget must fail."""
-    from context_builder import build_context
+    from rhizoma.context.context_builder import build_context
     from metamorphic_eval import build_mr3_fixture, check_mr3
 
     def broken(results, *, max_tokens, token_counter=None, include_ids=True):

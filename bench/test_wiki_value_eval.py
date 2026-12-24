@@ -138,7 +138,7 @@ def test_scenario_structure_and_link_required_design():
 
     # Every wikilink target resolves to a real slug, and the backlink surface
     # agrees with the relations the graph builder records.
-    from wiki_form import WikiNote, derive_backlinks, extract_wikilinks
+    from rhizoma.context.wiki_form import WikiNote, derive_backlinks, extract_wikilinks
 
     wiki = [
         WikiNote(slug=n["id"], title=n["title"], content=n["content"])

@@ -84,7 +84,7 @@ REPO_ROOT = BENCH_DIR.parent
 sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from context_builder import build_context  # noqa: E402
+from rhizoma.context.context_builder import build_context  # noqa: E402
 from contradiction import (  # noqa: E402
     InvalidationStage,
     decide,

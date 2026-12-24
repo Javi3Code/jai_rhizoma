@@ -96,7 +96,7 @@ from contradiction import (  # noqa: E402
     invalidations_from_decisions,
     resolve_invalidations,
 )
-from context_builder import build_context  # noqa: E402
+from rhizoma.context.context_builder import build_context  # noqa: E402
 from memory_manager import MemoryManager  # noqa: E402
 from memory_stack import (  # noqa: E402
     EpisodicMemoryAdapter,
