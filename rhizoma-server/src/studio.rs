@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::config::MAX_EXPLAIN_MAX_ITEMS;
 use crate::error::ServerError;
-use crate::state::{AppState, display_title};
+use crate::state::{AppState, display_title, is_active_record};
 
 /// The closed set of function words the audited `note_terms` drops.
 const LINK_STOPWORDS: &[&str] = &[
@@ -128,6 +128,9 @@ impl AppState {
         let rows: Vec<Value> = records
             .iter()
             .filter(|record| {
+                if !is_active_record(record) {
+                    return false;
+                }
                 if let Some(needle) = &query_lower {
                     let title = display_title(&record.content).to_lowercase();
                     let content = record.content.to_lowercase();
@@ -199,6 +202,10 @@ impl AppState {
     /// relations.
     pub fn graph(&self) -> Result<Value, ServerError> {
         let records = self.store().list(&RecordQuery::default())?;
+        let records: Vec<&MemoryRecord> = records
+            .iter()
+            .filter(|record| is_active_record(record))
+            .collect();
         let nodes: Vec<Value> = records
             .iter()
             .map(|record| {
@@ -318,6 +325,10 @@ impl AppState {
     /// and owner data; an empty store reports an explicit unavailable state.
     pub fn agent_network(&self) -> Result<Value, ServerError> {
         let records = self.store().list(&RecordQuery::default())?;
+        let records: Vec<&MemoryRecord> = records
+            .iter()
+            .filter(|record| is_active_record(record))
+            .collect();
         let rows = records.len();
         if rows == 0 {
             return Ok(json!({
@@ -408,6 +419,7 @@ impl AppState {
         let records = self.store().list(&RecordQuery::default())?;
         let mut items: Vec<ContextItem> = records
             .iter()
+            .filter(|record| is_active_record(record))
             .map(|record| {
                 let title = display_title(&record.content);
                 let score = studio_keyword_score(&terms, &title, &record.content);
@@ -452,6 +464,10 @@ impl AppState {
         let started = self.now().millis();
         let terms = note_terms(query);
         let records = self.store().list(&RecordQuery::default())?;
+        let records: Vec<&MemoryRecord> = records
+            .iter()
+            .filter(|record| is_active_record(record))
+            .collect();
         let candidates_done = self.now().millis();
 
         struct Candidate {
@@ -462,7 +478,7 @@ impl AppState {
             scoring_ms: f64,
         }
         let mut candidates: Vec<Candidate> = Vec::new();
-        for record in &records {
+        for record in records {
             let title = display_title(&record.content);
             let title_lower = title.to_lowercase();
             let content_lower = record.content.to_lowercase();
@@ -570,6 +586,7 @@ impl AppState {
         let records = self.store().list(&RecordQuery::default())?;
         let mut nodes: Vec<Value> = records
             .iter()
+            .filter(|record| is_active_record(record))
             .map(|record| {
                 let valid_from = record
                     .bi_temporal

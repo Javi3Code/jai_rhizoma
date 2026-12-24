@@ -18,7 +18,8 @@ use rhizoma_context::{
     build_context_with, item_token_share,
 };
 use rhizoma_domain::{
-    AgentId, Clock, MemoryId, MemoryRecord, RecordQuery, RhizomaSettings, SystemClock, Timestamp,
+    AgentId, Clock, MemoryId, MemoryRecord, MemoryStatus, RecordQuery, RhizomaSettings,
+    SystemClock, Timestamp,
 };
 use rhizoma_memory::MemoryEngine;
 use rhizoma_vector::{VectorEntry, exact_scan};
@@ -54,10 +55,28 @@ impl RecordProvider for StoreRecordProvider {
             .store
             .list(&RecordQuery::default())
             .map_err(|error| RetrievalError::SourceFailed(error.to_string()))?;
-        let candidates: Vec<Candidate> = records.iter().map(candidate_from_record).collect();
+        let candidates: Vec<Candidate> = records
+            .iter()
+            .filter(|record| is_active_record(record))
+            .map(candidate_from_record)
+            .collect();
         let set = RecordSet::new(candidates);
         <RecordSet as RecordProvider>::candidates(&set, request)
     }
+}
+
+/// Whether one canonical record belongs to the active read paths.
+///
+/// The audited Python local store hard-deletes the row on undo
+/// (`local_store.LocalStore.delete`), so a `Purged` record is absent from
+/// every active read (`search`, `search_with`, `find_related`,
+/// `build_context`, episode lists, graph, stats and the export view). The
+/// canonical bi-temporal history keeps the closing version for the timeline,
+/// provenance, contradictions and as-of queries; a `Superseded` record stays
+/// visible there too (the audited `InvalidationStage` scores an invalidated
+/// memory `0.0` instead of deleting it).
+pub(crate) fn is_active_record(record: &MemoryRecord) -> bool {
+    record.status != MemoryStatus::Purged
 }
 
 /// The deterministic candidate projection of one canonical record: the display

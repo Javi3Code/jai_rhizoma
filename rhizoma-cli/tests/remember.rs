@@ -291,6 +291,59 @@ fn undo_reverses_a_create_and_is_itself_reversible() {
 }
 
 #[test]
+fn undo_removes_the_record_from_search() {
+    let sandbox = Sandbox::new("undo-search");
+    assert_eq!(
+        remember(&sandbox, "mem-undo-search", "undoable runbook content").code,
+        0
+    );
+
+    let search = rhiz_run(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "undoable runbook content",
+            "--top-k",
+            "5",
+        ],
+    );
+    let document = search.expect_ok();
+    let results = document["results"].as_array().expect("results array");
+    assert!(
+        results.iter().any(|hit| hit["id"] == "mem-undo-search"),
+        "the written record is searchable: {document}"
+    );
+
+    let undo = rhiz_run(&sandbox, &["remember", "--store", &sandbox.store_str(), "--undo"]);
+    let report = undo.expect_ok();
+    assert_eq!(report["undone"], true);
+    assert_eq!(report["key"], "mem-undo-search");
+    assert_eq!(report["status_after"], "purged");
+
+    let search = rhiz_run(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "undoable runbook content",
+            "--top-k",
+            "5",
+        ],
+    );
+    let document = search.expect_ok();
+    let results = document["results"].as_array().expect("results array");
+    assert!(
+        results.is_empty(),
+        "a purged record is absent from search: {document}"
+    );
+}
+
+#[test]
 fn undo_refuses_on_drift_and_leaves_store_and_journal_unchanged() {
     let sandbox = Sandbox::new("undo-drift");
     assert_eq!(remember(&sandbox, "mem-drift", "first content").code, 0);

@@ -15,6 +15,7 @@ use crate::error::ServerError;
 pub use crate::state::RelatedDegradedReason;
 use crate::state::{
     AppState, NeighbourCandidate, RowPoolProvider, candidate_from_record, display_title,
+    is_active_record,
 };
 
 /// Outcome of one memory write through the service layer.
@@ -82,8 +83,16 @@ impl AppState {
             Some(rows) => {
                 let mut kept = Vec::with_capacity(rows.len());
                 for row in rows {
+                    let canonical = self.store().get(&row.id, None)?;
+                    if canonical
+                        .as_ref()
+                        .is_some_and(|record| !is_active_record(record))
+                    {
+                        // A purged canonical row never surfaces in an active read.
+                        continue;
+                    }
                     if let Some(filter) = scope {
-                        let Some(record) = self.store().get(&row.id, None)? else {
+                        let Some(record) = canonical else {
                             // A row whose canonical scope cannot be verified never
                             // widens past the filter: it is excluded.
                             continue;
@@ -111,7 +120,7 @@ impl AppState {
                 })?;
                 records
                     .iter()
-                    .filter(|record| filter.matches(&record.scope))
+                    .filter(|record| is_active_record(record) && filter.matches(&record.scope))
                     .map(candidate_from_record)
                     .collect()
             }
@@ -160,10 +169,13 @@ impl AppState {
     /// The on-disk shape of the canonical store as data (the Studio stats
     /// readout), plus the local-only observability disclosure.
     pub fn stats(&self) -> Result<Value, ServerError> {
-        let records = self
+        let records: Vec<MemoryRecord> = self
             .store()
             .list(&RecordQuery::default())
-            .map_err(ServerError::from)?;
+            .map_err(ServerError::from)?
+            .into_iter()
+            .filter(is_active_record)
+            .collect();
         let mut kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
         let mut statuses: BTreeMap<&'static str, usize> = BTreeMap::new();
         for record in &records {
@@ -593,7 +605,11 @@ impl AppState {
                 });
                 match from_corpus {
                     Some(text) => Some(text),
-                    None => self.get_record(&request.obs_id).ok().map(|record| record.content),
+                    None => self
+                        .get_record(&request.obs_id)
+                        .ok()
+                        .filter(is_active_record)
+                        .map(|record| record.content),
                 }
             }
         };
@@ -604,8 +620,16 @@ impl AppState {
             Some(rows) if !rows.is_empty() => {
                 let mut kept = Vec::with_capacity(rows.len());
                 for row in rows {
+                    let canonical = self.store().get(&row.id, None)?;
+                    if canonical
+                        .as_ref()
+                        .is_some_and(|record| !is_active_record(record))
+                    {
+                        // A purged canonical row never surfaces in an active read.
+                        continue;
+                    }
                     if let Some(filter) = request.scope.as_ref() {
-                        let Some(record) = self.store().get(&row.id, None)? else {
+                        let Some(record) = canonical else {
                             continue;
                         };
                         if !filter.matches(&record.scope) {
@@ -628,10 +652,11 @@ impl AppState {
                 records
                     .into_iter()
                     .filter(|record| {
-                        request
-                            .scope
-                            .as_ref()
-                            .is_none_or(|filter| filter.matches(&record.scope))
+                        is_active_record(record)
+                            && request
+                                .scope
+                                .as_ref()
+                                .is_none_or(|filter| filter.matches(&record.scope))
                     })
                     .map(|record| NeighbourCandidate {
                         id: record.id.clone(),
