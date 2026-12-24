@@ -32,7 +32,9 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## [Unreleased]
 
-Nothing recorded yet — future waves land here.
+### Added
+
+- Headless store bridge for `rhiz export-view`: `--store PATH` (or the configured `localStorePath` when no source flag is given) reads the LocalStore's rows read-only through the same additive `export_store_rows()` seam Studio's export route uses, validates the `rhizoma-view/1` document through the exporter's own validation, and writes it atomically to `--out` with a `{out, schema, nodes, edges, store}` receipt — the GPUI demo's `--fixture` can consume the store's document without Studio running (`--store` and `--from-file`/`--demo` are mutually exclusive; existing export behavior and pins untouched). The crate-side `--url` live loader lands in the same unreleased wave.
 
 ---
 

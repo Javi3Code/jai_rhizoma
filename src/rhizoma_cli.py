@@ -61,13 +61,17 @@ surfaces the repository already ships, so adoption needs no new code:
   (a crash landing mid-character) is the same manual-review refusal as a tail
   that does not match the plan -- never a guess.
 * ``export-view`` maps records/relations into the ``rhizoma-view/1``
-  document through ``memory_view_export.write_graph`` (validated, atomic), or
-  emits the tiny documented demo graph with ``--demo``. With ``--html PATH``
-  the same records also render as one self-contained static HTML view written
-  atomically to PATH (product-evolution E4, S11); without the flag the
-  command is unchanged -- the stdout report is byte-identical, and nothing
-  extra is written (a read-only view: nothing is written unless ``--html``
-  names a path).
+  document through ``memory_view_export.write_graph`` (validated, atomic),
+  emits the tiny documented demo graph with ``--demo``, or reads the local
+  store's rows read-only through the studio's export seam with ``--store
+  PATH`` (or the configured ``localStorePath``) -- the headless bridge the
+  GPUI demo's ``--fixture`` consumes (``--store`` and ``--from-file`` /
+  ``--demo`` are mutually exclusive). With ``--html PATH`` the same records
+  also render as one self-contained static HTML view written atomically to
+  PATH (product-evolution E4, S11); without the flag the command is
+  unchanged -- the stdout report is byte-identical, and nothing extra is
+  written (a read-only view: nothing is written unless ``--html`` names a
+  path).
 * ``backup`` / ``restore`` are ``memory_backup.create_backup`` /
   ``restore_backup``: deterministic bundles, checksum-verified restores,
   refusal before any byte is written. Standalone (audit-v020 S4): ``--store``
@@ -238,7 +242,12 @@ from memory_envelope import (
     parse_envelope,
     write_envelope,
 )
-from memory_view_export import SCHEMA_ID, export_graph, write_graph
+from memory_view_export import (
+    SCHEMA_ID,
+    export_graph,
+    export_store_rows,
+    write_graph,
+)
 
 # The documented exit codes (S2): 0 success, 1 runtime/validation error,
 # 2 usage. The CLI adds no code of its own.
@@ -1173,14 +1182,15 @@ def _cmd_context(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_view(args: argparse.Namespace) -> int:
+    if args.store is not None and (args.from_file or args.demo):
+        raise _Usage(
+            "export-view --store is mutually exclusive with --from-file and "
+            "--demo: name the store or the records, not both"
+        )
+    store_path: Optional[str] = None
     if args.demo:
         nodes, relations = DEMO_NODES, DEMO_RELATIONS
-    else:
-        if not args.from_file:
-            raise _Usage(
-                "export-view requires --from-file (a records JSON array) "
-                "or --demo (the tiny seeded graph)"
-            )
+    elif args.from_file:
         nodes = _read_json(args.from_file)
         if not isinstance(nodes, list):
             raise ValueError("--from-file must contain a JSON array of records")
@@ -1191,6 +1201,29 @@ def _cmd_export_view(args: argparse.Namespace) -> int:
                 raise ValueError(
                     "--relations-file must contain a JSON array of relations"
                 )
+    else:
+        # The headless store bridge (the GPUI demo's --fixture source): the
+        # store's rows travel the same additive seam Studio's export route
+        # uses -- SqliteStoreView reads mode=ro and never writes, and
+        # export_store_rows feeds export_graph's own validation. With no
+        # --store, the configured localStorePath decides (the standalone
+        # uniformity the backup/restore verbs use).
+        if args.store is not None:
+            store_path = os.path.expanduser(str(args.store))
+        else:
+            store_path, _source = _resolve_local_store_path()
+        if store_path is None:
+            raise _Usage(
+                "export-view needs a source: --from-file (a records JSON "
+                "array), --demo (the tiny seeded graph), --store PATH, or a "
+                "configured localStorePath (RHIZOMA_LOCAL_STORE_PATH or the "
+                "settings chain)"
+            )
+        from studio import SqliteStoreView
+
+        rows = SqliteStoreView(store_path).rows()
+        graph = export_store_rows(rows, now=datetime.now(timezone.utc))
+        nodes, relations = graph["nodes"], graph["edges"]
     # Validate first (export_graph raises before any file exists), then write
     # atomically through the module's own writer.
     graph = export_graph(nodes, relations)
@@ -1202,14 +1235,15 @@ def _cmd_export_view(args: argparse.Namespace) -> int:
         from memory_view_html import write_html
 
         write_html(args.html, nodes, relations)
-    _emit(
-        {
-            "out": str(target),
-            "schema": graph["schema"],
-            "nodes": len(graph["nodes"]),
-            "edges": len(graph["edges"]),
-        }
-    )
+    receipt: Dict[str, Any] = {
+        "out": str(target),
+        "schema": graph["schema"],
+        "nodes": len(graph["nodes"]),
+        "edges": len(graph["edges"]),
+    }
+    if store_path is not None:
+        receipt["store"] = store_path
+    _emit(receipt)
     return EXIT_OK
 
 
@@ -3870,11 +3904,22 @@ def _build_parser() -> argparse.ArgumentParser:
     export_view = sub.add_parser(
         "export-view",
         help=(
-            "write a rhizoma-view/1 graph JSON for the GPUI host, optionally "
-            "a self-contained static HTML view with --html"
+            "write a rhizoma-view/1 graph JSON for the GPUI host from "
+            "records, the demo graph, or the local store, optionally a "
+            "self-contained static HTML view with --html"
         ),
     )
     export_view.add_argument("--out", required=True, help="the target graph JSON path")
+    export_view.add_argument(
+        "--store",
+        default=None,
+        help=(
+            "export the LocalStore at PATH through the read-only store-row "
+            "seam (mutually exclusive with --from-file/--demo; with no "
+            "source flag and no --store, the configured localStorePath is "
+            "what export-view reads)"
+        ),
+    )
     export_view.add_argument(
         "--html",
         default=None,
