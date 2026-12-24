@@ -51,7 +51,7 @@ The dashboard observability batch turns the Studio inspector into a real observa
 
 ### Fixed
 
-- Nothing user-visible; the batch is additive on the read-only surface.
+- Hardening pass closing all eight advisory findings of the slice-A review: the studio now binds the additive public `item_token_share()` seam in `context_builder` instead of private helpers; `/api/episodes` guards fold into the shared bounded helpers with byte-identical messages; the tag filter is pinned against a real LocalStore-seeded database; a 21-query parity pin ties the FakeStore seam to the real SQL view; LIKE `%`/backslash escapes are pinned; the live-refresh JS serializes renders and stops its timer on navigation/pagehide/visibility; token-share sums are pinned on dropped-items and single-item bundles too.
 
 ### Docs
 
