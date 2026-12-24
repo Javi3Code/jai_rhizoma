@@ -101,7 +101,11 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from rhizoma.core.candidate_store import keyword_score, normalize_scope
 from rhizoma.memory.contradiction import load_invalidations, resolve_invalidations_path
-from rhizoma.context.context_builder import build_context
+from rhizoma.context.context_builder import (
+    _render_section,
+    build_context,
+    estimate_tokens,
+)
 from rhizoma.memory.gaia import GaiaError, GaiaLockError
 from rhizoma.core.local_store import (
     OPTIMIZED_SCHEMA_VERSION,
@@ -172,6 +176,14 @@ MAX_TRACE_LIMIT = 200
 DEFAULT_EXPLAIN_MAX_ITEMS = 20
 MAX_EXPLAIN_MAX_ITEMS = 100
 
+# The episode explorer's bounded paging (observability batch, slice A): the
+# route never returns the whole store unbounded -- the default page is 50
+# rows and a request may ask for at most MAX_EPISODE_LIMIT of them.
+DEFAULT_EPISODE_LIMIT = 50
+MAX_EPISODE_LIMIT = 500
+MAX_EPISODE_OFFSET = 1000000
+MAX_EPISODE_FILTER_LENGTH = 256
+
 LOOPBACK_CLIENT_ERROR = (
     "studio serves loopback clients only: the Host/Origin headers must "
     "name a loopback host"
@@ -229,6 +241,21 @@ _ROW_COLUMNS = (
 )
 
 
+def _like_pattern(value: Any) -> str:
+    """A LIKE pattern for *value* with the wildcards escaped literal.
+
+    ``\\``, ``%`` and ``_`` carry their LIKE meaning unless escaped, so a
+    search term is matched as the literal substring the user typed.
+    """
+    escaped = (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+    return f"%{escaped}%"
+
+
 class SqliteStoreView:
     """A read-only view over a ``LocalStore`` sqlite file.
 
@@ -276,17 +303,49 @@ class SqliteStoreView:
             )
         return conn, version
 
-    def rows(self) -> List[Dict[str, Any]]:
-        """Every stored row, chronological by ``created_at`` then ``id``."""
+    def rows(
+        self,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        q: Optional[str] = None,
+        tag: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Stored rows, chronological by ``created_at`` then ``id``.
+
+        The optional filters and paging run in SQL: ``q`` is a
+        case-insensitive substring match over title and content (LIKE with
+        the wildcards escaped, so they stay literal), ``tag`` is an exact
+        match over the stored tag array (``json_each``), and ``limit`` /
+        ``offset`` page the filtered rows. With no arguments the list stays
+        the historical unbounded shape.
+        """
         opened = self._connect()
         if opened is None:
             return []
         conn, version = opened
         try:
-            cursor = conn.execute(
-                f"SELECT {_ROW_COLUMNS} FROM {TABLE_NAME}"
-                " ORDER BY created_at, key"
-            )
+            where: List[str] = []
+            params: List[Any] = []
+            if q:
+                pattern = _like_pattern(q)
+                where.append(
+                    "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\')"
+                )
+                params.extend([pattern, pattern])
+            if tag:
+                where.append(
+                    "EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)"
+                )
+                params.append(str(tag))
+            sql = f"SELECT {_ROW_COLUMNS} FROM {TABLE_NAME}"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY created_at, key"
+            if limit is not None:
+                sql += " LIMIT ? OFFSET ?"
+                params.extend([int(limit), int(offset)])
+            cursor = conn.execute(sql, params)
             return [_row_to_dict(row, version) for row in cursor.fetchall()]
         finally:
             conn.close()
@@ -496,15 +555,27 @@ class StudioData:
 
     # -- the views ----------------------------------------------------------
 
-    def episodes(self) -> List[Dict[str, Any]]:
-        """The episode list: every stored row without its content."""
+    def episodes(
+        self,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        q: Optional[str] = None,
+        tag: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """The episode list: stored rows without their content.
+
+        The optional ``limit``/``offset``/``q``/``tag`` reach the store view
+        as SQL filters and paging; with no arguments the list stays the
+        historical unbounded shape.
+        """
         return [
             {
                 key: value
                 for key, value in row.items()
                 if key not in ("content", "metadata")
             }
-            for row in self._store.rows()
+            for row in self._store.rows(limit=limit, offset=offset, q=q, tag=tag)
         ]
 
     def episode(self, id: Any) -> Optional[Dict[str, Any]]:
@@ -577,10 +648,17 @@ class StudioData:
             )
         results.sort(key=lambda result: -result["keyword_score"])
         bundle = build_context(results, max_tokens=max_tokens)
+        # Each included item carries the token cost build_context charged for
+        # its section -- the same rendering and counter the bundle ran, so
+        # the shares sum to ``tokens_used`` exactly (observability slice A).
+        items = [
+            dict(item, tokens=estimate_tokens(_render_section(item, True)))
+            for item in bundle.items
+        ]
         return {
             "query": query,
             "text": bundle.text,
-            "items": bundle.items,
+            "items": items,
             "dropped": bundle.dropped,
             "tokens_used": bundle.tokens_used,
             "max_tokens": bundle.max_tokens,
@@ -1248,6 +1326,12 @@ INDEX_HTML = """<!doctype html>
   input { font: inherit; font-size: 0.8rem; padding: 0.3rem 0.5rem;
     background: #1a2129; color: #d7dee6; border: 1px solid #2a333d; border-radius: 4px; }
   .error { color: #e08585; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;
+    margin-bottom: 0.75rem; }
+  .bar { background: #1a2129; border: 1px solid #2a333d; border-radius: 4px;
+    height: 1rem; max-width: 32rem; overflow: hidden; }
+  .bar-fill { background: #4a7ba6; height: 100%; }
+  .bar-fill.over { background: #e08585; }
   .row { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.75rem; }
 </style>
 </head>
@@ -1257,6 +1341,10 @@ INDEX_HTML = """<!doctype html>
   <p>read-only local view over stored memory &mdash; loopback only, offline, GET only</p>
   <p>Studio is a read-only memory inspector: it cannot edit memories, resolve contradictions, restore backups, modify relations or agent memory.</p>
   <p>Gaia review, plan approval, quarantine restore and before/after comparison live behind an opt-in admin mode: a per-session random token in the X-Rhizoma-Admin-Token header, never default; without it every write is refused.</p>
+  <div class="toolbar">
+    <label><input type="checkbox" id="live-refresh"> live refresh (every 5s)</label>
+    <span id="last-updated" class="muted"></span>
+  </div>
 </header>
 <nav id="nav">
   <button data-view="graph">graph</button>
@@ -1277,6 +1365,71 @@ INDEX_HTML = """<!doctype html>
 "use strict";
 const main = document.getElementById("view");
 const nav = document.getElementById("nav");
+
+// Live refresh (opt-in, default OFF): the checkbox starts an interval that
+// re-renders the active view, preserving the input state across the
+// re-render; every render stamps the last-updated time. Stdlib JS only.
+let currentView = "graph";
+let refreshTimer = null;
+const REFRESH_MS = 5000;
+
+// The episode explorer's page state: the search, the tag filter and the
+// offset, kept across re-renders so a refresh or a page turn keeps them.
+const EP_LIMIT = 50;
+let epState = { q: "", tag: "", offset: 0 };
+
+function stampUpdated() {
+  const el = document.getElementById("last-updated");
+  if (el) el.textContent = "last updated " + new Date().toLocaleTimeString();
+}
+
+function captureState() {
+  const saved = {};
+  for (const el of main.querySelectorAll("input[id], select[id]")) {
+    saved[el.id] = el.type === "checkbox" ? el.checked : el.value;
+  }
+  return saved;
+}
+
+function restoreState(saved) {
+  if (!saved) return;
+  for (const el of main.querySelectorAll("input[id], select[id]")) {
+    if (!(el.id in saved)) continue;
+    if (el.type === "checkbox") el.checked = saved[el.id];
+    else el.value = saved[el.id];
+  }
+}
+
+function tokenBar(used, max) {
+  const pct = max > 0 ? Math.min(100, Math.round((used / max) * 100)) : 0;
+  return '<div class="token-bar"><div class="bar"><div class="bar-fill' +
+    (used > max ? " over" : "") + '" style="width: ' + pct + '%"></div></div></div>' +
+    '<p class="muted">tokens_used ' + used + " / " + max + " (" + pct +
+    "% of budget)</p>";
+}
+
+function contextResult(bundle) {
+  let html = "<h3>token budget</h3>" + tokenBar(bundle.tokens_used, bundle.max_tokens);
+  if (bundle.items.length) {
+    html += "<h3>per-item token share</h3>" + table(
+      ["id", "title", "tokens", "share"],
+      bundle.items,
+      (item) => {
+        const pct = bundle.tokens_used > 0
+          ? Math.round((item.tokens / bundle.tokens_used) * 100) : 0;
+        return "<tr><td>" + esc(item.id) + "</td><td>" + esc(item.title) +
+          "</td><td>" + esc(item.tokens) + "</td><td>" + pct + "%</td></tr>";
+      });
+  }
+  html += "<h3>dropped (" + bundle.dropped.length + ")</h3>";
+  html += bundle.dropped.length
+    ? table(["id", "title"], bundle.dropped,
+        (item) => "<tr><td>" + esc(item.id) + "</td><td>" + esc(item.title) + "</td></tr>")
+    : '<p class="muted">none</p>';
+  html += "<h3>assembled text</h3><pre>" + esc(bundle.text) + "</pre>" +
+    "<h3>raw bundle</h3><pre>" + esc(JSON.stringify(bundle, null, 2)) + "</pre>";
+  return html;
+}
 
 function esc(value) {
   return String(value === null || value === undefined ? "" : value)
@@ -1330,7 +1483,12 @@ const views = {
     );
   },
   async episodes() {
-    const episodes = await api("/api/episodes");
+    const params = new URLSearchParams();
+    params.set("limit", String(EP_LIMIT));
+    if (epState.offset > 0) params.set("offset", String(epState.offset));
+    if (epState.q) params.set("q", epState.q);
+    if (epState.tag) params.set("tag", epState.tag);
+    const episodes = await api("/api/episodes?" + params.toString());
     const html = table(
       ["id", "title", "source", "tags", "salience", "created_at"],
       episodes,
@@ -1339,7 +1497,15 @@ const views = {
         "</td><td>" + esc((row.tags || []).join(", ")) + "</td><td>" +
         esc(row.salience) + "</td><td>" + esc(row.created_at) + "</td></tr>"
     );
-    return "<h2>episode explorer</h2>" + html +
+    return "<h2>episode explorer</h2>" +
+      '<div class="toolbar">' +
+      '<input id="ep-q" placeholder="search title/content" size="24" value="' + esc(epState.q) + '">' +
+      '<input id="ep-tag" placeholder="tag" size="10" value="' + esc(epState.tag) + '">' +
+      '<button id="ep-search">search</button>' +
+      '<button id="ep-prev"' + (epState.offset === 0 ? " disabled" : "") + ">prev</button>" +
+      '<button id="ep-next"' + (episodes.length < EP_LIMIT ? " disabled" : "") + ">next</button>" +
+      '<span class="muted">' + episodes.length + " shown (page limit " + EP_LIMIT + ")</span>" +
+      "</div>" + html +
       '<p class="muted">click a row to inspect the full memory</p><div id="detail"></div>';
   },
   async timeline() {
@@ -1510,17 +1676,41 @@ const views = {
   },
 };
 
-function bindView(name) {
+function bindView(name, saved) {
+  currentView = name;
   for (const button of nav.querySelectorAll("button")) {
     button.classList.toggle("active", button.dataset.view === name);
   }
   main.innerHTML = '<p class="muted">loading&hellip;</p>';
-  views[name]().then((html) => { main.innerHTML = html; wireView(name); })
+  views[name]().then((html) => {
+    main.innerHTML = html;
+    wireView(name);
+    restoreState(saved);
+    stampUpdated();
+  })
     .catch((error) => { main.innerHTML = '<p class="error">' + esc(error.message) + "</p>"; });
 }
 
 function wireView(name) {
   if (name === "episodes") {
+    const qInput = main.querySelector("#ep-q");
+    const tagInput = main.querySelector("#ep-tag");
+    const apply = () => {
+      epState = { q: qInput.value.trim(), tag: tagInput.value.trim(), offset: 0 };
+      bindView("episodes");
+    };
+    main.querySelector("#ep-search").addEventListener("click", apply);
+    qInput.addEventListener("keydown", (event) => { if (event.key === "Enter") apply(); });
+    tagInput.addEventListener("keydown", (event) => { if (event.key === "Enter") apply(); });
+    main.querySelector("#ep-prev").addEventListener("click", () => {
+      epState = { q: epState.q, tag: epState.tag,
+        offset: Math.max(0, epState.offset - EP_LIMIT) };
+      bindView("episodes");
+    });
+    main.querySelector("#ep-next").addEventListener("click", () => {
+      epState = { q: epState.q, tag: epState.tag, offset: epState.offset + EP_LIMIT };
+      bindView("episodes");
+    });
     for (const row of main.querySelectorAll("tr.clickable")) {
       row.addEventListener("click", async () => {
         const detail = main.querySelector("#detail");
@@ -1556,10 +1746,7 @@ function wireView(name) {
       try {
         const bundle = await api("/api/context?query=" + encodeURIComponent(query) +
           "&max_tokens=" + tokens);
-        target.innerHTML = "<p class='muted'>tokens_used " + bundle.tokens_used +
-          " / " + bundle.max_tokens + " &mdash; " + bundle.items.length +
-          " item(s), " + bundle.dropped.length + " dropped</p><pre>" +
-          esc(bundle.text) + "</pre><pre>" + esc(JSON.stringify(bundle, null, 2)) + "</pre>";
+        target.innerHTML = contextResult(bundle);
       } catch (error) {
         target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
       }
@@ -1630,6 +1817,18 @@ nav.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-view]");
   if (button) bindView(button.dataset.view);
 });
+
+// The live-refresh toggle: opt-in, default OFF. Checked, it re-renders the
+// active view on an interval (preserving the input state); unchecked, the
+// interval is cleared and nothing re-fetches.
+const liveBox = document.getElementById("live-refresh");
+liveBox.addEventListener("change", () => {
+  if (refreshTimer !== null) { clearInterval(refreshTimer); refreshTimer = null; }
+  if (liveBox.checked) {
+    refreshTimer = setInterval(() => { bindView(currentView, captureState()); }, REFRESH_MS);
+  }
+});
+
 bindView("graph");
 </script>
 </body>
@@ -1726,7 +1925,7 @@ def _make_handler(studio_data: Any):
                 elif path == "/api/graph":
                     self._send_json(studio_data.graph())
                 elif path == "/api/episodes":
-                    self._send_json(studio_data.episodes())
+                    self._episodes(parsed.query)
                 elif path.startswith("/api/episodes/"):
                     self._episode(urllib.parse.unquote(path[len("/api/episodes/"):]))
                 elif path == "/api/timeline":
@@ -1802,6 +2001,52 @@ def _make_handler(studio_data: Any):
                 )
                 return
             self._send_json(studio_data.context(query, max_tokens=max_tokens))
+
+        def _episodes(self, query_string: str) -> None:
+            """The bounded episode list: additive paging and filter params.
+
+            ``limit``/``offset`` page the rows (bounded default so the route
+            never returns the whole store unbounded); ``q``/``tag`` filter
+            them. Bad values are a 400 naming the parameter -- the read-only
+            contract is untouched.
+            """
+            params = urllib.parse.parse_qs(query_string)
+            limit = self._bounded_int(
+                query_string, "limit", DEFAULT_EPISODE_LIMIT, MAX_EPISODE_LIMIT
+            )
+            if limit is None:
+                return
+            raw_offset = (params.get("offset") or ["0"])[0]
+            try:
+                offset = int(raw_offset)
+            except ValueError:
+                self._send_json(
+                    {"error": f"offset must be an integer, got {raw_offset!r}"},
+                    status=400,
+                )
+                return
+            if offset < 0 or offset > MAX_EPISODE_OFFSET:
+                self._send_json(
+                    {"error": f"offset must be within 0..{MAX_EPISODE_OFFSET}, "
+                              f"got {offset}"},
+                    status=400,
+                )
+                return
+            q = (params.get("q") or [""])[0].strip()
+            tag = (params.get("tag") or [""])[0].strip()
+            for name, value in (("q", q), ("tag", tag)):
+                if len(value) > MAX_EPISODE_FILTER_LENGTH:
+                    self._send_json(
+                        {"error": f"{name} is limited to "
+                                  f"{MAX_EPISODE_FILTER_LENGTH} characters"},
+                        status=400,
+                    )
+                    return
+            self._send_json(
+                studio_data.episodes(
+                    limit=limit, offset=offset, q=q or None, tag=tag or None
+                )
+            )
 
         def _bounded_int(
             self, query_string: str, name: str, default: int, maximum: int

@@ -101,8 +101,22 @@ class FakeStore:
     def stats(self):
         return dict(self._stats)
 
-    def rows(self):
-        return [dict(row) for row in self._rows]
+    def rows(self, *, limit=None, offset=0, q=None, tag=None):
+        rows = [dict(row) for row in self._rows]
+        if q:
+            needle = str(q).lower()
+            rows = [
+                row for row in rows
+                if needle in str(row.get("title") or "").lower()
+                or needle in str(row.get("content") or "").lower()
+            ]
+        if tag:
+            rows = [row for row in rows if str(tag) in (row.get("tags") or [])]
+        if offset:
+            rows = rows[int(offset):]
+        if limit is not None:
+            rows = rows[: int(limit)]
+        return rows
 
     def row(self, id):
         for row in self._rows:
@@ -1502,3 +1516,262 @@ def test_admin_write_fails_loudly_when_the_caretaker_store_has_no_path(
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+# --- the observability batch, slice A: episode paging, live refresh, token budget ----
+#
+# Slice A of the studio dashboard observability batch: (1) ``/api/episodes``
+# grows additive ``limit``/``offset``/``q``/``tag`` query params with a
+# bounded default so the route never returns the whole store unbounded; the
+# response stays the same JSON list (existing shape preserved); (2) an opt-in
+# live-refresh checkbox (default OFF) re-fetches the active view on an
+# interval and stamps a last-updated time -- stdlib JS only, no external
+# assets; (3) the context view visualizes the token budget: a bar for
+# ``tokens_used`` vs ``max_tokens``, per-item token share and the dropped
+# items list. Every existing disclosure pin stays green.
+
+def _many_rows(count):
+    """Deterministic rows for the paging pins: even rows carry the ``deploy``
+    tag and "deploy" content, odd rows carry "scaling" content and no tags."""
+    rows = []
+    for index in range(count):
+        even = index % 2 == 0
+        rows.append({
+            "id": f"ep-{index:03d}",
+            "title": f"Note {index}",
+            "content": "the deploy bench" if even else "the scaling bench",
+            "source": "wiki",
+            "tags": ["deploy"] if even else [],
+            "valid_from": None,
+            "salience": 0.5,
+            "valence": 0.0,
+            "metadata": {},
+            "created_at": f"2026-01-01T00:{index:02d}:00+00:00",
+            "updated_at": "2026-01-01T00:00:00+00:00",
+            "has_vector": False,
+        })
+    return rows
+
+
+# -- feature 1: paging params, at the provider seam -----------------------------------
+
+def test_episodes_honors_limit_offset_q_and_tag(tmp_path):
+    rows = _many_rows(10)
+    data = _data(tmp_path, rows=rows)
+    # No params: the legacy unbounded list, order preserved (PRESERVE).
+    assert [row["id"] for row in data.episodes()] == [
+        row["id"] for row in rows
+    ]
+    assert [row["id"] for row in data.episodes(limit=3)] == [
+        "ep-000", "ep-001", "ep-002"
+    ]
+    assert [row["id"] for row in data.episodes(offset=8)] == ["ep-008", "ep-009"]
+    assert [row["id"] for row in data.episodes(limit=2, offset=1)] == [
+        "ep-001", "ep-002"
+    ]
+
+
+def test_episodes_search_and_tag_filter(tmp_path):
+    data = _data(tmp_path, rows=_many_rows(10))
+    evens = [f"ep-{i:03d}" for i in range(0, 10, 2)]
+    assert [row["id"] for row in data.episodes(q="deploy")] == evens
+    # The search is case-insensitive.
+    assert [row["id"] for row in data.episodes(q="DEPLOY")] == evens
+    assert [row["id"] for row in data.episodes(q="scaling")] == [
+        f"ep-{i:03d}" for i in range(1, 10, 2)
+    ]
+    assert [row["id"] for row in data.episodes(tag="deploy")] == evens
+    assert data.episodes(tag="nope") == []
+    # The filters compose: q over the tagged rows, then paged.
+    combined = data.episodes(q="deploy", tag="deploy", limit=2, offset=1)
+    assert [row["id"] for row in combined] == ["ep-002", "ep-004"]
+    # A query that matches no tagged row: empty, never a crash.
+    assert data.episodes(q="scaling", tag="deploy") == []
+    # The list rows stay slim: no content, no metadata.
+    assert "content" not in data.episodes(limit=1)[0]
+    assert "metadata" not in data.episodes(limit=1)[0]
+
+
+# -- feature 1: paging params in SQL, through the real store view ----------------------
+
+def _seed_multi_store_db(path):
+    """A four-row store in the documented shape for the SQL paging pins."""
+    import sqlite3
+
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE observations ("
+        " key TEXT PRIMARY KEY NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL,"
+        " content TEXT NOT NULL, source TEXT NOT NULL DEFAULT '',"
+        " tags TEXT NOT NULL, valid_from TEXT, salience REAL NOT NULL DEFAULT 0.0,"
+        " valence REAL NOT NULL DEFAULT 0.0, metadata TEXT NOT NULL DEFAULT '{}',"
+        " vector BLOB, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    conn.execute(f"PRAGMA user_version={studio.STORE_SCHEMA_VERSION}")
+    for key, title, content, tags, created in (
+        ("ep-1", "Deployment", "the product ships", '["deploy"]',
+         "2026-01-01T00:00:00+00:00"),
+        ("ep-2", "Scaling", "the scaling bench", "[]",
+         "2026-02-01T00:00:00+00:00"),
+        ("ep-3", "Literal", "a_c and more", '["other"]',
+         "2026-03-01T00:00:00+00:00"),
+        ("ep-4", "Wildcard", "abc", "[]",
+         "2026-04-01T00:00:00+00:00"),
+    ):
+        conn.execute(
+            "INSERT INTO observations (key, id, title, content, source, tags,"
+            " valid_from, salience, valence, metadata, vector, created_at,"
+            " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (key, key, title, content, "wiki", tags, None, 0.5, 0.0, "{}",
+             None, created, created),
+        )
+    conn.commit()
+    conn.close()
+
+
+def test_sqlite_store_view_rows_paging_is_sql_level(tmp_path):
+    db = tmp_path / "store.sqlite3"
+    _seed_multi_store_db(db)
+    view = studio.SqliteStoreView(db)
+    # No params: every row, chronological (the legacy shape, PRESERVE).
+    assert [row["id"] for row in view.rows()] == ["ep-1", "ep-2", "ep-3", "ep-4"]
+    assert [row["id"] for row in view.rows(limit=2)] == ["ep-1", "ep-2"]
+    assert [row["id"] for row in view.rows(limit=2, offset=1)] == [
+        "ep-2", "ep-3"
+    ]
+    assert view.rows(limit=10, offset=10) == []
+
+
+def test_sqlite_store_view_rows_search_and_tag_filters_are_sql_level(tmp_path):
+    db = tmp_path / "store.sqlite3"
+    _seed_multi_store_db(db)
+    view = studio.SqliteStoreView(db)
+    # The search matches title or content, case-insensitively.
+    assert [row["id"] for row in view.rows(q="product")] == ["ep-1"]
+    assert [row["id"] for row in view.rows(q="SCALING")] == ["ep-2"]
+    assert view.rows(q="no-such-term") == []
+    # LIKE wildcards stay literal: an underscore must not match any character
+    # (unescaped, "a_c" would also match the "abc" row).
+    assert [row["id"] for row in view.rows(q="a_c")] == ["ep-3"]
+    # The tag filter matches exact tags (json_each over the stored array).
+    assert [row["id"] for row in view.rows(tag="deploy")] == ["ep-1"]
+    assert [row["id"] for row in view.rows(tag="other")] == ["ep-3"]
+    assert view.rows(tag="dep") == []  # exact tag, never a prefix
+    # The filters compose with paging.
+    assert [row["id"] for row in view.rows(q="e", tag="deploy", limit=1)] == ["ep-1"]
+
+
+# -- feature 1: paging params over HTTP, bounded default --------------------------------
+
+def test_episodes_route_is_bounded_by_default_and_honors_params(tmp_path):
+    data = _data(tmp_path, rows=_many_rows(60))
+    httpd, port = _serve(data)
+    try:
+        # The bounded default: the route never returns the whole store.
+        status, _, body = _get(port, "/api/episodes")
+        assert status == 200
+        episodes = json.loads(body)
+        assert isinstance(episodes, list)  # the response shape is unchanged
+        assert len(episodes) == 50
+        assert [row["id"] for row in episodes][:2] == ["ep-000", "ep-001"]
+        # An explicit limit pages.
+        status, _, body = _get(port, "/api/episodes?limit=10&offset=50")
+        episodes = json.loads(body)
+        assert [row["id"] for row in episodes] == [
+            f"ep-{i:03d}" for i in range(50, 60)
+        ]
+        # The search and the tag filter reach the route.
+        status, _, body = _get(port, "/api/episodes?q=scaling&limit=5")
+        episodes = json.loads(body)
+        assert [row["id"] for row in episodes] == [
+            f"ep-{i:03d}" for i in range(1, 10, 2)
+        ][:5]
+        status, _, body = _get(port, "/api/episodes?tag=deploy&limit=3")
+        episodes = json.loads(body)
+        assert [row["id"] for row in episodes] == ["ep-000", "ep-002", "ep-004"]
+        status, _, body = _get(port, "/api/episodes?q=nope")
+        assert json.loads(body) == []
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_episodes_route_refuses_bad_paging_params_with_400(tmp_path):
+    httpd, port = _serve(_data(tmp_path, rows=_many_rows(5)))
+    try:
+        for query in (
+            "limit=0", "limit=501", "limit=abc", "offset=-1", "offset=abc",
+            "offset=1000001", "q=" + "x" * 257, "tag=" + "y" * 257,
+        ):
+            try:
+                _get(port, "/api/episodes?" + query)
+                assert False, f"expected a 400 for {query!r}"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400, query
+                assert json.loads(exc.read())["error"]
+        # The store is untouched by every refusal: the read-only contract holds.
+        status, _, body = _get(port, "/api/episodes")
+        assert len(json.loads(body)) == 5
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# -- feature 2: the live-refresh toggle (HTML pins, default OFF) -------------------------
+
+def test_index_html_live_refresh_toggle_is_opt_in_and_stamped():
+    html = studio.INDEX_HTML
+    # The toggle exists, is a checkbox, and is OFF by default: the exact
+    # markup carries no ``checked`` attribute.
+    assert '<input type="checkbox" id="live-refresh">' in html
+    assert 'id="live-refresh" checked' not in html
+    # The interval re-fetch is stdlib JS only: no external asset, no library.
+    assert "setInterval" in html
+    assert "live-refresh" in html
+    # The last-updated stamp exists.
+    assert 'id="last-updated"' in html
+    assert "last updated" in html
+    # The self-contained page rule still holds: no network asset crept in.
+    assert "http://" not in html.replace("http://www.w3.org", "")
+
+
+# -- feature 3: the token-budget visualization ------------------------------------------
+
+def test_context_items_carry_their_token_share(tmp_path):
+    data = _data(tmp_path)
+    bundle = data.context("deployment wheel", max_tokens=200)
+    assert bundle["items"]
+    for item in bundle["items"]:
+        assert isinstance(item["tokens"], int)
+        assert item["tokens"] > 0
+    # The per-item shares sum to the bundle's own token count: the same math
+    # build_context ran, not a second estimate.
+    assert sum(item["tokens"] for item in bundle["items"]) == bundle["tokens_used"]
+    # The dropped list stays available for the visualization.
+    assert isinstance(bundle["dropped"], list)
+
+
+def test_context_route_serves_item_tokens_over_http(tmp_path):
+    httpd, port = _serve(_data(tmp_path))
+    try:
+        status, _, body = _get(port, "/api/context?query=deployment&max_tokens=100")
+        assert status == 200
+        bundle = json.loads(body)
+        assert bundle["items"]
+        assert all(item["tokens"] > 0 for item in bundle["items"])
+        assert sum(item["tokens"] for item in bundle["items"]) == bundle["tokens_used"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_index_html_renders_the_token_bar_and_the_dropped_list():
+    html = studio.INDEX_HTML
+    # The budget bar: a fill element sized against the budget.
+    assert "token-bar" in html
+    assert "bar-fill" in html
+    assert "tokens_used" in html and "max_tokens" in html
+    # The per-item share and the dropped-items list are rendered.
+    assert "per-item token share" in html
+    assert "dropped" in html
+    assert "bundle.dropped" in html
