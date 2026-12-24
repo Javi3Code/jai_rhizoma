@@ -8,7 +8,8 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
+| [Unreleased](#unreleased) | — | Nothing recorded yet — future waves land here |
+| [0.9.0](#090---2026-12-24) | 2026-12-24 | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
 | [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
 | [0.7.0](#070---2026-12-23) | 2026-12-23 | The consolidation-and-optimization release: conditional undo with a drift guard, recoverable migrations, atomic store creation and the ANN immutability contract, plus opt-in parallel embedding fan-out, rerank cache journaling and the persisted IVF ANN sidecar — defaults byte-identical, ANN stays opt-in |
 | [0.6.7](#067---2026-12-22) | 2026-12-22 | The identity wave: the three agent skills are confirmed local-only (sync-tool installed, deliberately untracked), the README-pinning tests are realigned, and the banner becomes a mycelium-identity SVG (static + animated) |
@@ -30,6 +31,12 @@ A local-first memory retrieval package with zero runtime dependencies.
 ---
 
 ## [Unreleased]
+
+Nothing recorded yet — future waves land here.
+
+---
+
+## [0.9.0] - 2026-12-24
 
 The package-architecture wave: the library becomes the `rhizoma` package,
 comment quality is tightened without losing any durable evidence, and the
