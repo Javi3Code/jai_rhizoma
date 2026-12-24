@@ -42,7 +42,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_stack  # noqa: E402
+import rhizoma.memory.memory_stack as memory_stack  # noqa: E402
 from memory_stack import (  # noqa: E402
     LAYER_ORDER,
     FUNCTIONAL_LEVELS,

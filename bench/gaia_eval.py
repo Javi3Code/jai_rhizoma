@@ -65,8 +65,8 @@ REPO_ROOT = BENCH_DIR.parent
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-import contradiction  # noqa: E402
-import memory_placement  # noqa: E402
+import rhizoma.memory.contradiction as contradiction  # noqa: E402
+import rhizoma.memory.memory_placement as memory_placement  # noqa: E402
 from gaia import Gaia, GaiaConfig  # noqa: E402
 from local_store import LocalStore  # noqa: E402
 from memory_stack import Observation  # noqa: E402

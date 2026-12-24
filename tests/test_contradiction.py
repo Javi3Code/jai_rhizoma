@@ -46,7 +46,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.join(REPO, "src") not in sys.path:
     sys.path.insert(0, os.path.join(REPO, "src"))
 
-import contradiction  # noqa: E402
+import rhizoma.memory.contradiction as contradiction  # noqa: E402
 from providers import KeywordProvider  # noqa: E402
 from rhizoma_core import SmartRetrieval  # noqa: E402
 from stores import EmbeddingStore, RerankStore  # noqa: E402

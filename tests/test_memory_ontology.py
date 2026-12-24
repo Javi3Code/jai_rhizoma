@@ -56,7 +56,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_stack  # noqa: E402
+import rhizoma.memory.memory_stack as memory_stack  # noqa: E402
 from memory_stack import (  # noqa: E402
     MemoryPort,
     MemoryStack,
@@ -65,7 +65,7 @@ from memory_stack import (  # noqa: E402
     resolve_adapter,
 )
 
-import memory_ontology  # noqa: E402
+import rhizoma.memory.memory_ontology as memory_ontology  # noqa: E402
 from memory_ontology import (  # noqa: E402
     ConceptType,
     OntologyLayerAdapter,

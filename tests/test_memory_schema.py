@@ -47,7 +47,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_schema  # noqa: E402
+import rhizoma.memory.memory_schema as memory_schema  # noqa: E402
 from memory_schema import (  # noqa: E402
     DEFAULT_MAX_GIST_TOKENS,
     DEFAULT_MIN_SUPPORT,
@@ -556,7 +556,7 @@ def test_compression_ratio_is_schema_tokens_over_episode_tokens():
 
 
 def test_module_is_stdlib_only_and_has_no_environment_knob():
-    source = open(os.path.join(SRC, "memory_schema.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "memory", "memory_schema.py"), encoding="utf-8").read()
     tree = ast.parse(source)
     roots = set()
     for node in ast.walk(tree):

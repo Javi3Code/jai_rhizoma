@@ -47,7 +47,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_backup  # noqa: E402
+import rhizoma.memory.memory_backup as memory_backup  # noqa: E402
 from memory_backup import (  # noqa: E402
     BACKUP_BUNDLE_VERSION,
     BackupError,
@@ -946,7 +946,7 @@ def test_a_local_store_file_carries_no_version_the_bundle_can_record(tmp_path):
 
 def test_memory_backup_is_stdlib_only():
     import ast
-    source = Path(SRC, "memory_backup.py").read_text(encoding="utf-8")
+    source = Path(SRC, "rhizoma", "memory", "memory_backup.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported = set()
     for node in ast.walk(tree):

@@ -48,7 +48,7 @@ REPO = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-import memory_view_export  # noqa: E402
+import rhizoma.memory.memory_view_export as memory_view_export  # noqa: E402
 from memory_graph import Relation  # noqa: E402
 from memory_stack import Observation  # noqa: E402
 from memory_view_export import (  # noqa: E402
@@ -509,7 +509,7 @@ def test_write_graph_leaves_no_file_on_validation_failure(tmp_path):
 
 
 def test_module_imports_only_stdlib_and_reads_no_env():
-    source = (REPO / "src" / "memory_view_export.py").read_text(encoding="utf-8")
+    source = (REPO / "src" / "rhizoma" / "memory" / "memory_view_export.py").read_text(encoding="utf-8")
     allowed = {"json", "math", "os", "pathlib", "sys", "datetime", "typing"}
     tree = ast.parse(source)
     imported = set()
@@ -522,8 +522,10 @@ def test_module_imports_only_stdlib_and_reads_no_env():
     assert "os.environ" not in source
     assert "getenv" not in source
     # Nothing on the retrieval path imports this module.
-    for sibling in ("rhizoma_core", "memory_manager", "memory_stack"):
-        path = REPO / "src" / f"{sibling}.py"
+    for sibling in ("rhizoma/core/rhizoma_core.py",
+                    "rhizoma/memory/memory_manager.py",
+                    "rhizoma/memory/memory_stack.py"):
+        path = REPO / "src" / sibling
         assert "memory_view_export" not in path.read_text(encoding="utf-8")
 
 

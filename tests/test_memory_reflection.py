@@ -49,7 +49,7 @@ if SRC not in sys.path:
 
 from memory_stack import Observation  # noqa: E402
 
-import memory_reflection  # noqa: E402
+import rhizoma.memory.memory_reflection as memory_reflection  # noqa: E402
 from memory_reflection import (  # noqa: E402
     REFLECTED_TAG,
     CandidateRecord,

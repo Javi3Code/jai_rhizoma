@@ -52,7 +52,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_retention  # noqa: E402
+import rhizoma.memory.memory_retention as memory_retention  # noqa: E402
 from memory_retention import (  # noqa: E402
     RetentionItem,
     active_items,
@@ -545,7 +545,7 @@ def test_record_access_on_empty_input():
 
 
 def test_module_is_stdlib_only_and_has_no_environment_knob():
-    source = open(os.path.join(SRC, "memory_retention.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "memory", "memory_retention.py"), encoding="utf-8").read()
     tree = ast.parse(source)
     roots = set()
     for node in ast.walk(tree):
@@ -566,7 +566,7 @@ def test_module_never_deletes_and_documents_the_archival_rule():
     # must state the rule, and no function may remove or drop an item.
     docstring = memory_retention.__doc__ or ""
     assert "never" in docstring.lower() and "delet" in docstring.lower()
-    source = open(os.path.join(SRC, "memory_retention.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "memory", "memory_retention.py"), encoding="utf-8").read()
     for forbidden in ("os.remove", "os.unlink", "shutil", ".pop(", "del "):
         assert forbidden not in source, f"the module must not delete: {forbidden}"
 

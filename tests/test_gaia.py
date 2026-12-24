@@ -13,7 +13,7 @@ single-flight lock with stale reclaim, ephemeral cleanup and TTL, trace
 rotation/compaction, quarantine cap/TTL/restore/expire, backup retention, the
 total-footprint budget refusal, atomic writes, the injected model hook with
 deterministic fallback, and import inertness with no network import anywhere
-in ``src/gaia.py``.
+in ``src/rhizoma/memory/gaia.py``.
 
 No test touches the real ``~/.local/share/rhizoma``: every state dir and every
 store lives under ``tmp_path``. The clock is pinned, so run ids, timestamps
@@ -35,9 +35,9 @@ SRC = REPO / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import gaia  # noqa: E402
-import memory_backup  # noqa: E402
-import memory_placement  # noqa: E402
+import rhizoma.memory.gaia as gaia  # noqa: E402
+import rhizoma.memory.memory_backup as memory_backup  # noqa: E402
+import rhizoma.memory.memory_placement as memory_placement  # noqa: E402
 from gaia import Gaia, GaiaBudgetError, GaiaConfig, GaiaLockError  # noqa: E402
 from local_store import LocalStore  # noqa: E402
 from memory_stack import Observation  # noqa: E402
@@ -1375,7 +1375,7 @@ FORBIDDEN_IMPORTS = (
 
 
 def test_gaia_source_never_imports_a_network_module():
-    source = (SRC / "gaia.py").read_text(encoding="utf-8")
+    source = (SRC / "rhizoma" / "memory" / "gaia.py").read_text(encoding="utf-8")
     for line in source.splitlines():
         if re.match(r"\s*(import|from)\s+", line):
             head = line.strip()
@@ -1450,7 +1450,7 @@ def test_gaia_imports_memory_backup_lazily_only():
     """
     import ast
 
-    source = (SRC / "gaia.py").read_text(encoding="utf-8")
+    source = (SRC / "rhizoma" / "memory" / "gaia.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     for node in tree.body:  # module top level only
         if isinstance(node, ast.Import):

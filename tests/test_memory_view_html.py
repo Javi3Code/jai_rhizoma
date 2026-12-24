@@ -2,7 +2,7 @@
 
 Spec: ``odd/tasks/product-evolution.md`` E4 (S4 "a read-only, self-contained
 static HTML view produced from the shipped export", S11, S7). The module
-``src/memory_view_html.py`` renders the same document ``memory_view_export``
+``src/rhizoma/memory/memory_view_html.py`` renders the same document ``memory_view_export``
 produces (``rhizoma-view/1``, legacy ``jai-memory-view/1`` accepted) into ONE
 self-contained HTML file: inline CSS and JS only, no external request, no
 inline credential, deterministic for identical input, showing nodes with
@@ -52,7 +52,7 @@ REPO = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-import memory_view_html  # noqa: E402
+import rhizoma.memory.memory_view_html as memory_view_html  # noqa: E402
 import rhizoma_cli  # noqa: E402
 from memory_view_export import SCHEMA_ID, export_graph  # noqa: E402
 from memory_view_html import (  # noqa: E402
@@ -223,7 +223,7 @@ def test_write_html_is_stable_across_runs(tmp_path, fixture_graph):
 def test_module_has_no_render_time_clock():
     """S11 determinism: the module imports no clock, so no timestamp can be
     invented at render time; the only date text is the graph's own."""
-    source = (REPO / "src" / "memory_view_html.py").read_text(encoding="utf-8")
+    source = (REPO / "src" / "rhizoma" / "memory" / "memory_view_html.py").read_text(encoding="utf-8")
     assert "datetime" not in source
     assert "time.time" not in source
     assert "time()" not in source
@@ -509,22 +509,24 @@ def test_credential_redaction_does_not_touch_crate_fields():
 
 
 def test_module_imports_only_stdlib_and_the_exporter():
-    source = (REPO / "src" / "memory_view_html.py").read_text(encoding="utf-8")
+    source = (REPO / "src" / "rhizoma" / "memory" / "memory_view_html.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
+            imported.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            imported.add(node.module.split(".")[0])
-    allowed = {"json", "pathlib", "typing", "memory_view_export"}
+            imported.add(node.module)
+    allowed = {"json", "pathlib", "typing", "rhizoma.memory.memory_view_export"}
     assert imported <= allowed, f"non-stdlib imports: {sorted(imported - allowed)}"
     assert "os.environ" not in source
     assert "getenv" not in source
     # Nothing on the retrieval path imports the view module.
-    for sibling in ("rhizoma_core", "memory_manager", "memory_stack",
-                    "memory_view_export"):
-        text = (REPO / "src" / f"{sibling}.py").read_text(encoding="utf-8")
+    for sibling in ("rhizoma/core/rhizoma_core.py",
+                    "rhizoma/memory/memory_manager.py",
+                    "rhizoma/memory/memory_stack.py",
+                    "rhizoma/memory/memory_view_export.py"):
+        text = (REPO / "src" / sibling).read_text(encoding="utf-8")
         assert "memory_view_html" not in text
 
 

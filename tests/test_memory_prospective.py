@@ -47,7 +47,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_prospective  # noqa: E402
+import rhizoma.memory.memory_prospective as memory_prospective  # noqa: E402
 from memory_prospective import (  # noqa: E402
     STATUSES,
     TRIGGER_KINDS,
@@ -538,7 +538,7 @@ def test_prospective_memory_container_is_immutable_and_curates_explicitly():
 
 
 def test_module_is_stdlib_only_and_has_no_environment_knob():
-    source = open(os.path.join(SRC, "memory_prospective.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "memory", "memory_prospective.py"), encoding="utf-8").read()
     tree = ast.parse(source)
     roots = set()
     for node in ast.walk(tree):

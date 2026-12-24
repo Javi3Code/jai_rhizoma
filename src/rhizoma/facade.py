@@ -81,7 +81,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
-from contradiction import (
+from rhizoma.memory.contradiction import (
     NAN_INVALIDATIONS_PATH,
     RELATION_FOR_VERDICT,
     VERDICT_WEIGHTS,
@@ -94,7 +94,7 @@ from contradiction import (
 )
 from context_builder import build_context
 from rhizoma.core.dedup import normalize_tokens
-from memory_graph import MemoryGraph, resolve_memory_graph_path
+from rhizoma.memory.memory_graph import MemoryGraph, resolve_memory_graph_path
 from rhizoma.core.rhizoma_core import SmartRetrieval, resolve_keyword_index
 
 __all__ = [

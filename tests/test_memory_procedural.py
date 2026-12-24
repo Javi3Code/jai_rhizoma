@@ -48,7 +48,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_procedural  # noqa: E402
+import rhizoma.memory.memory_procedural as memory_procedural  # noqa: E402
 from memory_procedural import (  # noqa: E402
     Procedure,
     ProcedureMemory,
@@ -545,7 +545,7 @@ def test_procedure_memory_refuses_foreign_elements():
 
 
 def test_module_is_stdlib_only_and_has_no_environment_knob():
-    source = open(os.path.join(SRC, "memory_procedural.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "memory", "memory_procedural.py"), encoding="utf-8").read()
     tree = ast.parse(source)
     roots = set()
     for node in ast.walk(tree):

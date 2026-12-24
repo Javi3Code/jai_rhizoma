@@ -41,8 +41,8 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_activation  # noqa: E402
-import memory_graph  # noqa: E402
+import rhizoma.memory.memory_activation as memory_activation  # noqa: E402
+import rhizoma.memory.memory_graph as memory_graph  # noqa: E402
 from memory_activation import spread_activation, top_activated  # noqa: E402
 from memory_graph import Relation  # noqa: E402
 

@@ -28,8 +28,8 @@ SRC = REPO / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-import memory_placement  # noqa: E402
-import memory_stack  # noqa: E402
+import rhizoma.memory.memory_placement as memory_placement  # noqa: E402
+import rhizoma.memory.memory_stack as memory_stack  # noqa: E402
 from memory_stack import Observation  # noqa: E402
 
 # The fixed planning instant: 2025-01-01T00:00:00+00:00 in POSIX seconds.

@@ -37,7 +37,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_stack  # noqa: E402
+import rhizoma.memory.memory_stack as memory_stack  # noqa: E402
 from memory_stack import (  # noqa: E402
     LAYER_ORDER,
     LAYERS,
@@ -539,7 +539,7 @@ FORBIDDEN_ROOTS = frozenset(
 
 
 def test_module_source_has_no_reference_to_a_concrete_memory_system():
-    with open(os.path.join(SRC, "memory_stack.py"), encoding="utf-8") as fh:
+    with open(os.path.join(SRC, "rhizoma", "memory", "memory_stack.py"), encoding="utf-8") as fh:
         source = fh.read().lower()
     for token in ("gentle-engram", "gentle_engram", "engram", "neo4j", "letta", "openai"):
         assert token not in source

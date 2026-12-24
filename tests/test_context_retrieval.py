@@ -15,7 +15,7 @@ T4 adds three context-memory features and no result key: `context_links()`
 (backlinks and unlinked mentions from a 3+ character term scan), the provenance
 side channel's `source_path` / `created_at` / `updated_at`, and
 `record_invalidations()` -- the producer that turns an explicit `supersedes: <id>`
-marker into the sidecar `contradiction.py` already reads.
+marker into the sidecar `rhizoma/memory/contradiction.py` already reads.
 
 No test touches `~/.engram`: every path is a `tmp_path`, every provider is a
 deterministic fake, and no test makes a network call.

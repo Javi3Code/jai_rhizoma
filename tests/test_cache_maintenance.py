@@ -53,7 +53,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import cache_maintenance  # noqa: E402
+import rhizoma.memory.cache_maintenance as cache_maintenance  # noqa: E402
 from cache_maintenance import (  # noqa: E402
     CacheMaintenanceError,
     cache_stats,
@@ -671,24 +671,24 @@ def test_reset_on_a_corrupt_snapshot_still_purges_and_frees_its_bytes(tmp_path):
 
 
 def test_the_module_is_stdlib_only_plus_its_one_repo_peer():
-    source = open(os.path.join(SRC, "cache_maintenance.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "memory", "cache_maintenance.py"), encoding="utf-8").read()
     tree = ast.parse(source)
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
+            imported.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    allowed = set(sys.stdlib_module_names) | {"stores"}
+            imported.add(node.module)
+    allowed = set(sys.stdlib_module_names) | {"rhizoma.core.stores"}
     assert imported <= allowed, (
         f"non-stdlib, non-repo imports: {sorted(imported - allowed)}"
     )
     # The one reuse the module documents: the store's own journal grammar.
-    assert "stores" in imported
+    assert "rhizoma.core.stores" in imported
     # The repository pins the zip-bundle backup module inert with a blanket
     # src scan (no src module may import or even mention it); this module
     # must stay clear of it, so its backup is the stdlib-only verified move.
-    assert "memory_backup" not in imported
+    assert not any("memory_backup" in name for name in imported)
     assert "memory_backup" not in source
 
 

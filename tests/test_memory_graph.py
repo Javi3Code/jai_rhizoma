@@ -42,7 +42,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.join(REPO, "src") not in sys.path:
     sys.path.insert(0, os.path.join(REPO, "src"))
 
-import memory_graph  # noqa: E402
+import rhizoma.memory.memory_graph as memory_graph  # noqa: E402
 from memory_graph import (  # noqa: E402
     DEFAULT_MIN_WEIGHT,
     ENTITY_KINDS,

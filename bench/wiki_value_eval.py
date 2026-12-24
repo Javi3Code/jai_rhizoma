@@ -3,7 +3,7 @@ improve retrieval on our own scenario? (perf-040 S5)
 
 Why this exists (S5: «Comprender si generar un sistema 'parecido' a obsidian
 podría darnos valor»): ``src/wiki_form.py`` ships the Markdown wiki surface
-(``[[wikilinks]]``, backlinks) and ``src/memory_graph.py`` ships the one
+(``[[wikilinks]]``, backlinks) and ``src/rhizoma/memory/memory_graph.py`` ships the one
 budgeted expansion hop over recorded relations, but nothing has ever measured
 whether the link layer actually improves retrieval. This instrument measures
 it on our own scenario and reports an honest table with the deltas. Adoption

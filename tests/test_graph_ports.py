@@ -18,7 +18,7 @@ The rules pinned here, and nothing else:
   existing one, and a corrupt or foreign database degrades without raising and
   without emptying a result set a fallback can serve;
 * ``adapt_relations`` wraps any object (or callable) exposing ``relations`` by
-  duck typing, with no import of ``src/memory_graph.py`` and no knowledge of its
+  duck typing, with no import of ``src/rhizoma/memory/memory_graph.py`` and no knowledge of its
   class;
 * ``ExpandPortAdapter`` is the opt-in bridge to the one-hop ``relationships``
   slot of ``SmartRetrieval``: a plain object over ``port.traverse`` that returns

@@ -43,7 +43,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_stack  # noqa: E402
+import rhizoma.memory.memory_stack as memory_stack  # noqa: E402
 from memory_stack import (  # noqa: E402
     EpisodicMemoryAdapter,
     KnowledgeAdapter,
@@ -55,7 +55,7 @@ from memory_stack import (  # noqa: E402
     register_adapter,
 )
 
-import memory_reflection  # noqa: E402
+import rhizoma.memory.memory_reflection as memory_reflection  # noqa: E402
 from memory_reflection import (  # noqa: E402
     CandidateRecord,
     Record,
@@ -64,7 +64,7 @@ from memory_reflection import (  # noqa: E402
     reflect as reflection_pass,
 )
 
-import memory_manager  # noqa: E402
+import rhizoma.memory.memory_manager as memory_manager  # noqa: E402
 from memory_manager import (  # noqa: E402
     DEFAULT_SOURCE_LAYER,
     DEFAULT_TARGET_LAYER,

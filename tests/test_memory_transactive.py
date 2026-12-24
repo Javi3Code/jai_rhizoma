@@ -52,7 +52,7 @@ SRC = os.path.join(REPO, "src")
 if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
-import memory_transactive  # noqa: E402
+import rhizoma.memory.memory_transactive as memory_transactive  # noqa: E402
 from memory_transactive import (  # noqa: E402
     OVERLAP_POINT_PER_TOKEN,
     SCORE_CAP_POINTS,
@@ -569,7 +569,7 @@ def test_owners_for_scope_kind_gives_the_sorted_owners():
 
 
 def test_module_is_stdlib_only_and_has_no_environment_knob():
-    source = open(os.path.join(SRC, "memory_transactive.py"), encoding="utf-8").read()
+    source = open(os.path.join(SRC, "rhizoma", "memory", "memory_transactive.py"), encoding="utf-8").read()
     tree = ast.parse(source)
     roots = set()
     for node in ast.walk(tree):

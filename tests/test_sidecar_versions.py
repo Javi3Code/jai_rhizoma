@@ -51,7 +51,7 @@ from memory_backup import (  # noqa: E402
 from memory_stack import LongTermMemoryAdapter, Observation  # noqa: E402
 from stores import EMBED_CACHE_JOURNAL_SUFFIX, EmbeddingStore  # noqa: E402
 
-import cache_maintenance  # noqa: E402
+import rhizoma.memory.cache_maintenance as cache_maintenance  # noqa: E402
 
 CREATED_AT = "2026-12-23T00:00:00+00:00"
 STAMP_KEY = "sidecar_version"

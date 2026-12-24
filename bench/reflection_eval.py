@@ -4,7 +4,7 @@ Why this exists (audit S13, S17; task T17): S13 names dreaming -- "a process
 that allows the agent to review its past experiences, reorganise information
 and correct errors" -- and S17 asks for evaluation of whether an agent really
 remembers earlier conversations over time. T10 shipped the pass itself
-(``src/memory_reflection.py``); this tool measures it. It is **our own**
+(``src/rhizoma/memory/memory_reflection.py``); this tool measures it. It is **our own**
 deterministic, offline, stdlib-only scenario: no external dataset is
 downloaded, no dependency is added, no network or API key is touched, and no
 percentage is compared with any other benchmark (S18). Every number below is

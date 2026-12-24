@@ -62,7 +62,7 @@ if SRC not in sys.path:
     sys.path.insert(0, SRC)
 
 import local_store  # noqa: E402
-import memory_stack  # noqa: E402
+import rhizoma.memory.memory_stack as memory_stack  # noqa: E402
 from local_store import (  # noqa: E402
     RESET_REFUSAL_MESSAGE,
     SCHEMA_VERSION,

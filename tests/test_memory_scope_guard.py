@@ -376,20 +376,20 @@ def test_no_src_module_imports_the_guard():
 
 
 def test_guard_imports_stdlib_and_sibling_candidate_store_only():
-    path = os.path.join(SRC, "memory_scope_guard.py")
+    path = os.path.join(SRC, "rhizoma", "memory", "memory_scope_guard.py")
     with open(path, encoding="utf-8") as fh:
         tree = ast.parse(fh.read())
-    allowed = set(sys.stdlib_module_names) | {"candidate_store"}
+    allowed = set(sys.stdlib_module_names) | {"rhizoma.core.candidate_store"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                assert alias.name.split(".")[0] in allowed, alias.name
+                assert alias.name in allowed, alias.name
         elif isinstance(node, ast.ImportFrom) and not node.level:
-            assert (node.module or "").split(".")[0] in allowed, node.module
+            assert (node.module or "") in allowed, node.module
 
 
 def test_guard_reads_no_environment_variable():
-    path = os.path.join(SRC, "memory_scope_guard.py")
+    path = os.path.join(SRC, "rhizoma", "memory", "memory_scope_guard.py")
     with open(path, encoding="utf-8") as fh:
         source = fh.read()
     assert "os.environ" not in source

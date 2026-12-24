@@ -34,7 +34,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if os.path.join(REPO, "src") not in sys.path:
     sys.path.insert(0, os.path.join(REPO, "src"))
 
-import memory_migration  # noqa: E402
+import rhizoma.memory.memory_migration as memory_migration  # noqa: E402
 from memory_migration import (  # noqa: E402
     MissingContentError,
     adapt_batch,

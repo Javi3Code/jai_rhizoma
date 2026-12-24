@@ -77,7 +77,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import candidate_store  # noqa: E402
 import context_builder  # noqa: E402
-import memory_reflection  # noqa: E402
+import rhizoma.memory.memory_reflection as memory_reflection  # noqa: E402
 import rhizoma.core.rhizoma_core as rhizoma_core  # noqa: E402
 from memory_manager import MemoryManager  # noqa: E402
 from memory_stack import (  # noqa: E402

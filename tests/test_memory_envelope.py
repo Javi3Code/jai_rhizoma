@@ -56,7 +56,7 @@ REPO = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-import memory_envelope  # noqa: E402
+import rhizoma.memory.memory_envelope as memory_envelope  # noqa: E402
 from memory_envelope import (  # noqa: E402
     ENVELOPE_VERSION,
     RELATION_KINDS,
@@ -865,7 +865,7 @@ def test_merge_never_mutates_its_inputs():
 
 
 def test_module_imports_only_stdlib_and_reads_no_env():
-    source = (REPO / "src" / "memory_envelope.py").read_text(encoding="utf-8")
+    source = (REPO / "src" / "rhizoma" / "memory" / "memory_envelope.py").read_text(encoding="utf-8")
     allowed = {"dataclasses", "datetime", "json", "math", "pathlib", "typing"}
     tree = ast.parse(source)
     imported = set()
@@ -897,7 +897,7 @@ def test_no_src_module_imports_the_envelope():
 def test_restated_vocabularies_never_drift():
     """The stdlib-only restatements must match their source modules exactly."""
     import candidate_store
-    import memory_graph
+    import rhizoma.memory.memory_graph as memory_graph
 
     assert SOURCE_KINDS == candidate_store.SOURCE_KINDS
     assert VISIBILITY_LEVELS == candidate_store.VISIBILITY_LEVELS
