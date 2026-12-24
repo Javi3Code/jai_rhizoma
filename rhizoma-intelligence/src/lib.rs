@@ -37,7 +37,7 @@ pub use contradiction_rules::{
 pub use error::{IntelligenceError, IntelligenceResult};
 pub use feedback::{
     DEFAULT_LEARNING_RATE, DEFAULT_MAX_WEIGHT_DELTA, FeedbackConfig, FeedbackEvent, FeedbackModel,
-    FeedbackParams, FeedbackSnapshot,
+    FeedbackParams, FeedbackSnapshot, LearningConfig, LearningExplanation, LearningReport,
 };
 pub use importance::{
     DEFAULT_RECENCY_HALF_LIFE_MS, IMPORTANCE_FORMULA_VERSION, ImportanceComponent, ImportanceInputs,

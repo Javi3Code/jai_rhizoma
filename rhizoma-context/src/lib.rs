@@ -98,9 +98,10 @@ pub use wiki_form::{
     resolve_wiki_dir, write_index,
 };
 pub use warmup::{
-    ContextPredictor, DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_RECORDS, DEFAULT_MAX_TOKENS,
-    DEFAULT_TTL_MS, MetricsSnapshot, PredictionMetrics, PredictiveWarmup, TaskContext,
-    WARM_ADJACENCY_WEIGHT, WARM_IMPORTANCE_WEIGHT, WARM_RECENCY_WEIGHT, WARM_SOURCE_SYSTEM,
-    WarmBudget, WarmReport,
+    ContextPredictor, DEFAULT_CONTEXT_WINDOW, DEFAULT_DECAY, DEFAULT_MAX_CANDIDATES,
+    DEFAULT_MAX_RECORDS, DEFAULT_MAX_TOKENS, DEFAULT_MIN_SCORE, DEFAULT_TOP_K, DEFAULT_TTL_MS,
+    MetricsSnapshot, PredictionMetrics, PredictiveWarmup, TaskContext, WARM_ADJACENCY_WEIGHT,
+    WARM_IMPORTANCE_WEIGHT, WARM_RECENCY_WEIGHT, WARM_SOURCE_SYSTEM, WarmBudget, WarmReport,
+    WarmupConfig, WarmupMetrics, WarmupSnapshot, predictive_score, predictive_warmup,
 };
 pub use working::{WorkingView, WorkingViewRequest, build_working_view, build_working_view_with};
