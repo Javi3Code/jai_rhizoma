@@ -6,7 +6,9 @@
 //! invalidation and logical purge with non-mutating history, controlled
 //! forgetting (6.4, off by default), working-memory TTL, metamemory facts
 //! (kind H), the [`MemoryRepository`](rhizoma_domain::MemoryRepository)
-//! persistence port and the derived-index rebuild coordinator.
+//! persistence port, the derived-index rebuild coordinator, the opt-in
+//! spreading-activation/priming surface (inert by default) and the procedural
+//! memory / success-feedback surface (explicit curation only).
 //!
 //! **Boundaries (ADR-003).** This crate depends on `domain`, `observability`,
 //! `storage`, `temporal` and `intelligence` only. It never depends on
@@ -21,17 +23,31 @@
 
 #![forbid(unsafe_code)]
 
+pub mod activation;
 pub mod engine;
 pub mod error;
 pub mod lifecycle;
 pub mod metamemory;
+pub mod procedural_feedback;
 pub mod rebuild;
 pub mod repository;
 pub mod retention;
 
+pub use activation::{
+    ActivationConfig, ActivationEdge, ActivationParams, DEFAULT_DECAY_PER_HOP,
+    DEFAULT_HALF_LIFE_DAYS, DEFAULT_HOPS, DEFAULT_MIN_WEIGHT, DEFAULT_PER_FACT,
+    DEFAULT_TOTAL_FACTOR, NodeId, parse_aware_instant, prime_working_context, spread_activation,
+    top_activated,
+};
 pub use engine::MemoryEngine;
 pub use error::{MemoryError, MemoryResult};
 pub use metamemory::{MetamemoryReadback, readback as metamemory_readback};
+pub use procedural_feedback::{
+    DEFAULT_CONFIDENCE_STEP, DEFAULT_IMPORTANCE_STEP, DEFAULT_REVISION_MIN_SUCCESS_RATE,
+    DEFAULT_REVISION_MIN_TRIALS, OutcomeConfig, OutcomeProposal, Procedure, ProcedureMemory,
+    RevisionConfig, RevisionReason, RevisionSuggestion, Step, propose_record_outcome,
+    rank_procedures, record_outcome, suggest_revisions, success_rate,
+};
 pub use rebuild::{DerivedIndexHook, RebuildContext, RebuildReport};
 pub use repository::StoreRepository;
 pub use retention::{
