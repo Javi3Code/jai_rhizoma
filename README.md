@@ -2,12 +2,12 @@
 
 ![Rhizoma](assets/rhizoma-logo-banner.svg)
 
-*the root network that remembers* — semantic retrieval for agent memory: embeddings + rerank layered over the candidate lists you already have, with a zero-dependency keyword fallback that works with no API key.
+*the root network that remembers* — semantic retrieval and hybrid search for agent memory and RAG: embeddings + rerank layered over the candidate lists you already have, with a zero-dependency keyword fallback that works with no API key.
 
 - **Zero required dependencies** — `dependencies = []`; the keyword fallback is pure standard library.
 - **Never fails hard** — no key, no network or a provider error degrades to keyword ranking, and the result says so (`degraded_reason`).
 - **No vector database, no ANN index by default, no daemon** — the default path is an exact linear cosine scan; an opt-in pure-Python IVF ANN (`RHIZOMA_ANN=1`) ships with measured parity.
-- **Six tools, one contract** — retrieval, context packing and read-only memory curation, over a library, an MCP server, a Pi / Gentle Shell extension or a CLI.
+- **Six tools, one contract** — retrieval, context packing and read-only memory curation, over a library, an MCP server (Model Context Protocol), a Pi / Gentle Shell extension or the `rhiz` CLI.
 
 ## Install
 
@@ -56,6 +56,8 @@ Each capability — embeddings and rerank — resolves its endpoint, model and c
 
 - **Local** (loopback omlx / "Jai inference", e.g. `http://127.0.0.1:8082/v1`): works **keyless**. A base URL on `localhost` / `127.0.0.1` / `::1` needs no API key; the request goes out without an `Authorization` header. Set `embedBaseUrl` / `rerankBaseUrl` (env: `NAN_EMBED_BASE_URL` / `NAN_RERANK_BASE_URL`, or the `RHIZOMA_*` / `jai*` families) and the model ids (`embedModel`, `rerankModel`). The simplest setup is environment variables, with no API key for loopback: `NAN_EMBED_BASE_URL` / `NAN_RERANK_BASE_URL` = `http://127.0.0.1:8082/v1` and `NAN_EMBED_MODEL` / `NAN_RERANK_MODEL` (`Qwen3-Embedding-8B-4bit-DWQ` + `Qwen3-Reranker-0.6B`). Alternatively, keep a local-only settings file with the same keys — deliberately out of version control.
 - **Remote** (NaN or any hosted OpenAI-compatible endpoint): still requires a key — a non-loopback base URL without `NAN_EMBED_API_KEY` / `NAN_RERANK_API_KEY` (or the `RHIZOMA_*` / `JAI_CTX_*` equivalents) raises the usual missing-credential error. Credentials live only in the environment, never in a settings file. The `scripts/nan_api_key.sh` key helper exists only for that remote keyed provider.
+
+**Loopback is not authentication.** The keyless local endpoint restricts reachability to this machine only — `is_local_endpoint` (`src/provider_config.py`) accepts only `localhost`, `127.0.0.1` and `::1` — but it does not authenticate between untrusted processes or users of the same machine: any local process can reach the service. Protect the local inference service accordingly (e.g. host firewall rules, per-user isolation).
 
 `is_available()` treats a loopback embed endpoint as available without a credential, so `SmartRetrieval()` auto-selects the semantic provider for a local installation; a remote embed endpoint without a key still falls back to keyword ranking. The two capabilities are independent: a local embedder with a remote reranker (or the reverse) is just two settings apart.
 
