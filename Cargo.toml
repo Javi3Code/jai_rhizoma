@@ -13,6 +13,7 @@ members = [
     "rhizoma-memory",
     "rhizoma-retrieval",
     "rhizoma-context",
+    "rhizoma-consolidation",
     "rhizoma-server",
     "rhizoma-mcp",
     "rhizoma-cli"
@@ -31,6 +32,7 @@ default-members = [
     "rhizoma-memory",
     "rhizoma-retrieval",
     "rhizoma-context",
+    "rhizoma-consolidation",
     "rhizoma-server",
     "rhizoma-mcp",
     "rhizoma-cli"

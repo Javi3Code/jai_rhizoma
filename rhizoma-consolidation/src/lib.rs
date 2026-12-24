@@ -1,0 +1,108 @@
+//! `rhizoma-consolidation` — write-side cognitive orchestration (FASE 5,
+//! ADR-003 §2.12, ADR §6.1 and §6.2).
+//!
+//! One crate for the cognitive capabilities that write to memory:
+//!
+//! - **6.1 Automatic consolidation** — related-memory clustering ([`relation`]:
+//!   lexical, entity and temporal signals over injected domain records and the
+//!   retrieval crate's lexical layer), duplicate fusion proposals
+//!   ([`merge`]: audited dedup rule, fusion preserving every source's content,
+//!   references and provenance), episode→gist/semantic promotion ([`promotion`]:
+//!   the deterministic `schema_derive` rule with explicit source references),
+//!   repeated-pattern extraction ([`patterns`]) and structured summaries with
+//!   explicit source links ([`summary`]).
+//! - **6.2 Contradiction detection workflow** — [`contradiction`]: the
+//!   lexical rules (`rhizoma_intelligence::classify_texts`) composed with the
+//!   bi-temporal change rules (the `rhizoma-temporal::classify_change` contract,
+//!   implemented here because ADR-003 forbids that dependency edge), a closed
+//!   verdict vocabulary (`succession` / `contradiction` / `consistent` /
+//!   `unknown`), a deterministic confidence table, both sources kept and window
+//!   evidence recorded.
+//! - **Orchestration** — [`engine`]: [`engine::Consolidator`] `propose` (a
+//!   deterministic, content-addressed [`plan::ConsolidationPlan`]), `apply`
+//!   (journaled, invalidate-never-delete, partial application reported) and
+//!   `revert(plan_id)` (exact previous versions restored from the
+//!   [`journal::PlanJournal`]), under a per-scope single-flight lock and with an
+//!   optional injected AI completer that falls back deterministically.
+//! - **6.3 Caretaker (Gaia, FASE 5)** — [`gaia`]: the opt-in symbolic memory
+//!   caretaker: [`gaia::GaiaConfig`] (explicit defaults, `gaia_enabled` off),
+//!   [`gaia::GaiaService`] with `provision`, `run`, `review`, `cure`, `reorder`,
+//!   `purge`, `restore`, `expire`, `undo`, `status`, `trace`, `cron --print`,
+//!   `apply_plan`/`revert_plan` over the [`engine::Consolidator`], its own state
+//!   directory (versioned checkpoint, `O_EXCL` single-flight lock with PID/TTL
+//!   reclaim, ephemeral scratch, bounded rotating trace, quarantine with
+//!   `{key, content, reason, created_at, expires_at}`, backups, bounded undo
+//!   journal, placement ledger, invalidation sidecar), hard disk caps with loud
+//!   refusal and footprint reporting, the optional injected model hook with a
+//!   deterministic fallback and `localOnly`, the audit action timeline and the
+//!   six audit metrics plus the 30-day validation instrument.
+//!
+//! **Allowed dependencies (ADR-003).** `rhizoma-domain`,
+//! `rhizoma-observability`, `rhizoma-memory`, `rhizoma-retrieval`,
+//! `rhizoma-intelligence`, `rhizoma-ai` (plus `serde`, `serde_json`, `thiserror`).
+//! `rhizoma-temporal` and `rhizoma-context` are deliberately **not** imported:
+//! their contracts are composed in-crate where needed so no forbidden edge is
+//! added.
+//!
+//! **Determinism (ADR §6.1).** No randomness, no wall-clock reads: instants come
+//! from the injected clock, every algorithm sorts its input, and the plan id is a
+//! stable digest over the canonical JSON of the plan.
+//!
+//! **Defaults keep shipped behaviour.** [`ConsolidationPolicy::default`] has
+//! `enabled = false`; without an explicit policy `propose`/`apply` refuse loudly.
+//! [`gaia::GaiaConfig::default`] has `gaia_enabled = false`; every caretaker
+//! write refuses loudly until the opt-in is approved.
+
+#![forbid(unsafe_code)]
+
+pub mod contradiction;
+pub mod engine;
+pub mod error;
+pub mod journal;
+pub mod merge;
+pub mod patterns;
+pub mod plan;
+pub mod policy;
+pub mod promotion;
+pub mod relation;
+pub mod summary;
+
+pub use contradiction::{
+    ClaimSnapshot, ContradictionCase, ContradictionRecord, TemporalClass, Verdict, WindowEvidence,
+    classify_records, classify_temporal_change, detect_claims, window_evidence,
+};
+pub use engine::{
+    AgentPrincipal, ConsolidationCounts, ConsolidationReport, Consolidator, Principal,
+    ProposalRefusal, ScopeGuard,
+};
+pub use error::{
+    ConsolidationError, ConsolidationResult, REASON_BELOW_CONFIDENCE_FLOOR, REASON_BELOW_SUPPORT,
+    REASON_BELOW_THRESHOLD, REASON_MISSING_EVIDENCE, REASON_MISSING_JUSTIFICATION,
+    REASON_MISSING_RECORD, REASON_RECORD_ALREADY_TOUCHED, REASON_RECORD_CLOSED,
+    REASON_RECORD_EXISTS, REASON_SELF_SUPERSEDE,
+};
+pub use journal::{AppliedPlan, JournalAction, PlanJournal, SupersededSnapshot};
+pub use merge::{
+    CONSOLIDATED_TAG, DERIVES_FROM_KEY, MergeEvidence, MergeProposal, fuse_records,
+    propose_merges,
+};
+pub use patterns::{PatternEvidence, PatternKind, PatternProposal, extract_patterns};
+pub use plan::{ConsolidationPlan, PLAN_VERSION, PlanId, Proposal, SupersedeProposal};
+pub use policy::{
+    ContradictionPolicy, ConsolidationPolicy, DEFAULT_CONFIDENCE_FLOOR,
+    DEFAULT_MAX_GIST_TOKENS, DEFAULT_MAX_PAIRS_PER_QUERY, DEFAULT_MAX_WRITES_PER_RUN,
+    DEFAULT_MIN_CLUSTER, DEFAULT_MIN_PATTERN_SUPPORT, DEFAULT_SHINGLE_SIZE,
+    DEFAULT_SIMILARITY_THRESHOLD, DEFAULT_TEMPORAL_PROXIMITY_MS,
+};
+pub use promotion::{
+    CONSOLIDATED_DOMAIN, CONSOLIDATION_SOURCE, PromotionEvidence, PromotionProposal,
+    SCHEMA_PREFIX, derive_gists, derive_gists_with, slug, tokenize,
+};
+pub use relation::{
+    PairEvidence, RelatedCluster, RelatedSignalKind, cluster_related, lexical_similarity,
+    temporal_proximity,
+};
+pub use summary::{
+    DETERMINISTIC_PROVIDER, StructuredSummary, SummaryEntry, UNTAGGED_TOPIC, summarize,
+    summarize_with,
+};

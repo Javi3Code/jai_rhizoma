@@ -726,6 +726,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhizoma-consolidation"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rhizoma-ai",
+ "rhizoma-domain",
+ "rhizoma-intelligence",
+ "rhizoma-memory",
+ "rhizoma-observability",
+ "rhizoma-retrieval",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "rhizoma-context"
 version = "0.1.0"
 dependencies = [
@@ -859,6 +876,7 @@ name = "rhizoma-server"
 version = "0.1.0"
 dependencies = [
  "rhizoma-ai",
+ "rhizoma-consolidation",
  "rhizoma-context",
  "rhizoma-domain",
  "rhizoma-graph",
