@@ -1,6 +1,6 @@
 # Contributing to Rhizoma
 
-This document covers the Rust workspace (18 crates, `feat/rhizoma-2` and later). The Python
+This document covers the Rust workspace (19 crates, `feat/rhizoma-2` and later). The Python
 system remains installed during the transition; contributions to it are out of scope here until
 the owner's cut-over decision (`docs/deployment/CUT_OVER.md`, local-only material).
 
@@ -59,8 +59,13 @@ a new designated site requires an ADR update in the same change.
 1. Create the member directory with a `Cargo.toml` inheriting `edition.workspace` and
    `rust-version.workspace`, `publish = false`.
 2. Declare only dependencies from the workspace table (`[workspace.dependencies]` in the root
-   `Cargo.toml`); internal dependencies must respect the DAG in `ARCHITECTURE.md` §1 — the
-   policy test fails on a cycle or an edge outside the allowed set.
+   `Cargo.toml`); internal dependencies must respect the DAG in `ARCHITECTURE.md` §1. The
+   `workspace_dag` policy test enforces acyclicity of the internal dependency graph, the
+   zero-internal-dependency crates (`rhizoma-domain`, `rhizoma-observability`), the
+   heavy-crate designated sites, path-dependency resolution to declared workspace members and
+   the member/`default-members` correspondence; it does not check a per-crate allowed-edge
+   list. The crate-to-crate edge table is documentation in `ARCHITECTURE.md` §1 — record new
+   internal edges there when you add them.
 3. Add the member to `members` and `default-members` in the root `Cargo.toml`.
 4. The crate must not be empty: at least one public type or function plus tests, or the
    workspace policy rejects it.
