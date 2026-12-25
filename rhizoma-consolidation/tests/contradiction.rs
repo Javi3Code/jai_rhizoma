@@ -14,7 +14,13 @@ fn record(id_raw: &str, content: &str, created_ms: i64) -> MemoryRecord {
     semantic_record(id_raw, content, "agent:ada", created_ms)
 }
 
-fn labels() -> Vec<(&'static str, MemoryRecord, MemoryRecord, Verdict, &'static str)> {
+fn labels() -> Vec<(
+    &'static str,
+    MemoryRecord,
+    MemoryRecord,
+    Verdict,
+    &'static str,
+)> {
     vec![
         (
             "contradiction: exclusive quantifier over overlapping windows",
@@ -128,10 +134,7 @@ fn disjoint_event_times_turn_a_lexical_conflict_into_a_succession() {
     assert_eq!(decision.temporal_class, TemporalClass::Succession);
     assert_eq!(decision.rule_id.as_str(), "C1");
     assert!((decision.confidence - 1.0).abs() < 1e-9);
-    assert_eq!(
-        decision.justification,
-        "temporal_disjoint_event_time"
-    );
+    assert_eq!(decision.justification, "temporal_disjoint_event_time");
     assert!(!decision.windows.event_time_overlaps);
 }
 
@@ -150,7 +153,10 @@ fn a_closed_ordered_window_with_a_past_event_is_a_late_correction() {
     let decision = classify_records(&earlier, &later, ts(9_000)).expect("classifies");
     assert_eq!(decision.verdict, Verdict::Succession);
     assert_eq!(decision.temporal_class, TemporalClass::Correction);
-    assert_eq!(decision.justification, "temporal_correction_closed_window_past_event");
+    assert_eq!(
+        decision.justification,
+        "temporal_correction_closed_window_past_event"
+    );
     assert!((decision.confidence - 0.9).abs() < 1e-9);
     assert!(!decision.windows.record_windows_overlap);
 }
@@ -183,9 +189,8 @@ fn temporal_classification_mirrors_the_bi_temporal_rules() {
         )
         .expect("range"),
     );
-    let overlapping_later = BiTemporal::new(ts(2_000)).with_event_time(
-        rhizoma_domain::TimeRange::point(ts(2_500)),
-    );
+    let overlapping_later =
+        BiTemporal::new(ts(2_000)).with_event_time(rhizoma_domain::TimeRange::point(ts(2_500)));
     assert_eq!(
         classify_temporal_change(&earlier, &overlapping_later, false),
         TemporalClass::Contradiction
@@ -195,9 +200,8 @@ fn temporal_classification_mirrors_the_bi_temporal_rules() {
         TemporalClass::Succession
     );
 
-    let disjoint_later = BiTemporal::new(ts(4_000)).with_event_time(
-        rhizoma_domain::TimeRange::point(ts(4_000)),
-    );
+    let disjoint_later =
+        BiTemporal::new(ts(4_000)).with_event_time(rhizoma_domain::TimeRange::point(ts(4_000)));
     assert_eq!(
         classify_temporal_change(&earlier, &disjoint_later, false),
         TemporalClass::Succession
@@ -207,14 +211,14 @@ fn temporal_classification_mirrors_the_bi_temporal_rules() {
         invalidated_at: Some(ts(5_000)),
         ..BiTemporal::new(ts(1_000))
     };
-    let past_later = BiTemporal::new(ts(6_000))
-        .with_event_time(rhizoma_domain::TimeRange::point(ts(1_500)));
+    let past_later =
+        BiTemporal::new(ts(6_000)).with_event_time(rhizoma_domain::TimeRange::point(ts(1_500)));
     assert_eq!(
         classify_temporal_change(&closed_earlier, &past_later, false),
         TemporalClass::Correction
     );
-    let current_later = BiTemporal::new(ts(6_000))
-        .with_event_time(rhizoma_domain::TimeRange::point(ts(9_000)));
+    let current_later =
+        BiTemporal::new(ts(6_000)).with_event_time(rhizoma_domain::TimeRange::point(ts(9_000)));
     assert_eq!(
         classify_temporal_change(&closed_earlier, &current_later, false),
         TemporalClass::Succession
@@ -273,7 +277,11 @@ fn rules_can_be_switched_off_and_pair_evaluation_is_bounded() {
         },
         ..enabled_policy()
     };
-    assert!(detect_claims(&records, &off, ts(9_000)).expect("cases").is_empty());
+    assert!(
+        detect_claims(&records, &off, ts(9_000))
+            .expect("cases")
+            .is_empty()
+    );
 
     let bounded = ConsolidationPolicy {
         contradiction: ContradictionPolicy {
@@ -305,7 +313,10 @@ fn detection_is_deterministic_and_ordered_by_record_time_then_id() {
 
 #[test]
 fn verdict_vocabulary_is_closed_and_serializes_verbatim() {
-    let names: Vec<&str> = Verdict::ALL.iter().map(|verdict| verdict.as_str()).collect();
+    let names: Vec<&str> = Verdict::ALL
+        .iter()
+        .map(|verdict| verdict.as_str())
+        .collect();
     assert_eq!(
         names,
         vec!["succession", "contradiction", "consistent", "unknown"]

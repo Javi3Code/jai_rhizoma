@@ -186,7 +186,9 @@ pub fn append_action(
     }
     layout.reserve(config, size, "trace record")?;
     let active = layout.trace_file();
-    let active_size = std::fs::metadata(&active).map(|meta| meta.len()).unwrap_or(0);
+    let active_size = std::fs::metadata(&active)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
     if active_size > 0 && active_size + size > trace_budget(config) {
         rotate(layout, config, now_ms)?;
     }

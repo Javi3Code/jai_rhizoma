@@ -137,15 +137,14 @@ pub fn append(
             config.max_undo_bytes
         )));
     }
-    let mut candidate: Vec<String> =
-        match GaiaLayout::read_text_if_present(&layout.undo_file())? {
-            Some(text) => text
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(str::to_string)
-                .collect(),
-            None => Vec::new(),
-        };
+    let mut candidate: Vec<String> = match GaiaLayout::read_text_if_present(&layout.undo_file())? {
+        Some(text) => text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect(),
+        None => Vec::new(),
+    };
     candidate.push(line.clone());
     let mut dropped = 0u64;
     while candidate.len() > 1

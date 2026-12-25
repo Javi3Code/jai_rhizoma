@@ -47,7 +47,9 @@ use crate::error::{
 use crate::journal::{AppliedPlan, JournalAction, PlanJournal, SupersededSnapshot};
 use crate::merge::{fuse_records, propose_merges};
 use crate::patterns::{PatternProposal, extract_patterns};
-use crate::plan::{PLAN_VERSION, ConsolidationPlan, PlanId, Proposal, SupersedeProposal, cap_writes};
+use crate::plan::{
+    ConsolidationPlan, PLAN_VERSION, PlanId, Proposal, SupersedeProposal, cap_writes,
+};
 use crate::policy::ConsolidationPolicy;
 use crate::promotion::derive_gists;
 use crate::relation::cluster_related;
@@ -279,20 +281,20 @@ impl<'a> Consolidator<'a> {
         self.locks.try_acquire(scope)
     }
 
-    fn authorize(
-        scope: &Scope,
-        agent: &AgentId,
-        action: ScopeAction,
-    ) -> ConsolidationResult<()> {
-        scope.authorize(agent, action).map_err(|_| {
-            ConsolidationError::ScopeDenied {
+    fn authorize(scope: &Scope, agent: &AgentId, action: ScopeAction) -> ConsolidationResult<()> {
+        scope
+            .authorize(agent, action)
+            .map_err(|_| ConsolidationError::ScopeDenied {
                 agent: agent.to_string(),
                 action: action.as_str(),
-            }
-        })
+            })
     }
 
-    fn scope_records(&self, scope: &Scope, agent: &AgentId) -> ConsolidationResult<Vec<MemoryRecord>> {
+    fn scope_records(
+        &self,
+        scope: &Scope,
+        agent: &AgentId,
+    ) -> ConsolidationResult<Vec<MemoryRecord>> {
         let query = RecordQuery {
             agent: Some(agent.clone()),
             ..RecordQuery::default()
@@ -376,8 +378,7 @@ impl<'a> Consolidator<'a> {
                 .filter(|record| cluster.members.contains(&record.id))
                 .cloned()
                 .collect();
-            let summary =
-                summarize_with(&members, scope, &self.policy, now, self.completer)?;
+            let summary = summarize_with(&members, scope, &self.policy, now, self.completer)?;
             proposals.push(Proposal::Summary(summary));
         }
 
@@ -538,7 +539,8 @@ impl<'a> Consolidator<'a> {
                 Ok(Step::Applied)
             }
             Proposal::Merge(merge) => {
-                if require_evidence && (merge.absorbed.is_empty() || merge.evidence.signals.is_empty())
+                if require_evidence
+                    && (merge.absorbed.is_empty() || merge.evidence.signals.is_empty())
                 {
                     return Ok(Step::Refused(REASON_MISSING_EVIDENCE));
                 }
@@ -686,7 +688,11 @@ impl<'a> Consolidator<'a> {
             .map_err(|error| ConsolidationError::Repository(error.to_string()))
     }
 
-    fn close_record(&self, record: &MemoryRecord, at: Timestamp) -> ConsolidationResult<MemoryRecord> {
+    fn close_record(
+        &self,
+        record: &MemoryRecord,
+        at: Timestamp,
+    ) -> ConsolidationResult<MemoryRecord> {
         let mut closing = record.with_invalidation(at)?;
         closing.bi_temporal.record_time = at;
         if at > closing.updated_at {
@@ -778,10 +784,7 @@ impl<'a> Consolidator<'a> {
         let mut fields = BTreeMap::new();
         fields.insert("plan_id".to_string(), plan_id.to_string());
         fields.insert("restored".to_string(), report.updated.len().to_string());
-        fields.insert(
-            "withdrawn".to_string(),
-            report.superseded.len().to_string(),
-        );
+        fields.insert("withdrawn".to_string(), report.superseded.len().to_string());
         self.observe(now, "consolidation plan reverted", fields);
         Ok(report)
     }

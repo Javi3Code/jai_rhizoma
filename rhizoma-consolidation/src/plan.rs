@@ -216,15 +216,9 @@ fn content_id(
     proposals: &[Proposal],
     omitted: usize,
 ) -> ConsolidationResult<PlanId> {
-    let canonical = serde_json::to_string(&(
-        PLAN_VERSION,
-        scope,
-        created_at,
-        policy,
-        proposals,
-        omitted,
-    ))
-    .map_err(|error| ConsolidationError::MalformedPlan(error.to_string()))?;
+    let canonical =
+        serde_json::to_string(&(PLAN_VERSION, scope, created_at, policy, proposals, omitted))
+            .map_err(|error| ConsolidationError::MalformedPlan(error.to_string()))?;
     PlanId::new(format!("plan-{:016x}", fnv1a64(canonical.as_bytes())))
 }
 

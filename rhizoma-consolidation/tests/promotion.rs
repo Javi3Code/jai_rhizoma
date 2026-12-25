@@ -3,9 +3,7 @@
 mod common;
 
 use common::*;
-use rhizoma_consolidation::{
-    DERIVES_FROM_KEY, derive_gists, derive_gists_with, slug, tokenize,
-};
+use rhizoma_consolidation::{DERIVES_FROM_KEY, derive_gists, derive_gists_with, slug, tokenize};
 use rhizoma_domain::{KindBody, MemoryKind, RelationKind};
 
 #[test]
@@ -28,8 +26,20 @@ fn slug_collapses_non_alphanumerics_and_trims() {
 #[test]
 fn episodes_in_one_tag_group_promote_to_one_semantic_gist() {
     let episodes = vec![
-        episodic_record("ep-1", "alpha alpha beta", "agent:ada", 1_000, &["Deploy Ops"]),
-        episodic_record("ep-2", "alpha beta gamma", "agent:ada", 2_000, &["deploy-ops"]),
+        episodic_record(
+            "ep-1",
+            "alpha alpha beta",
+            "agent:ada",
+            1_000,
+            &["Deploy Ops"],
+        ),
+        episodic_record(
+            "ep-2",
+            "alpha beta gamma",
+            "agent:ada",
+            2_000,
+            &["deploy-ops"],
+        ),
     ];
     let proposals = derive_gists(&episodes, &enabled_policy()).expect("proposals");
     assert_eq!(proposals.len(), 1);
@@ -82,7 +92,13 @@ fn episodes_in_one_tag_group_promote_to_one_semantic_gist() {
         .iter()
         .map(|contribution| contribution.source.as_ref())
         .collect();
-    assert!(merged_sources.iter().filter(|source| source.is_some()).count() >= 2);
+    assert!(
+        merged_sources
+            .iter()
+            .filter(|source| source.is_some())
+            .count()
+            >= 2
+    );
     match &record.body {
         KindBody::Semantic(body) => {
             assert_eq!(body.concept, "Deploy Ops");
@@ -165,7 +181,10 @@ fn promotions_are_ordered_by_topic_and_deterministic_under_permutation() {
         episodic_record("ep-4", "alpha alpha", "agent:ada", 4_000, &["Alpha"]),
     ];
     let forward = derive_gists(&episodes, &enabled_policy()).expect("proposals");
-    let topics: Vec<&str> = forward.iter().map(|proposal| proposal.topic.as_str()).collect();
+    let topics: Vec<&str> = forward
+        .iter()
+        .map(|proposal| proposal.topic.as_str())
+        .collect();
     assert_eq!(topics, vec!["Alpha", "zebra"]);
     let mut reversed = episodes;
     reversed.reverse();

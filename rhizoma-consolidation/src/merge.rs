@@ -209,9 +209,10 @@ pub fn fuse_records(
         .iter()
         .map(|id| serde_json::Value::String(id.to_string()))
         .collect();
-    fused
-        .metadata
-        .insert(DERIVES_FROM_KEY.to_string(), serde_json::Value::Array(source_ids));
+    fused.metadata.insert(
+        DERIVES_FROM_KEY.to_string(),
+        serde_json::Value::Array(source_ids),
+    );
 
     fused.updated_at = now;
     fused.bi_temporal.record_time = now;

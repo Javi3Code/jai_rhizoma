@@ -96,13 +96,14 @@ pub use config::{
     GaiaConfig, GaiaOp, RETENTION_HALF_LIFE_DAYS, RUN_OPS,
 };
 pub use error::{
-    FALLBACK_INVALID_PLAN, FALLBACK_LOCAL_ONLY, FALLBACK_PROVIDER_ERROR,
-    FALLBACK_UNPARSEABLE_OUTPUT, GaiaError, GaiaResult, MERGED_INTO_TAG_PREFIX,
+    ARCHIVED_TAG, FALLBACK_INVALID_PLAN, FALLBACK_LOCAL_ONLY, FALLBACK_PROVIDER_ERROR,
+    FALLBACK_UNPARSEABLE_OUTPUT, GaiaError, GaiaResult, MERGED_INTO_TAG_PREFIX, PROMOTED_TAG,
     QUARANTINE_REASON_METADATA, QUARANTINE_RUN_METADATA, SUPERSEDED_BY_TAG_PREFIX, SUPERSEDED_TAG,
-    ARCHIVED_TAG, PROMOTED_TAG,
 };
 pub use instant::{iso_utc, parse_instant, parse_iso};
-pub use layout::{Footprint, GaiaLayout, STATE_SCHEMA_VERSION, absolute_path, expand_home, fnv1a64};
+pub use layout::{
+    Footprint, GaiaLayout, STATE_SCHEMA_VERSION, absolute_path, expand_home, fnv1a64,
+};
 pub use lock::{
     LockPayload, LockStatus, LockToken, acquire_lock, lock_status, pid_alive, release_lock,
     write_lock_payload,
@@ -114,13 +115,16 @@ pub use placement::{
 pub use quarantine::{QuarantineEntry, StoredQuarantine, records as quarantine_entries};
 pub use report::{
     AgentSummary, BackupReport, BackupRestoreReport, CapsReport, ContradictionRow, CronReport,
-    CureActionRow, CureCounts, CureReport, DuplicateRow, ExpireCounts, ExpireReport, GaiaMetricsReport,
-    GaiaReport, GaiaValidationMetrics, LowRetentionRow, MetadataGapRow, ProvisionReport,
-    PurgeCounts, PurgeReport, PurgeRow, QuarantineStatus, QuarantinedRow, RankingRow, ReorderEntry,
-    ReorderReport, RestoreReport, ReviewCounts, ReviewReport, RunOps, RunReport, StatusReport,
-    TimelineReport, TraceBytes, TraceReport, UndoRevertedRow, UndoReport, WindowReport,
+    CureActionRow, CureCounts, CureReport, DuplicateRow, ExpireCounts, ExpireReport,
+    GaiaMetricsReport, GaiaReport, GaiaValidationMetrics, LowRetentionRow, MetadataGapRow,
+    ProvisionReport, PurgeCounts, PurgeReport, PurgeRow, QuarantineStatus, QuarantinedRow,
+    RankingRow, ReorderEntry, ReorderReport, RestoreReport, ReviewCounts, ReviewReport, RunOps,
+    RunReport, StatusReport, TimelineReport, TraceBytes, TraceReport, UndoReport, UndoRevertedRow,
+    WindowReport,
 };
-pub use retention::{SALIENCE_BOOST, ScoreRow, archive_candidates, is_archived, ranking, retention_score};
+pub use retention::{
+    SALIENCE_BOOST, ScoreRow, archive_candidates, is_archived, ranking, retention_score,
+};
 pub use sidecar::{INVALIDATIONS_VERSION, InvalidationEntry};
 pub use trace::{GaiaAction, TRACE_SUMMARY_MAX_OPS, TraceSummary, TraceSummaryOp};
 pub use undo::{RecordSnapshot, UndoEntry, UndoKind};
@@ -138,9 +142,7 @@ impl GaiaValidationMetrics {
     pub fn over_horizon(now_ms: i64) -> Self {
         Self {
             window_days: VALIDATION_WINDOW_DAYS,
-            window_start_ms: now_ms.saturating_sub(
-                i64::from(VALIDATION_WINDOW_DAYS) * 86_400_000,
-            ),
+            window_start_ms: now_ms.saturating_sub(i64::from(VALIDATION_WINDOW_DAYS) * 86_400_000),
             window_end_ms: now_ms,
             ..Self::default()
         }
@@ -325,13 +327,17 @@ impl<'a> GaiaService<'a> {
 
     // --- internals -------------------------------------------------------------
 
-    fn with_engine<T>(&self, apply: impl FnOnce(&Consolidator<'a>) -> GaiaResult<T>) -> GaiaResult<T> {
+    fn with_engine<T>(
+        &self,
+        apply: impl FnOnce(&Consolidator<'a>) -> GaiaResult<T>,
+    ) -> GaiaResult<T> {
         let mut guard = self
             .engine
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if guard.is_none() {
-            let mut engine = Consolidator::new(self.repository, self.clock, policy_for(&self.config))?;
+            let mut engine =
+                Consolidator::new(self.repository, self.clock, policy_for(&self.config))?;
             if let Some(completer) = self.completer {
                 engine = engine.with_completer(completer);
             }
@@ -422,7 +428,9 @@ impl<'a> GaiaService<'a> {
         let current = self.load_record(&previous.id)?;
         let base = current
             .as_ref()
-            .map_or(previous.bi_temporal.record_time, |record| record.bi_temporal.record_time);
+            .map_or(previous.bi_temporal.record_time, |record| {
+                record.bi_temporal.record_time
+            });
         let at = next_time(base, now)?;
         let mut restored = previous.clone();
         restored.bi_temporal.record_time = at;
@@ -521,7 +529,8 @@ impl<'a> GaiaService<'a> {
     pub fn provision(&self) -> GaiaResult<GaiaReport> {
         self.config.require_enabled()?;
         let layout = self.layout();
-        std::fs::create_dir_all(layout.root()).map_err(|error| GaiaError::io(layout.root(), &error))?;
+        std::fs::create_dir_all(layout.root())
+            .map_err(|error| GaiaError::io(layout.root(), &error))?;
         let mut directories = Vec::new();
         for dir in [
             layout.ephemeral_dir(),
@@ -664,11 +673,7 @@ impl<'a> GaiaService<'a> {
     pub fn cure(&self) -> GaiaResult<GaiaReport> {
         let mut session = self.begin(SessionKind::Op)?;
         let (window, exhausted) = self.window(&session.state)?;
-        let report = self.cure_window(
-            &mut session,
-            &window,
-            self.config.max_actions_per_run,
-        )?;
+        let report = self.cure_window(&mut session, &window, self.config.max_actions_per_run)?;
         advance_cursor(&mut session.state, &window, exhausted);
         self.finish(&session)?;
         Ok(GaiaReport::Cure(report))
@@ -751,7 +756,8 @@ impl<'a> GaiaService<'a> {
         let chosen: Vec<InvalidationEntry> = fresh[..take].to_vec();
         if !chosen.is_empty() {
             sidecar::reserve_bytes(&session.layout, &self.config, &existing)?;
-            let mut undo_entry = UndoEntry::new(0, &session.run_id, now_ms, UndoKind::CureInvalidation);
+            let mut undo_entry =
+                UndoEntry::new(0, &session.run_id, now_ms, UndoKind::CureInvalidation);
             undo_entry.before_entries = Some(existing.clone());
             let seq = undo::append(
                 &session.layout,
@@ -837,13 +843,8 @@ impl<'a> GaiaService<'a> {
         let mut undo_seq: Option<u64> = None;
         if !kept.is_empty() {
             let kept_for_map: Vec<Proposal> = kept.clone();
-            let plan = ConsolidationPlan::new(
-                self.scope.clone(),
-                now,
-                policy.clone(),
-                kept,
-                omitted,
-            )?;
+            let plan =
+                ConsolidationPlan::new(self.scope.clone(), now, policy.clone(), kept, omitted)?;
             let outcome = self.apply_plan_inner(session, &plan, "cure")?;
             let PlanOutcome::Applied {
                 report,
@@ -897,10 +898,7 @@ impl<'a> GaiaService<'a> {
                         })
                         .collect(),
                     Proposal::Supersede(supersede) => {
-                        let merged = report
-                            .superseded
-                            .iter()
-                            .any(|id| id == &supersede.earlier);
+                        let merged = report.superseded.iter().any(|id| id == &supersede.earlier);
                         merged
                             .then(|| {
                                 (
@@ -937,7 +935,8 @@ impl<'a> GaiaService<'a> {
             plan_id = Some(plan.plan_id.to_string());
             undo_seq = Some(seq);
         }
-        let actions_performed = counts.superseded + counts.supersessions + counts.invalidations_recorded;
+        let actions_performed =
+            counts.superseded + counts.supersessions + counts.invalidations_recorded;
         Ok(CureReport {
             run_id: session.run_id.clone(),
             window_count: window.len(),
@@ -1080,13 +1079,8 @@ impl<'a> GaiaService<'a> {
                 kept.push(proposal);
             }
             if !kept.is_empty() {
-                let plan = ConsolidationPlan::new(
-                    self.scope.clone(),
-                    now,
-                    policy.clone(),
-                    kept,
-                    omitted,
-                )?;
+                let plan =
+                    ConsolidationPlan::new(self.scope.clone(), now, policy.clone(), kept, omitted)?;
                 if let PlanOutcome::Applied {
                     report,
                     snapshots: plan_snapshots,
@@ -1177,7 +1171,10 @@ impl<'a> GaiaService<'a> {
         window: &[MemoryRecord],
         now_ms: i64,
     ) -> GaiaResult<PlacementDecision> {
-        let deterministic = |planner: &str, fallback_reason: Option<String>, model_calls: usize, agent: Option<AgentSummary>| {
+        let deterministic = |planner: &str,
+                             fallback_reason: Option<String>,
+                             model_calls: usize,
+                             agent: Option<AgentSummary>| {
             PlacementDecision {
                 entries: placement::deterministic_plan(
                     window,
@@ -1351,9 +1348,8 @@ impl<'a> GaiaService<'a> {
         if already_applied {
             return Ok(PlanOutcome::AlreadyApplied);
         }
-        let report = self.with_engine(|engine| {
-            Ok(engine.apply(plan, &self.principal as &dyn Principal)?)
-        })?;
+        let report =
+            self.with_engine(|engine| Ok(engine.apply(plan, &self.principal as &dyn Principal)?))?;
         let journaled = self.with_engine(|engine| {
             engine
                 .journal()
@@ -1421,7 +1417,8 @@ impl<'a> GaiaService<'a> {
                 plan.plan_id
             )));
         };
-        let mut undo_entry = UndoEntry::new(0, &session.run_id, session.now.millis(), UndoKind::Plan);
+        let mut undo_entry =
+            UndoEntry::new(0, &session.run_id, session.now.millis(), UndoKind::Plan);
         undo_entry.plan_id = Some(plan.plan_id.to_string());
         undo_entry.snapshots = snapshots;
         undo_entry.created = created;
@@ -1442,9 +1439,9 @@ impl<'a> GaiaService<'a> {
     /// closed, never deleted.
     pub fn revert_plan(&self, plan_id: &PlanId) -> GaiaResult<GaiaReport> {
         let mut session = self.begin(SessionKind::Op)?;
-        let report = match self.with_engine(|engine| {
-            Ok(engine.revert(plan_id, &self.principal as &dyn Principal)?)
-        }) {
+        let report = match self
+            .with_engine(|engine| Ok(engine.revert(plan_id, &self.principal as &dyn Principal)?))
+        {
             Ok(report) => report,
             Err(GaiaError::Consolidation(ConsolidationError::Repository(detail))) => {
                 // The consolidator replays the snapshot at the injected instant;
@@ -1452,11 +1449,10 @@ impl<'a> GaiaService<'a> {
                 // when the injected clock did not advance. The caretaker
                 // restores the same exact previous versions itself, bumping the
                 // record time, so a revert is never lost to a pinned clock.
-                if self
-                    .undo_entries(&session)
-                    .iter()
-                    .any(|entry| entry.kind == UndoKind::Revert && entry.plan_id.as_deref() == Some(plan_id.as_str()))
-                {
+                if self.undo_entries(&session).iter().any(|entry| {
+                    entry.kind == UndoKind::Revert
+                        && entry.plan_id.as_deref() == Some(plan_id.as_str())
+                }) {
                     return Err(GaiaError::Consolidation(
                         ConsolidationError::PlanAlreadyReverted(plan_id.to_string()),
                     ));
@@ -1465,7 +1461,8 @@ impl<'a> GaiaService<'a> {
             }
             Err(other) => return Err(other),
         };
-        let mut undo_entry = UndoEntry::new(0, &session.run_id, session.now.millis(), UndoKind::Revert);
+        let mut undo_entry =
+            UndoEntry::new(0, &session.run_id, session.now.millis(), UndoKind::Revert);
         undo_entry.plan_id = Some(plan_id.to_string());
         undo::append(
             &session.layout,
@@ -1597,10 +1594,7 @@ impl<'a> GaiaService<'a> {
             .collect();
         let mut todo: Vec<(String, &'static str)> = Vec::new();
         for (key, reason) in pending {
-            if existing
-                .get(&key)
-                .is_some_and(|entry| !entry.is_restored())
-            {
+            if existing.get(&key).is_some_and(|entry| !entry.is_restored()) {
                 report.skipped.push(PurgeRow {
                     key,
                     reason: "already-quarantined".to_string(),
@@ -1659,9 +1653,7 @@ impl<'a> GaiaService<'a> {
                 reason: reason.to_string(),
                 created_at: iso_utc(now_ms),
                 expires_at: iso_utc(
-                    now_ms.saturating_add(
-                        (self.config.quarantine_ttl_days as i64) * 86_400_000,
-                    ),
+                    now_ms.saturating_add((self.config.quarantine_ttl_days as i64) * 86_400_000),
                 ),
                 observation: Some(current.clone()),
                 restored_at: None,
@@ -1909,7 +1901,10 @@ impl<'a> GaiaService<'a> {
             let document: serde_json::Value = serde_json::from_str(&text)
                 .map_err(|error| GaiaError::invalid(format!("gaia backup file: {error}")))?;
             let records: Vec<MemoryRecord> = serde_json::from_value(
-                document.get("records").cloned().unwrap_or(serde_json::Value::Null),
+                document
+                    .get("records")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
             )
             .map_err(|error| GaiaError::invalid(format!("gaia backup records: {error}")))?;
             let mut restored_count = 0usize;
@@ -1971,12 +1966,7 @@ impl<'a> GaiaService<'a> {
         let mut reverted: Vec<UndoRevertedRow> = Vec::new();
         if steps > 0 {
             let entries = undo::entries(&session.layout);
-            let selected: Vec<UndoEntry> = entries
-                .iter()
-                .rev()
-                .take(steps)
-                .cloned()
-                .collect();
+            let selected: Vec<UndoEntry> = entries.iter().rev().take(steps).cloned().collect();
             for entry in selected {
                 let mut outcome = "reverted".to_string();
                 match entry.kind {
@@ -2050,7 +2040,10 @@ impl<'a> GaiaService<'a> {
         let (window, exhausted) = self.window(&session.state)?;
         let cursor_before = session.state.cursor.last_key.clone();
         {
-            let scratch_file = session.layout.scratch_dir(&session.run_id).join("window.jsonl");
+            let scratch_file = session
+                .layout
+                .scratch_dir(&session.run_id)
+                .join("window.jsonl");
             let mut text = String::new();
             for record in &window {
                 let line = serde_json::to_string(record)
@@ -2280,7 +2273,10 @@ impl<'a> GaiaService<'a> {
             }
             validation.horizon_entries += 1;
             *validation.ops.entry(action.op.clone()).or_insert(0) += 1;
-            *validation.outcomes.entry(action.outcome.clone()).or_insert(0) += 1;
+            *validation
+                .outcomes
+                .entry(action.outcome.clone())
+                .or_insert(0) += 1;
             match (action.op.as_str(), action.outcome.as_str()) {
                 ("run", "completed") => validation.runs += 1,
                 ("purge", "applied") => validation.quarantined += 1,
@@ -2373,8 +2369,12 @@ fn synthetic_record(
     let created_at = Timestamp::from_millis(parse_iso(&entry.created_at).unwrap_or(0))?;
     let owner = scope.owner().cloned().unwrap_or_else(|| agent.clone());
     let body = KindBody::Semantic(
-        SemanticBody::new(entry.key.clone(), entry.content.clone(), Some("quarantine".to_string()))
-            .map_err(|error| GaiaError::invalid(format!("quarantine body: {error}")))?,
+        SemanticBody::new(
+            entry.key.clone(),
+            entry.content.clone(),
+            Some("quarantine".to_string()),
+        )
+        .map_err(|error| GaiaError::invalid(format!("quarantine body: {error}")))?,
     );
     let source = SourceRef::new("gaia-quarantine", None, None)
         .map_err(|error| GaiaError::invalid(format!("quarantine source: {error}")))?;
@@ -2410,7 +2410,8 @@ fn prune_ephemeral(layout: &GaiaLayout, config: &GaiaConfig, now_ms: i64) -> Gai
         return Ok(());
     }
     let cutoff = now_ms.saturating_sub((config.ephemeral_ttl_seconds as i64) * 1_000);
-    let entries = std::fs::read_dir(&directory).map_err(|error| GaiaError::io(&directory, &error))?;
+    let entries =
+        std::fs::read_dir(&directory).map_err(|error| GaiaError::io(&directory, &error))?;
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())

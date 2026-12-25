@@ -112,14 +112,11 @@ impl PlanJournal {
     }
 
     /// Marks one plan reverted at `at`; a second revert is refused.
-    pub fn mark_reverted(
-        &mut self,
-        plan_id: &PlanId,
-        at: Timestamp,
-    ) -> ConsolidationResult<()> {
-        let entry = self.entries.get_mut(plan_id).ok_or_else(|| {
-            ConsolidationError::PlanNotFound(plan_id.as_str().to_string())
-        })?;
+    pub fn mark_reverted(&mut self, plan_id: &PlanId, at: Timestamp) -> ConsolidationResult<()> {
+        let entry = self
+            .entries
+            .get_mut(plan_id)
+            .ok_or_else(|| ConsolidationError::PlanNotFound(plan_id.as_str().to_string()))?;
         if entry.reverted_at.is_some() {
             return Err(ConsolidationError::PlanAlreadyReverted(
                 plan_id.as_str().to_string(),

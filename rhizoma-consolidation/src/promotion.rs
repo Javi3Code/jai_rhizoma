@@ -42,11 +42,11 @@ pub const CONSOLIDATION_SOURCE: &str = "consolidation";
 
 /// Stopword list of the derivation tokenizer (English/Spanish, audited).
 const STOPWORDS: [&str; 59] = [
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "without", "how",
-    "what", "why", "when", "is", "are", "was", "were", "be", "been", "it", "its", "this",
-    "that", "these", "those", "from", "by", "as", "at", "de", "la", "el", "los", "las",
-    "un", "una", "unos", "unas", "y", "o", "que", "como", "para", "con", "sin", "por",
-    "en", "al", "del", "se", "su", "sus", "es", "son", "fue", "era",
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "without", "how", "what",
+    "why", "when", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that", "these",
+    "those", "from", "by", "as", "at", "de", "la", "el", "los", "las", "un", "una", "unos", "unas",
+    "y", "o", "que", "como", "para", "con", "sin", "por", "en", "al", "del", "se", "su", "sus",
+    "es", "son", "fue", "era",
 ];
 
 /// Evidence behind one promotion proposal.
@@ -182,7 +182,9 @@ pub fn derive_gists_with(
         for (record, _) in &members {
             for tag in &record.tags {
                 if slug(tag) == group_slug
-                    && topic.as_ref().is_none_or(|current| tag.as_str() < current.as_str())
+                    && topic
+                        .as_ref()
+                        .is_none_or(|current| tag.as_str() < current.as_str())
                 {
                     topic = Some(tag.clone());
                 }
@@ -237,7 +239,10 @@ pub fn derive_gists_with(
             continue;
         }
         let gist = gist_tokens.join(" ");
-        let sources: Vec<MemoryId> = members.iter().map(|(record, _)| record.id.clone()).collect();
+        let sources: Vec<MemoryId> = members
+            .iter()
+            .map(|(record, _)| record.id.clone())
+            .collect();
 
         let anchor = members[0].0;
         let created_at = members
@@ -267,8 +272,7 @@ pub fn derive_gists_with(
             created_at,
         )?;
         record.tags.insert(CONSOLIDATED_TAG.to_string());
-        let mut entities: std::collections::BTreeSet<EntityKey> =
-            std::collections::BTreeSet::new();
+        let mut entities: std::collections::BTreeSet<EntityKey> = std::collections::BTreeSet::new();
         for (member, _) in &members {
             entities.extend(member.entities.iter().cloned());
             record.provenance.contributions.push(Contribution::new(

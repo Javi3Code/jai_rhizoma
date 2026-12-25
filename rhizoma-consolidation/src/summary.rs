@@ -114,11 +114,7 @@ pub fn summarize_with(
         entries.len()
     );
     for entry in &entries {
-        let ids: Vec<&str> = entry
-            .record_ids
-            .iter()
-            .map(|id| id.as_str())
-            .collect();
+        let ids: Vec<&str> = entry.record_ids.iter().map(|id| id.as_str()).collect();
         text.push_str(&format!(
             "\n- [{}] {}: {}",
             entry.kind.as_str(),

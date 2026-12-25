@@ -66,7 +66,11 @@ pub fn load(layout: &GaiaLayout) -> Vec<InvalidationEntry> {
 }
 
 /// The reserved bytes of a sidecar write, before the atomic write happens.
-pub fn reserve_bytes(layout: &GaiaLayout, config: &GaiaConfig, entries: &[InvalidationEntry]) -> GaiaResult<()> {
+pub fn reserve_bytes(
+    layout: &GaiaLayout,
+    config: &GaiaConfig,
+    entries: &[InvalidationEntry],
+) -> GaiaResult<()> {
     let document = SidecarDocument {
         version: INVALIDATIONS_VERSION,
         invalidations: entries.to_vec(),

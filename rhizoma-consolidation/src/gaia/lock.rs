@@ -52,7 +52,6 @@ enum LockObservation {
     Stale,
 }
 
-
 /// The lock file payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockPayload {
@@ -146,23 +145,21 @@ pub fn acquire_lock(
                              overlapping runs"
                         )));
                     }
-                    LockObservation::Missing | LockObservation::Stale => {
-                        match reclaim_and_publish(
-                            layout,
-                            config,
-                            now_ms,
-                            &staged.path,
-                            &claim_file,
-                        )? {
-                            ReclaimOutcome::Published => {
-                                return Ok(LockToken {
-                                    layout: layout.clone(),
-                                    released: false,
-                                });
-                            }
-                            ReclaimOutcome::Contended => {}
+                    LockObservation::Missing | LockObservation::Stale => match reclaim_and_publish(
+                        layout,
+                        config,
+                        now_ms,
+                        &staged.path,
+                        &claim_file,
+                    )? {
+                        ReclaimOutcome::Published => {
+                            return Ok(LockToken {
+                                layout: layout.clone(),
+                                released: false,
+                            });
                         }
-                    }
+                        ReclaimOutcome::Contended => {}
+                    },
                 }
             }
             Err(error) => return Err(GaiaError::io(&lock_file, &error)),
@@ -177,10 +174,7 @@ pub fn acquire_lock(
 fn stage_lock_payload(root: &Path, bytes: &[u8]) -> GaiaResult<CleanupPath> {
     for _ in 0..STAGING_NAME_ATTEMPTS {
         let sequence = STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!(
-            ".run.lock.{}.{sequence}.tmp",
-            std::process::id()
-        ));
+        let path = root.join(format!(".run.lock.{}.{sequence}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
