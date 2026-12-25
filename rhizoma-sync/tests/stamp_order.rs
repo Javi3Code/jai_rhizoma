@@ -96,6 +96,57 @@ fn buffered_out_of_order_redelivery_is_an_idempotent_duplicate() {
 }
 
 #[test]
+fn conflicting_payload_for_a_covered_stamp_is_refused_and_reload_agrees() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.db");
+    let mut replica = Replica::open(
+        agent("agent:a"),
+        CanonicalStore::open(&path, StoreConfig::default()).unwrap(),
+    )
+    .unwrap();
+
+    let base = create_entry("agent:b", 1, "zzz-base");
+    replica.apply_remote(std::slice::from_ref(&base)).unwrap();
+    assert_eq!(replica.state().version.get(&agent("agent:b")), 1);
+    let before = replica.state().clone();
+    let log_before = replica.export_oplog_json().unwrap();
+    let rows_before = replica.store().unwrap().oplog_entries().unwrap();
+
+    // A covered stamp with a different payload is equivocation, never a duplicate;
+    // the same payload with a different at_ms is a different row and refused too.
+    let poison = create_entry("agent:b", 1, "aaa-poison");
+    let mut restamped = create_entry("agent:b", 1, "zzz-base");
+    restamped.stamp.at = ts(9_999);
+    for forged in [&poison, &restamped] {
+        let error = replica.apply_remote(std::slice::from_ref(forged)).unwrap_err();
+        assert!(error.to_string().contains("different entry"), "got: {error}");
+        assert_eq!(replica.state(), &before, "refused stamp must not touch state");
+        assert_eq!(replica.export_oplog_json().unwrap(), log_before);
+        assert_eq!(replica.store().unwrap().oplog_entries().unwrap(), rows_before);
+    }
+
+    // The single apply path refuses a covered conflicting stamp as well.
+    let mut state = replica.state().clone();
+    assert!(state.apply(&poison).is_err());
+    assert_eq!(state, before);
+
+    // An identical redelivery stays an idempotent duplicate.
+    let duplicate = replica.apply_remote(std::slice::from_ref(&base)).unwrap();
+    assert_eq!((duplicate.applied, duplicate.duplicates), (0, 1));
+    assert_eq!(replica.state(), &before);
+
+    drop(replica);
+    let reopened = Replica::open(
+        agent("agent:a"),
+        CanonicalStore::open(&path, StoreConfig::default()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reopened.state(), &before, "reload replay matches live state");
+    assert_eq!(reopened.export_oplog_json().unwrap(), log_before);
+    assert_eq!(reopened.store().unwrap().oplog_entries().unwrap(), rows_before);
+}
+
+#[test]
 fn persistence_failure_leaves_state_and_oplog_unchanged_for_redelivery() {
     let dir = tempdir().unwrap();
     let store = CanonicalStore::open(dir.path().join("a.db"), StoreConfig::default()).unwrap();

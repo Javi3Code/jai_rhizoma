@@ -143,6 +143,12 @@ pub struct ReplicaState {
     /// stamp and a conflicting payload refused; drained as the gap fills.
     #[serde(default)]
     applied_above_floor: BTreeMap<AgentId, BTreeMap<u64, OpEntry>>,
+    /// Every applied entry, keyed by `(actor, counter)`, kept so a stamp the
+    /// version vector already covers is still compared in full on redelivery:
+    /// an identical entry is an idempotent duplicate and any differing field
+    /// (timestamp, seen vector or payload) is refused, never silently accepted.
+    #[serde(default)]
+    applied_stamps: BTreeMap<AgentId, BTreeMap<u64, OpEntry>>,
 }
 
 impl ReplicaState {
@@ -155,8 +161,8 @@ impl ReplicaState {
     ///
     /// A malformed payload is refused before any mutation; a stamp already
     /// applied (covered by the local version vector or buffered above a gap)
-    /// is skipped idempotently when the entry is identical and refused when a
-    /// different payload reuses it; a field write enters its multi-value
+    /// is skipped idempotently when the whole entry is identical and refused
+    /// when any differing field reuses it; a field write enters its multi-value
     /// register through the per-field algebra and reports a conflict record
     /// when more than one concurrent version survives.
     pub fn apply(&mut self, entry: &OpEntry) -> SyncResult<ApplyOutcome> {
@@ -222,16 +228,27 @@ impl ReplicaState {
         })
     }
 
-    /// Classifies `entry`'s stamp without mutating: an already-seen stamp is a
-    /// duplicate when the whole entry matches, an error when a different
-    /// payload reuses it, and `Ok(None)` when the entry is new.
+    /// Classifies `entry`'s stamp without mutating: an already-applied stamp
+    /// is a duplicate when the whole entry matches, an error when any field
+    /// differs (covered by the version vector or buffered above a gap), and
+    /// `Ok(None)` when the entry is new.
     fn seen_stamp(&self, entry: &OpEntry) -> SyncResult<Option<ApplyOutcome>> {
         entry.validate()?;
+        if let Some(applied) = self
+            .applied_stamps
+            .get(&entry.stamp.actor)
+            .and_then(|applied| applied.get(&entry.stamp.counter))
+        {
+            return stamp_verdict(applied, entry);
+        }
         if self
             .version
             .covers_counter(&entry.stamp.actor, entry.stamp.counter)
         {
-            return Ok(Some(duplicate_outcome()));
+            return Err(SyncError::InvalidOpLog(format!(
+                "version vector covers actor {} counter {} without an applied entry to verify it",
+                entry.stamp.actor, entry.stamp.counter
+            )));
         }
         let Some(buffered) = self
             .applied_above_floor
@@ -240,13 +257,7 @@ impl ReplicaState {
         else {
             return Ok(None);
         };
-        if *buffered == *entry {
-            return Ok(Some(duplicate_outcome()));
-        }
-        Err(SyncError::InvalidOpLog(format!(
-            "op log already holds a different entry for actor {} counter {}",
-            entry.stamp.actor, entry.stamp.counter
-        )))
+        stamp_verdict(buffered, entry)
     }
 
     /// Non-mutating apply preview: the conflict records the touched record
@@ -271,6 +282,10 @@ impl ReplicaState {
     fn mark_applied(&mut self, entry: &OpEntry) {
         let actor = &entry.stamp.actor;
         let counter = entry.stamp.counter;
+        self.applied_stamps
+            .entry(actor.clone())
+            .or_default()
+            .insert(counter, entry.clone());
         self.applied_above_floor
             .entry(actor.clone())
             .or_default()
@@ -350,6 +365,19 @@ fn duplicate_outcome() -> ApplyOutcome {
     ApplyOutcome {
         status: ApplyStatus::Duplicate,
         conflicts: Vec::new(),
+    }
+}
+
+/// Verdict for a stamp already applied: an identical whole entry is a
+/// duplicate, any differing field is refused instead of silently accepted.
+fn stamp_verdict(applied: &OpEntry, entry: &OpEntry) -> SyncResult<Option<ApplyOutcome>> {
+    if *applied == *entry {
+        Ok(Some(duplicate_outcome()))
+    } else {
+        Err(SyncError::InvalidOpLog(format!(
+            "op log already holds a different entry for actor {} counter {}",
+            entry.stamp.actor, entry.stamp.counter
+        )))
     }
 }
 

@@ -722,8 +722,9 @@ impl Store {
     /// Appends one op-log entry to the additive `oplog` table.
     ///
     /// Returns `true` when the row was inserted and `false` when an identical
-    /// row already existed (idempotent append). A conflicting payload for the
-    /// same `(actor, counter)` is refused with [`StorageError::Conflict`].
+    /// row already existed (idempotent append). Identity is the full row: a
+    /// conflicting timestamp, seen vector or payload for the same
+    /// `(actor, counter)` is refused with [`StorageError::Conflict`].
     pub fn append_oplog_entry(
         &self,
         actor: &str,
@@ -749,20 +750,20 @@ impl Store {
         let seen_json = seen_json.to_string();
         let payload_json = payload_json.to_string();
         self.writer.run(move |conn, _| {
-            let existing: Option<(String, String)> = conn
+            let existing: Option<(i64, String, String)> = conn
                 .query_row(
-                    "SELECT seen, payload FROM oplog WHERE actor = ?1 AND counter = ?2",
+                    "SELECT at_ms, seen, payload FROM oplog WHERE actor = ?1 AND counter = ?2",
                     params![actor, counter_i64],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
             match existing {
-                Some((seen, payload)) => {
-                    if seen == seen_json && payload == payload_json {
+                Some((existing_at, seen, payload)) => {
+                    if existing_at == at_ms && seen == seen_json && payload == payload_json {
                         Ok(false)
                     } else {
                         Err(StorageError::Conflict(format!(
-                            "oplog stamp {actor}:{counter_i64} already exists with a different seen vector or payload"
+                            "oplog stamp {actor}:{counter_i64} already exists with a different timestamp, seen vector or payload"
                         )))
                     }
                 }

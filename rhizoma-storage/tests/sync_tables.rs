@@ -272,6 +272,32 @@ fn oplog_table_is_append_only_idempotent_and_compacts_at_checkpoints() {
 }
 
 #[test]
+fn oplog_identical_append_requires_the_full_row_including_timestamp() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(dir.path().join("sync-ts.db"), StoreConfig::default()).unwrap();
+
+    assert!(store
+        .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"add_tag\"}")
+        .unwrap());
+    assert!(
+        !store
+            .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"add_tag\"}")
+            .unwrap(),
+        "a fully identical row is an idempotent append"
+    );
+
+    let error = store
+        .append_oplog_entry("agent:a", 1, 1_999, "{}", "{\"op\":\"add_tag\"}")
+        .expect_err("same stamp with a different at_ms must be refused, not deduplicated");
+    assert!(matches!(error, StorageError::Conflict(_)), "got {error:?}");
+    assert_eq!(store.oplog_len().unwrap(), 1, "refused append leaves the log unchanged");
+    let rows = store.oplog_entries().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].at_ms, 1_001, "stored timestamp is not overwritten");
+    assert_eq!(rows[0].payload_json, "{\"op\":\"add_tag\"}");
+}
+
+#[test]
 fn conflicts_table_stores_both_versions_and_can_be_cleared() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path().join("conflicts.db"), StoreConfig::default()).unwrap();
