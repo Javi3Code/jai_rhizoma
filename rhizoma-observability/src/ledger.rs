@@ -1,0 +1,780 @@
+//! Durable usage ledger (T1, S1/S2/S3): append-only, epoch-stamped records
+//! persisted as JSON Lines to a caller-provided path.
+//!
+//! The ledger is opt-in and ships **disabled** (the `gaia_enabled` precedent):
+//! while disabled every writing entry point refuses loudly with
+//! [`LedgerError::Disabled`] and writes nothing. Instants arrive as data —
+//! the caller passes them; no system clock is ever read. Content derived from
+//! a query or a record is stored only as a fixed-width [`crate::metrics::digest_hex`]
+//! digest; raw payloads are redacted through [`crate::redact`] before storage.
+//! Retention pruning removes old *raw payload* fields only: aggregates and
+//! epoch metadata always survive.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::config::{MAX_BOUND_BYTES, truncate_utf8};
+use crate::metrics::digest_hex;
+use crate::redact::RedactionPolicy;
+
+/// Canonical schema id of a usage ledger line.
+pub const LEDGER_SCHEMA_ID: &str = "rhizoma-usage-ledger/1";
+
+/// Default bound on a stored raw payload, in bytes.
+pub const DEFAULT_MAX_RAW_PAYLOAD_BYTES: usize = 4096;
+
+/// Plain-language disclosure repeated by the ledger and its reader.
+pub const LEDGER_DISCLOSURE: &str = "durable usage ledger: append-only epoch-stamped records; \
+query and record content is stored only as fixed-width digests, raw payloads are redacted and \
+bounded, pruning removes raw payload fields only and never aggregates or epoch metadata, and \
+the ledger is local-only with no network path";
+
+/// Closed vocabulary of usage record kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    /// An ingest pass over stored data.
+    Ingest,
+    /// A query served to a caller.
+    Query,
+    /// A context assembly pass.
+    Context,
+    /// A system or maintenance event.
+    System,
+}
+
+impl RecordKind {
+    /// Closed serialized kind name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest",
+            Self::Query => "query",
+            Self::Context => "context",
+            Self::System => "system",
+        }
+    }
+
+    /// Parses the closed name; an unknown kind is a loud error naming every
+    /// accepted spelling.
+    pub fn parse(raw: &str) -> LedgerResult<Self> {
+        match raw {
+            "ingest" => Ok(Self::Ingest),
+            "query" => Ok(Self::Query),
+            "context" => Ok(Self::Context),
+            "system" => Ok(Self::System),
+            other => Err(LedgerError::Encoding(format!(
+                "usage ledger carries unknown record kind {other:?}; expected one of \
+                 ingest, query, context, system"
+            ))),
+        }
+    }
+}
+
+/// Closed vocabulary of usage record outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordOutcome {
+    /// The operation completed successfully.
+    Ok,
+    /// The operation abstained by design.
+    Abstain,
+    /// The operation completed in a degraded mode.
+    Degraded,
+    /// The operation failed.
+    Error,
+}
+
+impl RecordOutcome {
+    /// Closed serialized outcome name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Abstain => "abstain",
+            Self::Degraded => "degraded",
+            Self::Error => "error",
+        }
+    }
+
+    /// Parses the closed name; an unknown outcome is a loud error naming every
+    /// accepted spelling.
+    pub fn parse(raw: &str) -> LedgerResult<Self> {
+        match raw {
+            "ok" => Ok(Self::Ok),
+            "abstain" => Ok(Self::Abstain),
+            "degraded" => Ok(Self::Degraded),
+            "error" => Ok(Self::Error),
+            other => Err(LedgerError::Encoding(format!(
+                "usage ledger carries unknown outcome {other:?}; expected one of \
+                 ok, abstain, degraded, error"
+            ))),
+        }
+    }
+}
+
+/// Typed errors returned by ledger construction, writing and reading.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum LedgerError {
+    /// The ledger is opt-in: an explicit `ledger_enabled` approval is required.
+    #[error(
+        "usage ledger is not enabled: the ledger is opt-in and ships disabled; \
+         approve the opt-in (ledger_enabled = true) in the host configuration before any write"
+    )]
+    Disabled,
+    /// A record was attempted before any epoch was opened.
+    #[error(
+        "usage ledger has no open epoch: open an epoch (open_epoch or record_ingest) \
+         before recording into it"
+    )]
+    NoOpenEpoch,
+    /// A configuration knob was malformed or outside its documented range.
+    #[error("invalid usage ledger config: {0}")]
+    InvalidConfig(String),
+    /// A storage failure at the caller-provided path.
+    #[error("usage ledger storage failure: {0}")]
+    Storage(String),
+    /// A ledger line could not be encoded or decoded.
+    #[error("usage ledger encoding failure: {0}")]
+    Encoding(String),
+}
+
+/// Convenience result alias used across the ledger module.
+pub type LedgerResult<T> = Result<T, LedgerError>;
+
+/// Configuration of the durable usage ledger.
+///
+/// The shipped default is **disabled** with no path: nothing runs on a default
+/// path (the `gaia_enabled` precedent). The caller provides the ledger path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedgerConfig {
+    /// Opt-in approval gate: the ledger is off until this is `true`.
+    pub ledger_enabled: bool,
+    /// Caller-provided JSON Lines ledger path (required when enabled).
+    pub ledger_path: Option<PathBuf>,
+    /// Maximum size in bytes of each stored raw payload.
+    pub max_raw_payload_bytes: usize,
+}
+
+impl Default for LedgerConfig {
+    fn default() -> Self {
+        Self {
+            ledger_enabled: false,
+            ledger_path: None,
+            max_raw_payload_bytes: DEFAULT_MAX_RAW_PAYLOAD_BYTES,
+        }
+    }
+}
+
+impl LedgerConfig {
+    /// A disabled ledger bound to `path`; enable explicitly with
+    /// [`with_enabled`](Self::with_enabled).
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            ledger_path: Some(path.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Approves (or withdraws) the opt-in.
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.ledger_enabled = enabled;
+        self
+    }
+
+    /// Rejects every knob outside its documented range, naming the field.
+    pub fn validate(&self) -> LedgerResult<()> {
+        if self.ledger_enabled && self.ledger_path.is_none() {
+            return Err(LedgerError::InvalidConfig(
+                "ledger_path is required when the ledger is enabled".to_string(),
+            ));
+        }
+        if self.max_raw_payload_bytes == 0 || self.max_raw_payload_bytes > MAX_BOUND_BYTES {
+            return Err(LedgerError::InvalidConfig(format!(
+                "max_raw_payload_bytes must be within 1..={MAX_BOUND_BYTES}, got {}",
+                self.max_raw_payload_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// The opt-in gate: refuses loudly when the ledger was never approved.
+    pub fn require_enabled(&self) -> LedgerResult<()> {
+        if self.ledger_enabled {
+            Ok(())
+        } else {
+            Err(LedgerError::Disabled)
+        }
+    }
+}
+
+/// Epoch metadata: one ingest or version change opens one epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochMeta {
+    epoch: u64,
+    run_id: String,
+    version: String,
+    started_at_ms: i64,
+}
+
+impl EpochMeta {
+    /// Positional index of this epoch within the ledger.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Run identifier of the epoch.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Product version the epoch refers to.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Caller-provided start instant of the epoch, in milliseconds (data,
+    /// never a clock read).
+    pub fn started_at_ms(&self) -> i64 {
+        self.started_at_ms
+    }
+}
+
+/// One append-only usage record: epoch stamps, digests, counts and an
+/// optional bounded raw payload.
+///
+/// The record has no slot for query text or record content: content enters
+/// only as a fixed-width hex digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerRecord {
+    seq: u64,
+    epoch: u64,
+    run_id: String,
+    version: String,
+    started_at_ms: i64,
+    kind: RecordKind,
+    outcome: RecordOutcome,
+    content_digest: String,
+    raw_payload: Option<String>,
+    pruned: bool,
+}
+
+impl LedgerRecord {
+    /// Append-order sequence number within the ledger.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Epoch index this record belongs to.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Run identifier stamped from the owning epoch.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Product version stamped from the owning epoch.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Start instant stamped from the owning epoch, in milliseconds.
+    pub fn started_at_ms(&self) -> i64 {
+        self.started_at_ms
+    }
+
+    /// Closed record kind.
+    pub fn kind(&self) -> RecordKind {
+        self.kind
+    }
+
+    /// Closed record outcome.
+    pub fn outcome(&self) -> RecordOutcome {
+        self.outcome
+    }
+
+    /// Hex digest of the recorded content (the content itself is never kept).
+    pub fn content_digest(&self) -> &str {
+        &self.content_digest
+    }
+
+    /// The bounded, redacted raw payload, when one was stored and not pruned.
+    pub fn raw_payload(&self) -> Option<&str> {
+        self.raw_payload.as_deref()
+    }
+
+    /// Whether retention pruning removed this record's raw payload.
+    pub fn pruned(&self) -> bool {
+        self.pruned
+    }
+}
+
+/// Per-epoch aggregates: counts by kind and outcome. Computed from records,
+/// so pruning raw payloads never changes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochAggregate {
+    epoch: u64,
+    run_id: String,
+    version: String,
+    started_at_ms: i64,
+    counts_by_kind: BTreeMap<RecordKind, u64>,
+    counts_by_outcome: BTreeMap<RecordOutcome, u64>,
+    total: u64,
+}
+
+impl EpochAggregate {
+    /// Epoch index.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Run identifier of the epoch.
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// Product version the epoch refers to.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Start instant of the epoch, in milliseconds.
+    pub fn started_at_ms(&self) -> i64 {
+        self.started_at_ms
+    }
+
+    /// Record counts by kind, in canonical key order.
+    pub fn counts_by_kind(&self) -> &BTreeMap<RecordKind, u64> {
+        &self.counts_by_kind
+    }
+
+    /// Record counts by outcome, in canonical key order.
+    pub fn counts_by_outcome(&self) -> &BTreeMap<RecordOutcome, u64> {
+        &self.counts_by_outcome
+    }
+
+    /// Total record count of the epoch.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+}
+
+/// Report of one retention pruning pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneReport {
+    pruned: u64,
+    records: u64,
+    epochs: u64,
+}
+
+impl PruneReport {
+    /// Number of raw payloads removed by this pass.
+    pub fn pruned(&self) -> u64 {
+        self.pruned
+    }
+
+    /// Number of records retained after the pass.
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// Number of epochs retained after the pass.
+    pub fn epochs(&self) -> u64 {
+        self.epochs
+    }
+}
+
+/// Snapshot of a persisted ledger, read back from its JSON Lines file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerSnapshot {
+    schema: &'static str,
+    epochs: Vec<EpochMeta>,
+    records: Vec<LedgerRecord>,
+    aggregates: Vec<EpochAggregate>,
+}
+
+impl LedgerSnapshot {
+    /// Canonical schema id of the read ledger.
+    pub fn schema(&self) -> &'static str {
+        self.schema
+    }
+
+    /// Epoch metadata of the read ledger, in open order.
+    pub fn epochs(&self) -> &[EpochMeta] {
+        &self.epochs
+    }
+
+    /// Records of the read ledger, in append order.
+    pub fn records(&self) -> &[LedgerRecord] {
+        &self.records
+    }
+
+    /// Per-epoch aggregates of the read ledger, counts by kind and outcome.
+    pub fn aggregates(&self) -> &[EpochAggregate] {
+        &self.aggregates
+    }
+}
+
+/// Reads the persisted ledger at `path`.
+///
+/// A missing file reads as an empty ledger; a malformed line is a loud
+/// [`LedgerError::Encoding`] error. This is the in-memory reader used by
+/// tests and by reporting callers.
+pub fn read_ledger(path: &Path) -> LedgerResult<LedgerSnapshot> {
+    if !path.exists() {
+        return Ok(LedgerSnapshot {
+            schema: LEDGER_SCHEMA_ID,
+            epochs: Vec::new(),
+            records: Vec::new(),
+            aggregates: Vec::new(),
+        });
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
+    let mut epochs: Vec<EpochMeta> = Vec::new();
+    let mut records: Vec<LedgerRecord> = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line)
+            .map_err(|error| LedgerError::Encoding(format!("line {}: {error}", index + 1)))?;
+        match value.get("type").and_then(|field| field.as_str()) {
+            Some("epoch") => {
+                let meta: EpochMeta = serde_json::from_value(value).map_err(|error| {
+                    LedgerError::Encoding(format!("line {}: {error}", index + 1))
+                })?;
+                epochs.push(meta);
+            }
+            Some("record") => {
+                let record: LedgerRecord = serde_json::from_value(value).map_err(|error| {
+                    LedgerError::Encoding(format!("line {}: {error}", index + 1))
+                })?;
+                records.push(record);
+            }
+            other => {
+                return Err(LedgerError::Encoding(format!(
+                    "line {} carries unknown ledger type {other:?}; expected epoch or record",
+                    index + 1
+                )));
+            }
+        }
+    }
+    let aggregates = build_aggregates(&epochs, &records);
+    Ok(LedgerSnapshot {
+        schema: LEDGER_SCHEMA_ID,
+        epochs,
+        records,
+        aggregates,
+    })
+}
+
+fn build_aggregates(epochs: &[EpochMeta], records: &[LedgerRecord]) -> Vec<EpochAggregate> {
+    epochs
+        .iter()
+        .map(|meta| {
+            let mut counts_by_kind: BTreeMap<RecordKind, u64> = BTreeMap::new();
+            let mut counts_by_outcome: BTreeMap<RecordOutcome, u64> = BTreeMap::new();
+            let mut total = 0u64;
+            for record in records.iter().filter(|record| record.epoch == meta.epoch) {
+                *counts_by_kind.entry(record.kind).or_insert(0) += 1;
+                *counts_by_outcome.entry(record.outcome).or_insert(0) += 1;
+                total += 1;
+            }
+            EpochAggregate {
+                epoch: meta.epoch,
+                run_id: meta.run_id.clone(),
+                version: meta.version.clone(),
+                started_at_ms: meta.started_at_ms,
+                counts_by_kind,
+                counts_by_outcome,
+                total,
+            }
+        })
+        .collect()
+}
+
+fn epoch_line_json(meta: &EpochMeta) -> serde_json::Value {
+    serde_json::json!({
+        "type": "epoch",
+        "epoch": meta.epoch,
+        "run_id": meta.run_id,
+        "version": meta.version,
+        "started_at_ms": meta.started_at_ms,
+    })
+}
+
+fn record_line_json(record: &LedgerRecord) -> serde_json::Value {
+    serde_json::json!({
+        "type": "record",
+        "seq": record.seq,
+        "epoch": record.epoch,
+        "run_id": record.run_id,
+        "version": record.version,
+        "started_at_ms": record.started_at_ms,
+        "kind": record.kind,
+        "outcome": record.outcome,
+        "content_digest": record.content_digest,
+        "raw_payload": record.raw_payload,
+        "pruned": record.pruned,
+    })
+}
+
+fn encode_line(value: &serde_json::Value) -> LedgerResult<String> {
+    let mut line =
+        serde_json::to_string(value).map_err(|error| LedgerError::Encoding(error.to_string()))?;
+    line.push('\n');
+    Ok(line)
+}
+
+#[derive(Debug, Clone, Default)]
+struct LedgerState {
+    epochs: Vec<EpochMeta>,
+    records: Vec<LedgerRecord>,
+    next_epoch: u64,
+    next_seq: u64,
+}
+
+/// Durable usage ledger: append-only, epoch-stamped, digest-only records.
+///
+/// Construction validates the configuration and loads any existing ledger file at the path.
+#[derive(Debug)]
+pub struct UsageLedger {
+    config: LedgerConfig,
+    state: Mutex<LedgerState>,
+}
+
+impl UsageLedger {
+    /// Builds a ledger for `config`, rejecting any invalid knob. No file is
+    /// created here.
+    pub fn new(config: LedgerConfig) -> LedgerResult<Self> {
+        config.validate()?;
+        let mut state = LedgerState::default();
+        if config.ledger_enabled {
+            if let Some(path) = config.ledger_path.as_deref() {
+                let snapshot = read_ledger(path)?;
+                for meta in &snapshot.epochs {
+                    state.next_epoch = state.next_epoch.max(meta.epoch + 1);
+                }
+                for record in &snapshot.records {
+                    state.next_seq = state.next_seq.max(record.seq + 1);
+                }
+                state.epochs = snapshot.epochs;
+                state.records = snapshot.records;
+            }
+        }
+        Ok(Self {
+            config,
+            state: Mutex::new(state),
+        })
+    }
+
+    /// Active configuration of this ledger.
+    pub fn config(&self) -> &LedgerConfig {
+        &self.config
+    }
+
+    /// Whether the opt-in is approved.
+    pub fn is_enabled(&self) -> bool {
+        self.config.ledger_enabled
+    }
+
+    /// Opens a new epoch with the caller-provided `run_id`, product `version`
+    /// and start instant; every later record belongs to it until the next
+    /// epoch opens. Refused while disabled.
+    pub fn open_epoch(&self, run_id: &str, version: &str, started_at_ms: i64) -> LedgerResult<u64> {
+        self.config.require_enabled()?;
+        self.open_epoch_locked(&mut self.lock(), run_id, version, started_at_ms)
+    }
+
+    fn open_epoch_locked(
+        &self,
+        state: &mut LedgerState,
+        run_id: &str,
+        version: &str,
+        started_at_ms: i64,
+    ) -> LedgerResult<u64> {
+        if run_id.trim().is_empty() {
+            return Err(LedgerError::InvalidConfig(
+                "epoch run_id must be a non-empty string".to_string(),
+            ));
+        }
+        if version.trim().is_empty() {
+            return Err(LedgerError::InvalidConfig(
+                "epoch version must be a non-empty string".to_string(),
+            ));
+        }
+        let epoch = state.next_epoch;
+        state.next_epoch += 1;
+        let meta = EpochMeta {
+            epoch,
+            run_id: run_id.to_owned(),
+            version: version.to_owned(),
+            started_at_ms,
+        };
+        self.append_line(&epoch_line_json(&meta))?;
+        state.epochs.push(meta);
+        Ok(epoch)
+    }
+
+    /// Records one ingest: opens a new epoch for it (each ingest opens its
+    /// own epoch) and appends the record stamped with that epoch. Refused
+    /// while disabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_ingest(
+        &self,
+        run_id: &str,
+        version: &str,
+        started_at_ms: i64,
+        outcome: RecordOutcome,
+        content: &str,
+        raw_payload: Option<&str>,
+    ) -> LedgerResult<u64> {
+        self.config.require_enabled()?;
+        let mut state = self.lock();
+        self.open_epoch_locked(&mut state, run_id, version, started_at_ms)?;
+        let kind = RecordKind::Ingest;
+        self.record_locked(&mut state, kind, outcome, content, raw_payload)
+    }
+
+    /// Appends one record to the open epoch. `content` is kept only as its
+    /// [`digest_hex`] digest; `raw_payload` is redacted and bounded before
+    /// storage. Refused while disabled and while no epoch is open.
+    pub fn record(
+        &self,
+        kind: RecordKind,
+        outcome: RecordOutcome,
+        content: &str,
+        raw_payload: Option<&str>,
+    ) -> LedgerResult<u64> {
+        self.config.require_enabled()?;
+        self.record_locked(&mut self.lock(), kind, outcome, content, raw_payload)
+    }
+
+    fn record_locked(
+        &self,
+        state: &mut LedgerState,
+        kind: RecordKind,
+        outcome: RecordOutcome,
+        content: &str,
+        raw_payload: Option<&str>,
+    ) -> LedgerResult<u64> {
+        let epoch = state.epochs.last().ok_or(LedgerError::NoOpenEpoch)?.clone();
+        let seq = state.next_seq;
+        state.next_seq += 1;
+        let record = LedgerRecord {
+            seq,
+            epoch: epoch.epoch,
+            run_id: epoch.run_id.clone(),
+            version: epoch.version.clone(),
+            started_at_ms: epoch.started_at_ms,
+            kind,
+            outcome,
+            content_digest: digest_hex(content),
+            raw_payload: raw_payload.map(|payload| {
+                let redacted = RedactionPolicy::new().redact(payload);
+                truncate_utf8(&redacted, self.config.max_raw_payload_bytes)
+            }),
+            pruned: false,
+        };
+        self.append_line(&record_line_json(&record))?;
+        state.records.push(record);
+        Ok(seq)
+    }
+
+    /// In-memory reader: the retained records, in append order.
+    pub fn records(&self) -> Vec<LedgerRecord> {
+        self.lock().records.clone()
+    }
+
+    /// In-memory reader: the opened epochs, in open order.
+    pub fn epochs(&self) -> Vec<EpochMeta> {
+        self.lock().epochs.clone()
+    }
+
+    /// Per-epoch aggregates: counts by kind and outcome. Always available,
+    /// including for epochs with zero records.
+    pub fn aggregates(&self) -> Vec<EpochAggregate> {
+        let state = self.lock();
+        build_aggregates(&state.epochs, &state.records)
+    }
+
+    /// Retention pruning: removes the raw payload field of every record with
+    /// `seq < before_seq` and supersedes the file. Aggregates, epoch metadata
+    /// and records themselves always survive; the pass is idempotent.
+    pub fn prune_raw_payloads(&self, before_seq: u64) -> LedgerResult<PruneReport> {
+        self.config.require_enabled()?;
+        let mut state = self.lock();
+        let mut candidate = state.clone();
+        let mut pruned = 0u64;
+        for record in &mut candidate.records {
+            if record.seq < before_seq && record.raw_payload.is_some() {
+                record.raw_payload = None;
+                record.pruned = true;
+                pruned += 1;
+            }
+        }
+        self.rewrite_file(&candidate)?;
+        state.records = candidate.records;
+        Ok(PruneReport {
+            pruned,
+            records: state.records.len() as u64,
+            epochs: state.epochs.len() as u64,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LedgerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ledger_path(&self) -> LedgerResult<&Path> {
+        self.config
+            .ledger_path
+            .as_deref()
+            .ok_or_else(|| LedgerError::Storage("ledger_path is required but missing".to_string()))
+    }
+
+    fn append_line(&self, value: &serde_json::Value) -> LedgerResult<()> {
+        let path = self.ledger_path()?;
+        let line = encode_line(value)?;
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
+        file.write_all(line.as_bytes())
+            .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))
+    }
+
+    fn rewrite_file(&self, state: &LedgerState) -> LedgerResult<()> {
+        let path = self.ledger_path()?;
+        let mut lines: Vec<String> = Vec::with_capacity(state.epochs.len() + state.records.len());
+        for meta in &state.epochs {
+            lines.push(encode_line(&epoch_line_json(meta))?);
+        }
+        for record in &state.records {
+            lines.push(encode_line(&record_line_json(record))?);
+        }
+        let mut scratch = path.as_os_str().to_os_string();
+        scratch.push(".tmp");
+        let scratch = PathBuf::from(scratch);
+        fs::write(&scratch, lines.concat())
+            .map_err(|error| LedgerError::Storage(format!("{}: {error}", scratch.display())))?;
+        if let Err(error) = fs::rename(&scratch, path) {
+            let _ = fs::remove_file(&scratch);
+            return Err(LedgerError::Storage(format!("{}: {error}", path.display())));
+        }
+        Ok(())
+    }
+}
