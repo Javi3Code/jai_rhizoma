@@ -51,9 +51,11 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod plan;
+pub mod solver;
 
 pub use bridge::{MemorySurface, OrderingEdge, PlanningProblem, PlanningTask, build_problem};
 pub use config::PlanningConfig;
 pub use engine::PlanningEngine;
 pub use error::{PlanningError, PlanningResult};
 pub use plan::{PLAN_VERSION, Plan, PlanId, PlanOutcome, PlanStep};
+pub use solver::{Degradation, GreedyFloor, Solver};
