@@ -14,6 +14,7 @@ use std::fs;
 
 use rhizoma_context::ContextItem;
 use rhizoma_domain::{MemoryKind, MemoryRecord, MemoryStatus, RecordQuery, Scope};
+use rhizoma_observability::{RetrievalTrace, TraceStageName};
 use rhizoma_retrieval::SearchRequest;
 use serde_json::{Value, json};
 
@@ -41,6 +42,71 @@ const MIN_TERM_LENGTH: usize = 3;
 
 /// The canonical schema id of the exported view document.
 pub const VIEW_SCHEMA_ID: &str = "rhizoma-view/1";
+
+/// The legacy schema id the view reader still accepts (`jai-memory-view/1`).
+pub const LEGACY_VIEW_SCHEMA_ID: &str = "jai-memory-view/1";
+
+/// Compat note reconciling the audited Studio export route with the roadmap
+/// `/v1/export/view` path without removing the audited `/api/*` surface.
+pub const EXPORT_COMPAT_NOTE: &str = "the audited Studio export route is GET /api/export/view; \
+the roadmap's /v1/export/view is served as an additive alias returning the same rhizoma-view/1 \
+document, the legacy jai-memory-view/1 schema id stays accepted by the view reader, and no \
+audited /api/* route is removed";
+
+/// Whether `schema` is one of the accepted view schema ids.
+pub fn accepted_view_schema(schema: &str) -> bool {
+    schema == VIEW_SCHEMA_ID || schema == LEGACY_VIEW_SCHEMA_ID
+}
+
+/// The required keys of one exported view node (the GPUI reader contract).
+const REQUIRED_VIEW_NODE_KEYS: [&str; 12] = [
+    "id",
+    "kind",
+    "layer",
+    "state",
+    "title",
+    "content",
+    "salience",
+    "valence",
+    "confidence",
+    "valid_from",
+    "created",
+    "tags",
+];
+
+/// Validates a view document under both accepted schema ids (`rhizoma-view/1`
+/// and legacy `jai-memory-view/1`): schema id, `nodes` and `edges` arrays and
+/// the required node keys.
+pub fn validate_view_document(document: &Value) -> Result<(), String> {
+    let Some(object) = document.as_object() else {
+        return Err("view document must be a JSON object".to_string());
+    };
+    let Some(schema) = object.get("schema").and_then(Value::as_str) else {
+        return Err("view document must declare a schema id".to_string());
+    };
+    if !accepted_view_schema(schema) {
+        return Err(format!(
+            "unsupported view schema '{schema}': accepted schemas are {VIEW_SCHEMA_ID} and legacy {LEGACY_VIEW_SCHEMA_ID}"
+        ));
+    }
+    let Some(nodes) = object.get("nodes").and_then(Value::as_array) else {
+        return Err("view document must carry a nodes array".to_string());
+    };
+    if object.get("edges").and_then(Value::as_array).is_none() {
+        return Err("view document must carry an edges array".to_string());
+    }
+    for node in nodes {
+        let Some(node_object) = node.as_object() else {
+            return Err("every view node must be a JSON object".to_string());
+        };
+        for key in REQUIRED_VIEW_NODE_KEYS {
+            if !node_object.contains_key(key) {
+                return Err(format!("view node is missing required key '{key}'"));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// The audited `note_terms`: the 3+ character terms of `text`, folded,
 /// de-duplicated, stopword-filtered and sorted.
@@ -469,8 +535,9 @@ impl AppState {
         }
         let started = self.now().millis();
         let terms = note_terms(query);
-        let records = self.store().list(&RecordQuery::default())?;
-        let records: Vec<&MemoryRecord> = records
+        let stored_records = self.store().list(&RecordQuery::default())?;
+        let scanned_rows = stored_records.len();
+        let records: Vec<&MemoryRecord> = stored_records
             .iter()
             .filter(|record| is_active_record(record))
             .collect();
@@ -510,6 +577,7 @@ impl AppState {
                 scoring_ms,
             });
         }
+        let scored_candidates = candidates.len();
         let scoring_done = self.now().millis();
         candidates.sort_by(|left, right| {
             right
@@ -564,6 +632,46 @@ impl AppState {
             .retriever()
             .search(&SearchRequest::new(query).with_top_k(max_items));
 
+        // The redacted per-stage trace artifact: ids, scores, latency, counts
+        // and digests only; the query enters only as a digest.
+        let scoring_scores: Vec<(String, f64)> = candidates
+            .iter()
+            .map(|candidate| (candidate.id.clone(), candidate.score))
+            .collect();
+        let ranking_scores: Vec<(String, f64)> = candidates
+            .iter()
+            .take(returned)
+            .map(|candidate| (candidate.id.clone(), candidate.score))
+            .collect();
+        let mut trace = RetrievalTrace::new(query, false, self.has_semantic_provider());
+        trace
+            .stage(
+                TraceStageName::Candidates,
+                (candidates_done - started) as f64,
+                scanned_rows,
+                &[],
+            )
+            .stage(
+                TraceStageName::Scoring,
+                (scoring_done - candidates_done) as f64,
+                scored_candidates,
+                &scoring_scores,
+            )
+            .stage(
+                TraceStageName::Ranking,
+                (ranking_done - scoring_done) as f64,
+                returned,
+                &ranking_scores,
+            )
+            .count("matched", total as u64)
+            .count("returned", returned as u64)
+            .count("capped", u64::from(total > returned))
+            .digest("query", query);
+        let trace_value = serde_json::to_value(&trace).map_err(internal)?;
+        self.metrics().increment("retrieval_explanations_total", 1);
+        self.metrics().increment("retrieval_matched_total", total as u64);
+        self.metrics().record_digest("last_retrieval_query", query);
+
         Ok(json!({
             "query": query,
             "path": "keyword-only",
@@ -583,7 +691,19 @@ impl AppState {
             "plan_id": search.plan_trace.plan_id.to_string(),
             "plan_trace": serde_json::to_value(&search.plan_trace).map_err(internal)?,
             "degraded_reasons": serde_json::to_value(&search.degraded_reasons).map_err(internal)?,
+            "retrieval_trace": trace_value,
         }))
+    }
+
+    /// The redacted per-stage retrieval trace artifact for `query` (the same
+    /// artifact embedded in [`Self::retrieval_explain`]): ids, scores, latency,
+    /// counts and digests only.
+    pub fn retrieval_trace(&self, query: &str, max_items: usize) -> Result<Value, ServerError> {
+        let explain = self.retrieval_explain(query, max_items)?;
+        Ok(explain
+            .get("retrieval_trace")
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
     /// The validated `rhizoma-view/1` export document built from the stored

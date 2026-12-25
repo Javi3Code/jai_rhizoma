@@ -487,6 +487,10 @@ fn record_event(inner: &Arc<ServerInner>, method: &str, path: &str, status: u16)
     fields.insert("method".to_string(), method.to_string());
     fields.insert("path".to_string(), path.to_string());
     fields.insert("status".to_string(), status.to_string());
+    let metrics = inner.state.metrics();
+    metrics.increment("http_requests_total", 1);
+    metrics.increment(&format!("http_status_{status}"), 1);
+    metrics.record_digest("last_http_path", path);
     inner
         .state
         .observe(Level::Info, "rhizoma_server::http", "http.request", fields);

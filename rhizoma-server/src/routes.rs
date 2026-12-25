@@ -1,6 +1,11 @@
 //! The service-layer route table: every path and method maps onto one service
 //! call and one closed reply. The transport only parses the HTTP envelope,
 //! enforces the security gates and serializes the returned reply.
+//!
+//! **Export compatibility (FASE 8, ADR-012).** The audited Studio export route
+//! stays `/api/export/view`; the roadmap's `/v1/export/view` is served as an
+//! additive alias returning the same `rhizoma-view/1` document, and no audited
+//! `/api/*` route is removed (`studio::EXPORT_COMPAT_NOTE`).
 
 use rhizoma_domain::{AgentId, MemoryRecord};
 use rhizoma_storage::{AgentRow, EnvelopeAuditRow, SharePermission, ShareRow, WorkspaceRow};
@@ -346,7 +351,9 @@ pub fn dispatch_get(
         "/api/contradictions" => Ok(Reply::json(state.contradictions()?)),
         "/api/backups" => Ok(Reply::json(state.backups()?)),
         "/api/agent-network" => Ok(Reply::json(state.agent_network()?)),
-        "/api/export/view" => Ok(Reply::json(state.export_view()?)),
+        "/api/export/view" | "/v1/export/view" => Ok(Reply::json(state.export_view()?)),
+        "/api/metrics" => Ok(Reply::json(state.metrics_export())),
+        "/api/doctor" => Ok(Reply::json(state.doctor_report(facts)?)),
         "/api/retrieval-explain" => {
             let query = params.get("query").unwrap_or("");
             let max_items = bounded_int(
@@ -357,6 +364,17 @@ pub fn dispatch_get(
                 1,
             )?;
             Ok(Reply::json(state.retrieval_explain(query, max_items)?))
+        }
+        "/api/retrieval-trace" => {
+            let query = params.get("query").unwrap_or("");
+            let max_items = bounded_int(
+                params,
+                "max_items",
+                DEFAULT_EXPLAIN_MAX_ITEMS,
+                MAX_EXPLAIN_MAX_ITEMS,
+                1,
+            )?;
+            Ok(Reply::json(state.retrieval_trace(query, max_items)?))
         }
         "/api/gaia/status" => Ok(Reply::json(state.gaia_status_view()?)),
         "/api/gaia/review" => Ok(Reply::json(state.gaia_review_view()?)),

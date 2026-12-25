@@ -45,8 +45,10 @@
 //! `/api/graph`, `/api/episodes`, `/api/episodes/{id}`, `/api/timeline`,
 //! `/api/contradictions`, `/api/provenance/{id}`, `/api/backups`,
 //! `/api/agent-network`, `/api/gaia/status|review|quarantine|trace|decisions|comparison`,
-//! `/api/admin/gaia/preview`, `/api/retrieval-explain`, `/api/export/view`,
-//! `POST /api/admin/gaia/apply`, `POST /api/admin/gaia/restore`.
+//! `/api/admin/gaia/preview`, `/api/retrieval-explain`, `/api/retrieval-trace`,
+//! `/api/metrics`, `/api/doctor`, `/api/export/view` (plus the additive
+//! `/v1/export/view` alias), `POST /api/admin/gaia/apply`,
+//! `POST /api/admin/gaia/restore`.
 
 #![forbid(unsafe_code)]
 
@@ -57,6 +59,7 @@ pub mod gaia;
 pub mod guard;
 pub mod http;
 pub mod multi_agent;
+pub mod observability;
 pub mod params;
 pub mod routes;
 pub mod service;

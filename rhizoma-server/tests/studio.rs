@@ -518,3 +518,636 @@ fn export_view_builds_a_valid_rhizoma_view_document_from_the_records() {
         .expect("rec-a node");
     assert_eq!(rec_a["tags"], serde_json::json!(["ops"]));
 }
+
+#[test]
+fn all_fifteen_studio_views_answer_over_a_populated_store() {
+    let harness = Harness::read_only();
+    let mut first = episodic(
+        "ep-1",
+        "deployment runbook: blue-green rollback steps",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    );
+    first.tags.insert("ops".to_string());
+    harness.seed(&first);
+    let mut related = episodic(
+        "ep-2",
+        "gardening notes about tomatoes",
+        AGENT,
+        Scope::Global,
+        CREATED_MS + 1_000,
+    );
+    related.tags.insert("garden".to_string());
+    related.relations.push(
+        Relation::new(
+            mem_id("ep-2"),
+            mem_id("ep-1"),
+            RelationKind::Mentions,
+            0.75,
+            source(),
+        )
+        .expect("valid relation"),
+    );
+    harness.seed(&related);
+    harness
+        .state
+        .engine()
+        .invalidate(&agent(AGENT), &mem_id("ep-2"), ts(1_800_000_000_000))
+        .expect("invalidation succeeds");
+
+    let views: [(&str, &[&str]); 15] = [
+        (
+            "dashboard",
+            &[
+                "/api/stats",
+                "/api/system",
+                "/api/config",
+                "/api/episodes?limit=5",
+            ],
+        ),
+        ("episodes", &["/api/episodes", "/api/episodes/ep-1"]),
+        ("graph", &["/api/graph"]),
+        ("timeline", &["/api/timeline"]),
+        (
+            "search",
+            &["/api/search?query=deployment&top_k=10"],
+        ),
+        (
+            "why-retrieved",
+            &["/api/retrieval-explain?query=deployment&max_items=5"],
+        ),
+        ("provenance", &["/api/provenance/ep-1"]),
+        ("contradictions", &["/api/contradictions"]),
+        ("config", &["/api/config"]),
+        ("stats", &["/api/stats"]),
+        ("system", &["/api/system"]),
+        (
+            "gaia",
+            &[
+                "/api/gaia/status",
+                "/api/gaia/review",
+                "/api/gaia/quarantine",
+                "/api/gaia/trace",
+                "/api/gaia/decisions",
+                "/api/gaia/comparison?key=ep-1",
+            ],
+        ),
+        ("backups", &["/api/backups"]),
+        ("agent-network", &["/api/agent-network"]),
+        (
+            "context",
+            &["/api/context?query=deployment&max_tokens=200"],
+        ),
+    ];
+    assert_eq!(views.len(), 15, "the studio publishes fifteen views");
+
+    for (view, routes) in views {
+        for route in routes {
+            let response = harness.get(route);
+            assert_eq!(response.status, 200, "view {view} route {route}");
+            assert!(
+                response
+                    .header("content-type")
+                    .is_some_and(|value| value.starts_with("application/json")),
+                "view {view} route {route} answers JSON"
+            );
+            let payload = response.json();
+            assert!(
+                payload.is_object() || payload.is_array(),
+                "view {view} route {route} returns structured data"
+            );
+            assert!(
+                !payload.to_string().contains("no route:"),
+                "view {view} route {route} is routable"
+            );
+        }
+    }
+
+    let graph = harness.get("/api/graph").json();
+    assert_eq!(graph["nodes"].as_array().map(Vec::len), Some(2));
+    assert_eq!(graph["edges"].as_array().map(Vec::len), Some(1));
+    let contradictions = harness.get("/api/contradictions").json();
+    assert_eq!(contradictions.as_array().map(Vec::len), Some(1));
+    let agent_network = harness.get("/api/agent-network").json();
+    assert_eq!(agent_network["available"], true);
+    let gaia = harness.get("/api/gaia/status").json();
+    assert_eq!(gaia["available"], false);
+}
+
+#[test]
+fn episode_paging_filters_and_search_cover_the_explorer_over_a_populated_store() {
+    let harness = Harness::read_only();
+    for (index, (id, content, tag)) in [
+        ("ep-1", "deployment runbook", "ops"),
+        ("ep-2", "deployment checklist", "ops"),
+        ("ep-3", "gardening notes", "garden"),
+        ("ep-4", "deployment garden hybrid", "garden"),
+        ("ep-5", "unrelated ledger", ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut record = episodic(
+            id,
+            content,
+            AGENT,
+            Scope::Global,
+            CREATED_MS + (index as i64 * 1_000),
+        );
+        if !tag.is_empty() {
+            record.tags.insert(tag.to_string());
+        }
+        harness.seed(&record);
+    }
+
+    let rows = harness.get("/api/episodes?limit=2&offset=2").json();
+    let ids: Vec<&str> = rows
+        .as_array()
+        .expect("page rows")
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["ep-3", "ep-4"]);
+    assert!(rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row.get("content").is_none()));
+
+    let rows = harness.get("/api/episodes?q=deployment&tag=ops").json();
+    let ids: Vec<&str> = rows
+        .as_array()
+        .expect("filtered rows")
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["ep-1", "ep-2"]);
+
+    let rows = harness.get("/api/episodes?offset=10").json();
+    assert_eq!(rows, serde_json::json!([]));
+
+    let search = harness.get("/api/search?query=deployment&top_k=10").json();
+    let results = search["results"].as_array().expect("search results");
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|hit| hit["id"] != "ep-3"));
+    let scores: Vec<f64> = results
+        .iter()
+        .map(|hit| hit["hybrid_score"].as_f64().expect("hybrid score"))
+        .collect();
+    assert!(
+        scores.windows(2).all(|pair| pair[0] >= pair[1]),
+        "hybrid_score is the only ordering key: {scores:?}"
+    );
+}
+
+#[test]
+fn why_retrieved_answers_the_operator_question_and_carries_a_redacted_trace() {
+    let harness = Harness::read_only();
+    harness.seed(&episodic(
+        "rec-title",
+        "Deployment runbook alpha",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+    harness.seed(&episodic(
+        "rec-body",
+        "first line\nsecond line mentions deployment",
+        AGENT,
+        Scope::Global,
+        CREATED_MS + 1_000,
+    ));
+    harness.seed(&episodic(
+        "rec-other",
+        "gardening notes about tomatoes",
+        AGENT,
+        Scope::Global,
+        CREATED_MS + 2_000,
+    ));
+
+    let response = harness.get("/api/retrieval-explain?query=deployment&max_items=10");
+    assert_eq!(response.status, 200);
+    let payload = response.json();
+    assert_eq!(payload["path"], "keyword-only");
+    assert!(payload["disclosure"]
+        .as_str()
+        .is_some_and(|text| text.contains("keyword") && text.contains("smart_search")));
+    assert_eq!(payload["has_vectors"], false);
+    assert_eq!(payload["matched"], 2);
+    assert_eq!(payload["returned"], 2);
+    assert_eq!(payload["capped"], false);
+    assert!(payload["timing_ms"]["candidates"].is_number());
+    assert!(payload["timing_ms"]["scoring"].is_number());
+    assert!(payload["timing_ms"]["ranking"].is_number());
+    assert!(payload["plan_trace"]["rule_id"].is_string());
+    assert!(payload["plan_trace"]["strategies"].is_array());
+
+    let items = payload["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2);
+    let title_item = items
+        .iter()
+        .find(|item| item["id"] == "rec-title")
+        .expect("title match");
+    assert_eq!(title_item["rank"], 1);
+    assert_eq!(title_item["score"], 2.0);
+    assert_eq!(title_item["evidence"][0]["term"], "deployment");
+    assert_eq!(title_item["evidence"][0]["in_title"], true);
+    assert_eq!(title_item["evidence"][0]["in_content"], true);
+    let body_item = items
+        .iter()
+        .find(|item| item["id"] == "rec-body")
+        .expect("content match");
+    assert_eq!(body_item["rank"], 2);
+    assert_eq!(body_item["score"], 1.0);
+    assert_eq!(body_item["evidence"][0]["in_title"], false);
+    assert_eq!(body_item["evidence"][0]["in_content"], true);
+    assert_eq!(body_item["score_bar"], 0.5);
+
+    let trace = &payload["retrieval_trace"];
+    assert_eq!(trace["schema"], "rhizoma-trace/1");
+    assert!(trace["disclosure"]
+        .as_str()
+        .is_some_and(|text| text.contains("keyword-only")));
+    assert_eq!(trace["has_vectors"], false);
+    let stages = trace["stages"].as_array().expect("trace stages");
+    let names: Vec<&str> = stages
+        .iter()
+        .map(|stage| stage["stage"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["candidates", "scoring", "ranking"]);
+    for stage in stages {
+        assert!(stage["latency_ms"].as_f64().is_some_and(|ms| ms >= 0.0));
+        assert!(stage["count"].as_u64().is_some());
+        assert!(stage["scores"].is_array());
+    }
+    let scoring = stages
+        .iter()
+        .find(|stage| stage["stage"] == "scoring")
+        .expect("scoring stage");
+    assert!(scoring["scores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|score| score["id"] == "rec-body"));
+    assert_eq!(trace["counts"]["matched"], 2);
+    assert_eq!(trace["counts"]["returned"], 2);
+    assert_eq!(trace["counts"]["capped"], 0);
+    assert_eq!(
+        trace["query_digest"].as_str().map(str::len),
+        Some(16),
+        "the query is stored as a hex digest"
+    );
+
+    let rendered = trace.to_string();
+    for forbidden in [
+        "Deployment runbook alpha",
+        "first line",
+        "second line",
+        "gardening notes",
+        "tomatoes",
+        "deployment",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "the trace artifact leaked content {forbidden:?}: {rendered}"
+        );
+    }
+    assert!(trace.get("title").is_none());
+    assert!(trace.get("content").is_none());
+}
+
+#[test]
+fn retrieval_trace_route_returns_only_the_redacted_artifact_and_validates_bounds() {
+    let harness = Harness::read_only();
+    harness.seed(&episodic(
+        "rec-a",
+        "deployment runbook: blue-green rollback",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+
+    let response = harness.get("/api/retrieval-trace?query=deployment&max_items=5");
+    assert_eq!(response.status, 200);
+    let payload = response.json();
+    assert_eq!(payload["schema"], "rhizoma-trace/1");
+    assert!(payload["query_digest"].as_str().is_some_and(|digest| {
+        digest.len() == 16 && digest.chars().all(|ch| ch.is_ascii_hexdigit())
+    }));
+    assert_eq!(payload["has_vectors"], false);
+    assert!(payload["disclosure"]
+        .as_str()
+        .is_some_and(|text| text.contains("keyword-only")));
+    assert_eq!(payload["counts"]["matched"], 1);
+    assert_eq!(payload["counts"]["returned"], 1);
+    assert!(payload["stages"].as_array().is_some_and(|stages| stages.len() == 3));
+    assert!(payload.get("items").is_none());
+    assert!(payload.get("title").is_none());
+    assert!(payload.get("content").is_none());
+    let rendered = payload.to_string();
+    assert!(!rendered.contains("deployment runbook"));
+    assert!(!rendered.contains("blue-green"));
+
+    let missing = harness.get("/api/retrieval-trace");
+    assert_eq!(missing.status, 400);
+    assert_eq!(missing.error(), "missing query");
+
+    let zero = harness.get("/api/retrieval-trace?query=deployment&max_items=0");
+    assert_eq!(zero.status, 400);
+    assert_eq!(zero.error(), "max_items must be within 1..100, got 0");
+
+    let too_many = harness.get("/api/retrieval-trace?query=deployment&max_items=101");
+    assert_eq!(too_many.status, 400);
+    assert_eq!(too_many.error(), "max_items must be within 1..100, got 101");
+}
+
+#[test]
+fn retrieval_explain_caps_results_and_the_trace_records_the_capped_count() {
+    let harness = Harness::read_only();
+    for (index, id) in ["rec-a", "rec-b", "rec-c"].into_iter().enumerate() {
+        harness.seed(&episodic(
+            id,
+            "deployment runbook notes",
+            AGENT,
+            Scope::Global,
+            CREATED_MS + (index as i64 * 1_000),
+        ));
+    }
+
+    let payload = harness
+        .get("/api/retrieval-explain?query=deployment&max_items=1")
+        .json();
+    assert_eq!(payload["matched"], 3);
+    assert_eq!(payload["returned"], 1);
+    assert_eq!(payload["capped"], true);
+    assert_eq!(payload["items"].as_array().map(Vec::len), Some(1));
+    let trace = &payload["retrieval_trace"];
+    assert_eq!(trace["counts"]["matched"], 3);
+    assert_eq!(trace["counts"]["returned"], 1);
+    assert_eq!(trace["counts"]["capped"], 1);
+    let scoring = trace["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["stage"] == "scoring")
+        .expect("scoring stage");
+    assert_eq!(scoring["count"], 3);
+    let ranking = trace["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["stage"] == "ranking")
+        .expect("ranking stage");
+    assert_eq!(ranking["count"], 1);
+}
+
+#[test]
+fn metrics_route_exports_bounded_counts_and_digests_without_content() {
+    let harness = Harness::read_only();
+    harness.seed(&episodic(
+        "rec-secret",
+        "TOP-SECRET-RECORD-CONTENT-1234567890",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+
+    let first = harness.get("/api/stats");
+    assert_eq!(first.status, 200);
+    let query_response =
+        harness.get("/api/retrieval-explain?query=SECRETQUERYVALUE-abcdef123456");
+    assert_eq!(query_response.status, 200);
+
+    let response = harness.get("/api/metrics");
+    assert_eq!(response.status, 200);
+    let payload = response.json();
+    assert_eq!(payload["schema"], "rhizoma-metrics/1");
+    assert_eq!(payload["local_only"], true);
+    assert_eq!(payload["export_enabled"], false);
+    assert_eq!(payload["capacity"], 64);
+    assert!(payload["entries"].as_u64().is_some_and(|entries| entries <= 64));
+    assert!(payload["counts"]["http_requests_total"]
+        .as_u64()
+        .is_some_and(|count| count >= 2));
+    assert!(payload["counts"]["observability_events_total"]
+        .as_u64()
+        .is_some_and(|count| count >= 2));
+    assert!(payload["digests"]["last_http_path"]
+        .as_str()
+        .is_some_and(|digest| digest.len() == 16));
+    assert!(payload["digests"]["last_retrieval_query"]
+        .as_str()
+        .is_some_and(|digest| digest.len() == 16));
+
+    let rendered = response.body;
+    for forbidden in [
+        "TOP-SECRET-RECORD-CONTENT-1234567890",
+        "SECRETQUERYVALUE-abcdef123456",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "the metrics export leaked {forbidden:?}"
+        );
+    }
+}
+
+#[test]
+fn doctor_route_reports_local_only_redacted_diagnostics_and_store_counts() {
+    let harness = Harness::read_only();
+    harness.seed(&episodic(
+        "rec-a",
+        "DOCTOR-FORBIDDEN-CONTENT-0987654321",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+
+    let response = harness.get("/api/doctor");
+    assert_eq!(response.status, 200);
+    let payload = response.json();
+    assert_eq!(payload["schema"], "rhizoma-doctor/1");
+    assert_eq!(payload["ok"], true);
+    let observability = &payload["observability"];
+    assert_eq!(observability["local_only"], true);
+    assert_eq!(observability["export_enabled"], false);
+    assert_eq!(observability["redaction"], "by-construction");
+    assert_eq!(observability["exporter"], "none");
+    assert_eq!(observability["network"], "none");
+    assert_eq!(observability["max_field_bytes"], 512);
+    assert_eq!(observability["max_message_bytes"], 2048);
+
+    let checks = payload["checks"].as_array().expect("doctor checks");
+    let names: Vec<&str> = checks
+        .iter()
+        .map(|check| check["name"].as_str().unwrap())
+        .collect();
+    for required in [
+        "local_only",
+        "export_disabled",
+        "field_bound",
+        "message_bound",
+        "redaction",
+        "exporter",
+        "network",
+        "store_present",
+        "admin_gate",
+        "metrics_registry",
+        "retrieval_trace",
+    ] {
+        assert!(
+            names.contains(&required),
+            "doctor check {required} is present: {names:?}"
+        );
+    }
+    assert!(checks.iter().all(|check| check["ok"] == true));
+    assert_eq!(payload["store"]["rows"], 1);
+    assert_eq!(payload["store"]["schema_version"], 1);
+    assert_eq!(payload["store"]["present"], true);
+    assert_eq!(payload["routes"]["metrics"], "/api/metrics");
+    assert_eq!(payload["routes"]["doctor"], "/api/doctor");
+    assert_eq!(payload["routes"]["retrieval_trace"], "/api/retrieval-trace");
+
+    let rendered = response.body;
+    assert!(
+        !rendered.contains("DOCTOR-FORBIDDEN-CONTENT-0987654321"),
+        "doctor diagnostics leaked record content"
+    );
+}
+
+#[test]
+fn doctor_route_over_admin_session_discloses_admin_without_the_token() {
+    let harness = Harness::admin();
+    let token = harness.token().to_string();
+    harness.seed(&episodic(
+        "rec-a",
+        "deployment runbook",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+
+    let response = harness.get("/api/doctor");
+    assert_eq!(response.status, 200);
+    let payload = response.json();
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["server"]["read_only"], false);
+    assert_eq!(payload["server"]["methods"], serde_json::json!(["GET", "POST"]));
+    assert!(
+        !response.body.contains(&token),
+        "the admin token leaked through /api/doctor"
+    );
+    assert!(!response.body.contains("RHIZOMA_"));
+}
+
+#[test]
+fn export_view_emits_canonical_schema_and_v1_alias_matches_the_audited_route() {
+    let harness = Harness::read_only();
+    harness.seed(&episodic(
+        "rec-a",
+        "deployment runbook",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+
+    let audited = harness.get("/api/export/view");
+    assert_eq!(audited.status, 200);
+    let alias = harness.get("/v1/export/view");
+    assert_eq!(alias.status, 200, "the additive /v1/export/view alias is served");
+    let document = audited.json();
+    assert_eq!(document["schema"], "rhizoma-view/1");
+    assert_eq!(alias.json(), document, "both export routes return the same document");
+
+    let system = harness.get("/api/system").json();
+    let export = &system["export"];
+    assert_eq!(export["route"], "/api/export/view");
+    assert_eq!(export["alias"], "/v1/export/view");
+    assert_eq!(export["schema"], "rhizoma-view/1");
+    assert_eq!(export["legacy_schema_accepted"], "jai-memory-view/1");
+    let note = export["note"].as_str().expect("export compat note");
+    assert!(note.contains("/api/export/view"));
+    assert!(note.contains("/v1/export/view"));
+    assert!(note.contains("jai-memory-view/1"));
+    assert!(note.contains("rhizoma-view/1"));
+    assert!(note.contains("no audited /api/* route is removed"));
+}
+
+#[test]
+fn studio_views_over_an_empty_store_remain_honest() {
+    let harness = Harness::read_only();
+
+    for (path, expectation) in [
+        ("/api/episodes", serde_json::json!([])),
+        ("/api/timeline", serde_json::json!([])),
+        ("/api/contradictions", serde_json::json!([])),
+    ] {
+        let response = harness.get(path);
+        assert_eq!(response.status, 200, "{path}");
+        assert_eq!(response.json(), expectation, "{path}");
+    }
+    let graph = harness.get("/api/graph").json();
+    assert_eq!(graph["nodes"], serde_json::json!([]));
+    assert_eq!(graph["edges"], serde_json::json!([]));
+    let network = harness.get("/api/agent-network").json();
+    assert_eq!(network["available"], false);
+    assert!(network["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+    let provenance = harness.get("/api/provenance/absent").json();
+    assert_eq!(provenance["entries"], serde_json::json!([]));
+    assert!(provenance["memory"].is_null());
+    let export = harness.get("/api/export/view").json();
+    assert_eq!(export["schema"], "rhizoma-view/1");
+    assert_eq!(export["nodes"], serde_json::json!([]));
+    let explain = harness
+        .get("/api/retrieval-explain?query=deployment")
+        .json();
+    assert_eq!(explain["matched"], 0);
+    assert_eq!(explain["returned"], 0);
+    assert_eq!(explain["items"], serde_json::json!([]));
+    assert_eq!(explain["retrieval_trace"]["stages"].as_array().map(Vec::len), Some(3));
+    let doctor = harness.get("/api/doctor").json();
+    assert_eq!(doctor["ok"], true);
+    assert_eq!(doctor["store"]["rows"], 0);
+}
+
+#[test]
+fn new_observability_routes_answer_read_only_json() {
+    let harness = Harness::read_only();
+    harness.seed(&episodic(
+        "rec-a",
+        "deployment runbook",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+    for path in [
+        "/api/metrics",
+        "/api/doctor",
+        "/api/retrieval-trace?query=deployment",
+        "/v1/export/view",
+    ] {
+        let response = harness.get(path);
+        assert_eq!(response.status, 200, "{path}");
+        assert_eq!(
+            response.header("content-type"),
+            Some("application/json; charset=utf-8"),
+            "{path}"
+        );
+        assert!(response.header("cache-control") == Some("no-store"));
+    }
+}
+
+#[test]
+fn metrics_counts_are_deterministic_across_identical_request_sequences() {
+    let first = Harness::read_only();
+    let second = Harness::read_only();
+    for harness in [&first, &second] {
+        assert_eq!(harness.get("/api/stats").status, 200);
+        assert_eq!(harness.get("/api/export/view").status, 200);
+    }
+    let first_metrics = first.get("/api/metrics").json();
+    let second_metrics = second.get("/api/metrics").json();
+    assert_eq!(first_metrics, second_metrics);
+    assert_eq!(first_metrics["counts"]["http_requests_total"], 2);
+}
+

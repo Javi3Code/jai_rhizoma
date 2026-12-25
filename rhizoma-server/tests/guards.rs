@@ -6,8 +6,8 @@ mod common;
 
 use std::net::TcpStream;
 
-use common::{ADMIN_TOKEN, Harness};
-use rhizoma_domain::RecordQuery;
+use common::{ADMIN_TOKEN, AGENT, CREATED_MS, Harness, episodic};
+use rhizoma_domain::{RecordQuery, Scope};
 use rhizoma_server::{
     ADMIN_TOKEN_HEADER, GAIA_UNAVAILABLE_ADMIN_ERROR, LOOPBACK_CLIENT_ERROR,
     MAX_ADMIN_BODY_BYTES, READ_ONLY_REFUSAL_MESSAGE, Server, ServerConfig, ServerError,
@@ -439,3 +439,218 @@ fn admin_token_generation_produces_distinct_url_safe_tokens() {
     );
     assert!(first.len() >= 32, "token carries 256 bits of entropy");
 }
+#[test]
+fn read_only_default_refuses_writes_on_new_observability_and_v1_routes() {
+    let harness = Harness::read_only();
+
+    for path in [
+        "/api/metrics",
+        "/api/doctor",
+        "/api/retrieval-trace",
+        "/v1/export/view",
+    ] {
+        for method in ["POST", "PUT", "DELETE", "PATCH"] {
+            let response = harness.request_full(method, path, &[], "{}");
+            assert_eq!(response.status, 405, "{method} {path}");
+            assert_eq!(response.error(), READ_ONLY_REFUSAL_MESSAGE);
+            assert_eq!(response.header("allow"), Some("GET"));
+        }
+    }
+    assert_eq!(stored_rows(&harness), 0, "no refused write reached the store");
+}
+
+#[test]
+fn non_loopback_host_and_origin_are_refused_on_new_observability_routes() {
+    let harness = Harness::read_only();
+
+    for path in [
+        "/api/metrics",
+        "/api/doctor",
+        "/api/retrieval-trace?query=deployment",
+        "/v1/export/view",
+    ] {
+        let response =
+            harness.request_full("GET", path, &[("Host", "evil.example.com")], "");
+        assert_eq!(response.status, 403, "Host refusal for {path}");
+        assert_eq!(response.error(), LOOPBACK_CLIENT_ERROR);
+
+        let response = harness.request_full(
+            "GET",
+            path,
+            &[("Host", "127.0.0.1"), ("Origin", "http://evil.example.com")],
+            "",
+        );
+        assert_eq!(response.status, 403, "Origin refusal for {path}");
+        assert_eq!(response.error(), LOOPBACK_CLIENT_ERROR);
+    }
+}
+
+#[test]
+fn admin_token_never_leaks_through_new_observability_routes() {
+    let harness = Harness::admin();
+    let token = harness.token().to_string();
+    harness.seed(&episodic(
+        "rec-a",
+        "deployment runbook",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+
+    for path in [
+        "/",
+        "/api/system",
+        "/api/metrics",
+        "/api/doctor",
+        "/api/retrieval-trace?query=deployment",
+        "/v1/export/view",
+    ] {
+        let response = harness.get(path);
+        assert_eq!(response.status, 200, "{path}");
+        assert!(
+            !response.body.contains(&token),
+            "the admin token leaked through {path}"
+        );
+        assert!(
+            !response.body.contains("RHIZOMA_"),
+            "env names leaked through {path}"
+        );
+    }
+}
+
+#[test]
+fn admin_mode_refuses_a_bad_token_on_new_routes_before_the_allowlist() {
+    let harness = Harness::admin();
+    let before = stored_rows(&harness);
+
+    for path in ["/api/metrics", "/api/doctor", "/api/retrieval-trace"] {
+        let response = harness.request_full("POST", path, &[], "{}");
+        assert_eq!(response.status, 403, "POST {path} without token");
+        assert_eq!(
+            response.error(),
+            format!("admin mode requires the per-session token in the {ADMIN_TOKEN_HEADER} header")
+        );
+
+        let response = harness.request_full(
+            "POST",
+            path,
+            &[(ADMIN_TOKEN_HEADER, "wrong-token")],
+            "{}",
+        );
+        assert_eq!(response.status, 403, "POST {path} with a bad token");
+        assert_eq!(
+            response.error(),
+            format!("admin mode requires the per-session token in the {ADMIN_TOKEN_HEADER} header")
+        );
+    }
+    assert_eq!(stored_rows(&harness), before, "refused writes never touch the store");
+}
+
+#[test]
+fn admin_allowlist_refuses_new_observability_routes_even_with_a_valid_token() {
+    let harness = Harness::admin();
+    let headers = [(ADMIN_TOKEN_HEADER, harness.token())];
+
+    for path in [
+        "/api/metrics",
+        "/api/doctor",
+        "/api/retrieval-trace",
+        "/v1/export/view",
+    ] {
+        let response = harness.request_full("POST", path, &headers, "{}");
+        assert_eq!(response.status, 403, "POST {path}");
+        let error = response.error();
+        assert!(error.contains("not an allowlisted admin mutation"), "{path}: {error}");
+        assert!(error.contains("/api/admin/gaia/apply"));
+        assert!(error.contains("/api/admin/gaia/restore"));
+    }
+
+    for method in ["PUT", "DELETE", "PATCH"] {
+        for path in ["/api/metrics", "/api/doctor", "/v1/export/view"] {
+            let response = harness.request_full(method, path, &headers, "");
+            assert_eq!(response.status, 405, "{method} {path}");
+            assert_eq!(response.error(), READ_ONLY_REFUSAL_MESSAGE);
+        }
+    }
+}
+
+#[test]
+fn new_observability_routes_are_recorded_redacted_without_query_or_content() {
+    let harness = Harness::read_only();
+    let content = "sk-live-SECRETRECORDCONTENT1234567890";
+    harness.seed(&episodic(
+        "rec-secret",
+        content,
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+
+    for path in [
+        "/api/metrics",
+        "/api/doctor",
+        "/api/retrieval-trace?query=SUPERSECRETQUERYVALUE",
+        "/v1/export/view",
+    ] {
+        let response = harness.get(path);
+        assert_eq!(response.status, 200, "{path}");
+    }
+
+    let events = harness.sink.events();
+    assert!(!events.is_empty(), "requests are recorded through the observer");
+    let mut saw_paths: Vec<String> = Vec::new();
+    for event in &events {
+        let rendered = serde_json::to_string(event).expect("event serializes");
+        assert!(!rendered.contains("SUPERSECRETQUERYVALUE"), "query leaked: {rendered}");
+        assert!(!rendered.contains(content), "record content leaked: {rendered}");
+        assert!(!rendered.contains("SECRETRECORDCONTENT"), "content fragment leaked: {rendered}");
+        let path = event
+            .fields()
+            .get("path")
+            .map(String::as_str)
+            .unwrap_or("");
+        assert!(!path.contains('?'), "query strings are never recorded: {path}");
+        saw_paths.push(path.to_string());
+        assert!(event.fields().contains_key("method"));
+        assert!(event.fields().contains_key("status"));
+    }
+    for path in ["/api/metrics", "/api/doctor", "/api/retrieval-trace", "/v1/export/view"] {
+        assert!(
+            saw_paths.iter().any(|seen| seen == path),
+            "the request to {path} is recorded: {saw_paths:?}"
+        );
+    }
+}
+
+#[test]
+fn metrics_and_doctor_exports_never_record_the_request_query_or_content() {
+    let harness = Harness::admin();
+    harness.seed(&episodic(
+        "rec-a",
+        "ADMIN-CONTENT-NEVER-IN-DIAGNOSTICS-1234567890",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+    let token = harness.token().to_string();
+
+    let explain = harness.get("/api/retrieval-explain?query=SECRETOPERATORQUERY");
+    assert_eq!(explain.status, 200);
+    let trace = harness.get("/api/retrieval-trace?query=SECRETOPERATORQUERY");
+    assert_eq!(trace.status, 200);
+    let metrics = harness.get("/api/metrics");
+    assert_eq!(metrics.status, 200);
+    let doctor = harness.get("/api/doctor");
+    assert_eq!(doctor.status, 200);
+
+    for body in [&metrics.body, &doctor.body] {
+        assert!(!body.contains("ADMIN-CONTENT-NEVER-IN-DIAGNOSTICS-1234567890"));
+        assert!(!body.contains("SECRETOPERATORQUERY"));
+        assert!(!body.contains(&token));
+    }
+    let trace_body = &trace.body;
+    assert!(!trace_body.contains("ADMIN-CONTENT-NEVER-IN-DIAGNOSTICS-1234567890"));
+    assert!(!trace_body.contains("SECRETOPERATORQUERY"));
+    assert!(!trace_body.contains(&token));
+}
+

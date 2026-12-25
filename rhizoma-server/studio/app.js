@@ -616,7 +616,9 @@ const views = {
       '<p class="muted">' + esc(report.admin && report.admin.note) + "</p>";
   },
   async system() {
-    const report = await api("/api/system");
+    const [report, metrics, doctor] = await Promise.all([
+      api("/api/system"), api("/api/metrics"), api("/api/doctor")
+    ]);
     const adminEnabled = !!(report.admin && report.admin.enabled);
     const adminPanel = adminEnabled
       ? '<p class="muted">admin mode is ON for this session: the host printed a random ' +
@@ -647,6 +649,23 @@ const views = {
       '<p class="muted">' + esc(report.recovery && report.recovery.bundles) +
       " bundle(s); " + esc(report.recovery && report.recovery.note) + "</p>" +
       "<h3>server</h3>" + kvTable(Object.entries(report.server || {})) +
+      "<h3>observability diagnostics</h3>" +
+      '<p class="muted">redaction is by-construction: observability events are redacted ' +
+      "before storage or emission; diagnostics and traces carry counts, ids and digests only.</p>" +
+      kvTable(Object.entries(report.observability || {})) +
+      kvTable(Object.entries(doctor.observability || {})) +
+      '<p class="muted">' + esc(doctor.disclosure) + "</p>" +
+      "<h3>doctor checks</h3>" +
+      table(["name", "ok", "detail"], doctor.checks || [], (check) =>
+        "<tr><td>" + esc(check.name) + "</td><td>" + esc(check.ok) + "</td><td>" +
+        esc(check.detail) + "</td></tr>") +
+      "<h3>metrics export</h3>" +
+      '<p class="muted">' + esc(metrics.disclosure) + "</p>" +
+      kvTable([["schema", metrics.schema], ["local_only", metrics.local_only],
+        ["export_enabled", metrics.export_enabled], ["capacity", metrics.capacity],
+        ["entries", metrics.entries], ["dropped", metrics.dropped]]) +
+      "<h3>counts</h3>" + kvTable(Object.entries(metrics.counts || {})) +
+      "<h3>digests</h3>" + kvTable(Object.entries(metrics.digests || {})) +
       "<h3>admin mode</h3>" + adminPanel;
   },
   async gaia() {
@@ -980,6 +999,8 @@ function wireView(name, focus) {
       if (!query) return;
       try {
         const report = await api("/api/retrieval-explain?query=" + encodeURIComponent(query));
+        const trace = report.retrieval_trace || {};
+        const planTrace = report.plan_trace || {};
         target.innerHTML =
           '<p class="muted">' + esc(report.disclosure) + "</p>" +
           '<p class="muted">' + esc(report.vector_disclosure) + "</p>" +
@@ -994,7 +1015,18 @@ function wireView(name, focus) {
               esc(item.score) + "</td><td>" + scoreBar(item.score_bar) + "</td><td>" +
               esc((item.evidence || []).map((e) => e.term + ":" + e.score +
                 (e.in_title ? " (title)" : "") + (e.in_content ? " (content)" : ""))
-                .join(", ")) + "</td><td>" + esc(item.timing_ms.scoring) + "</td></tr>");
+                .join(", ")) + "</td><td>" + esc(item.timing_ms.scoring) + "</td></tr>") +
+          "<h4>retrieval trace (ids, scores, latency and digests only)</h4>" +
+          '<p class="muted">trace schema: ' + esc(trace.schema) +
+          " - query digest: " + esc(trace.query_digest) +
+          " - disclosure: " + esc(trace.disclosure) + "</p>" +
+          table(["stage", "latency_ms", "count", "scores"], trace.stages || [],
+            (stage) => "<tr><td>" + esc(stage.stage) + "</td><td>" +
+              esc(stage.latency_ms) + "</td><td>" + esc(stage.count) + "</td><td>" +
+              esc((stage.scores || []).map((s) => s.id + ":" + s.score).join(", ")) +
+              "</td></tr>") +
+          '<p class="muted">plan trace: ' + esc(planTrace.rule_id || "") +
+          " - strategies: " + esc((planTrace.strategies || []).join(", ")) + "</p>";
       } catch (error) {
         target.innerHTML = '<p class="error">' + esc(error.message) + "</p>";
       }

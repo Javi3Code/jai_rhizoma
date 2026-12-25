@@ -26,5 +26,9 @@ thiserror = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[[bench]]
+name = "studio_bench"
+harness = false
+
 [lints.cargo]
 unused_dependencies = "allow"

@@ -24,7 +24,7 @@ use rhizoma_domain::{
 use rhizoma_memory::MemoryEngine;
 use rhizoma_vector::{VectorEntry, exact_scan};
 use rhizoma_observability::{
-    Event, Level, NoopSink, ObservabilityConfig, Observer, ObserverHandle,
+    Event, Level, MetricsRegistry, NoopSink, ObservabilityConfig, Observer, ObserverHandle,
 };
 use rhizoma_retrieval::{
     Candidate, CandidateRequest, Capabilities, Embedder, GraphProvider, RecordProvider, RecordSet,
@@ -429,6 +429,7 @@ pub struct AppState {
     settings: RhizomaSettings,
     clock: Arc<dyn Clock>,
     observer: ObserverHandle,
+    metrics: Arc<MetricsRegistry>,
     providers: RetrievalProviders,
     selector: RulePlanSelector,
     context: ContextAssembler,
@@ -520,6 +521,7 @@ impl AppState {
             settings: parts.settings,
             clock: parts.clock,
             observer: parts.observer,
+            metrics: Arc::new(MetricsRegistry::default()),
             providers: parts.providers,
             selector: RulePlanSelector::new(),
             context: ContextAssembler::default(),
@@ -561,6 +563,11 @@ impl AppState {
     /// The observability handle the surfaces record through.
     pub fn observer(&self) -> &ObserverHandle {
         &self.observer
+    }
+
+    /// The bounded local metrics registry: counts and digests only.
+    pub fn metrics(&self) -> &Arc<MetricsRegistry> {
+        &self.metrics
     }
 
     /// The local agent identity the loopback server acts as.
@@ -621,6 +628,9 @@ impl AppState {
         fields: BTreeMap<String, String>,
     ) {
         let timestamp_ms = u64::try_from(self.clock.now().millis()).unwrap_or(0);
+        self.metrics.increment("observability_events_total", 1);
+        self.metrics.record_digest("last_event_target", target);
+        self.metrics.record_digest("last_event_message", message);
         let event = Event::new(level, target, message, fields, timestamp_ms);
         self.observer.record(&event);
     }

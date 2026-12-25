@@ -256,6 +256,19 @@ impl AppState {
             },
             "server": server_facts_json(facts),
             "admin": facts.admin,
+            "observability": {
+                "local_only": self.observer().is_local_only(),
+                "export_enabled": self.observer().export_enabled(),
+                "route": "/api/doctor",
+                "metrics_route": "/api/metrics",
+            },
+            "export": {
+                "route": "/api/export/view",
+                "alias": "/v1/export/view",
+                "schema": crate::studio::VIEW_SCHEMA_ID,
+                "legacy_schema_accepted": crate::studio::LEGACY_VIEW_SCHEMA_ID,
+                "note": crate::studio::EXPORT_COMPAT_NOTE,
+            },
         }))
     }
 
@@ -694,7 +707,7 @@ impl AppState {
     }
 }
 
-fn server_facts_json(facts: &ServerFacts) -> Value {
+pub(crate) fn server_facts_json(facts: &ServerFacts) -> Value {
     let admin = facts.admin.enabled;
     json!({
         "host": facts.host,

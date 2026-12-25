@@ -456,3 +456,106 @@ fn admin_token_header_name_is_the_audited_one() {
     let js = studio_assets::app_js();
     assert!(js.contains("\"X-Rhizoma-Admin-Token\""));
 }
+#[test]
+fn served_bundle_is_byte_identical_across_requests_and_harnesses() {
+    let first = Harness::read_only();
+    let second = Harness::read_only();
+    for (path, expected) in [
+        ("/", studio_assets::index_html()),
+        ("/studio/app.js", studio_assets::app_js()),
+        ("/studio/styles.css", studio_assets::styles_css()),
+    ] {
+        let one = first.get(path);
+        let again = first.get(path);
+        let other = second.get(path);
+        assert_eq!(one.status, 200, "{path}");
+        assert_eq!(one.body, expected, "{path} serves the compiled-in bytes");
+        assert_eq!(one.body, again.body, "{path} is byte-identical on repeat");
+        assert_eq!(one.body, other.body, "{path} is byte-identical across harnesses");
+    }
+}
+
+#[test]
+fn bundle_size_is_reported_and_every_view_has_a_render_function() {
+    let assets = studio_assets::assets();
+    assert_eq!(assets.len(), studio_assets::ASSET_COUNT);
+    let total: usize = assets.iter().map(|asset| asset.body.len()).sum();
+    assert!(total > 10_000, "the shipped bundle carries the real page ({total} bytes)");
+    assert!(total < 512 * 1024, "the shipped bundle stays lightweight ({total} bytes)");
+
+    let html = studio_assets::index_html();
+    let js = studio_assets::app_js();
+    let mut views: Vec<String> = Vec::new();
+    let mut cursor = 0_usize;
+    while let Some(offset) = html[cursor..].find("data-view=\"") {
+        let start = cursor + offset + "data-view=\"".len();
+        let end = start + html[start..].find('"').expect("closed data-view attribute");
+        let view = html[start..end].to_string();
+        if !views.contains(&view) {
+            views.push(view);
+        }
+        cursor = end;
+    }
+    assert_eq!(views.len(), 15, "the navigation publishes exactly fifteen views: {views:?}");
+    for view in &views {
+        let marker = if view.contains('-') {
+            format!("async \"{view}\"()")
+        } else {
+            format!("async {view}()")
+        };
+        assert!(
+            js.contains(&marker),
+            "the bundle renders the {view} view with {marker}"
+        );
+    }
+}
+
+#[test]
+fn new_observability_routes_are_referenced_in_the_bundle() {
+    let html = studio_assets::index_html();
+    let js = studio_assets::app_js();
+    assert!(js.contains("/api/metrics"), "the bundle reads the metrics export");
+    assert!(js.contains("/api/doctor"), "the bundle reads the doctor diagnostics");
+    assert!(html.contains("href=\"/api/metrics\""), "noscript exposes /api/metrics");
+    assert!(html.contains("href=\"/api/doctor\""), "noscript exposes /api/doctor");
+    assert!(js.contains("report.retrieval_trace"), "why-retrieved reads the trace artifact");
+    assert!(js.contains("trace.stages"), "why-retrieved renders the per-stage trace");
+
+    let harness = Harness::read_only();
+    for path in ["/api/metrics", "/api/doctor"] {
+        let response = harness.get(path);
+        assert_eq!(response.status, 200, "the frontend route {path} exists");
+        assert!(response.json().is_object());
+    }
+}
+
+#[test]
+fn why_retrieved_panel_renders_the_redacted_trace_artifact() {
+    let js = studio_assets::app_js();
+    assert!(js.contains("report.retrieval_trace"));
+    assert!(js.contains("trace.schema"));
+    assert!(js.contains("trace.query_digest"));
+    assert!(js.contains("trace.stages"));
+    assert!(js.contains("stage.latency_ms"));
+    assert!(js.contains("stage.count"));
+    assert!(js.contains("report.plan_trace"));
+    assert!(js.contains("report.disclosure"));
+    assert!(js.contains("item.evidence"));
+    // The trace panel never claims to show raw record content.
+    assert!(js.contains("ids, scores, latency and digests only"));
+}
+
+#[test]
+fn system_view_renders_metrics_and_doctor_diagnostics() {
+    let js = studio_assets::app_js();
+    assert!(js.contains("api(\"/api/metrics\")"));
+    assert!(js.contains("api(\"/api/doctor\")"));
+    assert!(js.contains("observability diagnostics"));
+    assert!(js.contains("doctor checks"));
+    assert!(js.contains("metrics export"));
+    assert!(js.contains("report.observability"));
+    assert!(js.contains("local_only"));
+    assert!(js.contains("export_enabled"));
+    assert!(js.contains("by-construction"));
+}
+
