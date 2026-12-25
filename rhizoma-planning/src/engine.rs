@@ -1,7 +1,10 @@
-//! The planning engine entry point (T1 skeleton: the gate only).
+//! The planning engine entry point (the gated action surface).
 //!
-//! The planning cycle itself is T2+; T1 ships the opt-in gate so the crate is
-//! inert by default and refuses loudly until the engine is approved.
+//! `run` is the engine's action entry point and stays behind the opt-in gate:
+//! it refuses loudly until the engine is approved. The T2 typed plan model
+//! ([`crate::plan`]) is pure value construction and pure validation and is
+//! deliberately **not** gated; the planning cycle itself lands behind this
+//! gate in T3+.
 
 use crate::config::PlanningConfig;
 use crate::error::PlanningResult;
@@ -33,7 +36,7 @@ impl PlanningEngine {
     /// [`crate::error::PlanningError::Disabled`] until the opt-in is approved.
     pub fn run(&self) -> PlanningResult<()> {
         self.config.require_enabled()?;
-        // T2+ implements the planning cycle behind this gate.
+        // T3+ implements the planning cycle behind this gate.
         Ok(())
     }
 }
