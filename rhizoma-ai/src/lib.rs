@@ -29,12 +29,19 @@
 //! bounded std-only HTTP/1.1 client for loopback plain HTTP; an `https://`
 //! endpoint or a non-loopback host is refused loudly, and the remote tier's TLS
 //! transport is an opt-in build choice outside this crate's default features.
+//!
+//! **The local-model tier (FASE 6).** The non-default `local-inference` feature
+//! adds [`local_inference`]: `ProviderKind::LocalInProcess`, formalised on the
+//! local loopback proxy, consent-gated, CPU-first and keyless — still zero new
+//! crates, and the default build stays byte-identical without it.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod deterministic;
 pub mod error;
+#[cfg(feature = "local-inference")]
+pub mod local_inference;
 pub mod loopback;
 pub mod models;
 pub mod provider;
@@ -53,6 +60,14 @@ pub use deterministic::{
     PassthroughReranker, RULE_ENTITY_EXTRACTOR_NAME, RuleEntityExtractor, ExtractiveCompleter,
 };
 pub use error::{ProviderError, ProviderResult, degradation_of};
+#[cfg(feature = "local-inference")]
+pub use local_inference::{
+    DEFAULT_LOCAL_EMBED_MODEL, DEFAULT_LOCAL_RERANK_MODEL, DEFAULT_MAX_BATCH, DEFAULT_MAX_DOCUMENTS,
+    GPU_DETECTION_STATUS, GPU_OPT_IN_EMBED_MODEL, GpuDetection, LOCAL_ARTIFACT_SIZE_UNKNOWN,
+    LOCAL_INFERENCE_NAME, LOCAL_MODEL_SOURCE, LocalInferenceConfig, LocalInferenceProvider,
+    LocalModelSpec, MODEL_DIGEST_EMBED_CPU, MODEL_DIGEST_EMBED_GPU, MODEL_DIGEST_RERANK_CPU,
+    ModelPlacement, TierResolution, known_local_models, local_model_spec, resolve_tier,
+};
 pub use loopback::{LoopbackProvider, MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_STATUS_EXCERPT};
 pub use models::{
     AUTOMATIC_DOWNLOADS, AcquisitionDecision, ConsentRecord, ConsentRegistry, ConsentStatus,

@@ -42,6 +42,15 @@ pub enum ProviderError {
         /// What timed out.
         detail: String,
     },
+    /// The call carried more work than the configured per-call budget allows.
+    /// Refused before any socket is opened, never truncated silently.
+    #[error("provider `{capability}` exceeded its per-call budget: {detail}")]
+    BudgetExceeded {
+        /// Capability whose budget was exceeded.
+        capability: CapabilityKind,
+        /// Which budget was exceeded and by how much.
+        detail: String,
+    },
     /// The connection failed before a complete response was read.
     #[error("provider `{capability}` transport failed: {detail}")]
     Transport {
@@ -129,6 +138,7 @@ impl ProviderError {
             Self::MissingCredential { capability, .. }
             | Self::LocalOnlyViolation { capability, .. }
             | Self::Timeout { capability, .. }
+            | Self::BudgetExceeded { capability, .. }
             | Self::Transport { capability, .. }
             | Self::Status { capability, .. }
             | Self::MalformedResponse { capability, .. }
@@ -143,12 +153,14 @@ impl ProviderError {
 
     /// The closed degradation reason this error reports. A missing credential
     /// means the semantic provider is absent (the keyword path answers, the
-    /// audited `no_semantic_provider` reason); every other failure maps to
+    /// audited `no_semantic_provider` reason); an exhausted per-call budget
+    /// reports `llm_budget_exhausted`; every other failure maps to
     /// `provider_error`.
     #[must_use]
     pub fn degraded_reason(&self) -> DegradedReason {
         match self {
             Self::MissingCredential { .. } => DegradedReason::NoSemanticProvider,
+            Self::BudgetExceeded { .. } => DegradedReason::LlmBudgetExhausted,
             _ => DegradedReason::ProviderError,
         }
     }

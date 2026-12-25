@@ -103,6 +103,22 @@ fn every_error() -> Vec<(ProviderError, DegradedReason, CapabilityKind)> {
             CapabilityKind::Embed,
         ),
         (
+            ProviderError::BudgetExceeded {
+                capability: CapabilityKind::Embed,
+                detail: "3 texts > 2 per call".to_string(),
+            },
+            DegradedReason::LlmBudgetExhausted,
+            CapabilityKind::Embed,
+        ),
+        (
+            ProviderError::BudgetExceeded {
+                capability: CapabilityKind::Rerank,
+                detail: "9 documents > 8 per call".to_string(),
+            },
+            DegradedReason::LlmBudgetExhausted,
+            CapabilityKind::Rerank,
+        ),
+        (
             ProviderError::ConsentRequired {
                 model_id: "qwen3-embedding".to_string(),
             },

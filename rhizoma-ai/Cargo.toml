@@ -10,5 +10,12 @@ rhizoma-domain = { path = "../rhizoma-domain" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[features]
+# The default build carries no ML runtime and no HTTP crate (ADR-003, ADR-009).
+default = []
+# FASE 6 local-model tier: formalises the local loopback proxy as
+# `ProviderKind::LocalInProcess`, consent-gated and CPU-first. Zero new crates.
+local-inference = []
+
 [lints.cargo]
 unused_dependencies = "allow"
