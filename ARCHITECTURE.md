@@ -4,13 +4,17 @@ This document describes the Rust workspace as it exists at HEAD `2c764fb` on `fe
 Every claim is checkable in the cited file; anything not yet executed is marked `[pending]`.
 `docs/` is local-only material (git-ignored); references into it are marked local-only.
 
-## 1. Workspace DAG (18 members)
+## 1. Workspace DAG (19 members)
 
 Root `Cargo.toml`: `resolver = "3"`, `edition = "2024"`, `rust-version = "1.85"`, committed
 `Cargo.lock`. `gpui-memory-view` and `fuzz` are excluded from the workspace (standalone
-packages). The DAG is enforced by the policy test `rhizoma-domain/tests/workspace_dag.rs`,
-which parses every manifest with a dependency-free TOML reader and fails on cycles, on
-dependencies outside the allowed set, and on heavy crates at non-designated sites.
+packages). The policy test `rhizoma-domain/tests/workspace_dag.rs` parses every manifest with
+a dependency-free TOML reader and enforces acyclicity of the internal dependency graph, the
+zero-internal-dependency crates (`rhizoma-domain`, `rhizoma-observability`), the heavy-crate
+designated sites, path-dependency resolution to declared workspace members and the
+member/`default-members` correspondence; it does not check a per-crate allowed-edge list.
+The crate-to-crate edge table below is documentation — record new internal edges there when
+you add them.
 
 Internal dependency edges (from each crate's `Cargo.toml`):
 
@@ -31,6 +35,7 @@ Internal dependency edges (from each crate's `Cargo.toml`):
 | `rhizoma-context` | domain, observability, retrieval, memory, intelligence |
 | `rhizoma-sync` | domain, observability, memory, storage |
 | `rhizoma-consolidation` | domain, observability, memory, retrieval, intelligence, ai |
+| `rhizoma-planning` | domain, intelligence, memory |
 | `rhizoma-server` | domain, observability, storage, temporal, index, vector, graph, intelligence, ai, memory, retrieval, context, consolidation |
 | `rhizoma-mcp` | domain, observability, server, retrieval, context, memory, storage |
 | `rhizoma-cli` | domain, observability, server, storage |
