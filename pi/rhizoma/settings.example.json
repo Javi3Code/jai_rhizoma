@@ -11,6 +11,8 @@
   "rerankModel": "Qwen3-Reranker-0.6B",
   "keywordIndex": null,
   "engramBound": null,
+  "ledgerEnabled": false,
+  "ledgerPath": null,
   "outputGuardrail": null,
   "modelPlacement": null,
   "rhizomaMode": null,
