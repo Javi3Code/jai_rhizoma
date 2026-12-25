@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rhizoma Studio</title>
+<link rel="stylesheet" href="/studio/styles.css">
+</head>
+<body>
+<header>
+  <h1>Rhizoma Studio</h1>
+  <p>read-only local view over stored memory &mdash; loopback only, offline, GET only</p>
+  <p>Studio is a read-only memory inspector: it cannot edit memories, resolve contradictions, restore backups, modify relations or agent memory.</p>
+  <p>Gaia review, plan approval, quarantine restore and before/after comparison live behind an opt-in admin mode: a per-session random token in the X-Rhizoma-Admin-Token header, never default; without it every write is refused.</p>
+  <div class="toolbar">
+    <label><input type="checkbox" id="live-refresh"> live refresh (every 5s)</label>
+    <a id="export-view" class="detail-link" href="/api/export/view" download="rhizoma-view-1.json">export view (rhizoma-view/1 JSON)</a>
+    <span id="last-updated" class="muted"></span>
+  </div>
+</header>
+<nav id="nav">
+  <button data-view="dashboard">dashboard</button>
+  <button data-view="episodes">episodes</button>
+  <button data-view="graph">graph</button>
+  <button data-view="timeline">timeline</button>
+  <button data-view="search">search</button>
+  <button data-view="why-retrieved">why retrieved</button>
+  <button data-view="provenance">provenance</button>
+  <button data-view="contradictions">contradictions</button>
+  <button data-view="config">config</button>
+  <button data-view="stats">stats</button>
+  <button data-view="system">system</button>
+  <button data-view="gaia">gaia</button>
+  <button data-view="backups">backups</button>
+  <button data-view="agent-network">agent network</button>
+  <button data-view="context">context</button>
+</nav>
+<main id="view"><p class="muted">loading&hellip;</p></main>
+<noscript>
+  <p class="muted">JavaScript is disabled: the read-only API stays reachable directly.</p>
+  <ul>
+    <li><a href="/api/stats">/api/stats</a></li>
+    <li><a href="/api/system">/api/system</a></li>
+    <li><a href="/api/config">/api/config</a></li>
+    <li><a href="/api/episodes">/api/episodes</a></li>
+    <li><a href="/api/graph">/api/graph</a></li>
+    <li><a href="/api/timeline">/api/timeline</a></li>
+    <li><a href="/api/contradictions">/api/contradictions</a></li>
+    <li><a href="/api/export/view">/api/export/view</a></li>
+    <li><a href="/api/metrics">/api/metrics</a></li>
+    <li><a href="/api/doctor">/api/doctor</a></li>
+  </ul>
+</noscript>
+<script src="/studio/app.js"></script>
+</body>
+</html>

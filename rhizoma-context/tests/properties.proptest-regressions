@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 555734d64584c2e9e0544bde1554ee79885242f1f9f68e4d960b317492b2de04 # shrinks to items = [ContextItem { id: Some(MemoryId("doc-0")), title: "T0", content: "0", score: 8.861222776102133e-16, trust: 0.0, timestamp_ms: Some(0), pinned: true, kind: Some("episode"), layer: None, source: None, source_ids: [], tags: ["ops"] }], budget = 0

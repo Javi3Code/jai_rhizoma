@@ -1,0 +1,152 @@
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+
+use common::{agent, id, record, ts};
+use rhizoma_storage::{Store as CanonicalStore, StoreConfig};
+use rhizoma_sync::{FieldName, Replica};
+use tempfile::tempdir;
+
+fn store(dir: &std::path::Path, name: &str) -> CanonicalStore {
+    CanonicalStore::open(dir.join(name), StoreConfig::default()).expect("open canonical store")
+}
+
+fn write_export(dir: &std::path::Path, name: &str, replica: &Replica) -> PathBuf {
+    let path = dir.join(name);
+    let payload = replica.export_oplog_json().expect("export op log");
+    fs::write(&path, payload).expect("write exported op log");
+    path
+}
+
+fn read_export(path: &PathBuf) -> String {
+    fs::read_to_string(path).expect("read exported op log")
+}
+
+#[test]
+fn two_replicas_exchange_op_logs_over_files_and_converge_with_conflict_records() {
+    let root = tempdir().unwrap();
+    let mail = root.path().join("mail");
+    let data_a = root.path().join("replica-a");
+    let data_b = root.path().join("replica-b");
+    fs::create_dir_all(&mail).unwrap();
+    fs::create_dir_all(&data_a).unwrap();
+    fs::create_dir_all(&data_b).unwrap();
+
+    let mut a = Replica::open(agent("agent:a"), store(&data_a, "rhizoma.db")).unwrap();
+    let mut b = Replica::open(agent("agent:b"), store(&data_b, "rhizoma.db")).unwrap();
+
+    // Replica A seeds two records and mails its op log to B.
+    a.create_record(record("rec-1", "base-one"), ts(1_000)).unwrap();
+    a.create_record(record("rec-2", "base-two"), ts(1_001)).unwrap();
+    a.add_tag(&id("rec-1"), "t0", ts(1_002)).unwrap();
+    let a1 = write_export(&mail, "a-round1.json", &a);
+    assert!(a1.is_file());
+
+    // B applies A's round-1 export, then both write concurrently.
+    let report = b.import_oplog_json(&read_export(&a1)).unwrap();
+    assert!(report.duplicates == 0 && report.applied > 0);
+    assert!(b.materialize(&id("rec-1")).unwrap().is_some());
+
+    a.set_field(
+        &id("rec-1"),
+        FieldName::Content,
+        serde_json::json!("A-edit"),
+        ts(1_010),
+    )
+    .unwrap();
+    b.set_field(
+        &id("rec-1"),
+        FieldName::Content,
+        serde_json::json!("B-edit"),
+        ts(1_011),
+    )
+    .unwrap();
+    b.add_tag(&id("rec-2"), "tagB", ts(1_012)).unwrap();
+    b.create_record(record("rec-3", "from-b"), ts(1_013)).unwrap();
+    a.add_tag(&id("rec-1"), "tagA", ts(1_014)).unwrap();
+
+    let a2 = write_export(&mail, "a-round2.json", &a);
+    let b1 = write_export(&mail, "b-round1.json", &b);
+
+    let a_import = a.import_oplog_json(&read_export(&b1)).unwrap();
+    let b_import = b.import_oplog_json(&read_export(&a2)).unwrap();
+    assert!(a_import.applied > 0);
+    assert!(b_import.applied > 0);
+
+    // Both replicas converge: same materialized records and conflict records.
+    for key in ["rec-1", "rec-2", "rec-3"] {
+        let ma = a.materialize(&id(key)).unwrap().expect("record survives on A");
+        let mb = b.materialize(&id(key)).unwrap().expect("record survives on B");
+        assert_eq!(ma, mb, "materialized record {key} must converge");
+    }
+    assert_eq!(a.conflicts(), b.conflicts(), "conflict records must converge");
+    let conflicts = a.conflicts_for(&id("rec-1"));
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].field, FieldName::Content);
+    assert_eq!(conflicts[0].versions.len(), 2);
+    let mut values: Vec<String> = conflicts[0]
+        .versions
+        .iter()
+        .map(|v| v.value.as_str().unwrap_or_default().to_string())
+        .collect();
+    values.sort();
+    assert_eq!(values, vec!["A-edit".to_string(), "B-edit".to_string()]);
+
+    let rec1 = a.materialize(&id("rec-1")).unwrap().unwrap();
+    assert!(rec1.tags.contains("t0") && rec1.tags.contains("tagA"));
+    let rec2 = a.materialize(&id("rec-2")).unwrap().unwrap();
+    assert!(rec2.tags.contains("tagB"));
+
+    // Additive persistence: each replica's own store holds its oplog and the
+    // converged conflict row with both sources; the record tables are untouched.
+    for replica in [&a, &b] {
+        let canonical = replica.store().expect("store attached");
+        assert!(canonical.oplog_len().unwrap() > 0, "oplog rows persisted");
+        let rows = canonical.conflicts(Some("rec-1")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].versions_json.contains("A-edit"));
+        assert!(rows[0].versions_json.contains("B-edit"));
+    }
+    let before_records_a = a.store().unwrap().verify().unwrap().checked_records;
+    let before_records_b = b.store().unwrap().verify().unwrap().checked_records;
+    assert_eq!(before_records_a, 0, "sync tables do not fabricate records rows");
+    assert_eq!(before_records_b, 0);
+
+    // Compaction on A prunes its persisted oplog; reopening A still converges.
+    let expected_a_state = a.state().clone();
+    let expected_a_conflicts = a.conflicts();
+    let expected_a_rec1 = a.materialize(&id("rec-1")).unwrap();
+    a.compact_store().unwrap();
+    assert_eq!(a.store().unwrap().oplog_len().unwrap(), 0);
+    drop(a);
+
+    let reopened_a = Replica::open(agent("agent:a"), store(&data_a, "rhizoma.db")).unwrap();
+    assert_eq!(reopened_a.state(), &expected_a_state);
+    assert_eq!(reopened_a.conflicts(), expected_a_conflicts);
+    assert_eq!(reopened_a.materialize(&id("rec-1")).unwrap(), expected_a_rec1);
+}
+
+#[test]
+fn full_op_log_files_enable_a_third_replica_to_catch_up_without_loss() {
+    let root = tempdir().unwrap();
+    let mail = root.path().join("mail");
+    fs::create_dir_all(&mail).unwrap();
+
+    let mut a = Replica::new(agent("agent:a"));
+    let mut b = Replica::new(agent("agent:b"));
+    a.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
+    b.import_oplog_json(&a.export_oplog_json().unwrap()).unwrap();
+    a.set_field(&id("rec-1"), FieldName::Importance, serde_json::json!(0.3), ts(1_010)).unwrap();
+    b.set_field(&id("rec-1"), FieldName::Confidence, serde_json::json!(0.7), ts(1_011)).unwrap();
+    let a_file = write_export(&mail, "a.json", &a);
+    let b_file = write_export(&mail, "b.json", &b);
+    a.import_oplog_json(&read_export(&b_file)).unwrap();
+    b.import_oplog_json(&read_export(&a_file)).unwrap();
+
+    let mut c = Replica::new(agent("agent:c"));
+    c.import_oplog_json(&read_export(&a_file)).unwrap();
+    c.import_oplog_json(&read_export(&b_file)).unwrap();
+    assert_eq!(c.state(), a.state(), "a full-log catch-up reaches the same state");
+    assert_eq!(c.materialize(&id("rec-1")).unwrap(), a.materialize(&id("rec-1")).unwrap());
+}

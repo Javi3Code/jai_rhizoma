@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7af35dcec002cbb015956343fea48ceb97e75005a25c2641b1ad73690d39c84d # shrinks to scores = []
+cc 3bb1bdefaa5ddd09da5518273a01ee36616cf45e2fee0a377c9c2ddba445bc15 # shrinks to lexical = None, vector = None, graph = None, temporal = None, weights = (0.0, 0.0, 0.0, 0.0)
+cc 5bf2d46f24192aafce695fe455ec535b977db9c8f151470a266898bfaed2845c # shrinks to steps = [], learning_rate = 0.01, max_delta = 0.0
+cc 5e4f6b4abc5c85bb1c7d29b14c94ec1bb97dcef4366b7ba247f81de215d641c6 # shrinks to observations = [], raw = 0.0, n_bins = 1
+cc 2625ac831677cc9e97e0be0377b6fb3ff19e0f60b98404733d9f195ac9360054 # shrinks to base = None, age = None
+cc 81215c174ee55327f26f024aecad5c76a5c3c472eb80fa5f09446693499a4c44 # shrinks to earlier = "", later = ""
+cc 5811bbee1b2750105cbe940bfbdc3450109cfe7133b8b6b4873d01bf00f3de79 # shrinks to base = 0.0, age = 0, half_life = 1, confidence = 0.0, degree = 0, boost = 0.0
