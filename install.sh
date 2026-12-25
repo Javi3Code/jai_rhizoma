@@ -21,14 +21,24 @@
 #                                    or $CARGO_TARGET_DIR/release when set)
 #   ./install.sh --prefix <dir>      install into <dir> (default ~/.local/bin)
 #   ./install.sh --dry-run           show what would change, touch nothing
+#   ./install.sh --extensions        opt-in: after the binaries, sync the Rust-era
+#                                    Pi/Gentle Shell extension from pi/rhizoma/ into
+#                                    ~/.pi/agent/extensions/rhizoma and
+#                                    ~/.gentle-shell/agent/extensions/rhizoma
+#                                    atomically (idempotent; never writes settings,
+#                                    skills, the Engram DB or Gaia state)
+#   ./install.sh --gentle-shell      alias of --extensions
 #   ./install.sh --check             report the installed binaries' paths, kinds
-#                                    and versions, plus the release build state;
-#                                    never builds, installs or modifies anything
+#                                    and versions, the release build state and the
+#                                    extension state; never builds, installs or
+#                                    modifies anything
 #   ./install.sh --uninstall         remove ONLY the Rust binaries symlinks this
 #                                    installer installed, and restore any backed-up
-#                                    Python-era shim; never touches settings,
-#                                    extensions, skills, the Engram DB, Gaia
-#                                    state, Rust stores or the Python source
+#                                    Python-era shim; also remove ONLY extension
+#                                    copies this installer installed (foreign files
+#                                    are backed up/restored); never touches
+#                                    settings, skills, the Engram DB, Gaia state,
+#                                    Rust stores or the Python source
 #   ./install.sh --help              this text
 #
 # What a (re)install does:
@@ -55,19 +65,28 @@
 #   4. the install is recorded in $XDG_DATA_HOME/rhizoma2/installer/manifest.tsv
 #      (name, path, sha256, version, shim backup path, timestamp) — that record
 #      is what `--check` reports and what `--uninstall` uses.
+#   5. with --extensions (or --gentle-shell), pi/rhizoma/ is synced into
+#      ~/.pi/agent/extensions/rhizoma and ~/.gentle-shell/agent/extensions/rhizoma
+#      file by file, atomically; a previous file this installer recorded is
+#      replaced, an identical file is left unchanged, and any foreign file is
+#      backed up into $XDG_DATA_HOME/rhizoma2/installer-backups/<UTC timestamp>/
+#      extensions/<host>/ before being replaced. Ownership is recorded in
+#      $XDG_DATA_HOME/rhizoma2/installer/extensions-manifest.tsv.
 #
 # Report format: one line per item with its action verb (created, updated,
 # unchanged, backed-up, kept, removed, skipped, conflict) and a final summary
 # line. Exit 0 on success, 1 on a conflict or failure, 2 on a usage refusal.
 # Nothing here needs root, and nothing outside the prefix,
-# $XDG_DATA_HOME/rhizoma2/ and the repository's own target directory is
-# written. No credential, settings file or memory store is read or printed.
+# $XDG_DATA_HOME/rhizoma2/, the repository's own target directory and (with
+# --extensions) the two host extension directories is written. No credential,
+# settings file or memory store is read or printed.
 #
-# --uninstall removes only what the manifest records (the Rust binaries or
-# symlinks this installer put in place) and restores a backed-up Python shim
-# when one was saved. Your settings file, Pi/Gentle Shell extensions, agent
-# skills, the Engram database, Gaia state, the Rust stores and the Python
-# source tree are never deleted; the backup directory is retained.
+# --uninstall removes only what the manifests record (the Rust binaries or
+# symlinks this installer put in place, and any extension copy this installer
+# installed) and restores a backed-up Python shim or backed-up foreign
+# extension file when one was saved. Your settings file, agent skills, the
+# Engram database, Gaia state, the Rust stores and the Python source tree are
+# never deleted; the backup directory is retained.
 # HELP_END
 
 set -euo pipefail
@@ -86,6 +105,8 @@ DOCS_README="$REPO_ROOT/docs/deployment/README.md"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 STATE_DIR="$DATA_HOME/rhizoma2/installer"
 MANIFEST="$STATE_DIR/manifest.tsv"
+EXT_SRC="$REPO_ROOT/pi/rhizoma"
+EXT_MANIFEST="$STATE_DIR/extensions-manifest.tsv"
 BACKUP_ROOT="$DATA_HOME/rhizoma2/installer-backups"
 DEFAULT_PREFIX="$HOME/.local/bin"
 
@@ -94,6 +115,7 @@ UNINSTALL=0
 CHECK=0
 NO_BUILD=0
 ONLINE=0
+EXT=0
 PREFIX="$DEFAULT_PREFIX"
 PREFIX_FLAG=0
 
@@ -106,6 +128,7 @@ while [ "$#" -gt 0 ]; do
     --check) CHECK=1 ;;
     --no-build) NO_BUILD=1 ;;
     --allow-online-fetch) ONLINE=1 ;;
+    --extensions|--gentle-shell) EXT=1 ;;
     --prefix)
       [ "$#" -ge 2 ] || usage_error "--prefix requires a directory argument"
       PREFIX="$2"; PREFIX_FLAG=1; shift
@@ -272,6 +295,433 @@ manifest_drop() { # name
   mv -f "$tmp" "$MANIFEST"
 }
 
+# --- extension manifest and sync helpers ---------------------------------------
+# Tab-separated extension records, one per installed file:
+#   extinstall <host> <relpath> <path> <sha256> <backup-path|-> <installed-at>
+# The manifest is the ownership record for the host extension copies: --check
+# reads it and --uninstall removes only what it records while the content still
+# matches the recorded sha256.
+
+ext_hosts() {
+  printf 'pi\t%s\n' "$HOME/.pi/agent/extensions/rhizoma"
+  printf 'gentle-shell\t%s\n' "$HOME/.gentle-shell/agent/extensions/rhizoma"
+}
+
+ext_host_dir() { # host
+  case "$1" in
+    pi) printf '%s' "$HOME/.pi/agent/extensions/rhizoma" ;;
+    gentle-shell) printf '%s' "$HOME/.gentle-shell/agent/extensions/rhizoma" ;;
+    *) return 1 ;;
+  esac
+}
+
+ext_manifest_entries() {
+  if [ -f "$EXT_MANIFEST" ]; then
+    grep -v '^#' "$EXT_MANIFEST" 2>/dev/null || true
+  fi
+}
+
+ext_manifest_entry() { # host relpath
+  ext_manifest_entries | awk -F'\t' -v h="$1" -v r="$2" \
+    '$1 == "extinstall" && $2 == h && $3 == r { line = $0 } END { if (line != "") print line }'
+}
+
+ext_manifest_put() { # host relpath path sha backup
+  [ "$DRY" = 1 ] && return 0
+  local tmp="$EXT_MANIFEST.tmp.$$"
+  mkdir -p "$STATE_DIR"
+  {
+    printf '# rhizoma-installer-extensions-manifest v1\n'
+    ext_manifest_entries | awk -F'\t' -v h="$1" -v r="$2" \
+      '!($1 == "extinstall" && $2 == h && $3 == r)'
+    printf 'extinstall\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$NOW"
+  } > "$tmp"
+  mv -f "$tmp" "$EXT_MANIFEST"
+}
+
+ext_manifest_drop() { # host relpath
+  [ "$DRY" = 1 ] && return 0
+  [ -f "$EXT_MANIFEST" ] || return 0
+  local tmp="$EXT_MANIFEST.tmp.$$"
+  mkdir -p "$STATE_DIR"
+  {
+    printf '# rhizoma-installer-extensions-manifest v1\n'
+    ext_manifest_entries | awk -F'\t' -v h="$1" -v r="$2" \
+      '!($1 == "extinstall" && $2 == h && $3 == r)'
+  } > "$tmp"
+  mv -f "$tmp" "$EXT_MANIFEST"
+}
+
+ext_source_files() {
+  [ -d "$EXT_SRC" ] || return 0
+  (cd "$EXT_SRC" && find . -type f ! -name '.DS_Store' | LC_ALL=C sort | sed 's|^\./||')
+}
+
+ext_plan_action() { # host relpath -> create|unchanged-own|unchanged-foreign|update-own|replace-foreign|conflict
+  local host="$1" rel="$2" src="$EXT_SRC/$rel" dir dst entry h src_h
+  dir="$(ext_host_dir "$host")"
+  dst="$dir/$rel"
+  if [ -L "$dst" ]; then printf 'replace-foreign'; return 0; fi
+  if [ -e "$dst" ] && [ ! -f "$dst" ]; then printf 'conflict'; return 0; fi
+  if [ -f "$dst" ]; then
+    src_h="$(file_hash "$src")"
+    h="$(file_hash "$dst")"
+    entry="$(ext_manifest_entry "$host" "$rel")"
+    if [ "$h" = "$src_h" ]; then
+      if [ -n "$entry" ] && [ "$(mfield "$entry" 4)" = "$dst" ] && [ "$(mfield "$entry" 5)" = "$h" ]; then
+        printf 'unchanged-own'
+      else
+        printf 'unchanged-foreign'
+      fi
+    else
+      if [ -n "$entry" ] && [ "$(mfield "$entry" 4)" = "$dst" ] && [ "$(mfield "$entry" 5)" = "$h" ]; then
+        printf 'update-own'
+      else
+        printf 'replace-foreign'
+      fi
+    fi
+    return 0
+  fi
+  printf 'create'
+}
+
+backup_extension_file() { # host relpath src
+  local host="$1" rel="$2" src="$3" stamp dir dest
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  dir="$BACKUP_ROOT/$stamp/extensions/$host"
+  dest="$dir/$rel"
+  mkdir -p "$(dirname "$dest")"
+  cp -pP "$src" "$dest"
+  printf '%s' "$dest"
+}
+
+install_file_atomic() { # src dst
+  local src="$1" dst="$2" tmp
+  mkdir -p "$(dirname "$dst")"
+  tmp="$dst.rhizoma-tmp.$$"
+  if ! cp "$src" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$dst"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+ext_preflight() {
+  [ -d "$EXT_SRC" ] || {
+    echo "error: extension source missing: $EXT_SRC" >&2
+    exit 1
+  }
+  local files conflict_list host dir rel action conflict_path
+  files="$(ext_source_files)"
+  if [ -z "$files" ]; then
+    echo "error: extension source has no files: $EXT_SRC" >&2
+    exit 1
+  fi
+  conflict_list=""
+  while IFS=$'\t' read -r host dir; do
+    [ -n "$host" ] || continue
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      action="$(ext_plan_action "$host" "$rel")"
+      if [ "$action" = "conflict" ]; then
+        conflict_list="${conflict_list}${dir}/${rel}"$'\n'
+      fi
+    done <<EOF_FILES
+$files
+EOF_FILES
+  done <<EOF_HOSTS
+$(ext_hosts)
+EOF_HOSTS
+  if [ -n "$conflict_list" ]; then
+    while IFS= read -r conflict_path; do
+      [ -n "$conflict_path" ] || continue
+      say "  conflict $conflict_path (unexpected file type at an extension target — left untouched)"
+      conflicts=$((conflicts + 1))
+    done <<EOF_CONFLICTS
+$conflict_list
+EOF_CONFLICTS
+    say "  no file was changed: an extension target is not a regular file (move it away and retry)"
+    summary
+    exit 1
+  fi
+}
+
+sync_extensions() {
+  say ""
+  say "extensions : sync $EXT_SRC -> host extension dirs (--extensions)"
+  local files host dir rel src dst action entry mbackup h backup
+  local e_type e_host e_rel e_path e_sha e_backup e_ts hcur
+  files="$(ext_source_files)"
+  while IFS=$'\t' read -r host dir; do
+    [ -n "$host" ] || continue
+    say "host       : $host -> $dir"
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      src="$EXT_SRC/$rel"
+      dst="$dir/$rel"
+      action="$(ext_plan_action "$host" "$rel")"
+      entry="$(ext_manifest_entry "$host" "$rel")"
+      mbackup="-"
+      if [ -n "$entry" ]; then
+        mbackup="$(mfield "$entry" 6)"
+        [ -n "$mbackup" ] || mbackup="-"
+      fi
+      case "$action" in
+        create)
+          if [ "$DRY" = 1 ]; then
+            say "  would create $dst (extension file from $src)"
+          else
+            if ! install_file_atomic "$src" "$dst"; then
+              echo "error: could not install extension file $dst from $src" >&2
+              exit 1
+            fi
+            h="$(file_hash "$dst")"
+            ext_manifest_put "$host" "$rel" "$dst" "$h" "-"
+            say "  created $dst (extension file from $src)"
+          fi
+          created=$((created + 1))
+          ;;
+        unchanged-own)
+          if [ "$DRY" = 1 ]; then
+            say "  would keep $dst (unchanged: installed extension file)"
+          else
+            say "  unchanged $dst (installed extension file)"
+          fi
+          unchanged=$((unchanged + 1))
+          ;;
+        unchanged-foreign)
+          if [ "$DRY" = 1 ]; then
+            say "  would keep $dst (unchanged: identical to source; not recorded as installer-owned)"
+          else
+            say "  unchanged $dst (identical to source; not recorded as installer-owned)"
+          fi
+          unchanged=$((unchanged + 1))
+          ;;
+        update-own)
+          if [ "$DRY" = 1 ]; then
+            say "  would update $dst (previous extension file installed by this installer)"
+          else
+            if ! install_file_atomic "$src" "$dst"; then
+              echo "error: could not install extension file $dst from $src" >&2
+              exit 1
+            fi
+            h="$(file_hash "$dst")"
+            ext_manifest_put "$host" "$rel" "$dst" "$h" "$mbackup"
+            say "  updated $dst (extension file from $src)"
+          fi
+          updated=$((updated + 1))
+          ;;
+        replace-foreign)
+          if [ "$DRY" = 1 ]; then
+            say "  would back up the existing foreign file $dst into $BACKUP_ROOT/<timestamp>/extensions/$host/$rel"
+            say "  would update $dst (extension file from $src)"
+          else
+            if ! backup="$(backup_extension_file "$host" "$rel" "$dst")"; then
+              echo "error: could not back up foreign extension file $dst; nothing was changed for it" >&2
+              exit 1
+            fi
+            if ! install_file_atomic "$src" "$dst"; then
+              echo "error: could not install extension file $dst from $src" >&2
+              exit 1
+            fi
+            h="$(file_hash "$dst")"
+            ext_manifest_put "$host" "$rel" "$dst" "$h" "$backup"
+            say "  backed-up $dst -> $backup"
+            say "  updated $dst (extension file from $src; the previous foreign file is kept in the backup)"
+          fi
+          backed_up=$((backed_up + 1))
+          updated=$((updated + 1))
+          ;;
+        *)
+          say "  conflict $dst (unexpected state — left untouched)"
+          conflicts=$((conflicts + 1))
+          ;;
+      esac
+    done <<EOF_FILES
+$files
+EOF_FILES
+
+    while IFS=$'\t' read -r e_type e_host e_rel e_path e_sha e_backup e_ts; do
+      [ "$e_type" = "extinstall" ] || continue
+      [ "$e_host" = "$host" ] || continue
+      if printf '%s\n' "$files" | grep -Fxq "$e_rel"; then
+        continue
+      fi
+      [ -n "$e_path" ] || continue
+      if [ ! -e "$e_path" ] && [ ! -L "$e_path" ]; then
+        if [ "$DRY" = 1 ]; then
+          say "  would drop the manifest entry for stale $e_path"
+        else
+          ext_manifest_drop "$host" "$e_rel"
+        fi
+        skipped=$((skipped + 1))
+        continue
+      fi
+      if [ -f "$e_path" ] && [ "$(file_hash "$e_path")" = "$e_sha" ]; then
+        if [ "$DRY" = 1 ]; then
+          say "  would remove stale $e_path (extension file installed by this installer)"
+        else
+          rm -f "$e_path"
+          say "  removed stale $e_path (extension file installed by this installer)"
+          ext_manifest_drop "$host" "$e_rel"
+        fi
+        removed=$((removed + 1))
+      else
+        say "  kept $e_path (stale source file differs from what this installer installed — left untouched)"
+        kept=$((kept + 1))
+      fi
+    done <<EOF_EXT_ENTRIES
+$(ext_manifest_entries)
+EOF_EXT_ENTRIES
+  done <<EOF_HOSTS
+$(ext_hosts)
+EOF_HOSTS
+}
+
+uninstall_extensions() {
+  local entries e_type e_host e_rel e_path e_sha e_backup e_ts kind hcur state_gone backup host dir
+  entries="$(ext_manifest_entries)"
+  [ -n "$entries" ] || return 0
+  say ""
+  say "extensions: removing only the extension copies this installer installed (manifest-recorded)"
+  say "manifest   : $EXT_MANIFEST"
+  while IFS=$'\t' read -r e_type e_host e_rel e_path e_sha e_backup e_ts; do
+    [ "$e_type" = "extinstall" ] || continue
+    [ -n "$e_path" ] || continue
+    backup="$e_backup"
+    [ -n "$backup" ] || backup="-"
+    kind="$(file_kind "$e_path")"
+    state_gone=0
+    case "$kind" in
+      absent)
+        say "  already absent $e_path"
+        state_gone=1
+        skipped=$((skipped + 1))
+        ;;
+      file)
+        hcur="$(file_hash "$e_path")"
+        if [ "$hcur" = "$e_sha" ]; then
+          if [ "$DRY" = 1 ]; then
+            say "  would remove $e_path (extension file installed by this installer)"
+          else
+            rm -f "$e_path"
+            say "  removed $e_path (extension file installed by this installer)"
+          fi
+          removed=$((removed + 1))
+          state_gone=1
+        else
+          say "  kept $e_path (content differs from what this installer installed — left untouched)"
+          say "        (recorded sha256 $(short_hash "$e_sha"), current $(short_hash "$hcur"))"
+          kept=$((kept + 1))
+        fi
+        ;;
+      *)
+        say "  kept $e_path (unexpected file type — left untouched)"
+        kept=$((kept + 1))
+        ;;
+    esac
+    if [ "$state_gone" = 1 ]; then
+      if [ "$backup" != "-" ] && [ -e "$backup" ]; then
+        if [ "$DRY" = 1 ]; then
+          say "  would restore $backup -> $e_path (backup retained)"
+        else
+          mkdir -p "$(dirname "$e_path")"
+          cp -pP "$backup" "$e_path"
+          say "  restored $e_path from $backup (backup retained)"
+        fi
+        restored=$((restored + 1))
+      fi
+      if [ "$DRY" = 1 ]; then
+        say "  would drop the extension manifest entry for $e_host/$e_rel"
+      else
+        ext_manifest_drop "$e_host" "$e_rel"
+      fi
+    fi
+  done <<EOF_EXT_ENTRIES
+$entries
+EOF_EXT_ENTRIES
+
+  while IFS=$'\t' read -r host dir; do
+    [ -n "$host" ] || continue
+    if [ -d "$dir" ] && [ -z "$(ls -A "$dir" 2>/dev/null)" ]; then
+      if [ "$DRY" = 1 ]; then
+        say "  would remove empty directory $dir"
+      else
+        rmdir "$dir" 2>/dev/null || true
+        say "  removed empty directory $dir"
+      fi
+    fi
+  done <<EOF_HOSTS
+$(ext_hosts)
+EOF_HOSTS
+}
+
+do_check_extensions() {
+  local files host dir rel src dst kind entry h src_h
+  local synced=0 missing=0 stale=0 foreign=0 unmanaged=0
+  local hs hm hstale hforeign hunmanaged
+  files="$(ext_source_files)"
+  say "extensions  : pi/rhizoma -> host extension dirs (opt-in: --extensions / --gentle-shell)"
+  if [ ! -d "$EXT_SRC" ]; then
+    say "  source     : $EXT_SRC (missing)"
+  else
+    say "  source     : $EXT_SRC (present, $(printf '%s\n' "$files" | grep -c .) files)"
+  fi
+  while IFS=$'\t' read -r host dir; do
+    [ -n "$host" ] || continue
+    hs=0; hm=0; hstale=0; hforeign=0; hunmanaged=0
+    if [ -z "$files" ]; then
+      say "  $host: $dir — missing source files"
+      continue
+    fi
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      src="$EXT_SRC/$rel"
+      dst="$dir/$rel"
+      entry="$(ext_manifest_entry "$host" "$rel")"
+      kind="$(file_kind "$dst")"
+      if [ "$kind" = "absent" ]; then
+        hm=$((hm + 1)); missing=$((missing + 1))
+      elif [ "$kind" = "file" ]; then
+        src_h="$(file_hash "$src")"
+        h="$(file_hash "$dst")"
+        if [ "$h" = "$src_h" ]; then
+          if [ -n "$entry" ] && [ "$(mfield "$entry" 4)" = "$dst" ] && [ "$(mfield "$entry" 5)" = "$h" ]; then
+            hs=$((hs + 1)); synced=$((synced + 1))
+          else
+            hunmanaged=$((hunmanaged + 1)); unmanaged=$((unmanaged + 1))
+          fi
+        else
+          if [ -n "$entry" ] && [ "$(mfield "$entry" 4)" = "$dst" ] && [ "$(mfield "$entry" 5)" = "$h" ]; then
+            hstale=$((hstale + 1)); stale=$((stale + 1))
+          else
+            hforeign=$((hforeign + 1)); foreign=$((foreign + 1))
+          fi
+        fi
+      else
+        hforeign=$((hforeign + 1)); foreign=$((foreign + 1))
+      fi
+    done <<EOF_FILES
+$files
+EOF_FILES
+    if [ "$hm" -eq "$(printf '%s\n' "$files" | grep -c .)" ]; then
+      printf '  %-12s: %s — not installed\n' "$host" "$dir"
+    elif [ "$hstale" -eq 0 ] && [ "$hforeign" -eq 0 ] && [ "$hunmanaged" -eq 0 ] && [ "$hm" -eq 0 ]; then
+      printf '  %-12s: %s — installed (in sync: %s files)\n' "$host" "$dir" "$hs"
+    else
+      printf '  %-12s: %s — DRIFT (synced=%s missing=%s stale=%s foreign=%s unmanaged=%s)\n' \
+        "$host" "$dir" "$hs" "$hm" "$hstale" "$hforeign" "$hunmanaged"
+    fi
+  done <<EOF_HOSTS
+$(ext_hosts)
+EOF_HOSTS
+  say "  files      : synced=$synced missing=$missing stale=$stale foreign=$foreign unmanaged=$unmanaged"
+  say "  manifest   : $EXT_MANIFEST ($( [ -f "$EXT_MANIFEST" ] && printf 'present' || printf 'absent' ))"
+}
+
 # --- the release build ---------------------------------------------------------
 
 build_release() {
@@ -429,6 +879,10 @@ do_install() {
     exit 1
   fi
 
+  if [ "$EXT" = 1 ]; then
+    ext_preflight
+  fi
+
   say "install: $PREFIX"
   version="$(package_version)"
   for name in $BINARIES; do
@@ -529,15 +983,30 @@ do_install() {
     esac
   done
 
+  if [ "$EXT" = 1 ]; then
+    sync_extensions
+  fi
+
   summary
   if [ "$conflicts" -gt 0 ] || [ "$failures" -gt 0 ]; then
     exit 1
   fi
-  say ""
-  say "done. The Rust binaries are installed in $PREFIX."
-  say "The Python system is untouched and still available: settings, Pi/Gentle Shell"
-  say "extensions, agent skills, the Engram DB, Gaia state and $REPO_ROOT/src were"
-  say "neither read nor modified by this installer."
+  if [ "$EXT" = 1 ]; then
+    say ""
+    say "done. The Rust binaries are installed in $PREFIX and the extension is synced to:"
+    say "  - $HOME/.pi/agent/extensions/rhizoma"
+    say "  - $HOME/.gentle-shell/agent/extensions/rhizoma"
+    say "User settings ($HOME/.pi/agent/*.json), agent skills, the Engram DB and Gaia"
+    say "state were neither read nor modified by this installer."
+    say "rhizoma-mcp is not installed by this installer: place target/release/rhizoma-mcp"
+    say "on PATH (for example ~/.local/bin/rhizoma-mcp) or set mcpBinary in settings."
+  else
+    say ""
+    say "done. The Rust binaries are installed in $PREFIX."
+    say "The Python system is untouched and still available: settings, Pi/Gentle Shell"
+    say "extensions, agent skills, the Engram DB, Gaia state and $REPO_ROOT/src were"
+    say "neither read nor modified by this installer."
+  fi
   say ""
   say "Next:"
   say "  - if $PREFIX is not on your PATH, add it"
@@ -654,10 +1123,20 @@ do_uninstall() {
     fi
   done
 
+  local had_ext=0
+  if [ -n "$(ext_manifest_entries)" ]; then
+    had_ext=1
+  fi
+  uninstall_extensions
+
   say ""
   say "kept user state (never touched by this installer):"
   say "  settings    : $HOME/.pi/agent/rhizoma.json"
-  say "  extensions  : $HOME/.pi/agent/extensions/rhizoma"
+  if [ "$had_ext" = 1 ]; then
+    say "  extensions  : $HOME/.pi/agent/extensions/rhizoma (installer-owned copies removed above; foreign files kept)"
+  else
+    say "  extensions  : $HOME/.pi/agent/extensions/rhizoma"
+  fi
   say "  skills      : $HOME/.agents/skills"
   say "  Engram DB   : $HOME/.engram/engram.db"
   say "  Gaia state  : $HOME/.local/share/rhizoma"
@@ -757,6 +1236,8 @@ do_check() {
   done
   say ""
   say "summary: present=$present rust=$rust shims=$shims foreign=$foreign missing=$missing manifest=$( [ -f "$MANIFEST" ] && printf 'present' || printf 'absent' ) conflicts=$conflicts"
+  say ""
+  do_check_extensions
   exit 0
 }
 

@@ -76,6 +76,28 @@ credentials or user memory. G10 was executed 2026-12-25 under owner decision; th
 transition state was removed from the repository and the host, reversible via the retained
 backup. `./install.sh --check` is read-only and post-retirement reports rust=2, conflicts=0.
 
+## Gentle Shell + Engram extension (Rust era)
+
+The opt-in `./install.sh --extensions` (alias `--gentle-shell`) flag syncs the clean Rust-era
+`pi/rhizoma/` extension into `~/.pi/agent/extensions/rhizoma` and
+`~/.gentle-shell/agent/extensions/rhizoma` atomically and idempotently. It registers the Rust
+`rhizoma-mcp` binary as the stdio MCP server under the key `rhizoma` (`mcp__rhizoma__*` for the
+six frozen tools, plus the additive multi-agent tools); there is no Python dependency, no Python
+shim and no credential in any file.
+`./install.sh --check` reports the extension state and `./install.sh --uninstall` removes only
+installer-owned extension copies (backing up/restoring foreign files). The sync never overwrites
+user settings (`~/.pi/agent/*.json`) or touches skills, Engram or Gaia state. See
+`pi/rhizoma/README.md` and `docs/deployment/README.md` (local-only) for the Gentle Shell setup;
+`settings.example.json` ships the keyless local preset (`localOnly: true`, embed/rerank on
+`http://127.0.0.1:8082/v1`, canonical store `~/.local/share/rhizoma2/store.sqlite3`).
+
+Engram data (`~/.engram/engram.db`) is read-only from the migration pipeline and served through
+the canonical store `~/.local/share/rhizoma2/store.sqlite3` (904-row snapshot, `pending=0`);
+`rhiz migrate-rust` remains available to absorb later Engram drift. Telemetry is local-only by
+architecture: Rust `rhizoma-observability` keeps `export_enabled=false` and `local_only=true`
+(redacted local metrics/traces and doctor diagnostics, no external telemetry exporter or network
+path).
+
 ## Production migration
 
 `rhiz migrate-rust` has run against production (G9): 904 records imported (`transformed: 904`),

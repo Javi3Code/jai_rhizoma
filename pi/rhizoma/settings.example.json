@@ -1,0 +1,23 @@
+{
+  "enabled": true,
+  "mcpBinary": "rhizoma-mcp",
+  "exposure": "direct",
+  "repoRoot": null,
+  "localStorePath": "~/.local/share/rhizoma2/store.sqlite3",
+  "localOnly": true,
+  "embedBaseUrl": "http://127.0.0.1:8082/v1",
+  "embedModel": "Qwen3-Embedding-8B-4bit-DWQ",
+  "rerankBaseUrl": "http://127.0.0.1:8082/v1",
+  "rerankModel": "Qwen3-Reranker-0.6B",
+  "keywordIndex": null,
+  "engramBound": null,
+  "outputGuardrail": null,
+  "modelPlacement": null,
+  "rhizomaMode": null,
+  "observability": {
+    "enabled": true,
+    "localOnly": true,
+    "exportEnabled": false,
+    "note": "Rust rhizoma-observability is active locally only: redacted tracing/logging, bounded in-process metrics/traces and read-only doctor diagnostics. export_enabled stays false by architecture — no external telemetry exporter or network path exists."
+  }
+}
