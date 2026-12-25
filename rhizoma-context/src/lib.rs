@@ -59,15 +59,15 @@ pub mod wiki_form;
 pub mod working;
 
 pub use compaction::{
-    CompactionConfig, CompactionMode, CompactionRecord, CompactionResult, DEFAULT_COMPACTABLE_KINDS,
-    GIST_KIND, PrunedEntry, RetractedEntry, SummaryRecord, TAU_HARD, TAU_SOFT, compact_context,
-    compact_context_with,
+    CompactionConfig, CompactionMode, CompactionRecord, CompactionResult,
+    DEFAULT_COMPACTABLE_KINDS, GIST_KIND, PrunedEntry, RetractedEntry, SummaryRecord, TAU_HARD,
+    TAU_SOFT, compact_context, compact_context_with,
 };
 pub use envelope::{
     ConflictEntry, ConflictKind, DEFAULT_WEIGHT, ENVELOPE_VERSION, Envelope, EnvelopeHeader,
-    EnvelopeInspection, EnvelopeRecord, EnvelopeRelation, EnvelopeScope, MergeReport,
-    SOURCE_KINDS, VISIBILITY_LEVELS, derived_relation_id, envelope_to_json, export_envelope,
-    inspect_envelope, merge_envelopes, parse_envelope, write_envelope,
+    EnvelopeInspection, EnvelopeRecord, EnvelopeRelation, EnvelopeScope, MergeReport, SOURCE_KINDS,
+    VISIBILITY_LEVELS, derived_relation_id, envelope_to_json, export_envelope, inspect_envelope,
+    merge_envelopes, parse_envelope, write_envelope,
 };
 pub use error::{ContextError, ContextResult};
 pub use gist::{
@@ -75,9 +75,9 @@ pub use gist::{
     derive_schemas_with, slug, tokenize,
 };
 pub use guarded_source::{
-    CALLER_IDENTITY_FIELDS, CALLER_SCOPE_ERROR_MESSAGE, Candidate, CandidateFilter,
-    CandidateScope, CandidateSource, CandidateStoreError, DELETE_REFUSAL_MESSAGE,
-    GuardedCandidateSource, enforce_scope,
+    CALLER_IDENTITY_FIELDS, CALLER_SCOPE_ERROR_MESSAGE, Candidate, CandidateFilter, CandidateScope,
+    CandidateSource, CandidateStoreError, DELETE_REFUSAL_MESSAGE, GuardedCandidateSource,
+    enforce_scope,
 };
 pub use iso8601::parse_millis as parse_iso8601_millis;
 pub use item::{
@@ -85,17 +85,14 @@ pub use item::{
 };
 pub use packing::{
     BudgetAccounting, ContextBundle, DropReason, DroppedItem, PackConfig, build_context,
-    build_context_from_hits, build_context_with, item_token_share, pinned_floor,
+    build_context_from_hits, build_context_with, build_context_with_usage, item_token_share,
+    pinned_floor,
 };
+pub use rhizoma_retrieval::UsageEmission;
 pub use schema_metrics::{compression_ratio, gist_coverage, gist_coverage_all};
 pub use scope_guard::{GuardStats, ScopeFilter, ScopeGuard};
-pub use tokens::{CHARS_PER_TOKEN, HeuristicTokenCounter, TokenBudget, TokenCounter, estimate_tokens};
-pub use wiki_form::{
-    CAPTURED_REASON, CONTRADICTS_MARKER, ContextDelta, DEFAULT_WIKI_DIR, Digest, INDEX_FILENAME,
-    LOG_FILENAME, LintReport, MAX_LINK_BODY, MIXED_REASON, STALE_MARKER, WIKI_DIR_ENV,
-    WIKI_DIR_LEGACY_ENV, WikiNote, WikiObservation, LogEntry, append_log, apply_deltas, capture,
-    derive_backlinks, digest, emit_wikilink, extract_wikilinks, index_md, lint, log_md,
-    resolve_wiki_dir, write_index,
+pub use tokens::{
+    CHARS_PER_TOKEN, HeuristicTokenCounter, TokenBudget, TokenCounter, estimate_tokens,
 };
 pub use warmup::{
     ContextPredictor, DEFAULT_CONTEXT_WINDOW, DEFAULT_DECAY, DEFAULT_MAX_CANDIDATES,
@@ -103,5 +100,12 @@ pub use warmup::{
     MetricsSnapshot, PredictionMetrics, PredictiveWarmup, TaskContext, WARM_ADJACENCY_WEIGHT,
     WARM_IMPORTANCE_WEIGHT, WARM_RECENCY_WEIGHT, WARM_SOURCE_SYSTEM, WarmBudget, WarmReport,
     WarmupConfig, WarmupMetrics, WarmupSnapshot, predictive_score, predictive_warmup,
+};
+pub use wiki_form::{
+    CAPTURED_REASON, CONTRADICTS_MARKER, ContextDelta, DEFAULT_WIKI_DIR, Digest, INDEX_FILENAME,
+    LOG_FILENAME, LintReport, LogEntry, MAX_LINK_BODY, MIXED_REASON, STALE_MARKER, WIKI_DIR_ENV,
+    WIKI_DIR_LEGACY_ENV, WikiNote, WikiObservation, append_log, apply_deltas, capture,
+    derive_backlinks, digest, emit_wikilink, extract_wikilinks, index_md, lint, log_md,
+    resolve_wiki_dir, write_index,
 };
 pub use working::{WorkingView, WorkingViewRequest, build_working_view, build_working_view_with};

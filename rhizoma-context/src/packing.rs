@@ -35,7 +35,8 @@
 use std::collections::HashSet;
 
 use rhizoma_domain::MemoryId;
-use rhizoma_retrieval::SearchHit;
+use rhizoma_observability::{RecordKind, RecordOutcome};
+use rhizoma_retrieval::{SearchHit, UsageEmission};
 use serde::{Deserialize, Serialize};
 
 use crate::item::{ContextItem, normalized_content, render_section};
@@ -152,13 +153,22 @@ impl Default for PackConfig {
 /// rendered section counted by `counter`. Public seam so a caller can recompute
 /// a per-item share without reaching into private helpers.
 #[must_use]
-pub fn item_token_share(item: &ContextItem, include_header: bool, counter: &dyn TokenCounter) -> usize {
+pub fn item_token_share(
+    item: &ContextItem,
+    include_header: bool,
+    counter: &dyn TokenCounter,
+) -> usize {
     counter.count(&render_section(item, include_header))
 }
 
 /// The audited priority comparison: score desc, trust desc, recency desc,
 /// input index asc.
-fn priority_cmp(a: &ContextItem, a_index: usize, b: &ContextItem, b_index: usize) -> std::cmp::Ordering {
+fn priority_cmp(
+    a: &ContextItem,
+    a_index: usize,
+    b: &ContextItem,
+    b_index: usize,
+) -> std::cmp::Ordering {
     b.relevance()
         .total_cmp(&a.relevance())
         .then_with(|| b.trust_signal().total_cmp(&a.trust_signal()))
@@ -172,7 +182,11 @@ fn priority_cmp(a: &ContextItem, a_index: usize, b: &ContextItem, b_index: usize
 /// This is the only amount by which [`ContextBundle::tokens_used`] may exceed
 /// the budget, and only when the floor itself exceeds it.
 #[must_use]
-pub fn pinned_floor(items: &[ContextItem], counter: &dyn TokenCounter, config: &PackConfig) -> usize {
+pub fn pinned_floor(
+    items: &[ContextItem],
+    counter: &dyn TokenCounter,
+    config: &PackConfig,
+) -> usize {
     pinned_floor_with(items, counter, config, &|item| item.pinned)
 }
 
@@ -217,7 +231,39 @@ pub(crate) fn pinned_floor_with(
 /// Packs `items` into `budget` with the default heuristic counter and `include_ids`.
 #[must_use]
 pub fn build_context(items: &[ContextItem], budget: TokenBudget) -> ContextBundle {
-    build_context_with(items, budget, &HeuristicTokenCounter, &PackConfig::default())
+    build_context_with(
+        items,
+        budget,
+        &HeuristicTokenCounter,
+        &PackConfig::default(),
+    )
+}
+
+/// Packs `items` into `budget` with an optional usage emission handle
+/// (usage-telemetry T3): when the handle is present, the assembled packet
+/// appends one best-effort usage record (kind `context`, the packet kept only
+/// as its digest, the caller-supplied instant and scopes). The outcome is
+/// derived from the packet: empty → `abstain`, over budget → `degraded`,
+/// otherwise `ok`. Every ledger refusal is swallowed and never fails the
+/// assembly; with `None` the call is identical to [`build_context`].
+#[must_use]
+pub fn build_context_with_usage(
+    items: &[ContextItem],
+    budget: TokenBudget,
+    usage: Option<&UsageEmission>,
+) -> ContextBundle {
+    let bundle = build_context(items, budget);
+    if let Some(usage) = usage {
+        let outcome = if bundle.is_empty() {
+            RecordOutcome::Abstain
+        } else if bundle.over_budget() {
+            RecordOutcome::Degraded
+        } else {
+            RecordOutcome::Ok
+        };
+        usage.emit(RecordKind::Context, outcome, &bundle.text, &[], 0.0);
+    }
+    bundle
 }
 
 /// Packs `items` into `budget` with an injected counter and options.
