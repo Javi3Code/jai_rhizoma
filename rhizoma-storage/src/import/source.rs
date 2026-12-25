@@ -812,7 +812,21 @@ fn read_local_store(path: &Path, probe: &Probe) -> Result<Vec<RawRow>, ImportErr
 fn read_engram(path: &Path) -> Result<Vec<RawRow>, ImportError> {
     let conn = open_read_only(path)?;
     let columns = table_columns(&conn, "observations")?;
-    let wanted = ["id", "title", "content", "tags", "metadata"];
+    const CORE: [&str; 5] = ["id", "title", "content", "tags", "metadata"];
+    const OPTIONAL: [&str; 11] = [
+        "type",
+        "project",
+        "scope",
+        "session_id",
+        "topic_key",
+        "created_at",
+        "updated_at",
+        "deleted_at",
+        "expires_at",
+        "normalized_hash",
+        "revision_count",
+    ];
+    let wanted: Vec<&str> = CORE.iter().copied().chain(OPTIONAL.iter().copied()).collect();
     let projection: Vec<String> = wanted
         .iter()
         .map(|column| {
@@ -864,7 +878,7 @@ fn read_engram(path: &Path) -> Result<Vec<RawRow>, ImportError> {
                 .collect(),
         };
         let metadata_raw = sql_text(&row.get::<_, SqlValue>(4).map_err(sqlite_error)?).unwrap_or_default();
-        let metadata = match parse_object(&metadata_raw) {
+        let mut metadata = match parse_object(&metadata_raw) {
             Ok(metadata) => metadata,
             Err(error) => {
                 rows.push(RawRow {
@@ -877,11 +891,33 @@ fn read_engram(path: &Path) -> Result<Vec<RawRow>, ImportError> {
                 continue;
             }
         };
+        let mut created_at: Option<String> = None;
+        let mut updated_at: Option<String> = None;
+        for (offset, column) in OPTIONAL.iter().enumerate() {
+            let value = sql_text(
+                &row.get::<_, SqlValue>(CORE.len() + offset).map_err(sqlite_error)?,
+            )
+            .unwrap_or_default();
+            if value.trim().is_empty() {
+                continue;
+            }
+            match *column {
+                "created_at" => created_at = Some(value),
+                "updated_at" => updated_at = Some(value),
+                other => {
+                    metadata
+                        .entry(other.to_string())
+                        .or_insert(Value::String(value));
+                }
+            }
+        }
 
         let mut input = CanonicalInput::new(content);
         input.id = (!id.is_empty()).then_some(id);
         input.title = (!title.is_empty()).then_some(title);
         input.tags = tags;
+        input.created_at = created_at;
+        input.updated_at = updated_at;
         input.metadata = metadata;
         rows.push(RawRow {
             key,

@@ -56,7 +56,10 @@ use rhizoma_server::config::{
 };
 use rhizoma_server::studio::{VIEW_SCHEMA_ID, iso8601_utc};
 use rhizoma_server::{AppState, Server, ServerConfig};
-use rhizoma_storage::import::{ImportConfig, ImportSource, SidecarKind, import, resume_import};
+use rhizoma_storage::import::{
+    ImportConfig, ImportError, ImportReport, ImportSource, MigrationPlan, SidecarKind, import,
+    plan_import, resume_import, stored_import_report,
+};
 use rhizoma_storage::{SCHEMA_VERSION, SharePermission, Store, StoreConfig};
 use serde_json::{Map, Value, json};
 
@@ -73,6 +76,18 @@ pub const INIT_DEFAULT_LOCAL_STORE_PATH: &str = "~/.local/share/rhizoma/store.sq
 pub const DEFAULT_STORE_PATH: &str = "~/.local/share/rhizoma/store.sqlite3";
 /// The documented default Gaia state directory.
 pub const DEFAULT_GAIA_STATE_DIR: &str = "~/.local/share/rhizoma/gaia";
+/// The documented FASE 9 Rust data directory (never the Python paths).
+pub const DEFAULT_RUST_STORE_PATH: &str = "~/.local/share/rhizoma2/store.sqlite3";
+/// The default real Engram database read-only by the migration pipeline.
+pub const DEFAULT_ENGRAM_DB_PATH: &str = "~/.engram/engram.db";
+/// The default real memory graph sidecar read-only by the migration pipeline.
+pub const DEFAULT_MEMORY_GRAPH_PATH: &str = "~/.engram/smart-retrieval/memory_graph.sqlite3";
+/// The default real embedding cache sidecar (cache seed, not canonical truth).
+pub const DEFAULT_EMBEDDINGS_PATH: &str = "~/.engram/smart-retrieval/embeddings.json";
+/// The default real rerank cache sidecar (derived cache, not canonical truth).
+pub const DEFAULT_RERANK_PATH: &str = "~/.engram/smart-retrieval/rerank.json";
+/// Policy version of the deterministic migration mapping.
+pub const MIGRATION_POLICY_VERSION: u32 = 1;
 /// The default global settings file under the caller's home.
 pub const DEFAULT_SETTINGS_PATH: &str = "~/.pi/agent/rhizoma.json";
 /// The audited provider defaults `doctor` reports where nothing is configured.
@@ -166,6 +181,7 @@ pub fn execute(invocation: &Invocation) -> Result<Outcome, CliError> {
         "context" => cmd_context(invocation),
         "remember" => cmd_remember(invocation),
         "migrate" => cmd_migrate(invocation),
+        "migrate-rust" => cmd_migrate_rust(invocation),
         "export-view" => cmd_export_view(invocation),
         "backup" => cmd_backup(invocation),
         "restore" => cmd_restore(invocation),
@@ -1542,6 +1558,27 @@ fn import_source_for(path: &Path) -> ImportSource {
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    // Cache sidecars are recognized by their registered names before the
+    // generic `.json` export extension, so an explicit sidecar path is
+    // classified as skipped derived data, never as an export with no content.
+    if name.contains("rerank") {
+        return ImportSource::Sidecar {
+            kind: SidecarKind::Rerank,
+            path: path.to_path_buf(),
+        };
+    }
+    if name.contains("ann_index") {
+        return ImportSource::Sidecar {
+            kind: SidecarKind::AnnIndex,
+            path: path.to_path_buf(),
+        };
+    }
+    if name.contains("embeddings") {
+        return ImportSource::Sidecar {
+            kind: SidecarKind::Embeddings,
+            path: path.to_path_buf(),
+        };
+    }
     match extension.as_str() {
         "json" => ImportSource::JsonArray {
             path: path.to_path_buf(),
@@ -1572,24 +1609,6 @@ fn import_source_for(path: &Path) -> ImportSource {
             path: path.to_path_buf(),
         },
         _ => {
-            if name.contains("rerank") {
-                return ImportSource::Sidecar {
-                    kind: SidecarKind::Rerank,
-                    path: path.to_path_buf(),
-                };
-            }
-            if name.contains("ann_index") {
-                return ImportSource::Sidecar {
-                    kind: SidecarKind::AnnIndex,
-                    path: path.to_path_buf(),
-                };
-            }
-            if name.contains("embeddings") {
-                return ImportSource::Sidecar {
-                    kind: SidecarKind::Embeddings,
-                    path: path.to_path_buf(),
-                };
-            }
             // Content sniffing: a JSON document is read as an export array, an
             // opening `#` as Markdown, anything else as JSONL.
             let head = fs::read_to_string(path)
@@ -1654,6 +1673,604 @@ fn cmd_migrate(invocation: &Invocation) -> Result<Outcome, CliError> {
         );
     }
     Ok(Outcome::Json(report_value))
+}
+
+// --- migrate-rust (FASE 9 T1) -------------------------------------------------------
+
+const MIGRATE_RUST_STAGES: [&str; 7] = [
+    "all",
+    "probe",
+    "backup",
+    "import",
+    "verify",
+    "report",
+    "restore-rehearsal",
+];
+
+fn rust_store_path(invocation: &Invocation) -> Result<PathBuf, CliError> {
+    if let Some(raw) = invocation.value("store") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage("--store must be a non-empty path"));
+        }
+        return Ok(expand_tilde(trimmed));
+    }
+    Ok(expand_tilde(DEFAULT_RUST_STORE_PATH))
+}
+
+fn rust_backup_dir(invocation: &Invocation, store: &Path) -> Result<PathBuf, CliError> {
+    if let Some(raw) = invocation.value("backup-dir") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage(
+                "migrate-rust refuses to import without a backup: pass --backup-dir PATH or \
+                 the explicit --no-backup safety override",
+            ));
+        }
+        return Ok(expand_tilde(trimmed));
+    }
+    let parent = store
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok(parent.join("backups"))
+}
+
+fn rust_sources(invocation: &Invocation) -> Result<Vec<ImportSource>, CliError> {
+    let explicit = invocation.values("from");
+    let mut sources: Vec<ImportSource> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    if !explicit.is_empty() {
+        for raw in explicit {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage("--from must be a non-empty path"));
+            }
+            let path = expand_tilde(trimmed);
+            if !path.exists() {
+                return Err(CliError::runtime(format!(
+                    "the import source {} does not exist",
+                    path.display()
+                )));
+            }
+            if seen.insert(path.clone()) {
+                sources.push(import_source_for(&path));
+            }
+        }
+        return Ok(sources);
+    }
+
+    // Discover the real local sources when present; each source is opened
+    // read-only by the probe and the import pipeline.
+    let settings = settings_snapshot(&cwd())?;
+    let local_store = env_nonblank(LOCAL_STORE_PATH_ENV)
+        .map(|raw| expand_tilde(raw.trim()))
+        .or_else(|| {
+            settings
+                .local_store_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .map(expand_tilde)
+        })
+        .unwrap_or_else(|| expand_tilde(DEFAULT_STORE_PATH));
+    if local_store.is_file() && seen.insert(local_store.clone()) {
+        sources.push(ImportSource::LocalStore { path: local_store });
+    }
+    let engram = expand_tilde(DEFAULT_ENGRAM_DB_PATH);
+    if engram.is_file() && seen.insert(engram.clone()) {
+        sources.push(ImportSource::Engram { path: engram });
+    }
+    let gaia = expand_tilde(DEFAULT_GAIA_STATE_DIR);
+    if gaia.join("state.json").is_file() && seen.insert(gaia.clone()) {
+        sources.push(ImportSource::GaiaState { dir: gaia });
+    }
+    let graph = expand_tilde(DEFAULT_MEMORY_GRAPH_PATH);
+    if graph.is_file() && seen.insert(graph.clone()) {
+        sources.push(ImportSource::MemoryGraph { path: graph });
+    }
+    let embeddings = expand_tilde(DEFAULT_EMBEDDINGS_PATH);
+    if embeddings.is_file() && seen.insert(embeddings.clone()) {
+        sources.push(ImportSource::Sidecar {
+            kind: SidecarKind::Embeddings,
+            path: embeddings,
+        });
+    }
+    let rerank = expand_tilde(DEFAULT_RERANK_PATH);
+    if rerank.is_file() && seen.insert(rerank.clone()) {
+        sources.push(ImportSource::Sidecar {
+            kind: SidecarKind::Rerank,
+            path: rerank,
+        });
+    }
+    if sources.is_empty() {
+        return Err(CliError::runtime(
+            "no migration source found: pass --from PATH or provide a local source under \
+             ~/.local/share/rhizoma, ~/.engram or ~/.local/share/rhizoma/gaia",
+        ));
+    }
+    Ok(sources)
+}
+
+fn ensure_rust_target_safe(store: &Path, sources: &[ImportSource]) -> Result<(), CliError> {
+    for source in sources {
+        if source.path() == store {
+            return Err(CliError::runtime(format!(
+                "the migration target {} is an import source: write to the new Rust data \
+                 directory (default {DEFAULT_RUST_STORE_PATH})",
+                store.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_report_value(store: &Store) -> Result<Value, CliError> {
+    let report = store.verify().map_err(runtime)?;
+    Ok(json!({
+        "clean": report.is_clean(),
+        "checked_records": report.checked_records,
+        "checked_history_rows": report.checked_history_rows,
+        "write_counter": report.write_counter,
+        "problems": report
+            .problems
+            .iter()
+            .map(|problem| problem.detail.clone())
+            .collect::<Vec<_>>(),
+    }))
+}
+
+fn record_count(store: &Store) -> Result<usize, CliError> {
+    store
+        .list(&rhizoma_domain::RecordQuery::default())
+        .map(|records| records.len())
+        .map_err(runtime)
+}
+
+fn write_backup_manifest(
+    bundle_dir: &Path,
+    kind: &str,
+    run_id: &str,
+    extra: &Map<String, Value>,
+) -> Result<PathBuf, CliError> {
+    let backup_file = bundle_dir.join("store.sqlite3");
+    let bytes = fs::read(&backup_file).map_err(|error| {
+        runtime(format!(
+            "could not read the backup {}: {error}",
+            backup_file.display()
+        ))
+    })?;
+    let mut manifest = Map::new();
+    manifest.insert("bundle_version".to_string(), json!(1));
+    manifest.insert("kind".to_string(), json!(kind));
+    manifest.insert("run_id".to_string(), json!(run_id));
+    manifest.insert("backup_file".to_string(), json!("store.sqlite3"));
+    manifest.insert("backup_size".to_string(), json!(bytes.len()));
+    manifest.insert("backup_crc32".to_string(), json!(crc32_hex(&bytes)));
+    for (key, value) in extra {
+        manifest.insert(key.clone(), value.clone());
+    }
+    let path = bundle_dir.join("manifest.json");
+    atomic_write(&path, &pretty_json(&Value::Object(manifest)))?;
+    Ok(path)
+}
+
+fn verify_backup_manifest(backup_sqlite: &Path) -> Result<Option<PathBuf>, CliError> {
+    let Some(parent) = backup_sqlite.parent() else {
+        return Ok(None);
+    };
+    let manifest_path = parent.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&manifest_path).map_err(|error| {
+        runtime(format!(
+            "could not read the backup manifest {}: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    let manifest: Value = serde_json::from_str(&text).map_err(|error| {
+        runtime(format!(
+            "the backup manifest {} is not valid JSON: {error}",
+            manifest_path.display()
+        ))
+    })?;
+    if let Some(expected) = manifest.get("backup_crc32").and_then(Value::as_str) {
+        let bytes = fs::read(backup_sqlite).map_err(|error| {
+            runtime(format!(
+                "could not read the backup {}: {error}",
+                backup_sqlite.display()
+            ))
+        })?;
+        let actual = crc32_hex(&bytes);
+        if actual != expected {
+            return Err(CliError::runtime(format!(
+                "backup checksum mismatch for {}: expected {expected}, got {actual}; the \
+                 rehearsal refuses to restore a damaged bundle",
+                backup_sqlite.display()
+            )));
+        }
+    }
+    Ok(Some(manifest_path))
+}
+
+fn resolve_backup_sqlite(
+    invocation: &Invocation,
+    backup_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), CliError> {
+    if let Some(raw) = invocation.value("backup") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CliError::usage("--backup must be a non-empty path"));
+        }
+        let path = expand_tilde(trimmed);
+        if path.is_dir() {
+            let sqlite = path.join("store.sqlite3");
+            if !sqlite.is_file() {
+                return Err(CliError::runtime(format!(
+                    "the backup bundle {} has no store.sqlite3",
+                    path.display()
+                )));
+            }
+            return Ok((sqlite, Some(path)));
+        }
+        if !path.is_file() {
+            return Err(CliError::runtime(format!(
+                "the backup {} does not exist",
+                path.display()
+            )));
+        }
+        let bundle = path.parent().map(Path::to_path_buf);
+        return Ok((path, bundle));
+    }
+    if !backup_dir.is_dir() {
+        return Err(CliError::runtime(format!(
+            "no backup bundle found: {} does not exist",
+            backup_dir.display()
+        )));
+    }
+    let mut candidates: Vec<PathBuf> = fs::read_dir(backup_dir)
+        .map_err(runtime)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.join("store.sqlite3").is_file())
+        .collect();
+    candidates.sort();
+    let Some(bundle_dir) = candidates.pop() else {
+        return Err(CliError::runtime(format!(
+            "no backup bundle found under {}",
+            backup_dir.display()
+        )));
+    };
+    Ok((bundle_dir.join("store.sqlite3"), Some(bundle_dir)))
+}
+
+fn run_restore_rehearsal(
+    invocation: &Invocation,
+    store_path: &Path,
+    backup_dir: &Path,
+) -> Result<Value, CliError> {
+    let (backup_sqlite, bundle_dir) = resolve_backup_sqlite(invocation, backup_dir)?;
+    let backup_bundle = bundle_dir.unwrap_or_else(|| {
+        backup_sqlite
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    });
+    let manifest_path = verify_backup_manifest(&backup_sqlite)?;
+    let label = backup_bundle
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "backup".to_string());
+    let fresh = match invocation.value("rehearsal-store") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage("--rehearsal-store must be a non-empty path"));
+            }
+            expand_tilde(trimmed)
+        }
+        None => {
+            let parent = store_path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            parent.join("rehearsals").join(format!("restore-{label}.sqlite3"))
+        }
+    };
+    if fresh == backup_sqlite || fresh == store_path {
+        return Err(CliError::runtime(format!(
+            "the restore rehearsal target {} must be a fresh store, distinct from the backup \
+             and the canonical store",
+            fresh.display()
+        )));
+    }
+    Store::restore(&backup_sqlite, &fresh).map_err(runtime)?;
+    let restored = Store::open(&fresh, StoreConfig::default()).map_err(runtime)?;
+    let verify = verify_report_value(&restored)?;
+    let restored_records = record_count(&restored)?;
+    Ok(json!({
+        "restored": true,
+        "backup": backup_sqlite.display().to_string(),
+        "backup_bundle": backup_bundle.display().to_string(),
+        "backup_manifest": manifest_path.map(|path| path.display().to_string()),
+        "rehearsal_store": fresh.display().to_string(),
+        "restored_records": restored_records,
+        "verify": verify,
+    }))
+}
+
+fn cmd_migrate_rust(invocation: &Invocation) -> Result<Outcome, CliError> {
+    let stage_raw = invocation.value("stage").unwrap_or("all").trim();
+    let stage = MIGRATE_RUST_STAGES
+        .iter()
+        .copied()
+        .find(|name| name.eq_ignore_ascii_case(stage_raw))
+        .ok_or_else(|| {
+            CliError::usage(format!(
+                "unknown --stage {stage_raw:?}: expected {}",
+                MIGRATE_RUST_STAGES.join(", ")
+            ))
+        })?;
+    let store_path = rust_store_path(invocation)?;
+    let store_str = store_path.display().to_string();
+    let no_backup = invocation.flag("no-backup");
+
+    match stage {
+        "probe" => {
+            let sources = rust_sources(invocation)?;
+            ensure_rust_target_safe(&store_path, &sources)?;
+            let plan: MigrationPlan =
+                plan_import(&sources, MIGRATION_POLICY_VERSION).map_err(runtime)?;
+            let mut value = serde_json::to_value(&plan).map_err(runtime)?;
+            if let Value::Object(map) = &mut value {
+                map.insert("command".to_string(), json!("migrate-rust"));
+                map.insert("stage".to_string(), json!("probe"));
+                map.insert("dry_run".to_string(), json!(true));
+                map.insert("wrote".to_string(), json!(false));
+                map.insert("store".to_string(), json!(store_str));
+            }
+            Ok(Outcome::Json(value))
+        }
+        "verify" => {
+            if !store_path.is_file() {
+                return Err(CliError::runtime(format!(
+                    "store not found at {}: run `rhiz migrate-rust` first",
+                    store_path.display()
+                )));
+            }
+            let store = Store::open(&store_path, StoreConfig::default()).map_err(runtime)?;
+            let verify = verify_report_value(&store)?;
+            let record_count = record_count(&store)?;
+            let runs = store.import_runs().map_err(runtime)?;
+            Ok(Outcome::Json(json!({
+                "command": "migrate-rust",
+                "stage": "verify",
+                "store": store_str,
+                "schema_version": store.schema_version(),
+                "record_count": record_count,
+                "import_runs": runs.len(),
+                "verify": verify,
+            })))
+        }
+        "report" => {
+            if !store_path.is_file() {
+                return Err(CliError::runtime(format!(
+                    "store not found at {}: run `rhiz migrate-rust` first",
+                    store_path.display()
+                )));
+            }
+            let store = Store::open(&store_path, StoreConfig::default()).map_err(runtime)?;
+            let runs = store.import_runs().map_err(runtime)?;
+            let run = runs.last().ok_or_else(|| {
+                CliError::runtime(format!(
+                    "no import run recorded in {}: run `rhiz migrate-rust --stage import` first",
+                    store_path.display()
+                ))
+            })?;
+            let report: ImportReport = stored_import_report(&store, &run.run_id)
+                .map_err(runtime)?
+                .ok_or_else(|| CliError::runtime("the recorded import run has no report"))?;
+            let mut value = serde_json::to_value(&report).map_err(runtime)?;
+            if let Value::Object(map) = &mut value {
+                map.insert("command".to_string(), json!("migrate-rust"));
+                map.insert("stage".to_string(), json!("report"));
+                map.insert("store".to_string(), json!(store_str));
+                map.insert("import_runs".to_string(), json!(runs.len()));
+            }
+            Ok(Outcome::Json(value))
+        }
+        "backup" => {
+            if !store_path.is_file() {
+                return Err(CliError::runtime(format!(
+                    "store not found at {}: run `rhiz migrate-rust` first",
+                    store_path.display()
+                )));
+            }
+            let backup_dir = rust_backup_dir(invocation, &store_path)?;
+            let store = Store::open(&store_path, StoreConfig::default()).map_err(runtime)?;
+            let runs = store.import_runs().map_err(runtime)?;
+            let label = runs
+                .last()
+                .map(|run| run.run_id.clone())
+                .unwrap_or_else(|| "store".to_string());
+            let bundle_dir = backup_dir.join(&label);
+            let backup_file = bundle_dir.join("store.sqlite3");
+            store.backup(&backup_file).map_err(runtime)?;
+            let mut extra = Map::new();
+            extra.insert("store".to_string(), json!(store_str));
+            extra.insert("sources".to_string(), json!([]));
+            let manifest = write_backup_manifest(
+                &bundle_dir,
+                "rhizoma-backup/1",
+                &label,
+                &extra,
+            )?;
+            Ok(Outcome::Json(json!({
+                "command": "migrate-rust",
+                "stage": "backup",
+                "store": store_str,
+                "run_id": label,
+                "backup_bundle": bundle_dir.display().to_string(),
+                "backup_path": backup_file.display().to_string(),
+                "manifest": manifest.display().to_string(),
+                "bytes": fs::metadata(&backup_file).map(|meta| meta.len()).unwrap_or(0),
+            })))
+        }
+        "restore-rehearsal" => {
+            let backup_dir = if invocation.value("backup").is_some() {
+                match invocation.value("backup-dir") {
+                    Some(raw) if !raw.trim().is_empty() => expand_tilde(raw.trim()),
+                    _ => store_path
+                        .parent()
+                        .filter(|path| !path.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join("backups"),
+                }
+            } else {
+                rust_backup_dir(invocation, &store_path)?
+            };
+            let rehearsal = run_restore_rehearsal(invocation, &store_path, &backup_dir)?;
+            Ok(Outcome::Json(json!({
+                "command": "migrate-rust",
+                "stage": "restore-rehearsal",
+                "store": store_str,
+                "rehearsal": rehearsal,
+                "restored": rehearsal["restored"],
+                "restored_records": rehearsal["restored_records"],
+                "rehearsal_store": rehearsal["rehearsal_store"],
+                "backup": rehearsal["backup"],
+                "backup_bundle": rehearsal["backup_bundle"],
+                "verify": rehearsal["verify"],
+            })))
+        }
+        "import" | "all" => {
+            let sources = rust_sources(invocation)?;
+            ensure_rust_target_safe(&store_path, &sources)?;
+            let plan = plan_import(&sources, MIGRATION_POLICY_VERSION).map_err(runtime)?;
+            let backup_dir = if no_backup {
+                None
+            } else {
+                Some(rust_backup_dir(invocation, &store_path)?)
+            };
+            let bundle_dir = backup_dir.as_ref().map(|dir| dir.join(&plan.run_id));
+            let backup_path = bundle_dir.as_ref().map(|dir| dir.join("store.sqlite3"));
+            let store = Store::open(&store_path, StoreConfig::default()).map_err(|error| {
+                CliError::runtime(format!(
+                    "could not open the canonical store {}: {error}",
+                    store_path.display()
+                ))
+            })?;
+            let config = ImportConfig {
+                policy_version: MIGRATION_POLICY_VERSION,
+                backup_path: backup_path.clone(),
+                skip_backup: no_backup,
+                ..ImportConfig::default()
+            };
+            let report = if invocation.flag("resume") {
+                resume_import(&store, &sources, &config)
+            } else {
+                import(&store, &sources, &config)
+            }
+            .map_err(|error| match error {
+                ImportError::Interrupted(report) => CliError::runtime(format!(
+                    "import interrupted before completion: {} pending row(s); re-run with \
+                     --resume to continue",
+                    report.pending
+                )),
+                other => runtime(other),
+            })?;
+            let mut manifest_path: Option<PathBuf> = None;
+            if let (Some(bundle_dir), Some(backup_path)) = (&bundle_dir, &backup_path) {
+                if backup_path.is_file() {
+                    let mut extra = Map::new();
+                    extra.insert("policy_version".to_string(), json!(report.policy_version));
+                    extra.insert(
+                        "rows_expected".to_string(),
+                        json!(plan.rows_expected),
+                    );
+                    extra.insert(
+                        "sources".to_string(),
+                        serde_json::to_value(&plan.sources).map_err(runtime)?,
+                    );
+                    extra.insert("imported".to_string(), json!(report.imported));
+                    extra.insert("transformed".to_string(), json!(report.transformed));
+                    extra.insert("rejected".to_string(), json!(report.rejected));
+                    extra.insert("pending".to_string(), json!(report.pending));
+                    extra.insert("skipped".to_string(), json!(report.skipped));
+                    manifest_path = Some(write_backup_manifest(
+                        bundle_dir,
+                        "rhizoma-import-backup/1",
+                        &report.run_id,
+                        &extra,
+                    )?);
+                }
+            }
+            let rehearsal = if stage == "all" {
+                if no_backup {
+                    json!({"restored": false, "skipped": "no_backup"})
+                } else {
+                    let fresh = {
+                        let parent = store_path
+                            .parent()
+                            .filter(|path| !path.as_os_str().is_empty())
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        parent
+                            .join("rehearsals")
+                            .join(format!("restore-{}.sqlite3", plan.run_id))
+                    };
+                    let backup_sqlite = backup_path
+                        .clone()
+                        .expect("backup path is configured unless --no-backup");
+                    verify_backup_manifest(&backup_sqlite)?;
+                    Store::restore(&backup_sqlite, &fresh).map_err(runtime)?;
+                    let restored = Store::open(&fresh, StoreConfig::default()).map_err(runtime)?;
+                    let verify = verify_report_value(&restored)?;
+                    let restored_records = record_count(&restored)?;
+                    json!({
+                        "restored": true,
+                        "backup": backup_sqlite.display().to_string(),
+                        "backup_bundle": bundle_dir.as_ref().map(|dir| dir.display().to_string()),
+                        "rehearsal_store": fresh.display().to_string(),
+                        "restored_records": restored_records,
+                        "verify": verify,
+                    })
+                }
+            } else {
+                Value::Null
+            };
+            let mut value = serde_json::to_value(&report).map_err(runtime)?;
+            if let Value::Object(map) = &mut value {
+                map.insert("command".to_string(), json!("migrate-rust"));
+                map.insert("stage".to_string(), json!(stage));
+                map.insert("store".to_string(), json!(store_str));
+                map.insert("plan".to_string(), serde_json::to_value(&plan).map_err(runtime)?);
+                map.insert(
+                    "backup_bundle".to_string(),
+                    bundle_dir
+                        .as_ref()
+                        .map(|dir| json!(dir.display().to_string()))
+                        .unwrap_or(Value::Null),
+                );
+                map.insert(
+                    "backup_manifest".to_string(),
+                    manifest_path
+                        .as_ref()
+                        .map(|path| json!(path.display().to_string()))
+                        .unwrap_or(Value::Null),
+                );
+                if stage == "all" {
+                    map.insert("restore_rehearsal".to_string(), rehearsal);
+                }
+            }
+            Ok(Outcome::Json(value))
+        }
+        _ => unreachable!("stage list and match arms stay in sync"),
+    }
 }
 
 // --- export-view -------------------------------------------------------------------

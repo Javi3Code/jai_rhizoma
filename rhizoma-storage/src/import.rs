@@ -21,6 +21,7 @@
 //! with `mode=ro` and `PRAGMA query_only = ON`, and every other source is read
 //! through `std::fs::read`.
 
+mod dedup;
 mod hash;
 mod iso8601;
 mod journal;
@@ -30,7 +31,7 @@ mod source;
 mod transform;
 mod zlib;
 
-pub use pipeline::{ImportConfig, import, resume_import};
+pub use pipeline::{ImportConfig, MigrationPlan, PlanSource, import, plan_import, resume_import, stored_import_report};
 pub use report::{
     Counts, ImportError, ImportReport, RejectedRow, SourceKind, SourceReport, VerifySummary,
 };

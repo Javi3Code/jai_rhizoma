@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::IndexMeta;
 use crate::error::StorageError;
 
 /// Stable identifier of a source shape.
@@ -167,6 +168,9 @@ pub struct ImportReport {
     pub rejected_rows: Vec<RejectedRow>,
     /// Details of every skipped row across sources.
     pub skipped_rows: Vec<RejectedRow>,
+    /// Derived-index rebuild metadata (`IndexMeta`: fingerprint, duration).
+    #[serde(default)]
+    pub index_rebuild: Vec<IndexMeta>,
     /// Result of `Store::verify` after the run reached its current state.
     pub verify: VerifySummary,
 }

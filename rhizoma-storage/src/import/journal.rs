@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::report::{Counts, ImportError, RejectedRow, SourceKind};
+use crate::{ImportRunRow, IndexMeta};
+
+use super::report::{Counts, ImportError, ImportReport, RejectedRow, SourceKind};
 
 /// Journal record of one source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +42,10 @@ pub(crate) struct ImportJournal {
     pub committed_batches: u64,
     pub emitted_ids: BTreeSet<String>,
     pub sources: Vec<JournalSource>,
+    #[serde(default)]
+    pub index_rebuild: Vec<IndexMeta>,
+    #[serde(default)]
+    pub final_report: Option<ImportReport>,
 }
 
 impl ImportJournal {
@@ -67,5 +73,57 @@ impl ImportJournal {
         fs::write(&temp, body)?;
         fs::rename(&temp, path)?;
         Ok(())
+    }
+
+    /// Parses a journal serialized inside an `import_runs` state row.
+    pub(crate) fn from_state_json(state_json: &str) -> Result<Self, ImportError> {
+        serde_json::from_str(state_json)
+            .map_err(|error| ImportError::Json(format!("import_runs state: {error}")))
+    }
+
+    /// The `import_runs` row facing representation of this journal.
+    pub(crate) fn to_run_row(&self) -> Result<ImportRunRow, ImportError> {
+        let cursor: Vec<serde_json::Value> = self
+            .sources
+            .iter()
+            .map(|source| {
+                serde_json::json!({
+                    "kind": source.kind,
+                    "path": source.path,
+                    "version": source.version,
+                    "fingerprint": source.fingerprint,
+                    "rows_total": source.rows_total,
+                    "committed_rows": source.committed_rows,
+                    "counts": source.counts,
+                })
+            })
+            .collect();
+        let mut totals = Counts::default();
+        for source in &self.sources {
+            let mut counts = source.counts;
+            counts.pending = source.rows_total.saturating_sub(source.committed_rows);
+            totals.add(&counts);
+        }
+        let cursor_json = serde_json::to_string(&cursor)
+            .map_err(|error| ImportError::Json(format!("import cursor: {error}")))?;
+        let counts_json = serde_json::to_string(&totals)
+            .map_err(|error| ImportError::Json(format!("import counts: {error}")))?;
+        let state_json = serde_json::to_string(self)
+            .map_err(|error| ImportError::Json(format!("import state: {error}")))?;
+        Ok(ImportRunRow {
+            run_id: self.run_id.clone(),
+            policy_version: self.policy_version,
+            source_fingerprint: self.source_fingerprint.clone(),
+            batch_size: self.batch_size,
+            backup_path: self
+                .backup_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            cursor_json,
+            counts_json,
+            completed: self.completed,
+            committed_batches: self.committed_batches,
+            state_json,
+        })
     }
 }

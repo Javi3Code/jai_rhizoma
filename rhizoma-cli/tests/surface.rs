@@ -1,18 +1,21 @@
 //! Contract tests of the `rhiz` surface itself: verb/help parity for the
 //! fourteen audited verbs plus the three additive multi-agent verbs (FASE 7
-//! T3), exit codes 0/1/2, one JSON document on stdout and the rule that no
-//! credential is ever printed.
+//! T3) and the additive migration pipeline verb (FASE 9 T1), exit codes
+//! 0/1/2, one JSON document on stdout and the rule that no credential is ever
+//! printed.
 
 mod common;
 
 use common::{Sandbox, run as rhiz_run, run_env, run_stdin_env};
 
-/// The fourteen audited verbs plus the three additive multi-agent verbs.
-const VERBS: [&str; 17] = [
+/// The fourteen audited verbs plus the three additive multi-agent verbs and
+/// the additive FASE 9 migration pipeline verb.
+const VERBS: [&str; 18] = [
     "search",
     "context",
     "remember",
     "migrate",
+    "migrate-rust",
     "export-view",
     "backup",
     "restore",

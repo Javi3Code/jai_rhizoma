@@ -174,6 +174,50 @@ pub struct ShareRow {
     pub granted_at_ms: i64,
 }
 
+/// One persisted import run row, as stored in the additive `import_runs`
+/// resume journal (FASE 9 T1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRunRow {
+    /// Deterministic run id derived from the policy version and source digest.
+    pub run_id: String,
+    /// Policy version the mapping was produced with.
+    pub policy_version: u32,
+    /// Combined source digest of the run.
+    pub source_fingerprint: String,
+    /// Number of rows committed per checkpointed batch.
+    pub batch_size: usize,
+    /// Backup path taken before the first write, when one was configured.
+    pub backup_path: Option<String>,
+    /// JSON array with the per-source cursor (`committed_rows` / `rows_total`).
+    pub cursor_json: String,
+    /// JSON object with the run totals (`imported`/`transformed`/`rejected`/...).
+    pub counts_json: String,
+    /// True when the run completed every source and passed verify.
+    pub completed: bool,
+    /// Number of committed checkpointed batches.
+    pub committed_batches: u64,
+    /// Full resumable journal state (JSON), owned by the import pipeline.
+    pub state_json: String,
+}
+
+/// One derived-index metadata record (`IndexMeta`, ADR-007) returned by a
+/// rebuild: the fingerprint stamp of the canonical data it was built from and
+/// its build duration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMeta {
+    /// Stable index family label (`canonical_sqlite_indexes`).
+    pub kind: String,
+    /// Layout/version stamp of the derived index.
+    pub index_version: u32,
+    /// Canonical store fingerprint (the O(1) write counter) stamped after the
+    /// rebuild.
+    pub source_fingerprint: String,
+    /// Measured build duration in milliseconds.
+    pub build_duration_ms: u64,
+    /// Always true: every derived index is disposable and rebuildable.
+    pub rebuildable: bool,
+}
+
 /// One audited cross-agent envelope, as stored in the additive `envelope_audit` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EnvelopeAuditRow {
@@ -560,6 +604,26 @@ impl Store {
             .run(move |conn, counter| put_record(conn, counter, &record))
     }
 
+    /// Persists a batch of records inside **one** transaction: either every
+    /// record is written or none is (batched transactional migration write).
+    /// Returns the number of records written.
+    pub fn put_batch(&self, records: &[MemoryRecord]) -> StorageResult<usize> {
+        let records = records.to_vec();
+        let written = records.len();
+        self.writer.run(move |conn, counter| {
+            if records.is_empty() {
+                return Ok(0);
+            }
+            let tx = conn.transaction()?;
+            for record in &records {
+                put_record_in_tx(&tx, record)?;
+            }
+            tx.commit()?;
+            counter.fetch_add(written as u64, Ordering::SeqCst);
+            Ok(written)
+        })
+    }
+
     /// Loads a record: the current row when `as_of_ms` is `None`, or the version
     /// that was the known state at `as_of_ms` on the record-time axis (ADR-005).
     pub fn get(&self, id: &MemoryId, as_of_ms: Option<i64>) -> StorageResult<Option<MemoryRecord>> {
@@ -591,6 +655,99 @@ impl Store {
                     Some(snapshot) => Ok(Some(codec::record_from_snapshot(&snapshot)?)),
                 }
             }
+        })
+    }
+
+    /// Rebuilds the derived SQLite indexes from the canonical rows (`REINDEX`)
+    /// and returns their [`IndexMeta`] stamp. The write counter (and therefore
+    /// the canonical content fingerprint) is unchanged: indexes are disposable
+    /// derived data (ADR-007).
+    pub fn rebuild_indexes(&self) -> StorageResult<IndexMeta> {
+        let started = std::time::Instant::now();
+        let fingerprint = self.writer.run(|conn, _| {
+            conn.execute_batch("REINDEX")?;
+            read_write_counter(conn)
+        })?;
+        let build_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(IndexMeta {
+            kind: "canonical_sqlite_indexes".to_string(),
+            index_version: 1,
+            source_fingerprint: fingerprint.to_string(),
+            build_duration_ms,
+            rebuildable: true,
+        })
+    }
+
+    /// Persists one import-run resume journal row in the additive `import_runs`
+    /// table (upsert by `run_id`, idempotent).
+    pub fn save_import_run(&self, row: &ImportRunRow) -> StorageResult<()> {
+        validate_sync_token(&row.run_id, "import_runs.run_id")?;
+        validate_json_text(&row.cursor_json, "import_runs.cursor_json")?;
+        validate_json_text(&row.counts_json, "import_runs.counts_json")?;
+        validate_json_text(&row.state_json, "import_runs.state_json")?;
+        let row = row.clone();
+        self.writer.run(move |conn, _| {
+            conn.execute(
+                "INSERT INTO import_runs \
+                 (run_id, policy_version, source_fingerprint, batch_size, backup_path, \
+                  cursor_json, counts_json, completed, committed_batches, state_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                 ON CONFLICT(run_id) DO UPDATE SET \
+                  policy_version = excluded.policy_version, \
+                  source_fingerprint = excluded.source_fingerprint, \
+                  batch_size = excluded.batch_size, \
+                  backup_path = excluded.backup_path, \
+                  cursor_json = excluded.cursor_json, \
+                  counts_json = excluded.counts_json, \
+                  completed = excluded.completed, \
+                  committed_batches = excluded.committed_batches, \
+                  state_json = excluded.state_json",
+                params![
+                    row.run_id,
+                    i64::from(row.policy_version),
+                    row.source_fingerprint,
+                    row.batch_size as i64,
+                    row.backup_path,
+                    row.cursor_json,
+                    row.counts_json,
+                    row.completed as i64,
+                    row.committed_batches as i64,
+                    row.state_json,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// One persisted import run by id, or `None` when unknown.
+    pub fn import_run(&self, run_id: &str) -> StorageResult<Option<ImportRunRow>> {
+        validate_sync_token(run_id, "import_runs.run_id")?;
+        let run_id = run_id.to_string();
+        self.readers.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT run_id, policy_version, source_fingerprint, batch_size, backup_path, \
+                 cursor_json, counts_json, completed, committed_batches, state_json \
+                 FROM import_runs WHERE run_id = ?1",
+                params![run_id],
+                import_run_from_row,
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Every persisted import run, ordered by `run_id`.
+    pub fn import_runs(&self) -> StorageResult<Vec<ImportRunRow>> {
+        self.readers.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT run_id, policy_version, source_fingerprint, batch_size, backup_path, \
+                 cursor_json, counts_json, completed, committed_batches, state_json \
+                 FROM import_runs ORDER BY run_id ASC",
+            )?;
+            statement
+                .query_map([], import_run_from_row)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StorageError::from)
         })
     }
 
@@ -1572,6 +1729,7 @@ impl Store {
 fn ensure_additive_tables(conn: &Connection) -> StorageResult<()> {
     conn.execute_batch(schema::ADDITIVE_SYNC_DDL)?;
     conn.execute_batch(schema::ADDITIVE_MULTI_AGENT_DDL)?;
+    conn.execute_batch(schema::ADDITIVE_IMPORT_DDL)?;
     Ok(())
 }
 
@@ -1861,11 +2019,43 @@ fn require_row(
     Ok(())
 }
 
+fn import_run_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImportRunRow> {
+    let policy_version: i64 = row.get(1)?;
+    let batch_size: i64 = row.get(3)?;
+    let completed: i64 = row.get(7)?;
+    let committed_batches: i64 = row.get(8)?;
+    Ok(ImportRunRow {
+        run_id: row.get(0)?,
+        policy_version: u32::try_from(policy_version).unwrap_or(0),
+        source_fingerprint: row.get(2)?,
+        batch_size: usize::try_from(batch_size).unwrap_or(0),
+        backup_path: row.get(4)?,
+        cursor_json: row.get(5)?,
+        counts_json: row.get(6)?,
+        completed: completed != 0,
+        committed_batches: committed_batches.max(0) as u64,
+        state_json: row.get(9)?,
+    })
+}
+
 /// The canonical append-only record write, shared by `put` and the authorized
 /// write path so both enforce exactly the same version contract.
 fn put_record(
     conn: &mut Connection,
     counter: &AtomicU64,
+    record: &MemoryRecord,
+) -> StorageResult<()> {
+    let tx = conn.transaction()?;
+    put_record_in_tx(&tx, record)?;
+    tx.commit()?;
+    counter.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The version-contract write inside a caller-owned transaction (shared by
+/// `put`, `put_batch` and the authorized write path).
+fn put_record_in_tx(
+    tx: &rusqlite::Transaction<'_>,
     record: &MemoryRecord,
 ) -> StorageResult<()> {
     record
@@ -1876,9 +2066,7 @@ fn put_record(
     let record_id = record.id.as_str();
     let recorded_at_ms = record.bi_temporal.record_time.millis();
 
-    let tx = conn.transaction()?;
-    let existing: Option<(i64, i64)> = tx
-        .query_row(
+    let existing: Option<(i64, i64)> = tx.query_row(
             "SELECT r.version, h.recorded_at_ms FROM records r \
              JOIN record_history h ON h.record_id = r.id AND h.version_no = r.version \
              WHERE r.id = ?1",
@@ -1933,7 +2121,7 @@ fn put_record(
     }
 
     let row = RecordRow::from_record(record, version_no, fingerprint)?;
-    upsert_record(&tx, &row)?;
+    upsert_record(tx, &row)?;
     tx.execute(
         "INSERT INTO record_history \
          (record_id, version_no, recorded_at_ms, superseded_at_ms, change_kind, \
@@ -1949,9 +2137,7 @@ fn put_record(
             snapshot
         ],
     )?;
-    bump_write_counter(&tx)?;
-    tx.commit()?;
-    counter.fetch_add(1, Ordering::SeqCst);
+    bump_write_counter(tx)?;
     Ok(())
 }
 

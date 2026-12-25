@@ -173,6 +173,26 @@ CREATE TABLE IF NOT EXISTS envelope_audit (
 );
 "#;
 
+/// Additive import-run journal table (FASE 9 T1, ADR Part 4.2 stage 4): one
+/// row per migration run carrying its source digest, policy version, batch
+/// size, per-source cursor, counts and completion flag. Version-neutral
+/// (`CREATE TABLE IF NOT EXISTS` on every open, no `PRAGMA user_version` bump)
+/// and never referenced by the schema v1 record tables.
+pub(crate) const ADDITIVE_IMPORT_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS import_runs (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    policy_version INTEGER NOT NULL,
+    source_fingerprint TEXT NOT NULL,
+    batch_size INTEGER NOT NULL,
+    backup_path TEXT,
+    cursor_json TEXT NOT NULL,
+    counts_json TEXT NOT NULL,
+    completed INTEGER NOT NULL,
+    committed_batches INTEGER NOT NULL,
+    state_json TEXT NOT NULL
+);
+"#;
+
 /// Seeding statements executed after migration 1 creates `meta`.
 pub(crate) const SEED_META: &str = r#"
 INSERT OR IGNORE INTO meta (key, value) VALUES ('write_counter', '0');
