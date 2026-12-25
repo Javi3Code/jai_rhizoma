@@ -85,8 +85,8 @@ pub use item::{
 };
 pub use packing::{
     BudgetAccounting, ContextBundle, DropReason, DroppedItem, PackConfig, build_context,
-    build_context_from_hits, build_context_with, build_context_with_usage, item_token_share,
-    pinned_floor,
+    build_context_from_hits, build_context_with, build_context_with_usage,
+    build_context_with_usage_and_config, item_token_share, pinned_floor,
 };
 pub use rhizoma_retrieval::UsageEmission;
 pub use schema_metrics::{compression_ratio, gist_coverage, gist_coverage_all};

@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rhizoma_context::{
-    ContextItem, TokenBudget, UsageEmission, build_context, build_context_with_usage,
+    ContextItem, HeuristicTokenCounter, PackConfig, TokenBudget, UsageEmission, build_context,
+    build_context_with, build_context_with_usage, build_context_with_usage_and_config,
 };
 use rhizoma_domain::MemoryId;
 use rhizoma_observability::{LedgerConfig, RecordKind, RecordOutcome, UsageLedger, digest_hex};
@@ -187,6 +188,67 @@ fn a_disabled_ledger_refusal_is_swallowed_and_the_call_still_succeeds() {
         "a disabled ledger records nothing"
     );
     assert!(!path.exists(), "a disabled ledger writes nothing");
+}
+
+#[test]
+fn the_config_aware_seam_keeps_the_callers_packing_config() {
+    let scratch = Scratch::new("config-aware");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+
+    // A non-default packing config: the section ID line is dropped.
+    let config = PackConfig { include_ids: false };
+    let plain = build_context_with(
+        &items(),
+        TokenBudget::new(100),
+        &HeuristicTokenCounter,
+        &config,
+    );
+    assert!(
+        !plain.text.contains("ID:"),
+        "the non-default config drops the ID line: {}",
+        plain.text
+    );
+
+    // usage = None: identical to the plain path with the same config.
+    let inert = build_context_with_usage_and_config(
+        &items(),
+        TokenBudget::new(100),
+        &HeuristicTokenCounter,
+        &config,
+        None,
+    );
+    assert_eq!(
+        inert, plain,
+        "usage = None keeps the caller's packing config"
+    );
+
+    // usage = Some: the same bundle, plus exactly one record.
+    let recorded = build_context_with_usage_and_config(
+        &items(),
+        TokenBudget::new(100),
+        &HeuristicTokenCounter,
+        &config,
+        Some(&emission),
+    );
+    assert_eq!(
+        recorded, plain,
+        "usage = Some keeps the caller's packing config"
+    );
+    assert_eq!(ledger.records().len(), 1, "one usage event per call");
+
+    // The shipped-default entry point stays byte-identical to the default config.
+    let default_config = PackConfig::default();
+    assert!(default_config.include_ids);
+    let with_defaults = build_context_with_usage(&items(), TokenBudget::new(100), Some(&emission));
+    let plain_defaults = build_context_with(
+        &items(),
+        TokenBudget::new(100),
+        &HeuristicTokenCounter,
+        &default_config,
+    );
+    assert_eq!(with_defaults, plain_defaults);
 }
 
 #[test]

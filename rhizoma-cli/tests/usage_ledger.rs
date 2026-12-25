@@ -6,7 +6,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::{Sandbox, run as rhiz_run, run_env, run_stdin_env};
 
@@ -44,6 +44,12 @@ fn ledger_env(ledger: &Path) -> Vec<(&'static str, String)> {
         ("RHIZOMA_LEDGER_ENABLED", "1".to_string()),
         ("RHIZOMA_LEDGER_PATH", ledger.display().to_string()),
     ]
+}
+
+/// Writes one settings document at the sandbox home's documented settings
+/// path (`~/.pi/agent/rhizoma.json` with the hermetic HOME) and returns it.
+fn write_settings_document(sandbox: &Sandbox, document: &serde_json::Value) -> PathBuf {
+    sandbox.write("home/.pi/agent/rhizoma.json", &document.to_string())
 }
 
 #[test]
@@ -206,5 +212,262 @@ fn context_with_the_ledger_setting_on_records_one_context_record() {
     assert!(
         !text.contains("zero dependency wheel"),
         "no raw query text in the ledger file"
+    );
+}
+
+#[test]
+fn settings_document_ledger_keys_turn_the_ledger_on_without_environment() {
+    let sandbox = Sandbox::new("usage-ledger-document");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    let ledger = sandbox.path("usage-ledger.jsonl");
+    write_settings_document(
+        &sandbox,
+        &serde_json::json!({
+            "ledgerEnabled": true,
+            "ledgerPath": ledger.display().to_string(),
+        }),
+    );
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "zero dependency wheel",
+        ],
+    );
+    let document = run.expect_ok();
+    assert!(
+        !document["results"]
+            .as_array()
+            .is_some_and(|results| results.is_empty()),
+        "the request is served: {document}"
+    );
+    let lines = ledger_lines(&ledger);
+    let epochs = lines.iter().filter(|line| line["type"] == "epoch").count();
+    let records: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .collect();
+    assert_eq!(epochs, 1, "one epoch opened for the run");
+    assert_eq!(records.len(), 1, "the document keys turn the ledger on");
+    assert_eq!(records[0]["kind"], "query");
+}
+
+#[test]
+fn the_environment_wins_over_the_settings_document() {
+    let sandbox = Sandbox::new("usage-ledger-env-wins");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    let document_ledger = sandbox.path("document-ledger.jsonl");
+    let environment_ledger = sandbox.path("environment-ledger.jsonl");
+    // The document says off at the document path; both environment heads
+    // override it.
+    write_settings_document(
+        &sandbox,
+        &serde_json::json!({
+            "ledgerEnabled": false,
+            "ledgerPath": document_ledger.display().to_string(),
+        }),
+    );
+    let env: Vec<(&str, String)> = vec![
+        ("RHIZOMA_LEDGER_ENABLED", "1".to_string()),
+        (
+            "RHIZOMA_LEDGER_PATH",
+            environment_ledger.display().to_string(),
+        ),
+    ];
+    let env: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let run = run_env(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "zero dependency wheel",
+        ],
+        &env,
+    );
+    let document = run.expect_ok();
+    assert!(
+        !document["results"]
+            .as_array()
+            .is_some_and(|results| results.is_empty()),
+        "the request is served: {document}"
+    );
+    let lines = ledger_lines(&environment_ledger);
+    let records: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "the environment turns the ledger on at the environment path"
+    );
+    assert!(
+        !document_ledger.exists(),
+        "the document path never receives a record"
+    );
+}
+
+#[test]
+fn a_non_truthy_environment_value_keeps_the_document_opt_in_off() {
+    let sandbox = Sandbox::new("usage-ledger-env-off");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    let ledger = sandbox.path("usage-ledger.jsonl");
+    write_settings_document(
+        &sandbox,
+        &serde_json::json!({
+            "ledgerEnabled": true,
+            "ledgerPath": ledger.display().to_string(),
+        }),
+    );
+    let run = run_env(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "zero dependency wheel",
+        ],
+        &[("RHIZOMA_LEDGER_ENABLED", "no")],
+    );
+    let document = run.expect_ok();
+    assert!(
+        !document["results"]
+            .as_array()
+            .is_some_and(|results| results.is_empty()),
+        "the request is served as before: {document}"
+    );
+    assert!(
+        !ledger.exists(),
+        "a non-truthy environment value keeps the ledger off"
+    );
+}
+
+#[test]
+fn enabled_without_a_path_refuses_loudly() {
+    let sandbox = Sandbox::new("usage-ledger-no-path");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    write_settings_document(&sandbox, &serde_json::json!({ "ledgerEnabled": true }));
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "zero dependency wheel",
+        ],
+    );
+    let stderr = run.expect_error();
+    assert!(
+        stderr.contains("ledgerPath") && stderr.contains("RHIZOMA_LEDGER_PATH"),
+        "the refusal names both configured heads: {stderr}"
+    );
+}
+
+#[test]
+fn a_malformed_ledger_key_is_a_loud_refusal() {
+    let sandbox = Sandbox::new("usage-ledger-malformed");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    write_settings_document(&sandbox, &serde_json::json!({ "ledgerEnabled": "yes" }));
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "zero dependency wheel",
+        ],
+    );
+    let stderr = run.expect_error();
+    assert!(
+        stderr.contains("ledgerEnabled") && stderr.contains("str"),
+        "the refusal names the key and the rejected shape: {stderr}"
+    );
+}
+
+#[test]
+fn an_existing_ledger_file_survives_a_second_run() {
+    let sandbox = Sandbox::new("usage-ledger-reuse");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    let ledger = sandbox.path("usage-ledger.jsonl");
+    let ledger_values = ledger_env(&ledger);
+    let env: Vec<(&str, &str)> = ledger_values
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    for _ in 0..2 {
+        let run = run_env(
+            &sandbox,
+            &[
+                "search",
+                "--store",
+                &sandbox.store_str(),
+                "--query",
+                "zero dependency wheel",
+            ],
+            &env,
+        );
+        let document = run.expect_ok();
+        assert!(
+            !document["results"]
+                .as_array()
+                .is_some_and(|results| results.is_empty()),
+            "the request is served: {document}"
+        );
+    }
+    let lines = ledger_lines(&ledger);
+    let epochs: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "epoch")
+        .collect();
+    let records: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .collect();
+    assert_eq!(
+        epochs.len(),
+        1,
+        "the existing epoch is reused, not replaced"
+    );
+    assert_eq!(records.len(), 2, "one record per run lands");
+    assert!(
+        records
+            .iter()
+            .all(|record| record["epoch"] == epochs[0]["epoch"]),
+        "both records belong to the existing epoch"
     );
 }
