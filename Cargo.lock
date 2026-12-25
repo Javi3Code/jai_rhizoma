@@ -1225,6 +1225,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhizoma-planning"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "rhizoma-retrieval"
 version = "0.1.0"
 dependencies = [

@@ -16,6 +16,7 @@ members = [
     "rhizoma-sync",
     "rhizoma-context",
     "rhizoma-consolidation",
+    "rhizoma-planning",
     "rhizoma-server",
     "rhizoma-mcp",
     "rhizoma-cli"
@@ -37,6 +38,7 @@ default-members = [
     "rhizoma-sync",
     "rhizoma-context",
     "rhizoma-consolidation",
+    "rhizoma-planning",
     "rhizoma-server",
     "rhizoma-mcp",
     "rhizoma-cli"
