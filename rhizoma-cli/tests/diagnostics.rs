@@ -35,8 +35,16 @@ fn doctor_reports_the_resolved_provider_configuration() {
     let report = run.expect_ok();
     assert_eq!(report["command"], "doctor");
     assert_eq!(report["ok"], true);
-    assert_eq!(report["local_only"], false);
+    assert_eq!(report["local_only_guard"], false);
+    assert!(
+        report.get("local_only").is_none(),
+        "the misnamed local_only field is gone: {report}"
+    );
     assert_eq!(report["embed"]["base_url"], "https://api.nan.builders/v1");
+    assert_eq!(
+        report["embed"]["origin"], "the unconfigured default",
+        "the typed default keeps its label: {report}"
+    );
     assert_eq!(report["embed"]["loopback"], false);
     assert_eq!(report["embed"]["reachable"], serde_json::Value::Null);
     assert_eq!(report["embed"]["detail"], "probe skipped (--no-probe)");
@@ -67,7 +75,15 @@ fn doctor_reports_loopback_endpoints_and_a_readable_store() {
     assert_eq!(report["ok"], true);
     assert_eq!(report["embed"]["loopback"], true);
     assert_eq!(report["embed"]["base_url"], "http://127.0.0.1:8082/v1");
+    assert_eq!(
+        report["embed"]["origin"], "set by RHIZOMA_EMBED_BASE_URL",
+        "{report}"
+    );
     assert_eq!(report["rerank"]["loopback"], true);
+    assert_eq!(
+        report["rerank"]["origin"], "set by RHIZOMA_RERANK_BASE_URL",
+        "{report}"
+    );
     assert_eq!(report["local_store"]["configured"], true);
     assert_eq!(report["local_store"]["source"], "env");
     assert_eq!(report["local_store"]["available"], true);
@@ -95,9 +111,13 @@ fn doctor_rejects_a_non_loopback_endpoint_under_the_local_only_guard() {
     let report: serde_json::Value =
         serde_json::from_str(run.stdout.trim()).expect("the report is still emitted");
     assert_eq!(report["ok"], false);
-    assert_eq!(report["local_only"], true);
+    assert_eq!(report["local_only_guard"], true);
     assert_eq!(report["embed"]["loopback"], false);
     assert_eq!(report["rerank"]["loopback"], true);
+    assert_eq!(
+        report["embed"]["origin"], "set by RHIZOMA_EMBED_BASE_URL",
+        "{report}"
+    );
     assert!(
         run.stderr.starts_with(
             "local-only mode (RHIZOMA_LOCAL_ONLY) requires a loopback endpoint for embed: \
@@ -117,6 +137,112 @@ fn doctor_rejects_a_non_loopback_endpoint_under_the_local_only_guard() {
                 .as_str()
                 .is_some_and(|issue| issue.starts_with("local-only mode"))),
         "{report}"
+    );
+}
+
+/// P2: a settings-provided `localOnly: true` with no environment guard must
+/// not read as protection. The report states separately whether the settings
+/// ask for local-only, whether the effective guard is armed, and which one
+/// protects (nothing: the CLI guard reads the environment only).
+#[test]
+fn doctor_reports_the_settings_local_only_requirement_without_claiming_protection() {
+    let sandbox = Sandbox::new("doctor-settings-guard");
+    let settings = sandbox.write("settings.json", "{\"localOnly\": true}");
+    let run = run_env(
+        &sandbox,
+        &["doctor", "--no-probe"],
+        &[("RHIZOMA_SETTINGS", settings.to_str().expect("utf-8 path"))],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["ok"], true);
+    assert_eq!(
+        report["local_only_guard"], false,
+        "the environment guard is not armed: {report}"
+    );
+    assert_eq!(
+        report["settings_local_only"], true,
+        "the settings ask for local-only: {report}"
+    );
+    assert_eq!(
+        report["local_only_protected_by"],
+        "nothing: the effective guard reads the environment only; the resolved settings \
+         localOnly (settings document or typed default) does not arm it",
+        "a settings localOnly that arms nothing must not read as protection: {report}"
+    );
+}
+
+/// P2: with the environment guard armed, the report says the environment
+/// guard is what protects.
+#[test]
+fn doctor_says_the_environment_guard_protects_when_it_is_armed() {
+    let sandbox = Sandbox::new("doctor-env-guard");
+    let run = run_env(
+        &sandbox,
+        &["doctor", "--no-probe"],
+        &[
+            ("RHIZOMA_LOCAL_ONLY", "1"),
+            ("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.1:8082/v1"),
+            ("RHIZOMA_RERANK_BASE_URL", "http://localhost:8082/v1"),
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["local_only_guard"], true);
+    assert_eq!(report["settings_local_only"], true);
+    assert_eq!(
+        report["local_only_protected_by"],
+        "the environment guard (RHIZOMA_LOCAL_ONLY / JAI_CTX_LOCAL_ONLY)"
+    );
+}
+
+/// P3: endpoint values that came from the settings document are labelled as
+/// the settings document, never as "the unconfigured default".
+#[test]
+fn doctor_labels_settings_provided_endpoints_as_the_settings_document() {
+    let sandbox = Sandbox::new("doctor-origin-settings");
+    let settings = sandbox.write(
+        "settings.json",
+        "{\"embedBaseUrl\": \"http://127.0.0.1:8082/v1\", \"embedModel\": \"custom-embed\", \"rerankBaseUrl\": \"http://localhost:8082/v1\", \"rerankModel\": \"custom-rerank\"}",
+    );
+    let run = run_env(
+        &sandbox,
+        &["doctor", "--no-probe"],
+        &[("RHIZOMA_SETTINGS", settings.to_str().expect("utf-8 path"))],
+    );
+    let report = run.expect_ok();
+    for capability in ["embed", "rerank"] {
+        let endpoint = &report[capability];
+        assert_ne!(
+            endpoint["origin"], "the unconfigured default",
+            "a settings-provided value must not read as the default: {report}"
+        );
+        assert_eq!(
+            endpoint["origin"], "provided by the settings document",
+            "{report}"
+        );
+    }
+    assert_eq!(report["embed"]["base_url"], "http://127.0.0.1:8082/v1");
+    assert_eq!(report["embed"]["model"], "custom-embed");
+    assert_eq!(report["rerank"]["model"], "custom-rerank");
+}
+
+/// P3: an environment-provided endpoint is labelled by the deciding key of the
+/// full environment chain (legacy keys included), not by the default label.
+#[test]
+fn doctor_labels_environment_provided_endpoints_by_the_deciding_key() {
+    let sandbox = Sandbox::new("doctor-origin-env");
+    let run = run_env(
+        &sandbox,
+        &["doctor", "--no-probe"],
+        &[("JAI_CTX_EMBED_BASE_URL", "http://127.0.0.1:8082/v1")],
+    );
+    let report = run.expect_ok();
+    assert_eq!(
+        report["embed"]["origin"], "set by JAI_CTX_EMBED_BASE_URL",
+        "{report}"
+    );
+    assert_eq!(
+        report["rerank"]["origin"], "the unconfigured default",
+        "rerank has no environment value: {report}"
     );
 }
 

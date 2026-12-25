@@ -55,7 +55,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rhizoma_domain::config::{
-    LOCAL_ONLY_ENV_CHAIN, LOCAL_STORE_PATH_ENV, SETTINGS_OVERRIDE_ENV, SETTINGS_OVERRIDE_LEGACY_ENV,
+    EMBED_BASE_URL_ENV_CHAIN, LOCAL_ONLY_ENV_CHAIN, LOCAL_STORE_PATH_ENV,
+    RERANK_BASE_URL_ENV_CHAIN, SETTINGS_OVERRIDE_ENV, SETTINGS_OVERRIDE_LEGACY_ENV,
 };
 use rhizoma_domain::{
     AgentId, Clock, DiskFs, EntityKey, EpisodicBody, Fs, KindBody, MemoryId, MemoryKind,
@@ -4292,11 +4293,26 @@ fn probe_endpoint(url: &str) -> (Option<bool>, String) {
     }
 }
 
+/// Where one endpoint value came from, along the audited resolution chain: the
+/// deciding key of the full environment chain, the settings document, or the
+/// typed default. A settings-provided value never reads as the default.
+fn provider_origin(env_chain: &[&str], settings_provided: bool) -> String {
+    for key in env_chain {
+        if env_nonblank(key).is_some() {
+            return format!("set by {key}");
+        }
+    }
+    if settings_provided {
+        return "provided by the settings document".to_string();
+    }
+    "the unconfigured default".to_string()
+}
+
 fn endpoint_report(
     capability: &str,
     base_url: &str,
     model: &str,
-    url_var: &str,
+    origin: String,
     no_probe: bool,
 ) -> Value {
     let loopback = is_local_endpoint(base_url);
@@ -4304,10 +4320,6 @@ fn endpoint_report(
         (None, "probe skipped (--no-probe)".to_string())
     } else {
         probe_endpoint(base_url)
-    };
-    let origin = match env_nonblank(url_var) {
-        Some(_) => format!("set by {url_var}"),
-        None => "the unconfigured default".to_string(),
     };
     json!({
         "capability": capability,
@@ -4349,14 +4361,17 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
         "embed",
         &embed_url,
         &embed_model,
-        "RHIZOMA_EMBED_BASE_URL",
+        provider_origin(&EMBED_BASE_URL_ENV_CHAIN, settings.embed_base_url.is_some()),
         no_probe,
     );
     let rerank = endpoint_report(
         "rerank",
         &rerank_url,
         &rerank_model,
-        "RHIZOMA_RERANK_BASE_URL",
+        provider_origin(
+            &RERANK_BASE_URL_ENV_CHAIN,
+            settings.rerank_base_url.is_some(),
+        ),
         no_probe,
     );
 
@@ -4459,12 +4474,24 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
         issues.push(store_issue.clone());
     }
     let ok = rejection.is_none() && store_issue.is_none();
+    // The report tells the truth about the guard: the effective guard is the
+    // environment one; a settings `localOnly` requirement arms nothing, so it
+    // must never read as protection.
+    let local_only_protected_by = if local_only {
+        "the environment guard (RHIZOMA_LOCAL_ONLY / JAI_CTX_LOCAL_ONLY)"
+    } else if settings.local_only {
+        "nothing: the effective guard reads the environment only; the resolved settings \
+         localOnly (settings document or typed default) does not arm it"
+    } else {
+        "nothing: local-only is not requested (resolved settings localOnly is false) and \
+         the environment guard is not armed"
+    };
     let report = json!({
         "command": "doctor",
         "provider": provider,
-        "local_only": local_only,
+        "local_only_guard": local_only,
         "settings_local_only": settings.local_only,
-        "settings_local_only_note": "the resolved settings snapshot's localOnly (typed default: true); the effective guard reads the environment only",
+        "local_only_protected_by": local_only_protected_by,
         "embed": embed,
         "rerank": rerank,
         "local_store": local_store,
