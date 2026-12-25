@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::error::{SyncError, SyncResult};
 use crate::oplog::{CompactionReport, OpEntry, OpLog, OpPayload};
 use crate::register::{ConflictRecord, FieldName};
-use crate::state::{ApplyStatus, ReplicaState, RecordState};
+use crate::state::{ApplyOutcome, ApplyStatus, ReplicaState, RecordState};
 use crate::version::{OpStamp, VersionVector};
 
 /// Additive meta key holding the compacted state snapshot at the last checkpoint.
@@ -93,10 +93,16 @@ impl Replica {
             entry.validate().map_err(|error| {
                 SyncError::Persistence(format!("persisted op-log entry is invalid: {error}"))
             })?;
-            let outcome = state.apply(&entry).map_err(|error| {
+            let covered = state
+                .version
+                .covers_counter(&entry.stamp.actor, entry.stamp.counter);
+            state.apply(&entry).map_err(|error| {
                 SyncError::Persistence(format!("persisted op-log entry cannot be applied: {error}"))
             })?;
-            if outcome.status == ApplyStatus::Applied {
+            // The retained log mirrors every persisted stamp the loaded
+            // checkpoint does not cover, whether replay applied it or
+            // deduplicated it against the snapshot state.
+            if !covered {
                 oplog.append(entry)?;
             }
         }
@@ -310,16 +316,32 @@ impl Replica {
         }
     }
 
-    fn apply_and_record(&mut self, entry: &OpEntry) -> SyncResult<crate::state::ApplyOutcome> {
-        let outcome = self.state.apply(entry)?;
-        if outcome.status == ApplyStatus::Applied {
-            self.oplog.append(entry.clone())?;
-            self.persist_after_apply(entry)?;
+    fn apply_and_record(&mut self, entry: &OpEntry) -> SyncResult<ApplyOutcome> {
+        // Stamp uniqueness and duplicate rejection decide before any in-memory
+        // CRDT state or version-vector mutation: an identical already-seen
+        // stamp is an idempotent duplicate, a different payload for a seen
+        // stamp (buffered in state or retained in the op log) is refused.
+        let Some(conflicts) = self.state.preview_conflicts(entry)? else {
+            return Ok(ApplyOutcome {
+                status: ApplyStatus::Duplicate,
+                conflicts: Vec::new(),
+            });
+        };
+        if self.oplog.has_conflicting_stamp(entry) {
+            return Err(SyncError::InvalidOpLog(format!(
+                "op log already holds a different entry for actor {} counter {}",
+                entry.stamp.actor, entry.stamp.counter
+            )));
         }
-        Ok(outcome)
+        // Durable append and conflict rows persist before any in-memory
+        // mutation, so a persistence failure leaves state, version vector and
+        // op log unchanged and a later redelivery succeeds.
+        self.persist_after_apply(entry, &conflicts)?;
+        self.oplog.append(entry.clone())?;
+        self.state.apply(entry)
     }
 
-    fn persist_after_apply(&self, entry: &OpEntry) -> SyncResult<()> {
+    fn persist_after_apply(&self, entry: &OpEntry, conflicts: &[ConflictRecord]) -> SyncResult<()> {
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -339,9 +361,8 @@ impl Replica {
 
         let record_id = entry.record_id();
         let at_ms = entry.stamp.at.millis();
-        let current = self.state.conflicts_for(record_id);
         for field in FieldName::ALL {
-            match current.iter().find(|conflict| conflict.field == field) {
+            match conflicts.iter().find(|conflict| conflict.field == field) {
                 Some(conflict) => {
                     let versions_json = serde_json::to_string(&conflict.versions).map_err(|error| {
                         SyncError::Serialization(format!(

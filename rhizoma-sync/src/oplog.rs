@@ -207,6 +207,18 @@ impl OpLog {
             .is_ok()
     }
 
+    /// Whether the log already holds a different entry for the same
+    /// `(actor, counter)` stamp as `entry`.
+    pub fn has_conflicting_stamp(&self, entry: &OpEntry) -> bool {
+        match self.entries.binary_search_by(|probe| {
+            (probe.stamp.counter, &probe.stamp.actor)
+                .cmp(&(entry.stamp.counter, &entry.stamp.actor))
+        }) {
+            Ok(index) => self.entries[index] != *entry,
+            Err(_) => false,
+        }
+    }
+
     /// Canonical JSON export of the whole log.
     pub fn export_json(&self) -> SyncResult<String> {
         encode_entries(&self.entries)

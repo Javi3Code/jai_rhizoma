@@ -138,10 +138,11 @@ pub struct ReplicaState {
     pub version: VersionVector,
     /// Record states, keyed by stable record id.
     pub records: BTreeMap<MemoryId, RecordState>,
-    /// Applied counters above an actor's contiguous floor while an earlier
-    /// counter is still in flight; drained as soon as the gap fills.
+    /// Applied entries above an actor's contiguous floor while an earlier
+    /// counter is still in flight; held whole so redelivery is deduplicated by
+    /// stamp and a conflicting payload refused; drained as the gap fills.
     #[serde(default)]
-    applied_above_floor: BTreeMap<AgentId, std::collections::BTreeSet<u64>>,
+    applied_above_floor: BTreeMap<AgentId, BTreeMap<u64, OpEntry>>,
 }
 
 impl ReplicaState {
@@ -152,20 +153,15 @@ impl ReplicaState {
 
     /// The single apply path for local and remote operations.
     ///
-    /// A malformed payload is refused before any mutation; a counter already
-    /// covered by the local version vector is skipped idempotently; a field
-    /// write enters its multi-value register through the per-field algebra and
-    /// reports a conflict record when more than one concurrent version survives.
+    /// A malformed payload is refused before any mutation; a stamp already
+    /// applied (covered by the local version vector or buffered above a gap)
+    /// is skipped idempotently when the entry is identical and refused when a
+    /// different payload reuses it; a field write enters its multi-value
+    /// register through the per-field algebra and reports a conflict record
+    /// when more than one concurrent version survives.
     pub fn apply(&mut self, entry: &OpEntry) -> SyncResult<ApplyOutcome> {
-        entry.validate()?;
-        if self
-            .version
-            .covers_counter(&entry.stamp.actor, entry.stamp.counter)
-        {
-            return Ok(ApplyOutcome {
-                status: ApplyStatus::Duplicate,
-                conflicts: Vec::new(),
-            });
+        if let Some(outcome) = self.seen_stamp(entry)? {
+            return Ok(outcome);
         }
 
         let record_id = entry.record_id().clone();
@@ -219,26 +215,70 @@ impl ReplicaState {
             }
         };
 
-        self.mark_applied(&entry.stamp.actor, entry.stamp.counter);
+        self.mark_applied(entry);
         Ok(ApplyOutcome {
             status: ApplyStatus::Applied,
             conflicts: touched.into_iter().collect(),
         })
     }
 
+    /// Classifies `entry`'s stamp without mutating: an already-seen stamp is a
+    /// duplicate when the whole entry matches, an error when a different
+    /// payload reuses it, and `Ok(None)` when the entry is new.
+    fn seen_stamp(&self, entry: &OpEntry) -> SyncResult<Option<ApplyOutcome>> {
+        entry.validate()?;
+        if self
+            .version
+            .covers_counter(&entry.stamp.actor, entry.stamp.counter)
+        {
+            return Ok(Some(duplicate_outcome()));
+        }
+        let Some(buffered) = self
+            .applied_above_floor
+            .get(&entry.stamp.actor)
+            .and_then(|pending| pending.get(&entry.stamp.counter))
+        else {
+            return Ok(None);
+        };
+        if *buffered == *entry {
+            return Ok(Some(duplicate_outcome()));
+        }
+        Err(SyncError::InvalidOpLog(format!(
+            "op log already holds a different entry for actor {} counter {}",
+            entry.stamp.actor, entry.stamp.counter
+        )))
+    }
+
+    /// Non-mutating apply preview: the conflict records the touched record
+    /// would carry after `entry` applies, or `None` for a duplicate stamp.
+    pub(crate) fn preview_conflicts(&self, entry: &OpEntry) -> SyncResult<Option<Vec<ConflictRecord>>> {
+        if self.seen_stamp(entry)?.is_some() {
+            return Ok(None);
+        }
+        let record_id = entry.record_id().clone();
+        let mut scratch = ReplicaState::new();
+        if let Some(record) = self.records.get(&record_id) {
+            scratch.records.insert(record_id.clone(), record.clone());
+        }
+        scratch.apply(entry)?;
+        Ok(Some(scratch.conflicts_for(&record_id)))
+    }
+
     /// Advances the contiguous version-vector floor for `actor` after applying
     /// `counter`; an out-of-order counter is buffered and drained as soon as the
     /// gap fills, so arbitrary delivery orders converge while the vector still
     /// means "every counter up to here was applied".
-    fn mark_applied(&mut self, actor: &AgentId, counter: u64) {
+    fn mark_applied(&mut self, entry: &OpEntry) {
+        let actor = &entry.stamp.actor;
+        let counter = entry.stamp.counter;
         self.applied_above_floor
             .entry(actor.clone())
             .or_default()
-            .insert(counter);
+            .insert(counter, entry.clone());
         let mut next = self.version.get(actor) + 1;
         loop {
             let drained = match self.applied_above_floor.get_mut(actor) {
-                Some(buffered) => buffered.remove(&next),
+                Some(buffered) => buffered.remove(&next).is_some(),
                 None => false,
             };
             if !drained {
@@ -250,7 +290,7 @@ impl ReplicaState {
         if self
             .applied_above_floor
             .get(actor)
-            .is_some_and(std::collections::BTreeSet::is_empty)
+            .is_some_and(BTreeMap::is_empty)
         {
             self.applied_above_floor.remove(actor);
         }
@@ -303,6 +343,13 @@ impl ReplicaState {
     /// The current version vector, usable as a compaction checkpoint.
     pub fn checkpoint(&self) -> VersionVector {
         self.version.clone()
+    }
+}
+
+fn duplicate_outcome() -> ApplyOutcome {
+    ApplyOutcome {
+        status: ApplyStatus::Duplicate,
+        conflicts: Vec::new(),
     }
 }
 
