@@ -63,10 +63,7 @@ pub fn origin_is_loopback(origin: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return false;
     }
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority
         .rsplit_once('@')
         .map(|(_, host)| host)
@@ -140,11 +137,17 @@ mod tests {
     fn host_and_origin_parsing_matches_the_audited_rules() {
         assert!(loopback_client(Some("127.0.0.1:8765"), None));
         assert!(loopback_client(Some("localhost"), None));
-        assert!(loopback_client(Some("[::1]:9"), Some("http://localhost:8765")));
+        assert!(loopback_client(
+            Some("[::1]:9"),
+            Some("http://localhost:8765")
+        ));
         assert!(!loopback_client(None, None));
         assert!(!loopback_client(Some("evil.example.com"), None));
         assert!(!loopback_client(Some("127.0.0.1"), Some("ftp://127.0.0.1")));
-        assert!(!loopback_client(Some("127.0.0.1"), Some("http://evil.example.com")));
+        assert!(!loopback_client(
+            Some("127.0.0.1"),
+            Some("http://evil.example.com")
+        ));
         assert!(!host_header_is_loopback("[::1"));
         assert!(!host_header_is_loopback("localhost:port"));
     }

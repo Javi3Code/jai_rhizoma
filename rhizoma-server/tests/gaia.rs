@@ -169,7 +169,13 @@ impl GaiaHarness {
         self.seed(&fresh);
     }
 
-    fn request(&self, method: &str, target: &str, headers: &[(&str, &str)], body: &str) -> Response {
+    fn request(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Response {
         let mut raw = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\n", self.addr());
         for (name, value) in headers {
             raw.push_str(&format!("{name}: {value}\r\n"));
@@ -208,12 +214,7 @@ impl GaiaHarness {
     }
 
     fn admin_post(&self, target: &str, body: &str) -> Response {
-        self.request(
-            "POST",
-            target,
-            &[(ADMIN_TOKEN_HEADER, self.token())],
-            body,
-        )
+        self.request("POST", target, &[(ADMIN_TOKEN_HEADER, self.token())], body)
     }
 
     fn rows(&self) -> BTreeMap<String, String> {
@@ -250,8 +251,15 @@ fn read_views_serve_real_caretaker_state_and_never_create_it() {
     assert_eq!(status["counters"]["runs"], 0);
     assert_eq!(status["store_rows"], 4);
     assert_eq!(status["state_dir"], harness.gaia_dir.display().to_string());
-    assert!(status["caps"]["max_state_bytes"].as_u64().is_some_and(|v| v > 0));
-    assert!(!harness.gaia_dir.exists(), "a read view never creates state");
+    assert!(
+        status["caps"]["max_state_bytes"]
+            .as_u64()
+            .is_some_and(|v| v > 0)
+    );
+    assert!(
+        !harness.gaia_dir.exists(),
+        "a read view never creates state"
+    );
 
     // Every gated read view reports the honest unavailability before the
     // caretaker has ever run, never inventing data and never creating state.
@@ -325,12 +333,34 @@ fn read_views_serve_real_caretaker_state_and_never_create_it() {
     let trace = response.json();
     assert_eq!(trace["available"], true);
     assert_eq!(trace["op"], "trace");
-    assert!(trace["entry_count"].as_u64().is_some_and(|count| count >= 1));
-    assert!(trace["bytes"]["total"].as_u64().is_some_and(|bytes| bytes > 0));
-    assert!(trace["timeline"]["total_recorded"].as_u64().is_some_and(|n| n >= 1));
-    assert_eq!(trace["timeline"]["count"], trace["timeline"]["entries"].as_array().map(Vec::len).unwrap_or(0));
+    assert!(
+        trace["entry_count"]
+            .as_u64()
+            .is_some_and(|count| count >= 1)
+    );
+    assert!(
+        trace["bytes"]["total"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0)
+    );
+    assert!(
+        trace["timeline"]["total_recorded"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
+    assert_eq!(
+        trace["timeline"]["count"],
+        trace["timeline"]["entries"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0)
+    );
     assert!(trace["metrics"]["validation"]["window_days"] == 30);
-    assert!(trace["metrics"]["validation"]["quarantined"].as_u64().is_some_and(|n| n >= 1));
+    assert!(
+        trace["metrics"]["validation"]["quarantined"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
 
     let response = harness.get("/api/gaia/decisions?limit=20");
     assert_eq!(response.status, 200);
@@ -340,7 +370,10 @@ fn read_views_serve_real_caretaker_state_and_never_create_it() {
     let entries = decisions["entries"].as_array().expect("decision entries");
     assert!(!entries.is_empty());
     for entry in entries {
-        assert!(entry["ts"].as_i64().is_some(), "ts is a POSIX-millisecond instant");
+        assert!(
+            entry["ts"].as_i64().is_some(),
+            "ts is a POSIX-millisecond instant"
+        );
         assert!(entry["op"].is_string());
         assert!(entry["outcome"].is_string());
         assert!(entry["detail"].is_object());
@@ -352,7 +385,11 @@ fn read_views_serve_real_caretaker_state_and_never_create_it() {
     assert_eq!(review["available"], true);
     assert_eq!(review["op"], "review");
     assert_eq!(review["store_mutated"], false);
-    assert!(review["counts"]["duplicates"].as_u64().is_some_and(|n| n >= 1));
+    assert!(
+        review["counts"]["duplicates"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
 }
 
 #[test]
@@ -449,9 +486,9 @@ fn disabled_gate_refuses_writes_and_keeps_readouts_honest() {
     let review = response.json();
     assert_eq!(review["available"], false);
     assert!(
-        review["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("gaia is not enabled") && reason.contains("provision")),
+        review["reason"].as_str().is_some_and(
+            |reason| reason.contains("gaia is not enabled") && reason.contains("provision")
+        ),
         "{review}"
     );
 
@@ -477,19 +514,18 @@ fn admin_allowlist_and_token_gate_the_caretaker_mutations() {
     let before = harness.rows();
 
     // Missing token stays a 403 naming the token header.
-    let response = harness.request(
-        "POST",
-        "/api/admin/gaia/apply",
-        &[],
-        r#"{"op":"purge"}"#,
-    );
+    let response = harness.request("POST", "/api/admin/gaia/apply", &[], r#"{"op":"purge"}"#);
     assert_eq!(response.status, 403);
     assert_eq!(response.error(), ADMIN_TOKEN_REQUIRED_ERROR);
 
     // A valid token on a route outside the closed allowlist is refused.
     let response = harness.admin_post("/api/admin/gaia/expire", "{}");
     assert_eq!(response.status, 403);
-    assert!(response.error().contains("not an allowlisted admin mutation"));
+    assert!(
+        response
+            .error()
+            .contains("not an allowlisted admin mutation")
+    );
     assert!(response.error().contains("/api/admin/gaia/apply"));
 
     // A bad or missing op is a 400 naming the closed set.
@@ -506,7 +542,10 @@ fn admin_allowlist_and_token_gate_the_caretaker_mutations() {
     // The restore body is strictly validated (audited `_admin_restore` rules).
     for (body, needle) in [
         ("{}", "keys must be a non-empty list of memory ids"),
-        (r#"{"keys":[]}"#, "keys must be a non-empty list of memory ids"),
+        (
+            r#"{"keys":[]}"#,
+            "keys must be a non-empty list of memory ids",
+        ),
         (
             r#"{"keys":["ok","a/b"]}"#,
             "restore keys carry path characters; refused",
@@ -518,9 +557,17 @@ fn admin_allowlist_and_token_gate_the_caretaker_mutations() {
     ] {
         let response = harness.admin_post("/api/admin/gaia/restore", body);
         assert_eq!(response.status, 400, "{body}");
-        assert!(response.error().contains(needle), "{body}: {}", response.error());
+        assert!(
+            response.error().contains(needle),
+            "{body}: {}",
+            response.error()
+        );
     }
-    assert_eq!(harness.rows(), before, "no refused request touched the store");
+    assert_eq!(
+        harness.rows(),
+        before,
+        "no refused request touched the store"
+    );
 
     // The allowlisted mutations run the caretaker's own operations.
     let response = harness.admin_post("/api/admin/gaia/apply", r#"{"op":"cure"}"#);
@@ -529,7 +576,11 @@ fn admin_allowlist_and_token_gate_the_caretaker_mutations() {
     assert_eq!(cured["op"], "cure");
     assert_eq!(cured["admin"]["applied_via"], "studio");
     assert_eq!(cured["admin"]["op"], "cure");
-    assert!(cured["counts"]["superseded"].as_u64().is_some_and(|n| n >= 1));
+    assert!(
+        cured["counts"]["superseded"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
 
     // Now that the caretaker has run, the read-only plan preview reports the
     // caretaker's own findings without mutating anything.
@@ -540,8 +591,16 @@ fn admin_allowlist_and_token_gate_the_caretaker_mutations() {
     assert_eq!(preview["op"], "purge");
     assert_eq!(preview["preview"], true);
     assert_eq!(preview["store_mutated"], false);
-    assert!(preview["counts"]["low_retention"].as_u64().is_some_and(|n| n >= 1));
-    assert!(preview["note"].as_str().is_some_and(|note| !note.is_empty()));
+    assert!(
+        preview["counts"]["low_retention"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
+    assert!(
+        preview["note"]
+            .as_str()
+            .is_some_and(|note| !note.is_empty())
+    );
 
     let response = harness.admin_post("/api/admin/gaia/apply", r#"{"op":"reorder"}"#);
     assert_eq!(response.status, 200, "{}", response.body);
@@ -555,14 +614,17 @@ fn admin_allowlist_and_token_gate_the_caretaker_mutations() {
     let purged = response.json();
     assert_eq!(purged["op"], "purge");
     assert!(
-        purged["quarantined"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["key"] == "stale-old" && row["deleted"] == false)),
+        purged["quarantined"].as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|row| row["key"] == "stale-old" && row["deleted"] == false)),
         "{purged}"
     );
 
     // Restore puts the quarantined record back and the comparison says so.
-    let response = harness.admin_post("/api/admin/gaia/restore", r#"{"keys":["stale-old","stale-old"]}"#);
+    let response = harness.admin_post(
+        "/api/admin/gaia/restore",
+        r#"{"keys":["stale-old","stale-old"]}"#,
+    );
     assert_eq!(response.status, 200, "{}", response.body);
     let restored = response.json();
     assert_eq!(restored["op"], "restore");
@@ -572,7 +634,10 @@ fn admin_allowlist_and_token_gate_the_caretaker_mutations() {
     assert_eq!(response.status, 200);
     let comparison = response.json();
     assert_eq!(comparison["status"], "restored");
-    assert!(comparison["after"].is_object(), "the restored row is back in the store");
+    assert!(
+        comparison["after"].is_object(),
+        "the restored row is back in the store"
+    );
 
     // The admin token never leaks through the Gaia read views.
     let token = harness.token().to_string();
@@ -587,7 +652,10 @@ fn admin_allowlist_and_token_gate_the_caretaker_mutations() {
     ] {
         let response = harness.get(path);
         assert_eq!(response.status, 200, "{path}");
-        assert!(!response.body.contains(&token), "token leaked through {path}");
+        assert!(
+            !response.body.contains(&token),
+            "token leaked through {path}"
+        );
     }
 }
 
@@ -638,7 +706,10 @@ fn the_caretaker_runs_on_the_injected_clock_with_no_network() {
     let response = harness.admin_post("/api/admin/gaia/apply", r#"{"op":"reorder"}"#);
     assert_eq!(response.status, 200, "{}", response.body);
     let report = response.json();
-    assert_eq!(report["planner"], "deterministic", "no model hook: deterministic planner");
+    assert_eq!(
+        report["planner"], "deterministic",
+        "no model hook: deterministic planner"
+    );
     assert_eq!(report["model_calls"], 0);
 
     let response = harness.get("/api/gaia/trace?limit=5");

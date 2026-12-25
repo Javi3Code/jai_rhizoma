@@ -73,11 +73,8 @@ fn compose_fixture(similarity: Option<Arc<dyn SimilarityPort>>) -> Fixture {
     let store = Arc::new(
         Store::open(dir.path().join("store.sqlite3"), StoreConfig::default()).expect("store opens"),
     );
-    let observer = ObserverHandle::from_sink(
-        ObservabilityConfig::default(),
-        InMemorySink::new(16),
-    )
-    .expect("valid observer config");
+    let observer = ObserverHandle::from_sink(ObservabilityConfig::default(), InMemorySink::new(16))
+        .expect("valid observer config");
     let providers = RetrievalProviders::keyword_only(Arc::clone(&store));
     let state = AppState::compose_with_similarity(
         AppParts {
@@ -161,7 +158,11 @@ fn find_related_returns_frozen_rows_ordered_by_similarity_descending() {
         .expect("find_related answers");
     assert_eq!(result.degraded_reason, None);
     let ids: Vec<&str> = result.rows.iter().map(|row| row.id.as_str()).collect();
-    assert_eq!(ids, vec!["n-a", "n-b"], "self excluded, similarity descending");
+    assert_eq!(
+        ids,
+        vec!["n-a", "n-b"],
+        "self excluded, similarity descending"
+    );
     let first = result.rows[0].similarity;
     let second = result.rows[1].similarity;
     assert!(
@@ -175,9 +176,18 @@ fn find_related_returns_frozen_rows_ordered_by_similarity_descending() {
     let rows = payload.as_array().expect("rows array");
     assert_eq!(rows.len(), 2);
     for row in rows {
-        let mut keys: Vec<&str> = row.as_object().expect("row").keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .expect("row")
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort_unstable();
-        assert_eq!(keys, vec!["content", "id", "similarity", "title"], "row: {row}");
+        assert_eq!(
+            keys,
+            vec!["content", "id", "similarity", "title"],
+            "row: {row}"
+        );
     }
     assert_eq!(rows[0]["id"], "n-a");
     assert_eq!(rows[0]["content"], "worktree dataset isolation");
@@ -185,10 +195,26 @@ fn find_related_returns_frozen_rows_ordered_by_similarity_descending() {
     // Deterministic ordering: a reversed caller corpus produces the same order.
     let mut reversed = related_request("self", Some("git worktree isolation notes"), 2);
     reversed.corpus = Some(vec![
-        CandidateRow { id: mem_id("n-c"), title: "c".into(), content: "cooking recipe notes".into() },
-        CandidateRow { id: mem_id("n-b"), title: "b".into(), content: "worktree unrelated jargon".into() },
-        CandidateRow { id: mem_id("n-a"), title: "a".into(), content: "worktree dataset isolation".into() },
-        CandidateRow { id: mem_id("self"), title: "self".into(), content: "git worktree isolation notes".into() },
+        CandidateRow {
+            id: mem_id("n-c"),
+            title: "c".into(),
+            content: "cooking recipe notes".into(),
+        },
+        CandidateRow {
+            id: mem_id("n-b"),
+            title: "b".into(),
+            content: "worktree unrelated jargon".into(),
+        },
+        CandidateRow {
+            id: mem_id("n-a"),
+            title: "a".into(),
+            content: "worktree dataset isolation".into(),
+        },
+        CandidateRow {
+            id: mem_id("self"),
+            title: "self".into(),
+            content: "git worktree isolation notes".into(),
+        },
     ]);
     let again = fixture
         .state
@@ -235,13 +261,20 @@ fn find_related_reports_every_closed_degraded_reason() {
 
     let expect = |request: FindRelatedRequest, reason: RelatedDegradedReason| {
         let result = fixture.state.find_related(&request).expect("answers");
-        assert!(result.rows.is_empty(), "rows must be empty: {:?}", result.rows);
+        assert!(
+            result.rows.is_empty(),
+            "rows must be empty: {:?}",
+            result.rows
+        );
         assert_eq!(result.degraded_reason, Some(reason));
         assert_eq!(result.rows_json(), json!([]));
     };
 
     // top_k_zero: an explicit zero width.
-    expect(related_request("self", None, 0), RelatedDegradedReason::TopKZero);
+    expect(
+        related_request("self", None, 0),
+        RelatedDegradedReason::TopKZero,
+    );
     // content_unresolved: an unknown observation with nothing supplied.
     expect(
         related_request("missing", None, 5),
@@ -312,10 +345,17 @@ fn find_related_reports_every_closed_degraded_reason() {
     let empty = default_fixture();
     let result = empty
         .state
-        .find_related(&related_request("self", Some("git worktree isolation notes"), 5))
+        .find_related(&related_request(
+            "self",
+            Some("git worktree isolation notes"),
+            5,
+        ))
         .expect("answers");
     assert!(result.rows.is_empty());
-    assert_eq!(result.degraded_reason, Some(RelatedDegradedReason::NoCandidates));
+    assert_eq!(
+        result.degraded_reason,
+        Some(RelatedDegradedReason::NoCandidates)
+    );
 
     // keyword_provider: a composition without a similarity port.
     let keyword_only = compose_fixture(None);
@@ -353,7 +393,13 @@ fn parse_scope(tool: &str, value: Value) -> Result<Option<ScopeFilter>, ServerEr
 #[test]
 fn find_related_scope_filter_narrows_and_denies_foreign_scopes() {
     let fixture = default_fixture();
-    seed_scoped(&fixture, "g", "deployment runbook shared notes", AGENT, Scope::Global);
+    seed_scoped(
+        &fixture,
+        "g",
+        "deployment runbook shared notes",
+        AGENT,
+        Scope::Global,
+    );
     seed_scoped(
         &fixture,
         "p-local",
@@ -405,12 +451,9 @@ fn find_related_scope_filter_narrows_and_denies_foreign_scopes() {
         .expect("some filter");
     assert_eq!(ids_for(Some(global_only)), vec!["g"]);
 
-    let private_only = parse_scope(
-        "find_related",
-        json!({"scope": {"private": "local"}}),
-    )
-    .expect("valid filter")
-    .expect("some filter");
+    let private_only = parse_scope("find_related", json!({"scope": {"private": "local"}}))
+        .expect("valid filter")
+        .expect("some filter");
     assert_eq!(ids_for(Some(private_only)), vec!["p-local"]);
 
     // A foreign private scope is denied, never widened.
@@ -437,15 +480,17 @@ fn find_related_scope_filter_narrows_and_denies_foreign_scopes() {
         json!("local"),
         json!({"agent": 5}),
     ] {
-        let error = parse_scope("find_related", invalid.clone())
-            .expect_err("invalid filter is refused");
-        assert!(matches!(error, ServerError::BadRequest(_)), "{invalid}: {error}");
+        let error =
+            parse_scope("find_related", invalid.clone()).expect_err("invalid filter is refused");
+        assert!(
+            matches!(error, ServerError::BadRequest(_)),
+            "{invalid}: {error}"
+        );
         assert!(error.to_string().contains("scope"), "{invalid}: {error}");
     }
 
     // Caller rows whose canonical scope cannot be verified never pass a filter.
-    let filter = parse_scope("find_related", json!({"agent": "local"}))
-        .expect("valid filter");
+    let filter = parse_scope("find_related", json!({"agent": "local"})).expect("valid filter");
     let request = FindRelatedRequest {
         obs_id: "self".to_string(),
         content: Some("deployment runbook notes".to_string()),
@@ -459,14 +504,20 @@ fn find_related_scope_filter_narrows_and_denies_foreign_scopes() {
     };
     let result = fixture.state.find_related(&request).expect("answers");
     assert!(result.rows.is_empty());
-    assert_eq!(result.degraded_reason, Some(RelatedDegradedReason::NoCandidates));
+    assert_eq!(
+        result.degraded_reason,
+        Some(RelatedDegradedReason::NoCandidates)
+    );
 }
 
 // --- smart_search: caller pool and scope filter ---------------------------------
 
 #[test]
 fn caller_pool_parsing_is_validated_and_absent_empty_means_no_pool() {
-    assert_eq!(parse_candidate_rows("t", "keyword_results", None).expect("absent"), None);
+    assert_eq!(
+        parse_candidate_rows("t", "keyword_results", None).expect("absent"),
+        None
+    );
     assert_eq!(
         parse_candidate_rows("t", "keyword_results", Some(&json!(null))).expect("null"),
         None
@@ -512,7 +563,13 @@ fn caller_pool_parsing_is_validated_and_absent_empty_means_no_pool() {
 #[test]
 fn smart_search_uses_the_caller_pool_and_honours_the_scope_filter() {
     let fixture = default_fixture();
-    seed_scoped(&fixture, "rec-global", "deployment runbook global", AGENT, Scope::Global);
+    seed_scoped(
+        &fixture,
+        "rec-global",
+        "deployment runbook global",
+        AGENT,
+        Scope::Global,
+    );
     seed_scoped(
         &fixture,
         "rec-private",
@@ -566,8 +623,7 @@ fn smart_search_uses_the_caller_pool_and_honours_the_scope_filter() {
     assert_eq!(empty_pool, baseline);
 
     // Scope filter narrows the candidate pool before ranking.
-    let readable = parse_scope("smart_search", json!({"agent": "local"}))
-        .expect("valid filter");
+    let readable = parse_scope("smart_search", json!({"agent": "local"})).expect("valid filter");
     let scoped = fixture
         .state
         .search_with("deployment runbook", 5, None, readable.as_ref())
@@ -576,8 +632,8 @@ fn smart_search_uses_the_caller_pool_and_honours_the_scope_filter() {
     scoped_ids.sort_unstable();
     assert_eq!(scoped_ids, vec!["rec-global", "rec-private"]);
 
-    let global_only = parse_scope("smart_search", json!({"scope": "global"}))
-        .expect("valid filter");
+    let global_only =
+        parse_scope("smart_search", json!({"scope": "global"})).expect("valid filter");
     let global_result = fixture
         .state
         .search_with("deployment runbook", 5, None, global_only.as_ref())
@@ -608,11 +664,7 @@ fn smart_search_uses_the_caller_pool_and_honours_the_scope_filter() {
         .state
         .search_with("deployment runbook", 5, Some(&pool), global_only.as_ref())
         .expect("search answers");
-    let filtered_ids: Vec<&str> = filtered
-        .results
-        .iter()
-        .map(|hit| hit.id.as_str())
-        .collect();
+    let filtered_ids: Vec<&str> = filtered.results.iter().map(|hit| hit.id.as_str()).collect();
     assert_eq!(filtered_ids, vec!["rec-global"]);
 
     // A scope the acting agent cannot read is refused before any read.

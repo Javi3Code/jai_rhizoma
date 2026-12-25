@@ -21,9 +21,14 @@ fn record_crud_roundtrip_appends_versions_and_reports_provenance() {
     assert_eq!(response.status, 201);
     let stored = response.json();
     assert_eq!(stored["id"], "rec-1");
-    assert_eq!(stored["content"], "deployment runbook: blue-green rollback steps");
     assert_eq!(
-        stored["provenance"]["contributions"].as_array().map(Vec::len),
+        stored["content"],
+        "deployment runbook: blue-green rollback steps"
+    );
+    assert_eq!(
+        stored["provenance"]["contributions"]
+            .as_array()
+            .map(Vec::len),
         Some(1),
         "a create appends the Create contribution"
     );
@@ -48,9 +53,14 @@ fn record_crud_roundtrip_appends_versions_and_reports_provenance() {
     let response = harness.admin_post("/api/records", &serde_json::to_string(&updated).unwrap());
     assert_eq!(response.status, 200, "an existing id appends a new version");
     let stored = response.json();
-    assert_eq!(stored["content"], "deployment runbook v2: rollback verified");
     assert_eq!(
-        stored["provenance"]["contributions"].as_array().map(Vec::len),
+        stored["content"],
+        "deployment runbook v2: rollback verified"
+    );
+    assert_eq!(
+        stored["provenance"]["contributions"]
+            .as_array()
+            .map(Vec::len),
         Some(2)
     );
     assert_eq!(
@@ -127,7 +137,10 @@ fn search_returns_the_frozen_result_contract_in_hybrid_score_order() {
     assert_eq!(response.status, 200);
     let payload = response.json();
     let results = payload["results"].as_array().expect("results array");
-    assert!(!results.is_empty(), "the keyword floor finds the matching rows");
+    assert!(
+        !results.is_empty(),
+        "the keyword floor finds the matching rows"
+    );
     assert!(results.len() <= 5);
     assert!(results.iter().all(|hit| hit["id"] != "rec-c"));
 
@@ -145,12 +158,19 @@ fn search_returns_the_frozen_result_contract_in_hybrid_score_order() {
     ];
     for hit in results {
         for key in frozen_keys {
-            assert!(hit.get(key).is_some(), "frozen result key `{key}` missing: {hit}");
+            assert!(
+                hit.get(key).is_some(),
+                "frozen result key `{key}` missing: {hit}"
+            );
         }
     }
     let scores: Vec<f64> = results
         .iter()
-        .map(|hit| hit["hybrid_score"].as_f64().expect("hybrid_score is a number"))
+        .map(|hit| {
+            hit["hybrid_score"]
+                .as_f64()
+                .expect("hybrid_score is a number")
+        })
         .collect();
     assert!(
         scores.windows(2).all(|pair| pair[0] >= pair[1]),
@@ -160,7 +180,10 @@ fn search_returns_the_frozen_result_contract_in_hybrid_score_order() {
     assert!(payload["plan_trace"]["plan_id"].is_string());
     assert!(payload["plan_trace"]["rule_id"].is_string());
     assert!(payload["degraded_reasons"].is_array());
-    assert_eq!(payload["explanations"].as_array().map(Vec::len), Some(results.len()));
+    assert_eq!(
+        payload["explanations"].as_array().map(Vec::len),
+        Some(results.len())
+    );
 
     let response = harness.get("/api/search");
     assert_eq!(response.status, 400);
@@ -186,27 +209,41 @@ fn context_post_assembles_a_budgeted_packet_from_the_retrieval_engine() {
         CREATED_MS,
     ));
 
-    let response = harness.admin_post(
-        "/api/context",
-        r#"{"query":"deployment","max_tokens":100}"#,
-    );
+    let response = harness.admin_post("/api/context", r#"{"query":"deployment","max_tokens":100}"#);
     assert_eq!(response.status, 200);
     let bundle = response.json();
     assert_eq!(bundle["query"], "deployment");
     assert_eq!(bundle["path"], "retrieval");
     assert_eq!(bundle["max_tokens"], 100);
-    assert!(bundle["tokens_used"].as_u64().is_some_and(|used| used <= 100));
-    assert!(bundle["text"].as_str().is_some_and(|text| text.contains("deployment")));
+    assert!(
+        bundle["tokens_used"]
+            .as_u64()
+            .is_some_and(|used| used <= 100)
+    );
+    assert!(
+        bundle["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("deployment"))
+    );
     let items = bundle["items"].as_array().expect("items array");
     assert!(!items.is_empty());
     let mut share_sum = 0_u64;
     for item in items {
-        let tokens = item["tokens"].as_u64().expect("each item carries its token share");
+        let tokens = item["tokens"]
+            .as_u64()
+            .expect("each item carries its token share");
         share_sum += tokens;
     }
-    assert_eq!(share_sum, bundle["tokens_used"].as_u64().expect("tokens_used"));
+    assert_eq!(
+        share_sum,
+        bundle["tokens_used"].as_u64().expect("tokens_used")
+    );
     assert!(bundle["dropped"].is_array());
-    assert!(bundle["disclosure"].as_str().is_some_and(|text| !text.is_empty()));
+    assert!(
+        bundle["disclosure"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
 
     let response = harness.admin_post("/api/context", r#"{"max_tokens":100}"#);
     assert_eq!(response.status, 400);
@@ -271,10 +308,17 @@ fn config_and_system_readouts_disclose_configuration_without_secrets() {
         );
     }
     assert_eq!(payload["admin"]["enabled"], true);
-    assert_eq!(payload["admin"]["api_write_routes"], serde_json::json!(["/api/records", "/api/context"]));
+    assert_eq!(
+        payload["admin"]["api_write_routes"],
+        serde_json::json!(["/api/records", "/api/context"])
+    );
     assert_eq!(payload["server"]["bind"], "loopback only");
     assert_eq!(payload["server"]["network"], "none");
-    assert!(payload["credentials"].as_str().is_some_and(|text| text.contains("never printed")));
+    assert!(
+        payload["credentials"]
+            .as_str()
+            .is_some_and(|text| text.contains("never printed"))
+    );
     assert!(!payload.to_string().contains(harness.token()));
 
     let system = harness.get("/api/system");
@@ -282,13 +326,19 @@ fn config_and_system_readouts_disclose_configuration_without_secrets() {
     let payload = system.json();
     assert_eq!(payload["store"]["rows"], 1);
     assert_eq!(payload["tables"]["available"], false);
-    assert!(payload["tables"]["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+    assert!(
+        payload["tables"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
     assert_eq!(payload["recovery"]["bundles"], 0);
     assert_eq!(payload["server"]["read_only"], false);
     assert_eq!(payload["admin"]["enabled"], true);
-    assert!(payload["admin"]["mutation_routes"]
-        .as_array()
-        .is_some_and(|routes| routes.len() == 2));
+    assert!(
+        payload["admin"]["mutation_routes"]
+            .as_array()
+            .is_some_and(|routes| routes.len() == 2)
+    );
 }
 
 #[test]
@@ -319,8 +369,16 @@ fn stats_reports_the_real_store_shape_and_redacting_observability() {
     assert_eq!(stats["kinds"]["episodic"], 2);
     assert_eq!(stats["status"]["active"], 2);
     assert!(stats["size_bytes"].as_u64().is_some_and(|bytes| bytes > 0));
-    assert!(stats["path"].as_str().is_some_and(|path| path.ends_with("store.sqlite3")));
-    assert!(stats["content_fingerprint"].as_u64().is_some_and(|value| value > 0));
+    assert!(
+        stats["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("store.sqlite3"))
+    );
+    assert!(
+        stats["content_fingerprint"]
+            .as_u64()
+            .is_some_and(|value| value > 0)
+    );
     assert_eq!(stats["observability"]["local_only"], true);
     assert_eq!(stats["observability"]["export_enabled"], false);
     assert!(stats["journal_mode"].is_string());

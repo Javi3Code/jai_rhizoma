@@ -125,12 +125,8 @@ fn a_purged_record_never_surfaces_in_an_active_read_path() {
         .state
         .find_related(&request)
         .expect("find_related answers");
-    let related_ids: Vec<String> = strings(
-        related
-            .rows
-            .iter()
-            .map(|row| row.id.as_str().to_string()),
-    );
+    let related_ids: Vec<String> =
+        strings(related.rows.iter().map(|row| row.id.as_str().to_string()));
     assert_eq!(
         related_ids,
         vec!["keep-active".to_string()],
@@ -156,18 +152,18 @@ fn a_purged_record_never_surfaces_in_an_active_read_path() {
     );
 
     // The scope-filtered `search_with` path and its caller pool.
-    let scope = ScopeFilter::parse("smart_search", &agent(AGENT), Some(&json!({"scope": "global"})))
-        .expect("valid filter");
+    let scope = ScopeFilter::parse(
+        "smart_search",
+        &agent(AGENT),
+        Some(&json!({"scope": "global"})),
+    )
+    .expect("valid filter");
     let result = harness
         .state
         .search_with("deployment", 10, None, scope.as_ref())
         .expect("scope search answers");
-    let scoped_ids: Vec<String> = strings(
-        result
-            .results
-            .iter()
-            .map(|hit| hit.id.as_str().to_string()),
-    );
+    let scoped_ids: Vec<String> =
+        strings(result.results.iter().map(|hit| hit.id.as_str().to_string()));
     assert_eq!(
         scoped_ids,
         vec!["keep-active".to_string()],
@@ -189,12 +185,8 @@ fn a_purged_record_never_surfaces_in_an_active_read_path() {
         .state
         .search_with("deployment", 10, Some(&pool), scope.as_ref())
         .expect("pool search answers");
-    let pool_ids: Vec<String> = strings(
-        result
-            .results
-            .iter()
-            .map(|hit| hit.id.as_str().to_string()),
-    );
+    let pool_ids: Vec<String> =
+        strings(result.results.iter().map(|hit| hit.id.as_str().to_string()));
     assert_eq!(
         pool_ids,
         vec!["keep-active".to_string()],
@@ -238,7 +230,9 @@ fn a_purged_record_never_surfaces_in_an_active_read_path() {
     assert_eq!(exported_ids, vec!["keep-active"]);
 
     // /api/retrieval-explain ranks active records only.
-    let explain = harness.get("/api/retrieval-explain?query=deployment").json();
+    let explain = harness
+        .get("/api/retrieval-explain?query=deployment")
+        .json();
     assert_eq!(item_ids(&explain), vec!["keep-active".to_string()]);
 
     // /api/agent-network derives its distributions from active records only.

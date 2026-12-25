@@ -33,10 +33,7 @@ impl AppState {
     pub fn doctor_report(&self, facts: &ServerFacts) -> Result<Value, ServerError> {
         let report = ObservabilityDoctorReport::from_config(self.observer().config());
         let checks_value = serde_json::to_value(&report.checks).map_err(internal)?;
-        let mut checks: Vec<Value> = checks_value
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let mut checks: Vec<Value> = checks_value.as_array().cloned().unwrap_or_default();
         let stats = self.stats()?;
         let store_present = stats["present"].as_bool().unwrap_or(false);
         let schema_version = stats["schema_version"].as_u64().unwrap_or(0);

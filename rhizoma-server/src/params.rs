@@ -88,9 +88,10 @@ pub fn bounded_int(
         .get(name)
         .map(str::to_string)
         .unwrap_or_else(|| default.to_string());
-    let value = raw.trim().parse::<i64>().map_err(|_| {
-        ServerError::BadRequest(format!("{name} must be an integer, got '{raw}'"))
-    })?;
+    let value = raw
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| ServerError::BadRequest(format!("{name} must be an integer, got '{raw}'")))?;
     if value < minimum as i64 || value > maximum as i64 {
         return Err(ServerError::BadRequest(format!(
             "{name} must be within {minimum}..{maximum}, got {value}"
@@ -151,10 +152,7 @@ pub fn body_int(
 
 /// A required string JSON body field; a missing or blank value reports
 /// `missing {name}`.
-pub fn body_required_text(
-    body: &Map<String, Value>,
-    name: &str,
-) -> Result<String, ServerError> {
+pub fn body_required_text(body: &Map<String, Value>, name: &str) -> Result<String, ServerError> {
     match body.get(name) {
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.trim().to_string()),
         Some(Value::String(_)) | None => Err(ServerError::BadRequest(format!("missing {name}"))),
@@ -206,7 +204,10 @@ mod tests {
         let mut body = Map::new();
         body.insert("max_tokens".to_string(), Value::String("abc".to_string()));
         let error = body_int(&body, "max_tokens", 2000, 200_000, 0).expect_err("not an integer");
-        assert_eq!(error.to_string(), "max_tokens must be an integer, got 'abc'");
+        assert_eq!(
+            error.to_string(),
+            "max_tokens must be an integer, got 'abc'"
+        );
 
         let mut body = Map::new();
         body.insert("max_tokens".to_string(), Value::from(3.5));
