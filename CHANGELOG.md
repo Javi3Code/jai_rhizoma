@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [2.0.0](#200---unreleased) | — | The Rust migration (FASE 0–9): an 18-crate Cargo workspace with the canonical SQLite store, hybrid retrieval, multi-agent isolation, CRDT-ready sync, local inference, a Wasmtime sandbox, Studio and observability; the Python system remains installed until an explicit owner cut-over decision |
 | [Unreleased](#unreleased) | — | The dashboard observability batch: Studio gains memory browsing with paging/filters/search, an opt-in live refresh, a token-budget visualization, a retrieval trace with scores and per-stage latency, a read-only `rhizoma-view/1` export button, hash deep-linking with a structured memory detail, a Gaia action timeline with two-step admin UX, and visual month timeline + deterministic radial graph |
 | [0.9.0](#090---2026-12-24) | 2026-12-24 | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
 | [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
@@ -27,6 +28,112 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [2.0.0] - Unreleased
+
+The Rust migration, FASE 0–9. The Rust workspace is the shipping implementation; the Python
+system remains installed and untouched until an explicit owner cut-over decision. Cut-over and
+retirement are `[pending]` and are never automatic.
+
+### Added
+
+- feat: 18-crate Cargo workspace (FASE 1) with the `workspace_dag` policy test enforcing the
+  dependency DAG, the heavy-crate rule and acyclicity; `rhizoma-domain` (records, the 8 kinds,
+  bi-temporal types, closed reason vocabulary, config chain `RHIZOMA_*` > `JAI_CTX_*` > `NAN_*`,
+  compatibility contracts) and `rhizoma-observability` (redaction by construction, bounded
+  local-only sinks, no exporter).
+- feat(storage): canonical SQLite store as single source of truth (FASE 2) — `PRAGMA user_version`
+  migration chain (schema v1), additive sync/multi-agent DDL applied on every open without a
+  version bump, WAL, `verify()`, version-gated atomic backup/restore/compact, and the import
+  module with probe/backup/transform/resume/verify stages.
+- feat: derived indexes rebuildable and verified equal — FTS5 tables (`unicode61`,
+  `tokenchars '_'`), exact inverted keyword index, opt-in IVF sidecar (snapshot v1), exact cosine
+  scan as the default path (`rhizoma-index`, `rhizoma-vector`).
+- feat: memory engine and retrieval (FASE 3) — write path with provenance and scope enforcement,
+  importance/confidence signals, contradiction rules, provider tiers (`Deterministic`,
+  `LoopbackHttp`, `LocalInProcess`, `RemoteHttp`) with a consent gate that refuses before any
+  socket, token-budgeted context packing.
+- feat: the three surfaces (FASE 4) — `rhizoma-server` (std-only loopback HTTP/1.1 server,
+  service layer, Studio bundle), `rhizoma-mcp` (stdio JSON-RPC, frozen tool names and schemas),
+  `rhizoma-cli` (`rhiz` and the legacy alias `jai-ctx`; one JSON document on stdout, exit codes
+  0/1/2, credentials never printed).
+- feat: cognitive capabilities (FASE 5) — `rhizoma-consolidation` with plan journal and
+  `revert(plan_id)`, the bounded Gaia caretaker (provision/run/review/cure/reorder/purge/restore/
+  expire/status/trace/cron) behind the `gaiaEnabled` opt-in gate, predictive warm-up, feedback
+  ledger neutral by default.
+- feat: local inference (FASE 6) — the non-default `local-inference` feature of `rhizoma-ai`
+  formalises the jai-inference/omlx loopback proxy (`http://127.0.0.1:8082/v1`, keyless) as the
+  `LocalInProcess` tier with zero new crates; the deterministic floor answers with no model at
+  all.
+- feat: extension sandbox (FASE 6) — the non-default `sandbox` feature of `rhizoma-extensions`:
+  Wasmtime component model pinned to `=32.0.0` (declared MSRV 1.84.0, inside the workspace 1.85
+  invariant), deny-by-default capability grants, fuel/epoch/memory ceilings, audit vocabulary.
+- feat: multi-agent and sync (FASE 7) — `rhizoma-sync` with op-log, version-vector merge and
+  conflict records; the CRDT decision is a hand-rolled per-field merge with zero CRDT crate
+  dependency (ADR-017); the 75-cell isolation matrix (3 visibilities × 5 grant states ×
+  5 operations) enforced at the storage query layer and gated again at the service layer.
+- feat: Studio and observability (FASE 8) — loopback-only server with the Host/Origin gate,
+  opt-in admin mode (per-session token printed only to the local console, closed write-route
+  allowlist), `rhizoma-view/1` export (legacy `jai-memory-view/1` still accepted), per-stage
+  retrieval trace with scores and latency, doctor diagnostics.
+- feat: migration pipeline (FASE 9) — the `migrate-rust` verb (dry-run probe, mandatory backup
+  bundle, batched import with the `import_runs` resume journal, index rebuild, verify, integrity
+  report, restore rehearsal); `docs/deployment/` install, cut-over and cleanup documentation.
+- feat: FASE 9 Rust distribution installer (`install.sh`) — offline-capable, idempotent
+  build-and-install of `rhiz`/`jai-ctx` (`--dry-run`, `--check`, `--prefix`, `--no-build`,
+  `--allow-online-fetch`, `--uninstall`), timestamped backup of Python-era shims before
+  replacement, ownership manifest, read-only `--check`; the Python system stays installed
+  until the explicit G10 owner decision.
+- feat: G9 production migration completed — `rhiz migrate-rust` imported 904 records
+  (`pending=0`, `rejected=0`, 90 cache rows skipped, `verify.clean=true`); deterministic
+  re-import byte-identical; backup restored in rehearsal; retained backup at
+  `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`. Cut-over and retirement remain
+  `[pending]` on the explicit owner decision (G10).
+
+### Changed
+
+- docs: `README.md`, `ARCHITECTURE.md`, `CONTRIBUTING.md` and this changelog are rewritten
+  Rust-first; `docs/` remains local-only material (git-ignored).
+- changed: the GPUI view package is named `rhizoma-view`; documents carrying the legacy
+  `jai-memory-view/1` schema id keep loading.
+- changed: the Python system remains installed and untouched throughout the transition; no
+  Python capability is retired without an explicit human decision.
+
+### Fixed
+
+- No defect fixes are claimed for the Rust surfaces: the audited behaviour is pinned by
+  contract-freeze tests (tool schemas, result keys, reason vocabulary, exit codes, export schema
+  ids) rather than changed. The Python-era retractions and corrections stay on the record in
+  `docs/benchmark.md` §8 (local-only material).
+
+### Tests
+
+- test: `cargo test --offline` observed 1312 passed / 0 failed at HEAD `2c764fb` (commit
+  record; the 1300 figure in `docs/benchmark.md` §53.2, local-only material, is the earlier
+  FASE 8 baseline).
+- test: Studio/guard/asset contract at 62 tests (requirement ≥ 60); export schema compatibility
+  at 3 tests (`rhizoma-view/1` emitted, `jai-memory-view/1` accepted); `rhizoma-observability`
+  at 55 tests.
+- test: the 75-cell isolation matrix pinned at both the storage and service layers; merge
+  properties (commutative, associative, idempotent, convergent) pinned in `rhizoma-sync`; the
+  `workspace_dag` policy test green and cycle-sensitive.
+
+### Benchmarks
+
+- bench: `cargo bench -p rhizoma-server --bench studio_bench --offline` (seed 42, 10 000 records,
+  stdlib only): paged list 24.186 ms median, graph 30.413 ms, timeline 27.733 ms; trace overhead
+  on retrieval measured (search 35.192 ms / explain 64.931 ms / trace route 67.579 ms medians).
+  Own-scenario, single-machine numbers — not a published-quality result and not a paired-gain
+  claim against any earlier phase or Python baseline (`docs/benchmark.md` §53, local-only).
+- bench: local inference and sandbox measurements recorded in `docs/benchmark.md` §51
+  (local-only): embed p50 36.2 ms / rerank p50 121.0 ms on the measuring host; sandbox per-call
+  overhead 0.042 µs (no host call) to 0.459 µs (two allowed host calls), medians.
+- bench: `[pending]` — the FASE 9 full performance suite re-recorded at 1k/10k/100k is not
+  claimed here. The production migration run and the Rust installer in `install.sh` are
+  implemented (see Added); the cut-over and retirement remain `[pending]` on the explicit
+  owner decision (G10).
 
 ---
 

@@ -1,59 +1,139 @@
 # Rhizoma
 
-![Rhizoma](assets/rhizoma-logo-banner.svg)
+*the root network that remembers* — local-first memory and retrieval for agents: a canonical SQLite store, hybrid retrieval (keyword floor, embeddings, rerank), multi-agent isolation, CRDT-ready sync, a local Studio and an MCP server, in Rust.
 
-*the root network that remembers* — semantic and hybrid retrieval for agent memory and RAG: embeddings + rerank over the candidate lists you already have, with a zero-dependency keyword fallback that works with no API key.
+Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICENSE](LICENSE).
 
-- **Zero required dependencies** — the keyword fallback is pure standard library.
-- **Never fails hard** — no key, no network or a provider error degrades to keyword ranking, and the result says so (`degraded_reason`).
-- **No vector DB, no ANN index, no daemon by default** — the default path is an exact linear cosine scan; an opt-in pure-Python IVF ANN (`RHIZOMA_ANN=1`) ships with measured parity.
-- **Six tools, one contract** — retrieval, context packing and read-only memory curation, over a library, an MCP server, a Pi / Gentle Shell extension or the `rhiz` CLI.
+## Status: Rust 2.0, in transition
+
+The Rust workspace is the shipping implementation (FASE 0–9 of the migration). The Python system
+remains installed and untouched until an explicit owner cut-over decision; the cut-over and
+retirement are `[pending]` and are never automatic. See `docs/deployment/CUT_OVER.md`
+(local-only material; `docs/` is git-ignored).
+
+## The workspace
+
+18 crates under one Cargo workspace (`resolver = "3"`, edition 2024, `rust-version = "1.85"`,
+committed `Cargo.lock`). The dependency DAG is enforced by the `workspace_dag` policy test
+(`rhizoma-domain/tests/workspace_dag.rs`).
+
+| Crate | Role |
+| --- | --- |
+| `rhizoma-domain` | ids, `MemoryRecord` and the 8 kinds, bi-temporal types, closed reason vocabulary, config/env resolution chain, compatibility contracts; zero internal dependencies |
+| `rhizoma-observability` | tracing/logging facade, redaction by construction, bounded local-only sinks; zero internal dependencies |
+| `rhizoma-storage` | canonical SQLite store (single source of truth), `PRAGMA user_version` migration chain, additive sync/multi-agent DDL, backup/restore/compact, import module |
+| `rhizoma-temporal` | validity algebra, as-of reconstruction, succession vs contradiction classification |
+| `rhizoma-index` | tokenisation, FTS5 derived tables, exact inverted keyword index, rebuild/verify |
+| `rhizoma-vector` | exact cosine scan, opt-in IVF sidecar, quantisation, embedding cache |
+| `rhizoma-graph` | entity canonicalisation, typed ontology, edge table, adjacency projection |
+| `rhizoma-intelligence` | importance/confidence signals, contradiction rules, feedback ledger (neutral by default) |
+| `rhizoma-ai` | provider traits and tiers (`Deterministic`, `LoopbackHttp`, `LocalInProcess`, `RemoteHttp`), consent registry, degradation vocabulary |
+| `rhizoma-extensions` | extension manifests, deny-by-default capability grants; Wasmtime component sandbox behind the non-default `sandbox` feature |
+| `rhizoma-memory` | write path, version append, provenance, scope/permission enforcement, retention |
+| `rhizoma-retrieval` | query analysis, strategies, merging, dedup, fusion, tiering, explanation trace |
+| `rhizoma-context` | token-budgeted packing, structure-aware compaction, predictive warm-up |
+| `rhizoma-sync` | op-log, version-vector merge, conflict records (hand-rolled per-field merge, ADR-017), replica transport |
+| `rhizoma-consolidation` | clustering, duplicate fusion, gist promotion, plan journal with `revert`, the bounded Gaia caretaker |
+| `rhizoma-server` | composition root, service layer, std-only loopback HTTP/1.1 server, Studio bundle, admin gate |
+| `rhizoma-mcp` | stdio JSON-RPC MCP server with the frozen tool names and input schemas |
+| `rhizoma-cli` | the `rhiz` CLI (legacy alias `jai-ctx`): one JSON document on stdout, exit codes 0/1/2, credentials never printed |
+
+`gpui-memory-view/` (package `rhizoma-view`) is a standalone GPUI consumer outside the workspace:
+it renders the `rhizoma-view/1` export document and still accepts the legacy `jai-memory-view/1`
+schema id.
+
+## Build and run
+
+```bash
+cargo build --release
+cargo test --offline
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p rhizoma-cli --bin rhiz -- --help
+cargo run -p rhizoma-cli --bin rhiz -- studio    # loopback server + Studio, default 127.0.0.1:8765
+cargo run -p rhizoma-mcp                         # stdio MCP server (stdin to stdout)
+```
+
+Two notes on the run commands: `rhizoma-cli` builds two bins (`rhiz` and the legacy alias
+`jai-ctx`) from one `main.rs`, so `cargo run` needs `--bin rhiz`; `rhizoma-server` is a library
+crate with no bin target — the server runs through the CLI's `studio` verb.
+
+The CLI verbs: `search`, `context`, `remember` (`--undo`), `migrate`, `migrate-rust`,
+`export-view`, `backup`, `restore`, `cache`, `envelope`, `doctor`, `init`, `studio`,
+`capabilities`, `agents`, `workspaces`, `shares`, `gaia`. Full list: `rhiz --help`.
 
 ## Install
 
-```bash
-git clone https://github.com/Javi3Code/jai_rhizoma.git && cd jai_rhizoma && ./install.sh
-```
+`./install.sh` is the Rust distribution installer (FASE 9): it builds the workspace
+(`cargo build --release --offline` against the committed `Cargo.lock`) and installs the `rhiz`
+CLI and its legacy alias `jai-ctx` into `~/.local/bin` (override with `--prefix`). Flags:
+`--help`, `--dry-run`, `--check`, `--prefix <dir>`, `--no-build`, `--allow-online-fetch`
+(one-time cargo-cache population on a connected host) and `--uninstall`. Python-era shims are
+backed up into `$XDG_DATA_HOME/rhizoma2/installer-backups/` before being replaced, and
+`--uninstall` restores them; the installer never reads, writes or prints settings,
+credentials or user memory. The Python system stays installed until the explicit G10 owner
+decision (retirement gate, `docs/migration/ROADMAP.md`, local-only). `./install.sh --check`
+is read-only and currently reports both `~/.local/bin/rhiz` and `~/.local/bin/jai-ctx` as
+Python shims, because the real install has not been executed yet.
 
-`./install.sh` (idempotent) installs the `rhiz` CLI (legacy alias `jai-ctx`), the Pi / Gentle Shell extension and the local-first bootstrap; `--dry-run` and `--uninstall` variants exist. Library-only: `pip install -e .`. The repository is the single source of truth; refresh an installed extension copy with `python3 tools/settings/sync_installed_extension.py`.
+## Production migration
 
-## Quick start
+`rhiz migrate-rust` has run against production (G9): 904 records imported (`transformed: 904`),
+`pending=0`, `rejected=0`, 90 cache rows skipped, `verify.clean=true`; a deterministic
+re-import on a copy was byte-identical and the backup was restored in rehearsal. The retained
+backup is at `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`. Cut-over and
+retirement remain `[pending]` on the explicit owner decision (G10).
 
-```bash
-rhiz init                                  # writes ~/.pi/agent/rhizoma.json, embed and rerank on loopback
-rhiz doctor --no-probe                     # read-only readiness report
-rhiz search --query "deployment"           # keyword ranking: no API key, no network
-```
+## Local inference
 
-```python
-from rhizoma_core import SmartRetrieval
-retriever = SmartRetrieval()  # semantic if an embed credential is set, else keyword
-results = retriever.smart_search("como configurar modelo NaN", keyword_results=my_candidates, top_k=10)
-```
+The `jai-inference` / omlx proxy on loopback at `http://127.0.0.1:8082/v1` serves embeddings and
+rerank keyless: a loopback base URL needs no API key. The opt-in `local-inference` feature of
+`rhizoma-ai` formalises that proxy as the local-model tier (`ProviderKind::LocalInProcess`):
+consent-gated (a refusal happens before any socket is opened), CPU-first, zero new crates.
+Without any model the deterministic floor answers every basic operation; a failing or unconsented
+provider degrades to it with a closed reason, never a hard failure. Remote endpoints still
+require a key. **Loopback is not authentication**: it restricts reachability to this machine, it
+does not authenticate between untrusted local processes or users.
 
-## The six tools
+## Opt-in features
 
-- `smart_search` — reorders your candidates with semantic scoring, rerank and fusion; each result carries scores, a `tier` and a `degraded_reason`.
-- `find_related` — memories related to one observation, sorted by semantic closeness.
-- `build_context` — the same retrieval packed into one strict `max_tokens` budget.
-- `prospective_due` — read-only: which prospective intentions are due, event-triggered or upcoming.
-- `transactive_who_knows` — ranked "who knows about X" over caller-curated records.
-- `schema_derive` — deterministic episode → gist-schema extraction.
+| Feature | Crate | Cost |
+| --- | --- | --- |
+| `local-inference` | `rhizoma-ai` | zero new crates; one module |
+| `sandbox` | `rhizoma-extensions` | `wasmtime = "=32.0.0"` (pinned; declared MSRV 1.84.0, inside the workspace 1.85 invariant), optional, never in a default build |
 
-The `rhiz` CLI (legacy alias `jai-ctx`) is stdlib-only, emits one JSON document on stdout and never prints a credential; exit codes are `0` success, `1` runtime/validation, `2` usage. Beyond search it ships the remaining verbs (`context`, `remember`, `migrate`, `backup`/`restore`, `cache`, `gaia`, and `studio` — a read-only local web UI, loopback only, opt-in `--admin`); full list: `rhiz --help`.
+Nothing is downloaded implicitly; no model files are fetched without an explicit consent grant.
 
-## Configuration
+## Admin gate
 
-Provider-neutral names are `RHIZOMA_*`; legacy `JAI_CTX_*` / `NAN_*` keep working field by field (resolution order: constructor argument → `RHIZOMA_*` → `JAI_CTX_*` → `NAN_*` → default). Credentials live only in the environment, never in a settings file. Per-tool switches are `RHIZOMA_ENABLE_<TOOL>`; `rhiz capabilities` prints the resolved catalogue. Standalone mode (no Engram): `rhiz init --local-only` writes a loopback-only config backed by a local SQLite store. Authoritative sources: `tools/settings/settings_bridge.py` (env/settings bridge) and `pi/rhizoma/settings.example.json` (plugin schema).
+The server binds loopback only (`127.0.0.1`, `localhost`, `::1`; non-loopback hosts are refused
+before any socket). Every request must carry a loopback `Host` (and any `Origin` an
+`http`/`https` loopback origin), else `403`. Admin mode is opt-in (`rhiz studio --admin`): a
+per-session random token printed only to the local console, a closed write-route allowlist, and
+`403`/`405` outside it. The default is read-only.
 
-## Local inference (omlx)
+## Offline builds
 
-The omlx server on loopback at `http://127.0.0.1:8082/v1` serves both embeddings and rerank, keyless: a loopback base URL needs no API key. The shipped preset `pi/rhizoma/settings.example.json` pins exactly that setup (`localOnly: true`, both base URLs and model ids), so a fresh install runs locally with no credential. Remote endpoints still require a key. **Loopback is not authentication**: it restricts reachability to this machine, it does not authenticate between untrusted local processes or users.
+The committed `Cargo.lock` plus `--offline` is the default path; nothing in this repository
+fetches implicitly. An offline machine needs either a pre-populated cargo registry cache or a
+vendored directory (`cargo vendor`). The `sandbox` feature's dependency set is not in a default
+cache: it needs one `cargo fetch` or a vendored copy before `--offline` works. See
+`docs/deployment/README.md` (local-only material).
 
-## Benchmarks
+## Verification observed
 
-Measured, not claimed: recall@10 0.601 for the stdlib keyword fallback vs 0.937 for semantic re-ranking of the same candidate pool — the published record is [bench/results/latest.md](bench/results/latest.md). Full suite: `python -m pytest` (no API key needed).
+Recorded in `docs/benchmark.md` §53 (local-only material; `docs/` is git-ignored):
+
+- `cargo test --offline`: **1312 passed, 0 failed** at HEAD `2c764fb` (commit record; the
+  1300 figure in §53 is the earlier FASE 8 baseline).
+- Studio/guard/asset contract: **62 tests** (requirement was ≥ 60).
+- Export schema compatibility: **3 tests** — `rhizoma-view/1` emitted, legacy
+  `jai-memory-view/1` accepted.
+- `cargo bench -p rhizoma-server --bench studio_bench --offline` (seed 42, 10 000 records,
+  stdlib only): paged list 24.186 ms median, graph 30.413 ms, timeline 27.733 ms; own-scenario,
+  single-machine numbers, not a published-quality result.
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
 
 ## License
 
 Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICENSE](LICENSE).
+The Python packaging surface (`pyproject.toml`) carries the same license identifier.
