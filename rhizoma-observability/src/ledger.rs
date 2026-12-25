@@ -59,21 +59,6 @@ impl RecordKind {
             Self::System => "system",
         }
     }
-
-    /// Parses the closed name; an unknown kind is a loud error naming every
-    /// accepted spelling.
-    pub fn parse(raw: &str) -> LedgerResult<Self> {
-        match raw {
-            "ingest" => Ok(Self::Ingest),
-            "query" => Ok(Self::Query),
-            "context" => Ok(Self::Context),
-            "system" => Ok(Self::System),
-            other => Err(LedgerError::Encoding(format!(
-                "usage ledger carries unknown record kind {other:?}; expected one of \
-                 ingest, query, context, system"
-            ))),
-        }
-    }
 }
 
 /// Closed vocabulary of usage record outcomes.
@@ -98,21 +83,6 @@ impl RecordOutcome {
             Self::Abstain => "abstain",
             Self::Degraded => "degraded",
             Self::Error => "error",
-        }
-    }
-
-    /// Parses the closed name; an unknown outcome is a loud error naming every
-    /// accepted spelling.
-    pub fn parse(raw: &str) -> LedgerResult<Self> {
-        match raw {
-            "ok" => Ok(Self::Ok),
-            "abstain" => Ok(Self::Abstain),
-            "degraded" => Ok(Self::Degraded),
-            "error" => Ok(Self::Error),
-            other => Err(LedgerError::Encoding(format!(
-                "usage ledger carries unknown outcome {other:?}; expected one of \
-                 ok, abstain, degraded, error"
-            ))),
         }
     }
 }
@@ -407,6 +377,11 @@ impl LedgerSnapshot {
         self.schema
     }
 
+    /// The plain-language disclosure carried by the ledger and its reader.
+    pub fn disclosure(&self) -> &'static str {
+        LEDGER_DISCLOSURE
+    }
+
     /// Epoch metadata of the read ledger, in open order.
     pub fn epochs(&self) -> &[EpochMeta] {
         &self.epochs
@@ -425,20 +400,26 @@ impl LedgerSnapshot {
 
 /// Reads the persisted ledger at `path`.
 ///
-/// A missing file reads as an empty ledger; a malformed line is a loud
-/// [`LedgerError::Encoding`] error. This is the in-memory reader used by
-/// tests and by reporting callers.
+/// A missing file reads as an empty ledger; every other I/O failure —
+/// including the metadata errors [`Path::exists`] would hide — is a typed
+/// [`LedgerError::Storage`] error, never a silent empty ledger. A malformed
+/// line is a loud [`LedgerError::Encoding`] error. This is the in-memory
+/// reader used by tests and by reporting callers.
 pub fn read_ledger(path: &Path) -> LedgerResult<LedgerSnapshot> {
-    if !path.exists() {
-        return Ok(LedgerSnapshot {
-            schema: LEDGER_SCHEMA_ID,
-            epochs: Vec::new(),
-            records: Vec::new(),
-            aggregates: Vec::new(),
-        });
-    }
-    let text = fs::read_to_string(path)
-        .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LedgerSnapshot {
+                schema: LEDGER_SCHEMA_ID,
+                epochs: Vec::new(),
+                records: Vec::new(),
+                aggregates: Vec::new(),
+            });
+        }
+        Err(error) => {
+            return Err(LedgerError::Storage(format!("{}: {error}", path.display())));
+        }
+    };
     let mut epochs: Vec<EpochMeta> = Vec::new();
     let mut records: Vec<LedgerRecord> = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -583,6 +564,11 @@ impl UsageLedger {
         &self.config
     }
 
+    /// The plain-language disclosure carried by the ledger and its reader.
+    pub fn disclosure(&self) -> &'static str {
+        LEDGER_DISCLOSURE
+    }
+
     /// Whether the opt-in is approved.
     pub fn is_enabled(&self) -> bool {
         self.config.ledger_enabled
@@ -614,14 +600,16 @@ impl UsageLedger {
             ));
         }
         let epoch = state.next_epoch;
-        state.next_epoch += 1;
         let meta = EpochMeta {
             epoch,
             run_id: run_id.to_owned(),
             version: version.to_owned(),
             started_at_ms,
         };
+        // Advance the counter only once the epoch line is durably written:
+        // a storage failure must not skip identifiers.
         self.append_line(&epoch_line_json(&meta))?;
+        state.next_epoch = epoch + 1;
         state.epochs.push(meta);
         Ok(epoch)
     }
@@ -670,7 +658,6 @@ impl UsageLedger {
     ) -> LedgerResult<u64> {
         let epoch = state.epochs.last().ok_or(LedgerError::NoOpenEpoch)?.clone();
         let seq = state.next_seq;
-        state.next_seq += 1;
         let record = LedgerRecord {
             seq,
             epoch: epoch.epoch,
@@ -686,7 +673,10 @@ impl UsageLedger {
             }),
             pruned: false,
         };
+        // Advance the counter only once the record line is durably written:
+        // a storage failure must not skip identifiers.
         self.append_line(&record_line_json(&record))?;
+        state.next_seq = seq + 1;
         state.records.push(record);
         Ok(seq)
     }
@@ -769,8 +759,27 @@ impl UsageLedger {
         let mut scratch = path.as_os_str().to_os_string();
         scratch.push(".tmp");
         let scratch = PathBuf::from(scratch);
+        // Preserve the existing ledger's permissions on the scratch file
+        // before renaming: a restricted ledger must never become
+        // world-readable through the rewrite.
+        let preserved = match fs::metadata(path) {
+            Ok(meta) => Some(meta.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(LedgerError::Storage(format!("{}: {error}", path.display())));
+            }
+        };
         fs::write(&scratch, lines.concat())
             .map_err(|error| LedgerError::Storage(format!("{}: {error}", scratch.display())))?;
+        if let Some(permissions) = preserved {
+            if let Err(error) = fs::set_permissions(&scratch, permissions) {
+                let _ = fs::remove_file(&scratch);
+                return Err(LedgerError::Storage(format!(
+                    "{}: {error}",
+                    scratch.display()
+                )));
+            }
+        }
         if let Err(error) = fs::rename(&scratch, path) {
             let _ = fs::remove_file(&scratch);
             return Err(LedgerError::Storage(format!("{}: {error}", path.display())));
