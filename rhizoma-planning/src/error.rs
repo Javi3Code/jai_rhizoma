@@ -26,6 +26,16 @@ pub enum PlanningError {
         step: String,
     },
 
+    /// A plan step carries a non-finite cost (NaN, +inf or -inf): the
+    /// ordering comparisons cannot refuse these, so they are refused here.
+    #[error("plan step '{step}' carries non-finite cost {cost}: costs must be finite")]
+    NonFiniteCost {
+        /// The offending step id.
+        step: String,
+        /// The non-finite cost observed.
+        cost: f64,
+    },
+
     /// A plan step carries a negative cost.
     #[error("plan step '{step}' carries negative cost {cost}: costs must not be negative")]
     NegativeCost {
@@ -51,6 +61,14 @@ pub enum PlanningError {
         cycle: String,
     },
 
+    /// The plan budget is non-finite (NaN, +inf or -inf): the ordering
+    /// comparison `total_cost > budget` cannot refuse these.
+    #[error("plan budget {budget} is not finite: budgets must be finite")]
+    NonFiniteBudget {
+        /// The non-finite budget observed.
+        budget: f64,
+    },
+
     /// The total step cost exceeds the plan budget.
     #[error("plan cost {total_cost} exceeds budget {budget}")]
     BudgetExceeded {
@@ -68,6 +86,24 @@ pub enum PlanningError {
     InvalidPlanId {
         /// The rejected raw id.
         raw: String,
+    },
+
+    /// The plan carries a version other than the supported [`PLAN_VERSION`].
+    #[error("unsupported plan version {version}: expected {expected}")]
+    UnsupportedVersion {
+        /// The version found on the plan.
+        version: u32,
+        /// The supported version.
+        expected: u32,
+    },
+
+    /// The stored plan id does not match the id recomputed from the content.
+    #[error("plan id mismatch: stored '{stored}' but content recomputes to '{recomputed}'")]
+    PlanIdMismatch {
+        /// The id stored on the plan.
+        stored: String,
+        /// The id recomputed from the content.
+        recomputed: String,
     },
 
     /// Two candidate tasks share the same id: task ids must be unique.
