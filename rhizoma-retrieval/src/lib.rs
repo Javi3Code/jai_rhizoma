@@ -45,6 +45,7 @@ pub mod plan;
 pub mod providers;
 pub mod query;
 pub mod result;
+pub mod telemetry;
 pub mod tiering;
 
 pub use dedup::{
@@ -73,4 +74,5 @@ pub use providers::{
 pub use query::{ANALYZER_VERSION, CandidateBand, QueryClass, QueryFeatures, analyze};
 pub use result::{SearchHit, SearchResult};
 pub use rhizoma_vector::{ScoredId, VectorEntry};
+pub use telemetry::UsageEmission;
 pub use tiering::{Tier, tiers};

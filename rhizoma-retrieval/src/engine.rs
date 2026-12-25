@@ -32,6 +32,7 @@ use rhizoma_intelligence::{
     AbstainReason, DEFAULT_MIN_MARGIN, DEFAULT_MIN_TOP_SCORE, LexicalGate, RankSignals,
     ScoreBreakdown, should_use_semantics,
 };
+use rhizoma_observability::{RecordKind, RecordOutcome};
 use rhizoma_temporal::{DEFAULT_HALF_LIFE_MS, decay_factor};
 use rhizoma_vector::{VectorEntry, exact_scan};
 
@@ -39,8 +40,8 @@ use crate::dedup::{DedupCandidate, DedupConfig, keep_indices};
 use crate::explain::{HitExplanation, PlanTrace, StageTrace};
 use crate::fusion::{FusionMode, WeightedFusion, fuse};
 use crate::plan::{
-    Capabilities, DEFAULT_RERANK_DEPTH, DEFAULT_TOP_K, GRAPH_MAX_DEPTH, MemoryKindTag, PlanSelector,
-    Query, RetrievalPlan, Strategy, explicit_plan,
+    Capabilities, DEFAULT_RERANK_DEPTH, DEFAULT_TOP_K, GRAPH_MAX_DEPTH, MemoryKindTag,
+    PlanSelector, Query, RetrievalPlan, Strategy, explicit_plan,
 };
 use crate::providers::{
     Candidate, CandidateRequest, EmbedRole, Embedder, GraphProvider, GraphRequest, RecordProvider,
@@ -48,6 +49,7 @@ use crate::providers::{
 };
 use crate::query::{self, QueryFeatures};
 use crate::result::{SearchHit, SearchResult};
+use crate::telemetry::UsageEmission;
 use crate::tiering::{Tier, tiers};
 
 /// One retrieval request.
@@ -63,6 +65,10 @@ pub struct SearchRequest {
     pub strategy: Option<Strategy>,
     /// Rerank window depth (audited default 20).
     pub rerank_depth: usize,
+    /// Optional usage emission handle (usage-telemetry T3): when `Some`, each
+    /// search appends one best-effort usage record to the ledger. `None` (the
+    /// default) keeps emission inert.
+    pub usage: Option<UsageEmission>,
 }
 
 impl SearchRequest {
@@ -75,6 +81,7 @@ impl SearchRequest {
             dedup: None,
             strategy: None,
             rerank_depth: DEFAULT_RERANK_DEPTH,
+            usage: None,
         }
     }
 
@@ -99,6 +106,14 @@ impl SearchRequest {
     /// Sets the rerank window depth.
     pub fn with_rerank_depth(mut self, rerank_depth: usize) -> Self {
         self.rerank_depth = rerank_depth;
+        self
+    }
+
+    /// Attaches the usage emission handle (usage-telemetry T3): the search
+    /// records one best-effort usage event through it; ledger refusals never
+    /// fail the search.
+    pub fn with_usage(mut self, usage: UsageEmission) -> Self {
+        self.usage = Some(usage);
         self
     }
 }
@@ -126,8 +141,41 @@ pub struct Retriever<'a> {
 
 impl Retriever<'_> {
     /// Runs one retrieval. Never returns an error: every failure path degrades
-    /// with a closed reason.
+    /// with a closed reason. When the request carries a usage emission handle,
+    /// the search appends one best-effort usage record (query digest only,
+    /// per-stage latencies, derived outcome, caller-supplied instant and
+    /// scopes); every ledger refusal is swallowed and never fails the search.
     pub fn search(&self, request: &SearchRequest) -> SearchResult {
+        let result = self.run(request);
+        if let Some(usage) = request.usage.as_ref() {
+            let outcome = if result.abstained {
+                RecordOutcome::Abstain
+            } else if !result.degraded_reasons.is_empty() {
+                RecordOutcome::Degraded
+            } else {
+                RecordOutcome::Ok
+            };
+            let latencies: Vec<(String, f64)> = result
+                .plan_trace
+                .stages
+                .iter()
+                .map(|stage| (stage.stage.clone(), stage.duration_ms))
+                .collect();
+            usage.emit(
+                RecordKind::Query,
+                outcome,
+                &request.query,
+                &latencies,
+                result.plan_trace.total_duration_ms,
+            );
+        }
+        result
+    }
+
+    /// The pipeline itself, unchanged: analyse, plan, run strategies, fuse,
+    /// dedup, tier, select, explain. [`search`](Self::search) wraps it with
+    /// the optional usage emission.
+    fn run(&self, request: &SearchRequest) -> SearchResult {
         let start_ms = self.clock.now().millis();
         let mut degraded: Vec<DegradedReason> = Vec::new();
         let mut stages: Vec<StageTrace> = Vec::new();
@@ -211,7 +259,12 @@ impl Retriever<'_> {
         // --- keyword signal ----------------------------------------------
         let mut keyword: Vec<f64> = candidates
             .iter()
-            .map(|candidate| sanitize(rhizoma_index::keyword_score(&request.query, &candidate.content)))
+            .map(|candidate| {
+                sanitize(rhizoma_index::keyword_score(
+                    &request.query,
+                    &candidate.content,
+                ))
+            })
             .collect();
         if plan.strategies.contains(&Strategy::Bm25) {
             keyword = bm25_scores(&request.query, &candidates, &keyword);
@@ -225,7 +278,12 @@ impl Retriever<'_> {
             }
         }
         now = self.clock.now().millis();
-        stages.push(StageTrace::ran("keyword", duration(now, mark), count, count));
+        stages.push(StageTrace::ran(
+            "keyword",
+            duration(now, mark),
+            count,
+            count,
+        ));
         mark = now;
 
         // --- lexical gate (abstention) -----------------------------------
@@ -286,7 +344,8 @@ impl Retriever<'_> {
                     graph_note = Some(format!("graph stage degraded ({})", reason.as_str()));
                 }
             }
-            rerank_note = Some("graph plan: the third fusion slot carries the graph signal".to_string());
+            rerank_note =
+                Some("graph plan: the third fusion slot carries the graph signal".to_string());
         } else if plan.needs_rerank() {
             match self.rerank_scores(request, &candidates, &keyword, &semantic, &mut degraded) {
                 Ok(scores) => {
@@ -356,13 +415,7 @@ impl Retriever<'_> {
 
         // --- fusion -------------------------------------------------------
         let weights = WeightedFusion::default();
-        let fusion_scores = match fuse(
-            effective_fusion,
-            &weights,
-            &keyword,
-            &semantic,
-            &third,
-        ) {
+        let fusion_scores = match fuse(effective_fusion, &weights, &keyword, &semantic, &third) {
             Ok(scores) => scores,
             Err(_) => {
                 push_reason(&mut degraded, DegradedReason::DegradedFusion);
@@ -599,7 +652,10 @@ impl Retriever<'_> {
         let (Some(embedder), Some(vectors)) = (self.embedder, self.vectors) else {
             return Err(DegradedReason::NoSemanticProvider);
         };
-        if candidates.iter().all(|candidate| candidate.content.trim().is_empty()) {
+        if candidates
+            .iter()
+            .all(|candidate| candidate.content.trim().is_empty())
+        {
             return Err(DegradedReason::EmptyContent);
         }
         let query_vectors = embedder
@@ -621,17 +677,19 @@ impl Retriever<'_> {
         if entries.is_empty() {
             return Err(DegradedReason::NoEmbeddings);
         }
-        let scanned = exact_scan(query_vector, &entries, entries.len()).map_err(|error| {
-            match error {
+        let scanned =
+            exact_scan(query_vector, &entries, entries.len()).map_err(|error| match error {
                 rhizoma_vector::VectorError::DimensionMismatch { .. } => {
                     DegradedReason::DimensionMismatch
                 }
                 _ => DegradedReason::ProviderError,
-            }
-        })?;
+            })?;
         let mut scores = vec![0.0_f64; candidates.len()];
         for hit in scanned {
-            if let Some(index) = candidates.iter().position(|candidate| candidate.id == hit.id) {
+            if let Some(index) = candidates
+                .iter()
+                .position(|candidate| candidate.id == hit.id)
+            {
                 scores[index] = sanitize(f64::from(hit.score).clamp(0.0, 1.0));
             }
         }
@@ -755,7 +813,9 @@ fn bm25_scores(query: &str, candidates: &[Candidate], fallback: &[f64]) -> Vec<f
         let Ok(body) = SemanticBody::new("candidate", candidate.content.clone(), None) else {
             continue;
         };
-        let millis = candidate.latest_instant().map_or(0, |instant| instant.millis());
+        let millis = candidate
+            .latest_instant()
+            .map_or(0, |instant| instant.millis());
         let Ok(created_at) = Timestamp::from_millis(millis) else {
             continue;
         };
