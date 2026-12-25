@@ -47,13 +47,7 @@ pub fn private_scope(owner: &str) -> Scope {
 
 /// A valid `Active` semantic record owned by `owner` in a private scope.
 pub fn semantic_record(id_raw: &str, content: &str, owner: &str, created_ms: i64) -> MemoryRecord {
-    record_of_kind(
-        id_raw,
-        content,
-        MemoryKind::Semantic,
-        owner,
-        created_ms,
-    )
+    record_of_kind(id_raw, content, MemoryKind::Semantic, owner, created_ms)
 }
 
 /// A valid `Active` episodic record owned by `owner` in a private scope.
@@ -133,12 +127,8 @@ pub fn with_event_time(
     start_ms: Option<i64>,
     end_ms: Option<i64>,
 ) -> MemoryRecord {
-    let range = TimeRange::new(
-        start_ms.map(ts),
-        end_ms.map(ts),
-        Granularity::Millisecond,
-    )
-    .expect("valid event time range");
+    let range = TimeRange::new(start_ms.map(ts), end_ms.map(ts), Granularity::Millisecond)
+        .expect("valid event time range");
     record.bi_temporal.event_time = Some(range);
     record.validate().expect("valid record");
     record

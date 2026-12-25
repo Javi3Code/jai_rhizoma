@@ -76,11 +76,7 @@ pub fn ranking(window: &[MemoryRecord], now_ms: i64) -> Vec<ScoreRow> {
 /// The archive candidates of the window: records whose retention score is
 /// strictly below `threshold`, score descending then id ascending.
 #[must_use]
-pub fn archive_candidates(
-    window: &[MemoryRecord],
-    threshold: f64,
-    now_ms: i64,
-) -> Vec<ScoreRow> {
+pub fn archive_candidates(window: &[MemoryRecord], threshold: f64, now_ms: i64) -> Vec<ScoreRow> {
     let mut rows: Vec<ScoreRow> = window
         .iter()
         .filter(|record| retention_score(record, now_ms) < threshold)

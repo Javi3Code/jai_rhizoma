@@ -197,7 +197,11 @@ impl GaiaState {
     }
 
     /// Saves the checkpoint atomically under the total disk budget.
-    pub fn save(&self, layout: &GaiaLayout, config: &crate::gaia::config::GaiaConfig) -> GaiaResult<()> {
+    pub fn save(
+        &self,
+        layout: &GaiaLayout,
+        config: &crate::gaia::config::GaiaConfig,
+    ) -> GaiaResult<()> {
         let mut data = serde_json::to_vec_pretty(self)
             .map_err(|error| GaiaError::corrupt(format!("state serialization: {error}")))?;
         data.push(b'\n');

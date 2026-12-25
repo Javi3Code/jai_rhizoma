@@ -46,12 +46,7 @@ pub const DEFAULT_PLACEMENT_MIN_SUPPORT: usize = 2;
 pub const RETENTION_HALF_LIFE_DAYS: f64 = 30.0;
 
 /// The canonical cycle order; `GaiaConfig::ops` selects the subset.
-pub const RUN_OPS: [GaiaOp; 4] = [
-    GaiaOp::Review,
-    GaiaOp::Cure,
-    GaiaOp::Reorder,
-    GaiaOp::Purge,
-];
+pub const RUN_OPS: [GaiaOp; 4] = [GaiaOp::Review, GaiaOp::Cure, GaiaOp::Reorder, GaiaOp::Purge];
 
 /// One caretaker operation of the bounded cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -255,8 +250,7 @@ impl GaiaConfig {
                 )));
             }
         }
-        if !self.retention_threshold.is_finite()
-            || !(0.0..=1.0).contains(&self.retention_threshold)
+        if !self.retention_threshold.is_finite() || !(0.0..=1.0).contains(&self.retention_threshold)
         {
             return Err(GaiaError::InvalidConfig(format!(
                 "gaia config retention_threshold must be a finite number within [0.0, 1.0], \

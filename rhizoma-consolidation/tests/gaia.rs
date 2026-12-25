@@ -33,15 +33,15 @@ use rhizoma_ai::{
 use rhizoma_consolidation::gaia::{
     ARCHIVED_TAG, FALLBACK_INVALID_PLAN, FALLBACK_LOCAL_ONLY, FALLBACK_PROVIDER_ERROR,
     FALLBACK_UNPARSEABLE_OUTPUT, GAIA_DEFAULT_SCHEDULE, GaiaAction, GaiaConfig, GaiaError,
-    GaiaOp, GaiaReport, GaiaService, GaiaLayout, GaiaValidationMetrics, LockPayload,
+    GaiaLayout, GaiaOp, GaiaReport, GaiaService, GaiaValidationMetrics, LockPayload,
     PlacementAction, acquire_lock, iso_utc, parse_iso, quarantine_entries, write_lock_payload,
 };
 use rhizoma_consolidation::{
     AgentPrincipal, ConsolidationPolicy, Consolidator, Principal, SUPERSEDED_TAG,
 };
 use rhizoma_domain::{
-    AgentId, DomainError, DomainResult, MemoryId, MemoryRecord, MemoryRepository,
-    MemoryStatus, RecordQuery, Scope, Timestamp,
+    AgentId, DomainError, DomainResult, MemoryId, MemoryRecord, MemoryRepository, MemoryStatus,
+    RecordQuery, Scope, Timestamp,
 };
 
 const NOW_MS: i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z
@@ -255,19 +255,9 @@ impl Completer for FailingCompleter {
 
 // --- helpers ------------------------------------------------------------------
 
-fn service<'a>(
-    store: &'a Store,
-    clock: &'a StepClock,
-    state_dir: &Path,
-) -> GaiaService<'a> {
-    GaiaService::new(
-        store,
-        clock,
-        scope(),
-        agent(),
-        enabled_config(state_dir),
-    )
-    .expect("valid caretaker")
+fn service<'a>(store: &'a Store, clock: &'a StepClock, state_dir: &Path) -> GaiaService<'a> {
+    GaiaService::new(store, clock, scope(), agent(), enabled_config(state_dir))
+        .expect("valid caretaker")
 }
 
 fn review_of(report: GaiaReport) -> rhizoma_consolidation::gaia::ReviewReport {
@@ -377,8 +367,8 @@ fn quarantine_records(state_dir: &Path) -> Vec<serde_json::Value> {
     let mut records: Vec<serde_json::Value> =
         quarantine_entries(&GaiaLayout::new(&state_dir.display().to_string()))
             .into_iter()
-    .map(|stored| serde_json::to_value(stored.entry).expect("quarantine entry"))
-    .collect();
+            .map(|stored| serde_json::to_value(stored.entry).expect("quarantine entry"))
+            .collect();
     records.sort_by(|left, right| {
         left["key"]
             .as_str()
@@ -438,12 +428,7 @@ fn config_carries_the_documented_defaults() {
     assert!(config.max_backups >= 1);
     assert_eq!(
         config.ops,
-        vec![
-            GaiaOp::Review,
-            GaiaOp::Cure,
-            GaiaOp::Reorder,
-            GaiaOp::Purge
-        ]
+        vec![GaiaOp::Review, GaiaOp::Cure, GaiaOp::Reorder, GaiaOp::Purge]
     );
     assert!(!config.local_only);
     assert!(config.model.is_none());
@@ -569,7 +554,10 @@ fn config_refuses_invalid_values_loudly() {
     let error = GaiaOp::parse("bogus").expect_err("unknown op must refuse");
     let message = error.to_string();
     for known in ["review", "cure", "reorder", "purge"] {
-        assert!(message.contains(known), "refusal must name {known}: {message:?}");
+        assert!(
+            message.contains(known),
+            "refusal must name {known}: {message:?}"
+        );
     }
 }
 
@@ -782,7 +770,11 @@ fn cure_supersedes_duplicates_and_records_invalidation() {
     assert_eq!(winner, Some("dup-a"));
 
     let dup_b = store.record("dup-b").expect("dup-b is kept");
-    assert_eq!(dup_b.status, MemoryStatus::Superseded, "logically superseded");
+    assert_eq!(
+        dup_b.status,
+        MemoryStatus::Superseded,
+        "logically superseded"
+    );
     assert_eq!(dup_b.content, DUP_CONTENT, "content is never rewritten");
     assert!(
         dup_b.bi_temporal.invalidated_at.is_some(),
@@ -795,9 +787,7 @@ fn cure_supersedes_duplicates_and_records_invalidation() {
         .expect("invalidation sidecar exists");
     let document: serde_json::Value = serde_json::from_str(&invalidations).expect("sidecar JSON");
     assert_eq!(document["version"], 1);
-    let entries = document["invalidations"]
-        .as_array()
-        .expect("entries array");
+    let entries = document["invalidations"].as_array().expect("entries array");
     let by_id: BTreeMap<&str, &serde_json::Value> = entries
         .iter()
         .map(|entry| (entry["id"].as_str().unwrap_or_default(), entry))
@@ -847,7 +837,14 @@ fn cure_undo_restores_the_store() {
     let path = state_dir.path().join("gaia-state");
     let service = service(&store, &clock, &path);
     let _ = service.cure().expect("cure");
-    assert_ne!(store.snapshot(), seed_records.iter().cloned().map(|r| (r.id.clone(), r)).collect::<BTreeMap<_, _>>());
+    assert_ne!(
+        store.snapshot(),
+        seed_records
+            .iter()
+            .cloned()
+            .map(|r| (r.id.clone(), r))
+            .collect::<BTreeMap<_, _>>()
+    );
 
     let report = undo_of(service.undo(10).expect("undo"));
     assert!(report.count > 0);
@@ -987,7 +984,10 @@ fn reorder_model_hook_error_falls_back_deterministically() {
     let service = service(&store, &clock, &path).with_completer(&completer);
     let report = reorder_of(service.reorder().expect("reorder"));
     assert_eq!(report.planner, "deterministic");
-    assert_eq!(report.fallback_reason.as_deref(), Some(FALLBACK_PROVIDER_ERROR));
+    assert_eq!(
+        report.fallback_reason.as_deref(),
+        Some(FALLBACK_PROVIDER_ERROR)
+    );
     assert_eq!(report.model_calls, 1);
 }
 
@@ -1013,9 +1013,8 @@ fn reorder_model_hook_invalid_plan_falls_back() {
     let store = Store::new(&seed());
     let clock = clock();
     let path = state_dir.path().join("gaia-state");
-    let completer = FakeCompleter::Reply(
-        serde_json::json!({"version": 99, "entries": []}).to_string(),
-    );
+    let completer =
+        FakeCompleter::Reply(serde_json::json!({"version": 99, "entries": []}).to_string());
     let service = service(&store, &clock, &path).with_completer(&completer);
     let report = reorder_of(service.reorder().expect("reorder"));
     assert_eq!(report.planner, "deterministic");
@@ -1077,7 +1076,13 @@ fn local_only_refuses_a_non_loopback_hook_and_runs_deterministically() {
         "the refusal names the guard: {:?}",
         agent_summary.refusal
     );
-    assert!(store.record("old-fact").expect("record").tags.contains(ARCHIVED_TAG));
+    assert!(
+        store
+            .record("old-fact")
+            .expect("record")
+            .tags
+            .contains(ARCHIVED_TAG)
+    );
 }
 
 #[test]
@@ -1126,7 +1131,12 @@ fn reorder_placement_merge_and_supersede_close_records_never_delete() {
 #[test]
 fn reorder_refuses_merge_without_a_target_and_keeps_the_record() {
     let state_dir = tempfile::tempdir().expect("temp dir");
-    let records = vec![semantic_record("alpha", "el servicio usa python", OWNER, days_ago(1))];
+    let records = vec![semantic_record(
+        "alpha",
+        "el servicio usa python",
+        OWNER,
+        days_ago(1),
+    )];
     let store = Store::new(&records);
     let clock = clock();
     let path = state_dir.path().join("gaia-state");
@@ -1217,7 +1227,12 @@ fn purge_skips_the_backup_when_no_candidate_survives() {
     assert_eq!(report.counts.quarantined, 0);
     let skipped: Vec<&str> = report.skipped.iter().map(|row| row.key.as_str()).collect();
     assert_eq!(skipped, vec!["gap-item", "mem-trabaja", "old-fact"]);
-    assert!(report.skipped.iter().all(|row| row.reason == "absent-from-store"));
+    assert!(
+        report
+            .skipped
+            .iter()
+            .all(|row| row.reason == "absent-from-store")
+    );
     assert!(!report.backup.created, "no wasted pre-purge backup");
     assert!(!path.join("backups").exists());
     assert!(quarantine_records(&path).is_empty());
@@ -1256,18 +1271,26 @@ fn purge_refuses_to_grow_past_the_quarantine_cap() {
     let report = purge_of(service.purge().expect("purge"));
     let total: u64 = quarantine_records(&path)
         .iter()
-        .map(|record| serde_json::to_vec(record).map(|bytes| bytes.len() as u64).unwrap_or(0))
+        .map(|record| {
+            serde_json::to_vec(record)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0)
+        })
         .sum();
     assert!(total <= 120, "the quarantine never grows past its cap");
     assert!(!report.refused.is_empty(), "the refusal is loud");
-    assert!(report
-        .refused
-        .iter()
-        .all(|row| row.reason == "quarantine cap reached"));
-    assert!(report
-        .refused
-        .iter()
-        .all(|row| ["gap-item", "mem-trabaja", "old-fact"].contains(&row.key.as_str())));
+    assert!(
+        report
+            .refused
+            .iter()
+            .all(|row| row.reason == "quarantine cap reached")
+    );
+    assert!(
+        report
+            .refused
+            .iter()
+            .all(|row| ["gap-item", "mem-trabaja", "old-fact"].contains(&row.key.as_str()))
+    );
 }
 
 #[test]
@@ -1284,7 +1307,8 @@ fn expire_deletes_only_expired_quarantine_entries() {
     let layout = GaiaLayout::new(&path.display().to_string());
     let record_path = layout.quarantine_path("old-fact");
     let mut record: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&record_path).expect("record")).expect("json");
+        serde_json::from_str(&std::fs::read_to_string(&record_path).expect("record"))
+            .expect("json");
     record["expires_at"] = serde_json::json!(iso_utc(NOW_MS - 30 * DAY_MS));
     std::fs::write(&record_path, serde_json::to_vec(&record).expect("json")).expect("write");
 
@@ -1318,7 +1342,8 @@ fn backup_retention_keeps_only_the_newest() {
     let backups = path.join("backups");
     std::fs::create_dir_all(&backups).expect("backups dir");
     for index in 1..=5 {
-        std::fs::write(backups.join(format!("store-{index:06}.json")), "stale").expect("stale backup");
+        std::fs::write(backups.join(format!("store-{index:06}.json")), "stale")
+            .expect("stale backup");
     }
     let config = GaiaConfig {
         max_backups: 2,
@@ -1335,7 +1360,10 @@ fn backup_retention_keeps_only_the_newest() {
     assert_eq!(kept.len(), 2, "the retention cap keeps only the newest");
     assert_eq!(
         kept,
-        vec!["store-000005.json".to_string(), "store-000006.json".to_string()]
+        vec![
+            "store-000005.json".to_string(),
+            "store-000006.json".to_string()
+        ]
     );
     assert_eq!(
         report.backup.path,
@@ -1354,7 +1382,10 @@ fn restore_is_atomic_idempotent_and_reports_unknown_keys() {
     let path = state_dir.path().join("gaia-state");
     let service = service(&store, &clock, &path);
     let _ = service.purge().expect("purge");
-    assert_eq!(store.record("old-fact").expect("row").status, MemoryStatus::Quarantined);
+    assert_eq!(
+        store.record("old-fact").expect("row").status,
+        MemoryStatus::Quarantined
+    );
 
     let restore = restore_of(
         service
@@ -1373,11 +1404,13 @@ fn restore_is_atomic_idempotent_and_reports_unknown_keys() {
             .content
     );
     let records = quarantine_records(&path);
-    assert!(records
-        .iter()
-        .find(|entry| entry["key"] == "old-fact")
-        .expect("entry")["restored_at"]
-        .is_string());
+    assert!(
+        records
+            .iter()
+            .find(|entry| entry["key"] == "old-fact")
+            .expect("entry")["restored_at"]
+            .is_string()
+    );
 
     let again = restore_of(
         service
@@ -1410,7 +1443,10 @@ fn restore_refuses_empty_keys_and_a_missing_backup_file() {
     let error = service
         .restore(Some(&["  ".to_string()]), None)
         .expect_err("empty keys refuse");
-    assert!(error.to_string().contains("non-empty string keys"), "{error}");
+    assert!(
+        error.to_string().contains("non-empty string keys"),
+        "{error}"
+    );
     let error = service
         .restore(None, Some("/definitely/not/here/backup.json"))
         .expect_err("missing backup refuses");
@@ -1517,9 +1553,15 @@ fn run_advances_the_cursor_and_covers_everything_poco_a_poco() {
     let lines = trace_lines(&path);
     assert!(!lines.is_empty());
     for line in &lines {
-        assert!(line.get("content").is_none(), "trace records never carry content: {line}");
+        assert!(
+            line.get("content").is_none(),
+            "trace records never carry content: {line}"
+        );
         for field in ["ts", "run_id", "op", "target", "outcome"] {
-            assert!(line.get(field).is_some(), "trace record carries {field}: {line}");
+            assert!(
+                line.get(field).is_some(),
+                "trace record carries {field}: {line}"
+            );
         }
         let encoded = serde_json::to_string(line).expect("encode");
         for content in [DUP_CONTENT, CONTRADICTION_EARLIER, SUCCESSION_LATER] {
@@ -1921,7 +1963,10 @@ fn trace_rotates_and_compacts_within_its_caps() {
             .filter_map(|candidate| std::fs::metadata(candidate).ok())
             .map(|metadata| metadata.len())
             .sum();
-        assert!(total <= 1536, "the trace never grows past max_trace_bytes: {total}");
+        assert!(
+            total <= 1536,
+            "the trace never grows past max_trace_bytes: {total}"
+        );
     }
     let segments: Vec<_> = std::fs::read_dir(&path)
         .expect("state dir")
@@ -1931,14 +1976,21 @@ fn trace_rotates_and_compacts_within_its_caps() {
             name != "trace.jsonl" && name.starts_with("trace.") && name.ends_with(".jsonl")
         })
         .collect();
-    assert!(!segments.is_empty(), "rotation produced at least one segment");
+    assert!(
+        !segments.is_empty(),
+        "rotation produced at least one segment"
+    );
     assert!(segments.len() <= 2, "never more segments than configured");
     let summary: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(path.join("trace-summary.json")).expect("summary exists"),
     )
     .expect("summary JSON");
     assert!(summary["records"].as_u64().unwrap_or(0) > 0);
-    assert!(summary["ops"].as_object().is_some_and(|ops| !ops.is_empty()));
+    assert!(
+        summary["ops"]
+            .as_object()
+            .is_some_and(|ops| !ops.is_empty())
+    );
     let encoded = serde_json::to_string(&summary).expect("encode");
     for content in [DUP_CONTENT, CONTRADICTION_LATER, SUCCESSION_LATER] {
         assert!(
@@ -2020,7 +2072,8 @@ fn budget_refusal_reports_the_observed_footprint() {
         max_state_bytes: 1200,
         ..enabled_config(&path)
     };
-    let mut service = GaiaService::new(&store, &clock, scope(), agent(), config).expect("caretaker");
+    let mut service =
+        GaiaService::new(&store, &clock, scope(), agent(), config).expect("caretaker");
     let error = service.run().expect_err("the disk budget refuses loudly");
     let message = error.to_string();
     assert!(message.contains("max_state_bytes"), "{message}");
@@ -2030,7 +2083,10 @@ fn budget_refusal_reports_the_observed_footprint() {
     );
     let status = status_of(service.status().expect("status"));
     assert!(status.footprint.total_bytes <= 1200);
-    assert!(!path.join("run.lock").exists(), "the refused run released its lock");
+    assert!(
+        !path.join("run.lock").exists(),
+        "the refused run released its lock"
+    );
 
     service
         .set_config(GaiaConfig {
@@ -2105,7 +2161,10 @@ fn atomic_writes_leave_no_temp_debris() {
     let _ = service.run().expect("run");
     let mut stack = vec![path.clone()];
     while let Some(directory) = stack.pop() {
-        for entry in std::fs::read_dir(&directory).expect("dir").filter_map(|e| e.ok()) {
+        for entry in std::fs::read_dir(&directory)
+            .expect("dir")
+            .filter_map(|e| e.ok())
+        {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.ends_with(".tmp"), "temp debris left behind: {name}");
             assert!(!name.starts_with('.'), "hidden temp file left: {name}");
@@ -2130,7 +2189,12 @@ fn two_fresh_services_on_equal_input_produce_equal_state() {
         let _ = service.run().expect("run");
         states.push(state_dir);
     }
-    for artifact in ["state.json", "trace.jsonl", "invalidations.json", "undo.jsonl"] {
+    for artifact in [
+        "state.json",
+        "trace.jsonl",
+        "invalidations.json",
+        "undo.jsonl",
+    ] {
         let first = states[0].join(artifact);
         let second = states[1].join(artifact);
         assert_eq!(first.is_file(), second.is_file(), "{artifact} existence");
@@ -2212,7 +2276,10 @@ fn provision_writes_the_checkpoint_and_reports_the_scheduler_line() {
         GaiaReport::Provision(report) => report,
         other => panic!("expected a provision report, got {:?}", other.op()),
     };
-    assert!(!again.created, "an existing checkpoint is never overwritten");
+    assert!(
+        !again.created,
+        "an existing checkpoint is never overwritten"
+    );
 }
 
 #[test]
@@ -2246,7 +2313,9 @@ fn nothing_is_created_outside_the_state_dir() {
     let _ = service.cure().expect("cure");
     let _ = service.reorder().expect("reorder");
     let _ = service.purge().expect("purge");
-    let _ = service.restore(Some(&["old-fact".to_string()]), None).expect("restore");
+    let _ = service
+        .restore(Some(&["old-fact".to_string()]), None)
+        .expect("restore");
     let _ = service.expire().expect("expire");
     let _ = service.undo(10).expect("undo");
     let _ = service.run().expect("run");
@@ -2254,7 +2323,10 @@ fn nothing_is_created_outside_the_state_dir() {
     let _ = service.trace_readout(5).expect("trace");
     let mut stack = vec![workspace.path().to_path_buf()];
     while let Some(directory) = stack.pop() {
-        for entry in std::fs::read_dir(&directory).expect("dir").filter_map(|e| e.ok()) {
+        for entry in std::fs::read_dir(&directory)
+            .expect("dir")
+            .filter_map(|e| e.ok())
+        {
             let candidate = entry.path();
             if candidate.is_dir() {
                 stack.push(candidate.clone());
@@ -2283,10 +2355,7 @@ fn a_corrupt_checkpoint_and_an_unknown_version_refuse_loudly() {
 
     std::fs::write(path.join("state.json"), r#"{"schema_version": 99}"#).expect("bad version");
     let error = service.status().expect_err("unknown version refuses");
-    assert!(
-        error.to_string().contains("unsupported version"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("unsupported version"), "{error}");
 }
 
 // --- undo ------------------------------------------------------------------------
@@ -2343,7 +2412,11 @@ fn undo_stamps_a_purge_and_restore_skips_it() {
     );
     assert!(restore.restored.is_empty());
     assert_eq!(restore.undone, vec!["old-fact"]);
-    assert_eq!(store.snapshot(), after_undo, "never re-applied over the undo-restored row");
+    assert_eq!(
+        store.snapshot(),
+        after_undo,
+        "never re-applied over the undo-restored row"
+    );
     let records = quarantine_records(&path);
     let old_fact = records
         .iter()
@@ -2440,7 +2513,9 @@ fn apply_plan_and_revert_plan_integrate_the_consolidator() {
     }
 
     // A second revert of the same plan refuses (the journal already reverted it).
-    let error = service.revert_plan(&plan.plan_id).expect_err("second revert refuses");
+    let error = service
+        .revert_plan(&plan.plan_id)
+        .expect_err("second revert refuses");
     assert!(error.to_string().contains("reverted"), "{error}");
 }
 
@@ -2609,11 +2684,21 @@ fn an_episode_gist_promotes_during_a_cycle_and_is_reversible() {
 #[test]
 fn the_retention_score_follows_the_audited_curve() {
     let recent = with_importance(
-        semantic_record("recent", "el usuario accede al repositorio", OWNER, NOW_MS - DAY_MS),
+        semantic_record(
+            "recent",
+            "el usuario accede al repositorio",
+            OWNER,
+            NOW_MS - DAY_MS,
+        ),
         0.5,
     );
     let old = with_importance(
-        semantic_record("old", "el usuario accede al repositorio", OWNER, NOW_MS - 400 * DAY_MS),
+        semantic_record(
+            "old",
+            "el usuario accede al repositorio",
+            OWNER,
+            NOW_MS - 400 * DAY_MS,
+        ),
         0.5,
     );
     let recent_score = rhizoma_consolidation::gaia::retention_score(&recent, NOW_MS);

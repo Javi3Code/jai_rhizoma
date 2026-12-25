@@ -4,14 +4,18 @@ mod common;
 
 use common::*;
 use rhizoma_consolidation::{
-    ConsolidationPolicy, RelatedSignalKind, cluster_related, lexical_similarity,
-    temporal_proximity,
+    ConsolidationPolicy, RelatedSignalKind, cluster_related, lexical_similarity, temporal_proximity,
 };
 
 #[test]
 fn lexical_duplicates_cluster_together_and_unrelated_records_stay_apart() {
     let records = vec![
-        semantic_record("rec-a", "the deploy pipeline uses python", "agent:ada", 1_000),
+        semantic_record(
+            "rec-a",
+            "the deploy pipeline uses python",
+            "agent:ada",
+            1_000,
+        ),
         // Far beyond the default record-time proximity window, so only the
         // lexical signal fires for this pair.
         semantic_record(
@@ -50,14 +54,21 @@ fn shared_entity_plus_temporal_proximity_clusters_without_lexical_overlap() {
     let clusters = cluster_related(&[first, second], &enabled_policy()).expect("clusters");
     assert_eq!(clusters.len(), 1);
     assert_eq!(clusters[0].members, vec![id("rec-d"), id("rec-e")]);
-    assert!(clusters[0].signals.contains(&RelatedSignalKind::SharedEntity));
+    assert!(
+        clusters[0]
+            .signals
+            .contains(&RelatedSignalKind::SharedEntity)
+    );
     assert!(
         clusters[0]
             .signals
             .contains(&RelatedSignalKind::TemporalProximity)
     );
     assert!(clusters[0].pairs[0].lexical_similarity < 0.8);
-    assert_eq!(clusters[0].pairs[0].shared_entities, vec![entity("person:ada")]);
+    assert_eq!(
+        clusters[0].pairs[0].shared_entities,
+        vec![entity("person:ada")]
+    );
     assert!(clusters[0].pairs[0].temporal_proximity);
 }
 
@@ -73,7 +84,11 @@ fn a_shared_entity_alone_far_apart_in_time_does_not_cluster() {
         semantic_record("rec-g", "omega sigma delta", "agent:ada", far),
         &["person:ada"],
     );
-    assert!(!temporal_proximity(&first, &second, policy.temporal_proximity_ms));
+    assert!(!temporal_proximity(
+        &first,
+        &second,
+        policy.temporal_proximity_ms
+    ));
     let clusters = cluster_related(&[first, second], &policy).expect("clusters");
     assert!(clusters.is_empty());
 }
@@ -97,8 +112,18 @@ fn overlapping_event_time_windows_count_as_temporal_proximity() {
 #[test]
 fn min_cluster_filters_clusters_below_the_threshold() {
     let records = vec![
-        semantic_record("rec-a", "the deploy pipeline uses python", "agent:ada", 1_000),
-        semantic_record("rec-b", "the deploy pipeline uses python", "agent:ada", 2_000),
+        semantic_record(
+            "rec-a",
+            "the deploy pipeline uses python",
+            "agent:ada",
+            1_000,
+        ),
+        semantic_record(
+            "rec-b",
+            "the deploy pipeline uses python",
+            "agent:ada",
+            2_000,
+        ),
     ];
     let policy = ConsolidationPolicy {
         min_cluster: 3,
@@ -111,9 +136,19 @@ fn min_cluster_filters_clusters_below_the_threshold() {
 #[test]
 fn clustering_is_deterministic_under_input_permutation() {
     let records = vec![
-        semantic_record("rec-z", "the deploy pipeline uses python", "agent:ada", 4_000),
+        semantic_record(
+            "rec-z",
+            "the deploy pipeline uses python",
+            "agent:ada",
+            4_000,
+        ),
         with_entities(
-            semantic_record("rec-a", "the deploy pipeline uses python", "agent:ada", 1_000),
+            semantic_record(
+                "rec-a",
+                "the deploy pipeline uses python",
+                "agent:ada",
+                1_000,
+            ),
             &["person:ada"],
         ),
         with_entities(
@@ -134,9 +169,12 @@ fn clustering_is_deterministic_under_input_permutation() {
 
 #[test]
 fn lexical_similarity_folds_case_and_accents() {
-    let similarity =
-        lexical_similarity("Configuración del servidor", "configuracion del servidor", 3)
-            .expect("similarity");
+    let similarity = lexical_similarity(
+        "Configuración del servidor",
+        "configuracion del servidor",
+        3,
+    )
+    .expect("similarity");
     assert!((similarity - 1.0).abs() < 1e-9);
 }
 
@@ -149,10 +187,20 @@ fn lexical_similarity_rejects_a_zero_shingle_window() {
 #[test]
 fn inactive_records_never_join_a_cluster() {
     let closed = closed_at(
-        semantic_record("rec-a", "the deploy pipeline uses python", "agent:ada", 1_000),
+        semantic_record(
+            "rec-a",
+            "the deploy pipeline uses python",
+            "agent:ada",
+            1_000,
+        ),
         2_000,
     );
-    let active = semantic_record("rec-b", "the deploy pipeline uses python", "agent:ada", 3_000);
+    let active = semantic_record(
+        "rec-b",
+        "the deploy pipeline uses python",
+        "agent:ada",
+        3_000,
+    );
     let clusters = cluster_related(&[closed, active], &enabled_policy()).expect("clusters");
     assert!(clusters.is_empty());
 }

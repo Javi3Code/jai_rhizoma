@@ -98,10 +98,16 @@ fn a_structured_summary_names_every_source_explicitly() {
     assert_eq!(summary.sources, vec![id("rec-a"), id("rec-b"), id("rec-c")]);
     assert_eq!(summary.provider, "deterministic");
     assert_eq!(summary.entries.len(), 3);
-    assert_eq!(summary.entries[0].kind, rhizoma_domain::MemoryKind::Episodic);
+    assert_eq!(
+        summary.entries[0].kind,
+        rhizoma_domain::MemoryKind::Episodic
+    );
     assert_eq!(summary.entries[0].topic, "deploy");
     assert_eq!(summary.entries[0].record_ids, vec![id("rec-b")]);
-    assert_eq!(summary.entries[1].kind, rhizoma_domain::MemoryKind::Semantic);
+    assert_eq!(
+        summary.entries[1].kind,
+        rhizoma_domain::MemoryKind::Semantic
+    );
     assert_eq!(summary.entries[1].topic, "deploy");
     assert_eq!(summary.entries[1].record_ids, vec![id("rec-a")]);
     assert_eq!(summary.entries[2].topic, "untagged");
@@ -125,14 +131,8 @@ fn the_injected_completer_phrases_the_summary_and_falls_back_deterministically()
     let scope = private_scope("agent:ada");
 
     let reply = FakeCompleter::Reply("custom ai summary".to_string());
-    let with_ai = summarize_with(
-        &records,
-        &scope,
-        &enabled_policy(),
-        ts(9_000),
-        Some(&reply),
-    )
-    .expect("summary");
+    let with_ai = summarize_with(&records, &scope, &enabled_policy(), ts(9_000), Some(&reply))
+        .expect("summary");
     assert_eq!(with_ai.text, "custom ai summary");
     assert_eq!(with_ai.provider, "ai:test-completer");
 

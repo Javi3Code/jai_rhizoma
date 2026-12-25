@@ -113,10 +113,7 @@ pub fn temporal_proximity(left: &MemoryRecord, right: &MemoryRecord, proximity_m
     if gap <= proximity_ms {
         return true;
     }
-    match (
-        &left.bi_temporal.event_time,
-        &right.bi_temporal.event_time,
-    ) {
+    match (&left.bi_temporal.event_time, &right.bi_temporal.event_time) {
         (Some(left_time), Some(right_time)) => left_time.overlaps(right_time),
         _ => false,
     }
@@ -149,8 +146,7 @@ pub(crate) fn pair_evidence(
     if temporal {
         signals.push(RelatedSignalKind::TemporalProximity);
     }
-    let related = signals.contains(&RelatedSignalKind::Lexical)
-        || (!shared.is_empty() && temporal);
+    let related = signals.contains(&RelatedSignalKind::Lexical) || (!shared.is_empty() && temporal);
     Ok(PairEvidence {
         left: left.id.clone(),
         right: right.id.clone(),

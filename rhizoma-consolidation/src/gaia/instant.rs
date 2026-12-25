@@ -54,10 +54,7 @@ pub fn parse_iso(raw: &str) -> Option<i64> {
     let mut rest = text.get(19..)?;
     let mut sub_millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let count = after_dot
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .count();
+        let count = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if count == 0 {
             return None;
         }
@@ -88,12 +85,9 @@ pub fn parse_iso(raw: &str) -> Option<i64> {
         return None;
     };
     let days = days_from_civil(year, month, day);
-    let millis = days * MS_PER_DAY
-        + hour * 3_600_000
-        + minute * 60_000
-        + second * 1_000
-        + sub_millis
-        - offset_minutes * 60_000;
+    let millis =
+        days * MS_PER_DAY + hour * 3_600_000 + minute * 60_000 + second * 1_000 + sub_millis
+            - offset_minutes * 60_000;
     Some(millis)
 }
 
@@ -102,7 +96,9 @@ pub fn parse_iso(raw: &str) -> Option<i64> {
 #[must_use]
 pub fn parse_instant(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(number) => number.as_i64().or_else(|| number.as_f64().map(|f| f as i64)),
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_f64().map(|f| f as i64)),
         Value::String(text) => parse_iso(text),
         _ => None,
     }

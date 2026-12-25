@@ -59,8 +59,7 @@ fn the_default_policy_is_disabled_and_propose_refuses_it() {
 fn the_plan_is_byte_identical_for_the_same_input() {
     let repository = TestRepository::seeded(&deployment_records());
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
     let first = consolidator.propose(&scope, &principal).expect("plan");
@@ -88,8 +87,7 @@ fn applying_a_merge_plan_fuses_records_preserves_provenance_and_revert_restores_
     let records = deployment_records();
     let repository = TestRepository::seeded(&records);
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
 
@@ -110,7 +108,10 @@ fn applying_a_merge_plan_fuses_records_preserves_provenance_and_revert_restores_
     assert_eq!(report.important_info_lost, 0);
 
     let keep = repository.get(&id("rec-b")).expect("get").expect("exists");
-    assert!(keep.content.contains("deploy pipeline uses python builds artifacts"));
+    assert!(
+        keep.content
+            .contains("deploy pipeline uses python builds artifacts")
+    );
     assert!(keep.content.contains("artifact"));
     assert!(keep.tags.contains(CONSOLIDATED_TAG));
     assert!(keep.references.contains(&id("rec-a")));
@@ -164,13 +165,24 @@ fn applying_a_merge_plan_fuses_records_preserves_provenance_and_revert_restores_
 #[test]
 fn episode_gists_promote_on_apply_and_are_closed_never_deleted_on_revert() {
     let episodes = vec![
-        episodic_record("ep-1", "alpha alpha beta", "agent:ada", 1_000, &["Deploy Ops"]),
-        episodic_record("ep-2", "alpha beta gamma", "agent:ada", 2_000, &["deploy-ops"]),
+        episodic_record(
+            "ep-1",
+            "alpha alpha beta",
+            "agent:ada",
+            1_000,
+            &["Deploy Ops"],
+        ),
+        episodic_record(
+            "ep-2",
+            "alpha beta gamma",
+            "agent:ada",
+            2_000,
+            &["deploy-ops"],
+        ),
     ];
     let repository = TestRepository::seeded(&episodes);
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
 
@@ -222,8 +234,7 @@ fn a_merge_below_the_evidence_threshold_is_refused_leaving_every_record_untouche
     let records = deployment_records();
     let repository = TestRepository::seeded(&records);
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
 
@@ -265,8 +276,7 @@ fn a_proposal_without_evidence_is_refused_when_evidence_is_required() {
     let records = deployment_records();
     let repository = TestRepository::seeded(&records);
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
     let evidence_free = MergeProposal {
@@ -308,8 +318,7 @@ fn a_supersede_without_justification_is_refused_and_a_justified_one_keeps_both_s
 
     let repository = TestRepository::seeded(&[earlier.clone(), later.clone()]);
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
 
@@ -364,8 +373,7 @@ fn contradictions_are_recorded_without_superseding_either_source() {
     let later = semantic_record("rec-b", "el servicio solo usa rust", "agent:ada", 2_000);
     let repository = TestRepository::seeded(&[earlier.clone(), later.clone()]);
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
 
@@ -416,12 +424,13 @@ fn contradictions_are_recorded_without_superseding_either_source() {
 fn a_single_flight_lock_refuses_a_concurrent_run_per_scope() {
     let repository = TestRepository::seeded(&deployment_records());
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
     {
-        let guard = consolidator.lock_scope(&scope).expect("acquires the scope lock");
+        let guard = consolidator
+            .lock_scope(&scope)
+            .expect("acquires the scope lock");
         let error = consolidator
             .propose(&scope, &principal)
             .expect_err("locked scope refuses the run");
@@ -436,8 +445,7 @@ fn a_single_flight_lock_refuses_a_concurrent_run_per_scope() {
 fn a_principal_outside_the_scope_is_denied_read_and_write() {
     let repository = TestRepository::seeded(&deployment_records());
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let intruder = principal("agent:mallory");
     let read = consolidator
@@ -461,7 +469,9 @@ fn a_principal_outside_the_scope_is_denied_read_and_write() {
         0,
     )
     .expect("plan");
-    let write = consolidator.apply(&plan, &intruder).expect_err("write denied");
+    let write = consolidator
+        .apply(&plan, &intruder)
+        .expect_err("write denied");
     assert!(write.to_string().contains("scope denied"));
 }
 
@@ -469,8 +479,7 @@ fn a_principal_outside_the_scope_is_denied_read_and_write() {
 fn a_tampered_plan_is_refused_as_malformed() {
     let repository = TestRepository::seeded(&deployment_records());
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
     let mut plan = consolidator.propose(&scope, &principal).expect("plan");
@@ -485,22 +494,39 @@ fn a_partially_applied_plan_is_reported_never_hidden() {
     let records = vec![
         semantic_record("a-1", "the cache warms on boot at noon", "agent:ada", 1_000),
         semantic_record("a-2", "the cache warms on boot at noon", "agent:ada", 2_000),
-        semantic_record("b-1", "the queue drains every minute now", "agent:ada", 3_000),
-        semantic_record("b-2", "the queue drains every minute now", "agent:ada", 4_000),
+        semantic_record(
+            "b-1",
+            "the queue drains every minute now",
+            "agent:ada",
+            3_000,
+        ),
+        semantic_record(
+            "b-2",
+            "the queue drains every minute now",
+            "agent:ada",
+            4_000,
+        ),
     ];
     let repository = TestRepository::seeded(&records);
     let failing_put = repository.put_count() + 2;
     repository.fail_put_at(failing_put);
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let scope = private_scope("agent:ada");
     let principal = principal("agent:ada");
     let plan = consolidator.propose(&scope, &principal).expect("plan");
     assert_eq!(consolidator.journal().len(), 0);
-    let report = consolidator.apply(&plan, &principal).expect("apply reports partial");
+    let report = consolidator
+        .apply(&plan, &principal)
+        .expect("apply reports partial");
     assert!(report.partial);
-    assert!(report.failure.as_deref().unwrap_or("").contains("injected put failure"));
+    assert!(
+        report
+            .failure
+            .as_deref()
+            .unwrap_or("")
+            .contains("injected put failure")
+    );
     assert_eq!(report.updated.len(), 1);
     let entry = consolidator
         .journal()
@@ -551,7 +577,9 @@ fn the_canonical_store_round_trip_merges_and_reverts() {
     );
 
     clock.advance(5_000);
-    let revert = consolidator.revert(&plan.plan_id, &principal).expect("revert");
+    let revert = consolidator
+        .revert(&plan.plan_id, &principal)
+        .expect("revert");
     assert!(revert.reverted);
     let restored = repository.get(&id("rec-b")).expect("get").expect("exists");
     assert!(restored_matches(&restored, &records[1]));
@@ -578,8 +606,7 @@ fn a_contradiction_policy_with_an_invalid_floor_is_refused() {
 fn the_policy_snapshot_travels_with_the_plan() {
     let repository = TestRepository::seeded(&deployment_records());
     let clock = StepClock::new(10_000);
-    let consolidator =
-        Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
+    let consolidator = Consolidator::new(&repository, &clock, enabled_policy()).expect("valid");
     let plan = consolidator
         .propose(&private_scope("agent:ada"), &principal("agent:ada"))
         .expect("plan");
@@ -594,8 +621,18 @@ fn writes_beyond_max_writes_per_run_are_omitted_deterministically() {
     let records = vec![
         semantic_record("a-1", "the cache warms on boot at noon", "agent:ada", 1_000),
         semantic_record("a-2", "the cache warms on boot at noon", "agent:ada", 2_000),
-        semantic_record("b-1", "the queue drains every minute now", "agent:ada", 3_000),
-        semantic_record("b-2", "the queue drains every minute now", "agent:ada", 4_000),
+        semantic_record(
+            "b-1",
+            "the queue drains every minute now",
+            "agent:ada",
+            3_000,
+        ),
+        semantic_record(
+            "b-2",
+            "the queue drains every minute now",
+            "agent:ada",
+            4_000,
+        ),
     ];
     let repository = TestRepository::seeded(&records);
     let clock = StepClock::new(10_000);
@@ -612,5 +649,8 @@ fn writes_beyond_max_writes_per_run_are_omitted_deterministically() {
     let again = consolidator
         .propose(&private_scope("agent:ada"), &principal("agent:ada"))
         .expect("plan");
-    assert_eq!(plan.to_json().expect("json"), again.to_json().expect("json"));
+    assert_eq!(
+        plan.to_json().expect("json"),
+        again.to_json().expect("json")
+    );
 }

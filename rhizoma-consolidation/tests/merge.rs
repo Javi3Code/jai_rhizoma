@@ -47,8 +47,18 @@ fn near_duplicates_produce_a_merge_proposal_with_evidence() {
 
 #[test]
 fn identical_content_ties_break_on_the_smaller_id() {
-    let first = semantic_record("rec-a", "the cache warms on boot at noon", "agent:ada", 1_000);
-    let second = semantic_record("rec-b", "the cache warms on boot at noon", "agent:ada", 2_000);
+    let first = semantic_record(
+        "rec-a",
+        "the cache warms on boot at noon",
+        "agent:ada",
+        1_000,
+    );
+    let second = semantic_record(
+        "rec-b",
+        "the cache warms on boot at noon",
+        "agent:ada",
+        2_000,
+    );
     let proposals = propose_merges(&[second, first], &enabled_policy()).expect("proposals");
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].keep, id("rec-a"));
@@ -186,10 +196,20 @@ fn merging_records_from_different_scopes_keeps_each_contribution_source() {
         shingle_size: 3,
         signals: vec![RelatedSignalKind::Lexical],
     };
-    let fused =
-        fuse_records(&keep, &[&absorbed], &evidence, &agent("agent:ada"), ts(9_000)).expect("fused");
+    let fused = fuse_records(
+        &keep,
+        &[&absorbed],
+        &evidence,
+        &agent("agent:ada"),
+        ts(9_000),
+    )
+    .expect("fused");
     assert!(fused.provenance.contributions.iter().any(|contribution| {
-        contribution.source.as_ref().map(|source| source.system.as_str()) == Some("engram")
+        contribution
+            .source
+            .as_ref()
+            .map(|source| source.system.as_str())
+            == Some("engram")
     }));
 }
 

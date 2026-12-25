@@ -39,7 +39,9 @@
 //! the typed [`ContradictionRecord`] with its window evidence and a deterministic
 //! confidence (never inferred from a missing provider).
 
-use rhizoma_domain::{BiTemporal, ConflictVerdict, MemoryId, MemoryRecord, MemoryStatus, SourceRef, Timestamp};
+use rhizoma_domain::{
+    BiTemporal, ConflictVerdict, MemoryId, MemoryRecord, MemoryStatus, SourceRef, Timestamp,
+};
 use rhizoma_intelligence::RuleId;
 use serde::{Deserialize, Serialize};
 
@@ -283,12 +285,8 @@ pub fn classify_records(
     } else {
         match pair.verdict {
             ConflictVerdict::Duplicate => (Verdict::Consistent, 1.0, "lexical_duplicate_value"),
-            ConflictVerdict::Complementary => {
-                (Verdict::Consistent, 0.75, "lexical_complementary")
-            }
-            ConflictVerdict::TemporalChange => {
-                (Verdict::Succession, 1.0, "lexical_change_marker")
-            }
+            ConflictVerdict::Complementary => (Verdict::Consistent, 0.75, "lexical_complementary"),
+            ConflictVerdict::TemporalChange => (Verdict::Succession, 1.0, "lexical_change_marker"),
             ConflictVerdict::Contradiction => match temporal_class {
                 TemporalClass::Contradiction => (
                     Verdict::Contradiction,
@@ -303,9 +301,11 @@ pub fn classify_records(
                 TemporalClass::Succession if !windows.event_time_overlaps => {
                     (Verdict::Succession, 1.0, "temporal_disjoint_event_time")
                 }
-                TemporalClass::Succession => {
-                    (Verdict::Succession, 0.75, "temporal_succession_ordered_windows")
-                }
+                TemporalClass::Succession => (
+                    Verdict::Succession,
+                    0.75,
+                    "temporal_succession_ordered_windows",
+                ),
             },
             ConflictVerdict::Unknown => match temporal_class {
                 TemporalClass::Contradiction => (
@@ -361,10 +361,7 @@ pub fn detect_claims(
         .filter(|record| record.status == MemoryStatus::Active)
         .collect();
     active.sort_by(|left, right| {
-        (
-            left.bi_temporal.record_time.millis(),
-            left.id.as_str(),
-        )
+        (left.bi_temporal.record_time.millis(), left.id.as_str())
             .cmp(&(right.bi_temporal.record_time.millis(), right.id.as_str()))
     });
 
