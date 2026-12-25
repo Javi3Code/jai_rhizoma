@@ -14,25 +14,26 @@ use rhizoma_ai::{
     LocalHashEmbedder,
 };
 use rhizoma_context::{
-    ContextBundle, ContextItem, HeuristicTokenCounter, PackConfig, TokenBudget,
-    build_context_with, item_token_share,
+    ContextBundle, ContextItem, HeuristicTokenCounter, PackConfig, TokenBudget, UsageEmission,
+    build_context_with, build_context_with_usage, item_token_share,
 };
 use rhizoma_domain::{
     AgentId, Clock, MemoryId, MemoryRecord, MemoryStatus, RecordQuery, RhizomaSettings,
     SystemClock, Timestamp,
 };
 use rhizoma_memory::MemoryEngine;
-use rhizoma_vector::{VectorEntry, exact_scan};
 use rhizoma_observability::{
     Event, Level, MetricsRegistry, NoopSink, ObservabilityConfig, Observer, ObserverHandle,
+    UsageLedger,
 };
 use rhizoma_retrieval::{
     Candidate, CandidateRequest, Capabilities, Embedder, GraphProvider, RecordProvider, RecordSet,
     Reranker, RetrievalError, RetrievalResult, Retriever, RulePlanSelector, VectorSource,
 };
 use rhizoma_storage::{Store, StoreConfig};
+use rhizoma_vector::{VectorEntry, exact_scan};
 
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, UsageLedgerSettings};
 use crate::error::ServerError;
 use crate::gaia::GaiaRuntime;
 use crate::multi_agent::MultiAgentService;
@@ -299,13 +300,12 @@ impl SimilarityPort for LocalHashSimilarity {
         if is_empty_embedding(target_vector) {
             return Err(RelatedDegradedReason::EmptyTargetEmbedding);
         }
-        let contents: Vec<String> = corpus
-            .iter()
-            .map(|row| row.content.clone())
-            .collect();
+        let contents: Vec<String> = corpus.iter().map(|row| row.content.clone()).collect();
         let corpus_vectors = embed_local(&contents, AiEmbedRole::Document)?;
         if corpus_vectors.len() != corpus.len()
-            || corpus_vectors.iter().all(|vector| is_empty_embedding(vector))
+            || corpus_vectors
+                .iter()
+                .all(|vector| is_empty_embedding(vector))
         {
             return Err(RelatedDegradedReason::EmptyCorpusEmbedding);
         }
@@ -383,7 +383,11 @@ impl ContextAssembler {
     }
 
     /// Packs ranked retrieval hits under `max_tokens`.
-    pub fn from_hits(&self, hits: &[rhizoma_retrieval::SearchHit], max_tokens: usize) -> ContextBundle {
+    pub fn from_hits(
+        &self,
+        hits: &[rhizoma_retrieval::SearchHit],
+        max_tokens: usize,
+    ) -> ContextBundle {
         let items: Vec<ContextItem> = hits.iter().map(ContextItem::from_hit).collect();
         self.from_items(&items, max_tokens)
     }
@@ -396,6 +400,35 @@ impl ContextAssembler {
             &HeuristicTokenCounter,
             &self.config,
         )
+    }
+
+    /// Packs ranked retrieval hits under `max_tokens` and records one usage
+    /// event through the emission handle (usage-telemetry T3b): with `Some`
+    /// the assembled packet appends one best-effort usage record (kind
+    /// `context`, digest only) through the shipped usage seam; with `None`
+    /// the call is identical to [`from_hits`](Self::from_hits). The emission
+    /// seam packs with the shipped heuristic counter and default packing
+    /// config — exactly what the default composition carries.
+    pub fn from_hits_with_usage(
+        &self,
+        hits: &[rhizoma_retrieval::SearchHit],
+        max_tokens: usize,
+        usage: Option<&UsageEmission>,
+    ) -> ContextBundle {
+        let items: Vec<ContextItem> = hits.iter().map(ContextItem::from_hit).collect();
+        self.from_items_with_usage(&items, max_tokens, usage)
+    }
+
+    /// Packs explicit context items under `max_tokens` and records one usage
+    /// event through the emission handle (usage-telemetry T3b): the emission
+    /// counterpart of [`from_items`](Self::from_items).
+    pub fn from_items_with_usage(
+        &self,
+        items: &[ContextItem],
+        max_tokens: usize,
+        usage: Option<&UsageEmission>,
+    ) -> ContextBundle {
+        build_context_with_usage(items, TokenBudget::new(max_tokens), usage)
     }
 
     /// The token cost the packing charges for one item's rendered section.
@@ -438,6 +471,10 @@ pub struct AppState {
     backups_dir: PathBuf,
     /// The composed Gaia caretaker runtime, when the session configures one.
     pub(crate) gaia_runtime: Option<GaiaRuntime>,
+    /// The host usage ledger (usage-telemetry T3b), when the host
+    /// configuration approved the opt-in with a path; `None` keeps every
+    /// emission path untouched.
+    usage_ledger: Option<Arc<UsageLedger>>,
 }
 
 impl AppState {
@@ -474,6 +511,7 @@ impl AppState {
             &config.store_path,
             &config.local_agent,
         )?;
+        let usage_ledger = compose_usage_ledger(&config.usage_ledger, clock.as_ref())?;
         Ok(Self::compose_inner(
             AppParts {
                 store,
@@ -486,6 +524,7 @@ impl AppState {
             },
             Some(Arc::new(LocalHashSimilarity::new())),
             gaia,
+            usage_ledger,
         ))
     }
 
@@ -502,13 +541,14 @@ impl AppState {
         parts: AppParts,
         similarity: Option<Arc<dyn SimilarityPort>>,
     ) -> Arc<Self> {
-        Self::compose_inner(parts, similarity, None)
+        Self::compose_inner(parts, similarity, None, None)
     }
 
     fn compose_inner(
         parts: AppParts,
         similarity: Option<Arc<dyn SimilarityPort>>,
         gaia_runtime: Option<GaiaRuntime>,
+        usage_ledger: Option<Arc<UsageLedger>>,
     ) -> Arc<Self> {
         let engine = MemoryEngine::new(
             Arc::clone(&parts.store),
@@ -529,6 +569,7 @@ impl AppState {
             local_agent: parts.local_agent,
             backups_dir: parts.backups_dir,
             gaia_runtime,
+            usage_ledger,
         })
     }
 
@@ -583,6 +624,26 @@ impl AppState {
     /// The context assembler of the composition root.
     pub fn context(&self) -> &ContextAssembler {
         &self.context
+    }
+
+    /// The host usage ledger of this session (usage-telemetry T3b), when the
+    /// host configuration approved the opt-in with a path.
+    pub fn usage_ledger(&self) -> Option<&Arc<UsageLedger>> {
+        self.usage_ledger.as_ref()
+    }
+
+    /// One usage emission handle for this request (usage-telemetry T3b): the
+    /// session ledger stamped with the injected clock's instant (the host
+    /// boundary is the only place a clock is read; the library crates never
+    /// are) and the local agent scope. `None` when the host configuration
+    /// left the ledger off — the request paths then stay untouched.
+    pub fn usage_emission(&self) -> Option<UsageEmission> {
+        let ledger = self.usage_ledger.as_ref()?;
+        let now_ms = self.clock.now().millis();
+        Some(
+            UsageEmission::new(Arc::clone(ledger), now_ms)
+                .with_agent_scope(self.local_agent.as_str().to_string()),
+        )
     }
 
     /// Builds the retrieval engine over the injected providers and clock.
@@ -654,4 +715,34 @@ pub fn display_title(content: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("");
     first.chars().take(120).collect()
+}
+
+/// The host usage ledger of one session (usage-telemetry T3b): the T1
+/// [`UsageLedger`] over the approved opt-in, opened through the ledger API
+/// (the file is created on the first write). With an epoch already open the
+/// existing one stays; with none, one opens stamped with a `run_id` derived
+/// from the active version (the composing crate's version) and the start
+/// instant. `None` keeps every emission path untouched: the ledger only
+/// exists when the host configuration asks for it.
+fn compose_usage_ledger(
+    settings: &UsageLedgerSettings,
+    clock: &dyn Clock,
+) -> Result<Option<Arc<UsageLedger>>, ServerError> {
+    let Some(config) = settings
+        .ledger_config()
+        .map_err(|error| ServerError::Configuration(format!("usage ledger: {error}")))?
+    else {
+        return Ok(None);
+    };
+    let ledger = UsageLedger::new(config)
+        .map_err(|error| ServerError::Configuration(format!("usage ledger: {error}")))?;
+    if ledger.epochs().is_empty() {
+        let started_at_ms = clock.now().millis();
+        let version = env!("CARGO_PKG_VERSION");
+        let run_id = format!("{version}-{started_at_ms}");
+        ledger
+            .open_epoch(&run_id, version, started_at_ms)
+            .map_err(|error| ServerError::Configuration(format!("usage ledger: {error}")))?;
+    }
+    Ok(Some(Arc::new(ledger)))
 }

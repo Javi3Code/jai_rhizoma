@@ -67,7 +67,7 @@ use rhizoma_observability::{
 use rhizoma_server::config::{
     DEFAULT_AGENT, GAIA_AGENT_BASE_URL_ENV, GAIA_AGENT_MODEL_ENV, GAIA_BATCH_SIZE_ENV,
     GAIA_ENABLED_ENV, GAIA_MAX_STATE_BYTES_ENV, GAIA_STATE_DIR_ENV, GAIA_STORE_PATH_ENV,
-    GaiaSettings, LOOPBACK_HOSTS,
+    GaiaSettings, LEDGER_PATH_ENV, LOOPBACK_HOSTS, UsageLedgerSettings,
 };
 use rhizoma_server::studio::{VIEW_SCHEMA_ID, iso8601_utc};
 use rhizoma_server::{AppState, Server, ServerConfig};
@@ -333,7 +333,10 @@ fn require_store(invocation: &Invocation, command: &str) -> Result<StoreChoice, 
 
 fn app_state(path: &Path) -> Result<Arc<AppState>, CliError> {
     let settings = settings_snapshot(&cwd())?;
-    let config = ServerConfig::new(path).with_settings(settings);
+    let usage_ledger = usage_ledger_settings()?;
+    let config = ServerConfig::new(path)
+        .with_settings(settings)
+        .with_usage_ledger(usage_ledger);
     AppState::open(&config).map_err(runtime)
 }
 
@@ -987,7 +990,8 @@ fn cmd_context(invocation: &Invocation) -> Result<Outcome, CliError> {
     let scope = parse_scope(invocation.value("scope"))?;
     let store = require_store(invocation, "context")?;
     let state = require_existing_store(&store.path)?;
-    let search = state.search(&query, top_k).map_err(runtime)?;
+    let usage = state.usage_emission();
+    let search = state.search_for_context(&query, top_k).map_err(runtime)?;
     let hits: Vec<_> = match scope.as_ref() {
         Some(scope) => {
             let mut kept = Vec::new();
@@ -1000,7 +1004,9 @@ fn cmd_context(invocation: &Invocation) -> Result<Outcome, CliError> {
         }
         None => search.results.clone(),
     };
-    let bundle = state.context().from_hits(&hits, max_tokens);
+    let bundle = state
+        .context()
+        .from_hits_with_usage(&hits, max_tokens, usage.as_ref());
     let mut items = Vec::with_capacity(bundle.items.len());
     for item in &bundle.items {
         let mut value = serde_json::to_value(item).map_err(runtime)?;
@@ -4509,6 +4515,9 @@ fn cmd_studio(invocation: &Invocation) -> Result<Outcome, CliError> {
         .with_host(host.clone())
         .with_port(port)
         .with_gaia(gaia)
+        .with_usage_ledger(
+            UsageLedgerSettings::resolve(&document, ledger_env_lookup).map_err(runtime)?,
+        )
         .admin(admin);
     let state = AppState::open(&config).map_err(runtime)?;
     let mut server = match Server::bind(config, state) {
@@ -4591,7 +4600,15 @@ fn gaia_env_number(name: &str) -> Result<Option<u64>, CliError> {
 /// default. A missing file reads as `{}`; a malformed one is a loud refusal
 /// naming the path.
 fn gaia_settings_document(invocation: &Invocation) -> Result<Map<String, Value>, CliError> {
-    let path = settings_path(invocation.value("path"));
+    settings_document(invocation.value("path"))
+}
+
+/// The settings document of the host configuration chain: `explicit`, else
+/// `RHIZOMA_SETTINGS`, else the legacy override, else the documented default.
+/// A missing file reads as `{}`; a malformed one is a loud refusal naming the
+/// path.
+fn settings_document(explicit: Option<&str>) -> Result<Map<String, Value>, CliError> {
+    let path = settings_path(explicit);
     match fs::read_to_string(&path) {
         Ok(text) => {
             let value: Value = serde_json::from_str(&text).map_err(|error| {
@@ -4614,6 +4631,27 @@ fn gaia_settings_document(invocation: &Invocation) -> Result<Map<String, Value>,
             path.display()
         ))),
     }
+}
+
+/// The environment head lookup of the usage ledger settings: the path head
+/// expands `~/`, the enabled head stays verbatim for the truthy gate.
+fn ledger_env_lookup(key: &str) -> Option<String> {
+    match key {
+        LEDGER_PATH_ENV => {
+            env_nonblank(key).map(|value| expand_tilde(&value).to_string_lossy().into_owned())
+        }
+        _ => env_nonblank(key),
+    }
+}
+
+/// The host-level usage ledger settings (usage-telemetry T3b): the `ledger*`
+/// keys of the settings document with the environment heads on top
+/// (`RHIZOMA_LEDGER_ENABLED`, `RHIZOMA_LEDGER_PATH`). The ledger stays off
+/// unless the host configuration asks for it; an enabled approval without a
+/// path is a loud refusal.
+fn usage_ledger_settings() -> Result<UsageLedgerSettings, CliError> {
+    let document = settings_document(None)?;
+    UsageLedgerSettings::resolve(&document, ledger_env_lookup).map_err(runtime)
 }
 
 /// One Gaia agent endpoint: http(s), never a credential (the refused value is
