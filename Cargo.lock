@@ -1278,6 +1278,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhizoma-sync"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rhizoma-domain",
+ "rhizoma-memory",
+ "rhizoma-observability",
+ "rhizoma-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "rhizoma-temporal"
 version = "0.1.0"
 dependencies = [

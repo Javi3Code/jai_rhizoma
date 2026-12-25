@@ -109,6 +109,34 @@ pub struct IntegrityProblem {
     pub detail: String,
 }
 
+/// One persisted op-log row, as stored in the additive `oplog` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OplogRow {
+    /// Actor that authored the operation.
+    pub actor: String,
+    /// Per-actor monotonically increasing counter.
+    pub counter: u64,
+    /// Operation timestamp in Unix milliseconds.
+    pub at_ms: i64,
+    /// JSON version vector the author had observed before the operation.
+    pub seen_json: String,
+    /// JSON operation payload.
+    pub payload_json: String,
+}
+
+/// One persisted conflict row, as stored in the additive `conflicts` table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictRow {
+    /// Record the conflict belongs to.
+    pub record_id: String,
+    /// Field whose concurrent versions conflict.
+    pub field: String,
+    /// JSON array of every competing version (actor, counter, value).
+    pub versions_json: String,
+    /// When the conflict row was last written, in Unix milliseconds.
+    pub recorded_at_ms: i64,
+}
+
 /// Report returned by [`Store::verify`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntegrityReport {
@@ -328,6 +356,7 @@ impl Store {
         let mut conn = Connection::open(&path)?;
         configure_write_connection(&conn, &config)?;
         let schema_version = migrate(&mut conn)?;
+        ensure_additive_tables(&conn)?;
 
         let report = verify_connection(&conn)?;
         if !report.is_clean() {
@@ -688,6 +717,256 @@ impl Store {
         Ok(())
     }
 
+    // ---- Additive sync persistence (FASE 7 T2, ADR-017) ----
+
+    /// Appends one op-log entry to the additive `oplog` table.
+    ///
+    /// Returns `true` when the row was inserted and `false` when an identical
+    /// row already existed (idempotent append). A conflicting payload for the
+    /// same `(actor, counter)` is refused with [`StorageError::Conflict`].
+    pub fn append_oplog_entry(
+        &self,
+        actor: &str,
+        counter: u64,
+        at_ms: i64,
+        seen_json: &str,
+        payload_json: &str,
+    ) -> StorageResult<bool> {
+        validate_sync_token(actor, "oplog.actor")?;
+        if counter == 0 {
+            return Err(StorageError::InvalidInput(
+                "oplog.counter must be at least 1".to_string(),
+            ));
+        }
+        let counter_i64 = i64::try_from(counter).map_err(|_| {
+            StorageError::InvalidInput(format!("oplog.counter {counter} exceeds i64"))
+        })?;
+        validate_timestamp(at_ms)?;
+        validate_json_text(seen_json, "oplog.seen")?;
+        validate_json_text(payload_json, "oplog.payload")?;
+
+        let actor = actor.to_string();
+        let seen_json = seen_json.to_string();
+        let payload_json = payload_json.to_string();
+        self.writer.run(move |conn, _| {
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT seen, payload FROM oplog WHERE actor = ?1 AND counter = ?2",
+                    params![actor, counter_i64],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match existing {
+                Some((seen, payload)) => {
+                    if seen == seen_json && payload == payload_json {
+                        Ok(false)
+                    } else {
+                        Err(StorageError::Conflict(format!(
+                            "oplog stamp {actor}:{counter_i64} already exists with a different seen vector or payload"
+                        )))
+                    }
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO oplog (actor, counter, at_ms, seen, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![actor, counter_i64, at_ms, seen_json, payload_json],
+                    )?;
+                    Ok(true)
+                }
+            }
+        })
+    }
+
+    /// Reads every persisted op-log row in canonical order `(counter, actor)`.
+    pub fn oplog_entries(&self) -> StorageResult<Vec<OplogRow>> {
+        self.readers.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT actor, counter, at_ms, seen, payload FROM oplog ORDER BY counter ASC, actor ASC",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (actor, counter, at_ms, seen_json, payload_json) in rows {
+                let counter = u64::try_from(counter).map_err(|_| {
+                    StorageError::Integrity(format!(
+                        "oplog row for {actor} has a negative counter {counter}"
+                    ))
+                })?;
+                out.push(OplogRow {
+                    actor,
+                    counter,
+                    at_ms,
+                    seen_json,
+                    payload_json,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    /// Number of persisted op-log rows.
+    pub fn oplog_len(&self) -> StorageResult<usize> {
+        self.readers.with_conn(|conn| {
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM oplog", [], |row| row.get(0))?;
+            usize::try_from(count).map_err(|_| {
+                StorageError::Integrity(format!("oplog row count {count} is invalid"))
+            })
+        })
+    }
+
+    /// Deletes every op-log row covered by the given `(actor, through counter)`
+    /// checkpoint pairs and returns how many rows were removed.
+    pub fn compact_oplog_through(&self, checkpoint: &[(String, u64)]) -> StorageResult<usize> {
+        let mut pairs: Vec<(String, i64)> = Vec::with_capacity(checkpoint.len());
+        for (actor, counter) in checkpoint {
+            validate_sync_token(actor, "oplog.actor")?;
+            let counter_i64 = i64::try_from(*counter).map_err(|_| {
+                StorageError::InvalidInput(format!("oplog.counter {counter} exceeds i64"))
+            })?;
+            pairs.push((actor.clone(), counter_i64));
+        }
+        self.writer.run(move |conn, _| {
+            let tx = conn.transaction()?;
+            let mut removed = 0usize;
+            for (actor, counter) in &pairs {
+                let changes = tx.execute(
+                    "DELETE FROM oplog WHERE actor = ?1 AND counter <= ?2",
+                    params![actor, counter],
+                )?;
+                removed += changes;
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+    }
+
+    /// Inserts or replaces one row in the additive `conflicts` table.
+    pub fn upsert_conflict(
+        &self,
+        record_id: &str,
+        field: &str,
+        versions_json: &str,
+        recorded_at_ms: i64,
+    ) -> StorageResult<()> {
+        validate_sync_token(record_id, "conflicts.record_id")?;
+        validate_sync_token(field, "conflicts.field")?;
+        serde_json::from_str::<Vec<serde_json::Value>>(versions_json).map_err(|error| {
+            StorageError::InvalidInput(format!(
+                "conflicts.versions must be a JSON array: {error}"
+            ))
+        })?;
+        validate_timestamp(recorded_at_ms)?;
+        let record_id = record_id.to_string();
+        let field = field.to_string();
+        let versions_json = versions_json.to_string();
+        self.writer.run(move |conn, _| {
+            conn.execute(
+                "INSERT INTO conflicts (record_id, field, versions, recorded_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(record_id, field) DO UPDATE SET versions = excluded.versions, recorded_at_ms = excluded.recorded_at_ms",
+                params![record_id, field, versions_json, recorded_at_ms],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Lists persisted conflict rows, optionally filtered by `record_id`.
+    pub fn conflicts(&self, record_id: Option<&str>) -> StorageResult<Vec<ConflictRow>> {
+        if let Some(raw) = record_id {
+            validate_sync_token(raw, "conflicts.record_id")?;
+        }
+        let filter = record_id.map(str::to_string);
+        self.readers.with_conn(move |conn| {
+            let mapper = |row: &rusqlite::Row<'_>| {
+                Ok(ConflictRow {
+                    record_id: row.get(0)?,
+                    field: row.get(1)?,
+                    versions_json: row.get(2)?,
+                    recorded_at_ms: row.get(3)?,
+                })
+            };
+            match filter {
+                Some(record_id) => {
+                    let mut statement = conn.prepare(
+                        "SELECT record_id, field, versions, recorded_at_ms FROM conflicts WHERE record_id = ?1 ORDER BY record_id ASC, field ASC",
+                    )?;
+                    statement
+                        .query_map(params![record_id], mapper)?
+                        .collect::<Result<Vec<_>, _>>()
+                }
+                None => {
+                    let mut statement = conn.prepare(
+                        "SELECT record_id, field, versions, recorded_at_ms FROM conflicts ORDER BY record_id ASC, field ASC",
+                    )?;
+                    statement
+                        .query_map([], mapper)?
+                        .collect::<Result<Vec<_>, _>>()
+                }
+            }
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Removes one conflict row (conflict resolved). Returns whether a row was removed.
+    pub fn clear_conflict(&self, record_id: &str, field: &str) -> StorageResult<bool> {
+        validate_sync_token(record_id, "conflicts.record_id")?;
+        validate_sync_token(field, "conflicts.field")?;
+        let record_id = record_id.to_string();
+        let field = field.to_string();
+        self.writer.run(move |conn, _| {
+            let changes = conn.execute(
+                "DELETE FROM conflicts WHERE record_id = ?1 AND field = ?2",
+                params![record_id, field],
+            )?;
+            Ok(changes > 0)
+        })
+    }
+
+    /// Reads an additive meta value (a key that is not part of the canonical
+    /// migration bookkeeping); returns `None` when absent.
+    pub fn meta_value(&self, key: &str) -> StorageResult<Option<String>> {
+        validate_sync_token(key, "meta.key")?;
+        let key = key.to_string();
+        self.readers.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Writes an additive meta value, refusing the reserved canonical keys.
+    pub fn set_meta_value(&self, key: &str, value: &str) -> StorageResult<()> {
+        validate_sync_token(key, "meta.key")?;
+        if matches!(
+            key,
+            schema::META_SCHEMA_VERSION | schema::META_WRITE_COUNTER | schema::META_MIGRATION_JOURNAL
+        ) {
+            return Err(StorageError::InvalidInput(format!(
+                "meta key `{key}` is reserved for canonical store bookkeeping"
+            )));
+        }
+        let key = key.to_string();
+        let value = value.to_string();
+        self.writer.run(move |conn, _| {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Compacts the database file (`VACUUM`) and truncates the WAL.
     pub fn compact(&self) -> StorageResult<()> {
         self.writer.run(|conn, _| {
@@ -696,6 +975,46 @@ impl Store {
             Ok(())
         })
     }
+}
+
+/// Creates the additive, version-neutral sync tables on every open; existing
+/// schema v1 tables and rows are never touched (no `PRAGMA user_version` bump).
+fn ensure_additive_tables(conn: &Connection) -> StorageResult<()> {
+    conn.execute_batch(schema::ADDITIVE_SYNC_DDL)?;
+    Ok(())
+}
+
+fn validate_sync_token(raw: &str, field: &str) -> StorageResult<()> {
+    if raw.trim().is_empty() {
+        return Err(StorageError::InvalidInput(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if raw.len() > rhizoma_domain::MAX_ID_LEN {
+        return Err(StorageError::InvalidInput(format!(
+            "{field} is longer than {} bytes",
+            rhizoma_domain::MAX_ID_LEN
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(StorageError::InvalidInput(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_json_text(raw: &str, field: &str) -> StorageResult<()> {
+    serde_json::from_str::<serde_json::Value>(raw).map_err(|error| {
+        StorageError::InvalidInput(format!("{field} is not valid JSON: {error}"))
+    })?;
+    Ok(())
+}
+
+fn validate_timestamp(at_ms: i64) -> StorageResult<i64> {
+    Timestamp::from_millis(at_ms)
+        .map_err(|error| StorageError::InvalidInput(format!("invalid timestamp: {error}")))?;
+    Ok(at_ms)
 }
 
 fn configure_write_connection(conn: &Connection, config: &StoreConfig) -> StorageResult<()> {

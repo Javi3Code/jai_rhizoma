@@ -21,5 +21,6 @@ mod store;
 pub use error::{StorageError, StorageResult};
 pub use schema::{SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS};
 pub use store::{
-    Fingerprint, IntegrityProblem, IntegrityProblemKind, IntegrityReport, Store, StoreConfig,
+    ConflictRow, Fingerprint, IntegrityProblem, IntegrityProblemKind, IntegrityReport, OplogRow,
+    Store, StoreConfig,
 };
