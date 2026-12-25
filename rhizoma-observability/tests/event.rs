@@ -1,18 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use rhizoma_observability::{
-    Event, EventSink, Level, NoopSink, Observer, REDACTED,
-};
+use rhizoma_observability::{Event, EventSink, Level, NoopSink, Observer, REDACTED};
 
 fn sample_fields() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("token".to_string(), "abc123".to_string()),
         ("password".to_string(), "hunter2".to_string()),
-        (
-            "note".to_string(),
-            "sk-live-abcdefgh12345678".to_string(),
-        ),
+        ("note".to_string(), "sk-live-abcdefgh12345678".to_string()),
         ("count".to_string(), "5".to_string()),
     ])
 }
@@ -30,7 +25,11 @@ fn event_new_redacts_message_and_fields() {
     assert_eq!(event.level(), Level::Info);
     assert_eq!(event.target(), "rhizoma::test");
     assert_eq!(event.timestamp_ms(), 1234);
-    assert!(!event.message().contains("abc123"), "message: {}", event.message());
+    assert!(
+        !event.message().contains("abc123"),
+        "message: {}",
+        event.message()
+    );
     assert!(
         !event.message().contains("sk-live-abcdefgh12345678"),
         "message: {}",

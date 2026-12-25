@@ -141,7 +141,9 @@ struct EventRepr {
 }
 
 impl<'de> Deserialize<'de> for Event {
-    fn deserialize<DeserializerType>(deserializer: DeserializerType) -> Result<Self, DeserializerType::Error>
+    fn deserialize<DeserializerType>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error>
     where
         DeserializerType: Deserializer<'de>,
     {

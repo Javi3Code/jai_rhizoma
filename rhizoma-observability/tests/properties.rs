@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use proptest::prelude::*;
 use rhizoma_observability::{
-    truncate_utf8, Event, InMemorySink, Level, ObservabilityConfig, Observer,
-    ObserverHandle, RedactionPolicy, REDACTED,
+    Event, InMemorySink, Level, ObservabilityConfig, Observer, ObserverHandle, REDACTED,
+    RedactionPolicy, truncate_utf8,
 };
 
 fn arbitrary_text(max_chars: usize) -> impl Strategy<Value = String> {

@@ -86,10 +86,34 @@ fn tracing_sink_filters_by_level_and_maps_events() {
         ("count".to_string(), "5".to_string()),
         ("password".to_string(), "hunter2".to_string()),
     ]);
-    let debug_event = Event::new(Level::Debug, "rhizoma::test", "debug hidden", BTreeMap::new(), 1);
-    let info_event = Event::new(Level::Info, "rhizoma::test", "info hidden", BTreeMap::new(), 2);
-    let warn_event = Event::new(Level::Warn, "rhizoma::test", "warn message", fields.clone(), 3);
-    let error_event = Event::new(Level::Error, "rhizoma::test", "error message", BTreeMap::new(), 4);
+    let debug_event = Event::new(
+        Level::Debug,
+        "rhizoma::test",
+        "debug hidden",
+        BTreeMap::new(),
+        1,
+    );
+    let info_event = Event::new(
+        Level::Info,
+        "rhizoma::test",
+        "info hidden",
+        BTreeMap::new(),
+        2,
+    );
+    let warn_event = Event::new(
+        Level::Warn,
+        "rhizoma::test",
+        "warn message",
+        fields.clone(),
+        3,
+    );
+    let error_event = Event::new(
+        Level::Error,
+        "rhizoma::test",
+        "error message",
+        BTreeMap::new(),
+        4,
+    );
 
     tracing::subscriber::with_default(subscriber, || {
         sink.write(&debug_event);
@@ -111,7 +135,11 @@ fn tracing_sink_filters_by_level_and_maps_events() {
         events[0].3
     );
     assert!(!events[0].3.contains("hunter2"), "fields: {}", events[0].3);
-    assert!(events[0].3.contains("rhizoma::test"), "fields: {}", events[0].3);
+    assert!(
+        events[0].3.contains("rhizoma::test"),
+        "fields: {}",
+        events[0].3
+    );
     assert_eq!(events[0].4, Some(3));
 
     assert_eq!(events[1].0, tracing::Level::ERROR);

@@ -10,13 +10,8 @@ use std::collections::BTreeMap;
 pub const REDACTED: &str = "[REDACTED]";
 
 /// Field-name tokens whose values are always redacted regardless of shape.
-pub const SENSITIVE_KEY_TOKENS: &[&str] = &[
-    "token",
-    "secret",
-    "password",
-    "api_key",
-    "authorization",
-];
+pub const SENSITIVE_KEY_TOKENS: &[&str] =
+    &["token", "secret", "password", "api_key", "authorization"];
 
 /// Minimum length of a hex blob that is treated as a secret.
 const MIN_HEX_BLOB_LEN: usize = 16;
@@ -32,9 +27,9 @@ const MIN_PROVIDER_SUFFIX_LEN: usize = 8;
 pub fn is_sensitive_key(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase().replace(['-', ' '], "_");
     let compact: String = normalized.chars().filter(|c| *c != '_').collect();
-    SENSITIVE_KEY_TOKENS.iter().any(|token| {
-        normalized.contains(token) || compact.contains(&token.replace('_', ""))
-    })
+    SENSITIVE_KEY_TOKENS
+        .iter()
+        .any(|token| normalized.contains(token) || compact.contains(&token.replace('_', "")))
 }
 
 /// Deterministic content-redaction policy with default secret-shaped rules.
@@ -104,20 +99,28 @@ fn is_blob_core_byte(byte: u8) -> bool {
 
 fn is_value_delimiter(byte: u8) -> bool {
     byte.is_ascii_whitespace()
-        || matches!(byte, b';' | b',' | b'&' | b'"' | b'\'' | b'(' | b')' | b'{' | b'}')
+        || matches!(
+            byte,
+            b';' | b',' | b'&' | b'"' | b'\'' | b'(' | b')' | b'{' | b'}'
+        )
 }
 
 fn is_bearer_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
 }
 
 fn provider_prefix(bytes: &[u8], at: usize) -> Option<(usize, ProviderKind)> {
     if bytes.get(at..).is_some_and(|rest| rest.starts_with(b"sk-")) {
         Some((3, ProviderKind::Sk))
-    } else if bytes.get(at..).is_some_and(|rest| rest.starts_with(b"ghp_")) {
+    } else if bytes
+        .get(at..)
+        .is_some_and(|rest| rest.starts_with(b"ghp_"))
+    {
         Some((4, ProviderKind::Ghp))
-    } else if bytes.get(at..).is_some_and(|rest| rest.starts_with(b"AKIA")) {
+    } else if bytes
+        .get(at..)
+        .is_some_and(|rest| rest.starts_with(b"AKIA"))
+    {
         Some((4, ProviderKind::Akia))
     } else {
         None

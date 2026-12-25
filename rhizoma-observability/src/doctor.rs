@@ -97,7 +97,8 @@ impl ObservabilityDoctorReport {
             DoctorCheck {
                 name: "redaction",
                 ok: true,
-                detail: "redaction is applied by construction before storage or emission".to_string(),
+                detail: "redaction is applied by construction before storage or emission"
+                    .to_string(),
             },
             DoctorCheck {
                 name: "exporter",

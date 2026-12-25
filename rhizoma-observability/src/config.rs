@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::event::{Event, EventSink, Observer};
-use crate::redact::{RedactionPolicy, REDACTED};
+use crate::redact::{REDACTED, RedactionPolicy};
 
 /// Default per-field value bound, in bytes.
 pub const DEFAULT_MAX_FIELD_BYTES: usize = 512;
@@ -143,10 +143,7 @@ impl fmt::Debug for ObserverHandle {
 impl ObserverHandle {
     /// Builds a handle, rejecting any configuration that violates the
     /// local-only invariant, enables export, or has invalid bounds.
-    pub fn new(
-        config: ObservabilityConfig,
-        sink: Arc<dyn EventSink>,
-    ) -> ObservabilityResult<Self> {
+    pub fn new(config: ObservabilityConfig, sink: Arc<dyn EventSink>) -> ObservabilityResult<Self> {
         config.validate()?;
         Ok(Self { config, sink })
     }
