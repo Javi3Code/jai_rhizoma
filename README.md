@@ -4,12 +4,14 @@
 
 Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICENSE](LICENSE).
 
-## Status: Rust 2.0, in transition
+## Status: Rust 2.0
 
-The Rust workspace is the shipping implementation (FASE 0–9 of the migration). The Python system
-remains installed and untouched until an explicit owner cut-over decision; the cut-over and
-retirement are `[pending]` and are never automatic. See `docs/deployment/CUT_OVER.md`
-(local-only material; `docs/` is git-ignored).
+The Rust workspace is the shipping implementation (FASE 0–9 of the migration). G10 was executed
+2026-12-25 under owner decision; the Python transition state was removed from the repository and
+the host, reversible via the retained backup at
+`~/.local/share/rhizoma2/legacy-retirement-backup/20261225T121006Z/`. See
+`docs/deployment/CUT_OVER.md` and `docs/deployment/CLEANUP.md` (local-only material; `docs/` is
+git-ignored).
 
 ## The workspace
 
@@ -70,18 +72,18 @@ CLI and its legacy alias `jai-ctx` into `~/.local/bin` (override with `--prefix`
 (one-time cargo-cache population on a connected host) and `--uninstall`. Python-era shims are
 backed up into `$XDG_DATA_HOME/rhizoma2/installer-backups/` before being replaced, and
 `--uninstall` restores them; the installer never reads, writes or prints settings,
-credentials or user memory. The Python system stays installed until the explicit G10 owner
-decision (retirement gate, `docs/migration/ROADMAP.md`, local-only). `./install.sh --check`
-is read-only and currently reports both `~/.local/bin/rhiz` and `~/.local/bin/jai-ctx` as
-Python shims, because the real install has not been executed yet.
+credentials or user memory. G10 was executed 2026-12-25 under owner decision; the Python
+transition state was removed from the repository and the host, reversible via the retained
+backup. `./install.sh --check` is read-only and post-retirement reports rust=2, conflicts=0.
 
 ## Production migration
 
 `rhiz migrate-rust` has run against production (G9): 904 records imported (`transformed: 904`),
 `pending=0`, `rejected=0`, 90 cache rows skipped, `verify.clean=true`; a deterministic
 re-import on a copy was byte-identical and the backup was restored in rehearsal. The retained
-backup is at `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`. Cut-over and
-retirement remain `[pending]` on the explicit owner decision (G10).
+backup is at `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`. G10 was executed
+2026-12-25 under owner decision; the Python transition state was removed from the repository and
+the host, reversible via the retained backup.
 
 ## Local inference
 
@@ -136,4 +138,5 @@ Recorded in `docs/benchmark.md` §53 (local-only material; `docs/` is git-ignore
 ## License
 
 Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICENSE](LICENSE).
-The Python packaging surface (`pyproject.toml`) carries the same license identifier.
+The Python packaging surface (`pyproject.toml`, removed in the G10 retirement of 2026-12-25)
+carried the same license identifier.

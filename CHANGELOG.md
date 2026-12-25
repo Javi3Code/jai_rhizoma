@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [2.0.0](#200---unreleased) | — | The Rust migration (FASE 0–9): an 18-crate Cargo workspace with the canonical SQLite store, hybrid retrieval, multi-agent isolation, CRDT-ready sync, local inference, a Wasmtime sandbox, Studio and observability; the Python system remains installed until an explicit owner cut-over decision |
+| [2.0.0](#200---unreleased) | — | The Rust migration (FASE 0–9): an 18-crate Cargo workspace with the canonical SQLite store, hybrid retrieval, multi-agent isolation, CRDT-ready sync, local inference, a Wasmtime sandbox, Studio and observability; G10 executed 2026-12-25 under owner decision — the Python transition state removed from repo and host, reversible via the retained backup |
 | [Unreleased](#unreleased) | — | The dashboard observability batch: Studio gains memory browsing with paging/filters/search, an opt-in live refresh, a token-budget visualization, a retrieval trace with scores and per-stage latency, a read-only `rhizoma-view/1` export button, hash deep-linking with a structured memory detail, a Gaia action timeline with two-step admin UX, and visual month timeline + deterministic radial graph |
 | [0.9.0](#090---2026-12-24) | 2026-12-24 | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
 | [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
@@ -33,9 +33,9 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## [2.0.0] - Unreleased
 
-The Rust migration, FASE 0–9. The Rust workspace is the shipping implementation; the Python
-system remains installed and untouched until an explicit owner cut-over decision. Cut-over and
-retirement are `[pending]` and are never automatic.
+The Rust migration, FASE 0–9. The Rust workspace is the shipping implementation. G10 was
+executed 2026-12-25 under owner decision; the Python transition state was removed from the
+repository and the host, reversible via the retained backup.
 
 ### Added
 
@@ -84,13 +84,14 @@ retirement are `[pending]` and are never automatic.
 - feat: FASE 9 Rust distribution installer (`install.sh`) — offline-capable, idempotent
   build-and-install of `rhiz`/`jai-ctx` (`--dry-run`, `--check`, `--prefix`, `--no-build`,
   `--allow-online-fetch`, `--uninstall`), timestamped backup of Python-era shims before
-  replacement, ownership manifest, read-only `--check`; the Python system stays installed
-  until the explicit G10 owner decision.
+  replacement, ownership manifest, read-only `--check`; the Python transition state was removed
+  under the explicit G10 owner decision of 2026-12-25 (see the retirement entry under Changed).
 - feat: G9 production migration completed — `rhiz migrate-rust` imported 904 records
   (`pending=0`, `rejected=0`, 90 cache rows skipped, `verify.clean=true`); deterministic
   re-import byte-identical; backup restored in rehearsal; retained backup at
-  `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`. Cut-over and retirement remain
-  `[pending]` on the explicit owner decision (G10).
+  `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`. G10 was executed 2026-12-25
+  under owner decision; the Python transition state was removed from the repository and the
+  host, reversible via the retained backup.
 
 ### Changed
 
@@ -98,8 +99,29 @@ retirement are `[pending]` and are never automatic.
   Rust-first; `docs/` remains local-only material (git-ignored).
 - changed: the GPUI view package is named `rhizoma-view`; documents carrying the legacy
   `jai-memory-view/1` schema id keep loading.
-- changed: the Python system remains installed and untouched throughout the transition; no
-  Python capability is retired without an explicit human decision.
+- changed: the Python system remained installed and untouched throughout the transition; no
+  Python capability was retired without an explicit human decision — G10 was executed
+  2026-12-25 under owner decision; the Python transition state was removed from the repository
+  and the host, reversible via the retained backup.
+- changed: G10 executed 2026-12-25 under owner decision — commit `847421f`
+  chore(rhizoma-2): retire Python transition state (G10), 305 deleted files. Removed from the
+  repository: `src/`, `tests/`, `bench/`, `tools/`, `pi/rhizoma`, `pyproject.toml`,
+  `.pytest_cache`, `.venv`; from the host: the installed extension copies
+  (`~/.pi/agent/extensions/rhizoma`, `~/.gentle-shell/agent/extensions/rhizoma`), the three
+  installed skills (`rhizoma-master`, `telemetry-review`, `memory-standard-migration`), the
+  legacy settings files (`rhizoma.json`, `jai-context-retrieval.json`, `smart-retrieval.json`)
+  and `~/.local/share/rhizoma2/installer-backups`. Reversible via the retained backup at
+  `~/.local/share/rhizoma2/legacy-retirement-backup/20261225T121006Z/` (`repo-legacy.tar.gz`
+  sha256 `57cbe2118fc11143c1a3f9735095f249dadec8343991f17dd568fd5ab1cdb6b4`,
+  `host-artifacts.tar.gz` sha256
+  `fd2d158d86667185844612428bb540793c19bc415044c9a833b53b473bc88b7d`, `MANIFEST.txt` with
+  restore commands); the migration backup at
+  `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578` is retained. Post-retirement
+  verification: `cargo test --offline` 1312 passed / 0 failed; `./install.sh --check` rust=2,
+  conflicts=0; `rhiz doctor` ok; `RHIZOMA_LOCAL_STORE_PATH=~/.local/share/rhizoma2/store.sqlite3`
+  makes the migrated 904-row store available to the CLI (`rhiz search --query ...` smoke OK,
+  keyword floor with honest `no_semantic_provider` disclosure). The 2.0.0 tag remains
+  `[Unreleased]`; push and merge remain pending owner decisions.
 
 ### Fixed
 
@@ -132,8 +154,9 @@ retirement are `[pending]` and are never automatic.
   overhead 0.042 µs (no host call) to 0.459 µs (two allowed host calls), medians.
 - bench: `[pending]` — the FASE 9 full performance suite re-recorded at 1k/10k/100k is not
   claimed here. The production migration run and the Rust installer in `install.sh` are
-  implemented (see Added); the cut-over and retirement remain `[pending]` on the explicit
-  owner decision (G10).
+  implemented (see Added); G10 was executed 2026-12-25 under owner decision — the Python
+  transition state was removed from the repository and the host, reversible via the retained
+  backup.
 
 ---
 
