@@ -1,5 +1,7 @@
 # Rhizoma
 
+![Rhizoma](assets/rhizoma-logo-banner.png)
+
 *the root network that remembers* — local-first memory and retrieval for agents: a canonical SQLite store, hybrid retrieval (keyword floor, embeddings, rerank), multi-agent isolation, CRDT-ready sync, a local Studio and an MCP server, in Rust.
 
 Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICENSE](LICENSE).
