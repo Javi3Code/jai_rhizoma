@@ -19,7 +19,9 @@ fn a_private_scope_is_readable_and_writable_only_by_its_owner() {
 
     assert!(!bob.can_read(&scope));
     assert!(!bob.can_write(&scope));
-    let error = bob.authorize_read(&scope, "record r-1").expect_err("denied");
+    let error = bob
+        .authorize_read(&scope, "record r-1")
+        .expect_err("denied");
     match &error {
         ContextError::ScopeViolation {
             agent,
@@ -44,7 +46,9 @@ fn a_shared_scope_is_governed_by_its_member_list() {
     assert!(ada.can_read(&scope));
     assert!(ada.can_write(&scope));
     assert!(!carol.can_read(&scope));
-    let error = carol.authorize_write(&scope, "record r-2").expect_err("denied");
+    let error = carol
+        .authorize_write(&scope, "record r-2")
+        .expect_err("denied");
     match &error {
         ContextError::ScopeViolation { action, .. } => assert_eq!(*action, "write"),
         other => panic!("unexpected error: {other:?}"),
@@ -57,8 +61,14 @@ fn a_global_scope_is_open_to_every_agent() {
     let scope = Scope::Global;
     assert!(ada.can_read(&scope));
     assert!(ada.can_write(&scope));
-    assert!(ada.authorize(&scope, ScopeAction::Read, "record r-3").is_ok());
-    assert!(ada.authorize(&scope, ScopeAction::Write, "record r-3").is_ok());
+    assert!(
+        ada.authorize(&scope, ScopeAction::Read, "record r-3")
+            .is_ok()
+    );
+    assert!(
+        ada.authorize(&scope, ScopeAction::Write, "record r-3")
+            .is_ok()
+    );
 }
 
 #[test]
@@ -94,13 +104,25 @@ fn filtering_splits_allowed_and_denied_preserving_order() {
         .collect();
     assert_eq!(allowed, vec!["r-1", "r-3"]);
     assert_eq!(denied, vec!["r-2"]);
-    assert_eq!(filter.stats, GuardStats { returned: 2, denied: 1 });
+    assert_eq!(
+        filter.stats,
+        GuardStats {
+            returned: 2,
+            denied: 1
+        }
+    );
 }
 
 #[test]
 fn a_record_write_is_checked_against_the_guard() {
     let ada = ScopeGuard::new(agent("agent:ada"));
-    let mine = episodic_record("r-1", "mine", Scope::Private(agent("agent:ada")), "agent:ada", 1_000);
+    let mine = episodic_record(
+        "r-1",
+        "mine",
+        Scope::Private(agent("agent:ada")),
+        "agent:ada",
+        1_000,
+    );
     let theirs = episodic_record(
         "r-2",
         "theirs",

@@ -65,8 +65,17 @@ const DEFINITION_MARKERS: &[&str] = &[
 
 /// Non-literal intent markers (relational or paraphrastic verbs).
 const PARAPHRASE_MARKERS: &[&str] = &[
-    "utilizan", "utiliza", "usan", "usa", "comparten", "comparte", "mismo", "misma", "parecid*",
-    "similar*", "equivalente*",
+    "utilizan",
+    "utiliza",
+    "usan",
+    "usa",
+    "comparten",
+    "comparte",
+    "mismo",
+    "misma",
+    "parecid*",
+    "similar*",
+    "equivalente*",
 ];
 
 /// Temporal cues: "desde", "antes de", "últim*", months, years.

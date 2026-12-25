@@ -34,9 +34,13 @@ fn enabled_budget() -> WarmBudget {
     }
 }
 
-fn record_with(id_raw: &str, content: &str, importance: f64, entities: &[&str]) -> rhizoma_domain::MemoryRecord {
-    let mut record =
-        episodic_record(id_raw, content, Scope::Global, "agent:ada", 1_000);
+fn record_with(
+    id_raw: &str,
+    content: &str,
+    importance: f64,
+    entities: &[&str],
+) -> rhizoma_domain::MemoryRecord {
+    let mut record = episodic_record(id_raw, content, Scope::Global, "agent:ada", 1_000);
     record.importance = importance;
     for raw in entities {
         record.entities.insert(entity(raw));
@@ -251,10 +255,7 @@ fn metrics_report_the_hit_rate_and_the_wasted_ratio() {
     metrics.record_run(&report);
     assert_eq!(metrics.snapshot().runs, 1);
     assert_eq!(metrics.snapshot().warmed, 2);
-    assert_eq!(
-        metrics.snapshot().tokens_warmed,
-        report.tokens_used
-    );
+    assert_eq!(metrics.snapshot().tokens_warmed, report.tokens_used);
     assert!(metrics.record_use(&id("r-recent")));
     assert!(!metrics.record_use(&id("r-recent")));
     assert!(!metrics.record_use(&id("never-warmed")));
@@ -282,8 +283,18 @@ fn a_record_without_a_readable_predicate_is_never_retracted_via_warmup() {
     let report = ContextPredictor::new()
         .predict(&task(&ada), &budget, &records, ts(5_000))
         .expect("predicts");
-    assert!(report.working.iter().all(|record| record.kind == MemoryKind::Working));
-    assert!(report.working.iter().all(|record| record.status == rhizoma_domain::MemoryStatus::Active));
+    assert!(
+        report
+            .working
+            .iter()
+            .all(|record| record.kind == MemoryKind::Working)
+    );
+    assert!(
+        report
+            .working
+            .iter()
+            .all(|record| record.status == rhizoma_domain::MemoryStatus::Active)
+    );
 }
 
 fn close(actual: f64, expected: f64) -> bool {
@@ -481,7 +492,10 @@ fn predictive_warmup_respects_top_k_window_and_min_score() {
     )
     .expect("predicts");
     assert!(report.enabled);
-    assert_eq!(report.considered, 3, "context_window bounds the candidate window");
+    assert_eq!(
+        report.considered, 3,
+        "context_window bounds the candidate window"
+    );
     assert_eq!(report.warmed, 2, "top_k bounds the warmed items");
     assert_eq!(report.skipped, 1);
     let ids: Vec<String> = report
@@ -633,7 +647,11 @@ fn warmup_metrics_measure_hits_precision_and_injected_prewarm_ms() {
     assert_eq!(snapshot.hits, 0);
     assert_eq!(snapshot.misses, 2);
     assert_eq!(snapshot.precision_at_k, 0.0);
-    assert_eq!(metrics.record_timing(ts(2_000), ts(1_900)), 0, "clamped at zero");
+    assert_eq!(
+        metrics.record_timing(ts(2_000), ts(1_900)),
+        0,
+        "clamped at zero"
+    );
     assert_eq!(metrics.last_prewarm_ms(), Some(0));
     assert_eq!(metrics.prewarm_ms(), 120, "a backwards clock adds nothing");
 

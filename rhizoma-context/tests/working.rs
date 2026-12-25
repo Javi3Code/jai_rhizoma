@@ -57,8 +57,11 @@ fn the_ttl_boundary_is_inclusive_at_expiry() {
         "agent:ada",
         1_000,
     );
-    let live = build_working_view(std::slice::from_ref(&record), &request(&ada, SESSION, 60_999, 100))
-        .expect("view");
+    let live = build_working_view(
+        std::slice::from_ref(&record),
+        &request(&ada, SESSION, 60_999, 100),
+    )
+    .expect("view");
     assert_eq!(live.items.len(), 1);
     assert!(live.expired.is_empty());
 
@@ -92,8 +95,8 @@ fn another_sessions_working_records_are_not_part_of_the_view() {
         "agent:ada",
         1_000,
     );
-    let view = build_working_view(&[mine, theirs], &request(&ada, SESSION, 2_000, 100))
-        .expect("view");
+    let view =
+        build_working_view(&[mine, theirs], &request(&ada, SESSION, 2_000, 100)).expect("view");
     assert_eq!(view.items.len(), 1);
     assert_eq!(view.items[0].id, Some(id("w-1")));
     assert!(view.expired.is_empty());
@@ -142,8 +145,8 @@ fn shared_membership_governs_visibility() {
         "agent:bob",
         1_000,
     );
-    let view = build_working_view(&[shared, foreign], &request(&ada, SESSION, 2_000, 100))
-        .expect("view");
+    let view =
+        build_working_view(&[shared, foreign], &request(&ada, SESSION, 2_000, 100)).expect("view");
     assert_eq!(view.items.len(), 1);
     assert_eq!(view.items[0].id, Some(id("w-1")));
     assert_eq!(view.denied, vec![id("w-2")]);
@@ -253,9 +256,12 @@ fn the_view_is_deterministic() {
         "agent:ada",
         2_000,
     );
-    let left = build_working_view(&[first.clone(), second.clone()], &request(&ada, SESSION, 3_000, 100))
-        .expect("view");
-    let right = build_working_view(&[first, second], &request(&ada, SESSION, 3_000, 100))
-        .expect("view");
+    let left = build_working_view(
+        &[first.clone(), second.clone()],
+        &request(&ada, SESSION, 3_000, 100),
+    )
+    .expect("view");
+    let right =
+        build_working_view(&[first, second], &request(&ada, SESSION, 3_000, 100)).expect("view");
     assert_eq!(left, right);
 }

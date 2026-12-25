@@ -658,14 +658,22 @@ pub fn apply_deltas(notes: &[WikiNote], deltas: &[ContextDelta]) -> ContextResul
         .map(|note| {
             (
                 note.slug.clone(),
-                (note.title.clone(), note.content.clone(), note.sources.clone()),
+                (
+                    note.title.clone(),
+                    note.content.clone(),
+                    note.sources.clone(),
+                ),
             )
         })
         .collect();
 
     for delta in deltas {
         let slug = delta.slug.trim().to_string();
-        let items: Vec<String> = delta.items.iter().map(|item| item.trim().to_string()).collect();
+        let items: Vec<String> = delta
+            .items
+            .iter()
+            .map(|item| item.trim().to_string())
+            .collect();
         if !state.contains_key(&slug) {
             if items.is_empty() {
                 continue;
@@ -676,8 +684,7 @@ pub fn apply_deltas(notes: &[WikiNote], deltas: &[ContextDelta]) -> ContextResul
         let Some((title, content, sources)) = state.get(&slug).cloned() else {
             continue;
         };
-        let mut seen_lines: BTreeSet<String> =
-            content.lines().map(str::to_string).collect();
+        let mut seen_lines: BTreeSet<String> = content.lines().map(str::to_string).collect();
         let mut added: Vec<String> = Vec::new();
         for item in &items {
             let line = format!("- {item}");

@@ -54,8 +54,7 @@ fn items_strategy() -> impl Strategy<Value = Vec<ContextItem>> {
                     .with_timestamp_ms(raw.timestamp)
                     .with_pinned(raw.pinned);
                 if index % 2 == 0 {
-                    item.with_kind("episode")
-                        .with_tags(vec!["ops".to_string()])
+                    item.with_kind("episode").with_tags(vec!["ops".to_string()])
                 } else {
                     item
                 }

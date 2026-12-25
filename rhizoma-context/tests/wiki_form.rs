@@ -8,10 +8,10 @@ use std::fs;
 
 use common::*;
 use rhizoma_context::wiki_form::{
-    CAPTURED_REASON, ContextDelta, DEFAULT_WIKI_DIR, Digest, INDEX_FILENAME, LintReport,
-    LOG_FILENAME, LogEntry, MAX_LINK_BODY, MIXED_REASON, WIKI_DIR_ENV, WIKI_DIR_LEGACY_ENV,
-    WikiNote, WikiObservation, append_log, apply_deltas, capture, derive_backlinks, digest,
-    emit_wikilink, extract_wikilinks, index_md, lint, log_md, resolve_wiki_dir, write_index,
+    CAPTURED_REASON, ContextDelta, DEFAULT_WIKI_DIR, Digest, INDEX_FILENAME, LOG_FILENAME,
+    LintReport, LogEntry, MAX_LINK_BODY, MIXED_REASON, WIKI_DIR_ENV, WIKI_DIR_LEGACY_ENV, WikiNote,
+    WikiObservation, append_log, apply_deltas, capture, derive_backlinks, digest, emit_wikilink,
+    extract_wikilinks, index_md, lint, log_md, resolve_wiki_dir, write_index,
 };
 use rhizoma_domain::Scope;
 
@@ -88,7 +88,10 @@ fn emit_wikilink_roundtrips_and_rejects_unroundtrippable_input() {
         "a\rb",
         &"x".repeat(201),
     ] {
-        assert!(emit_wikilink(bad, None).is_err(), "expected refusal for {bad:?}");
+        assert!(
+            emit_wikilink(bad, None).is_err(),
+            "expected refusal for {bad:?}"
+        );
     }
     for bad_label in ["", "   ", "a|b", "a\nb", "a[b", "a]b"] {
         assert!(
@@ -179,7 +182,11 @@ fn lint_reports_exact_sorted_contradictions_stale_claims_and_orphans() {
 #[test]
 fn lint_accepts_case_insensitive_indented_markers_and_clean_wikis() {
     let noisy = vec![
-        note("alpha", "Alpha", "  Contradicts : beta  \n\tstale :  cache cold  "),
+        note(
+            "alpha",
+            "Alpha",
+            "  Contradicts : beta  \n\tstale :  cache cold  ",
+        ),
         note("beta", "Beta", "[[alpha]]"),
     ];
     let report = lint(&noisy).expect("lints");
@@ -187,10 +194,7 @@ fn lint_accepts_case_insensitive_indented_markers_and_clean_wikis() {
     assert_eq!(report.stale_claims, vec!["alpha: cache cold"]);
 
     let clean = vec![note("a", "A", "[[b]]"), note("b", "B", "[[a]]")];
-    assert_eq!(
-        lint(&clean).expect("lints"),
-        LintReport::default()
-    );
+    assert_eq!(lint(&clean).expect("lints"), LintReport::default());
     assert_eq!(lint(&[]).expect("lints"), LintReport::default());
     assert!(lint(&[note("dup", "A", ""), note("dup", "B", "")]).is_err());
 }
@@ -238,8 +242,10 @@ fn capture_rejects_blank_observations_loudly() {
 
 #[test]
 fn apply_deltas_is_append_only_and_idempotent() {
-    let notes = vec![WikiNote::new("alpha", "Alpha", "# Alpha\n- existing\n")
-        .with_sources(vec!["raw.md".to_string()])];
+    let notes = vec![
+        WikiNote::new("alpha", "Alpha", "# Alpha\n- existing\n")
+            .with_sources(vec!["raw.md".to_string()]),
+    ];
     let deltas = vec![
         ContextDelta::new("alpha", vec!["existing", "new item"], "ingest"),
         ContextDelta::new("beta", vec!["fresh", "later"], "ingest"),
@@ -270,19 +276,25 @@ fn apply_deltas_is_append_only_and_idempotent() {
 
     // Empty existing content receives the bullets directly.
     let empty = vec![note("a", "A", "")];
-    let appended = apply_deltas(&empty, &[ContextDelta::new("a", vec!["one"], "r")])
-        .expect("applies");
+    let appended =
+        apply_deltas(&empty, &[ContextDelta::new("a", vec!["one"], "r")]).expect("applies");
     assert_eq!(appended[0].content, "- one");
 
     // An empty delta changes nothing and invents no note.
     assert_eq!(
-        apply_deltas(&notes, &[ContextDelta::new("alpha", Vec::<&str>::new(), "r")])
-            .expect("applies"),
+        apply_deltas(
+            &notes,
+            &[ContextDelta::new("alpha", Vec::<&str>::new(), "r")]
+        )
+        .expect("applies"),
         notes
     );
     assert_eq!(
-        apply_deltas(&notes, &[ContextDelta::new("beta", Vec::<&str>::new(), "r")])
-            .expect("applies"),
+        apply_deltas(
+            &notes,
+            &[ContextDelta::new("beta", Vec::<&str>::new(), "r")]
+        )
+        .expect("applies"),
         notes
     );
 
@@ -306,9 +318,7 @@ fn apply_deltas_rejects_invalid_deltas_and_preserves_state() {
         assert!(apply_deltas(&notes, &[bad]).is_err());
         assert_eq!(notes[0].content, "orig");
     }
-    assert!(
-        apply_deltas(&[note("dup", "A", ""), note("dup", "B", "")], &[]).is_err()
-    );
+    assert!(apply_deltas(&[note("dup", "A", ""), note("dup", "B", "")], &[]).is_err());
 }
 
 #[test]
@@ -418,7 +428,10 @@ fn resolve_wiki_dir_is_injectable_wins_by_head_and_creates_nothing() {
     assert_eq!(WIKI_DIR_LEGACY_ENV, "JAI_CTX_WIKI_DIR");
 
     assert_eq!(
-        resolve_wiki_dir(Some(&env(&[("RHIZOMA_WIKI_DIR", "/rhizoma-wiki"), ("JAI_CTX_WIKI_DIR", "/legacy-wiki")]))),
+        resolve_wiki_dir(Some(&env(&[
+            ("RHIZOMA_WIKI_DIR", "/rhizoma-wiki"),
+            ("JAI_CTX_WIKI_DIR", "/legacy-wiki")
+        ]))),
         std::path::Path::new("/rhizoma-wiki")
     );
     assert_eq!(
@@ -450,9 +463,7 @@ fn write_helpers_validate_before_touching_disk_and_append_only() {
     let notes = vec![note("alpha", "Alpha Page", "")];
 
     // Invalid input is refused before anything is created on disk.
-    assert!(
-        write_index(&wiki_dir, &[note("dup", "A", ""), note("dup", "B", "")]).is_err()
-    );
+    assert!(write_index(&wiki_dir, &[note("dup", "A", ""), note("dup", "B", "")]).is_err());
     assert!(!wiki_dir.exists());
     assert!(append_log(&wiki_dir, &LogEntry::new("")).is_err());
     assert!(!wiki_dir.exists());
@@ -471,7 +482,10 @@ fn write_helpers_validate_before_touching_disk_and_append_only() {
     .expect("writes log");
     assert_eq!(log_path, wiki_dir.join(LOG_FILENAME));
     let first = fs::read_to_string(&log_path).expect("reads");
-    assert_eq!(first, "# Wiki Log\n\n- 2026-12-15 \u{2014} ingested [[alpha]]\n");
+    assert_eq!(
+        first,
+        "# Wiki Log\n\n- 2026-12-15 \u{2014} ingested [[alpha]]\n"
+    );
 
     append_log(&wiki_dir, &LogEntry::from("plain note")).expect("appends log");
     let second = fs::read_to_string(&log_path).expect("reads");

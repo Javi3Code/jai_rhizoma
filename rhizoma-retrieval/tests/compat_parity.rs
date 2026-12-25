@@ -132,8 +132,10 @@ fn every_hit_carries_the_ten_mandatory_keys_and_nothing_from_a_lower_layer() {
         assert_eq!(
             sorted_keys(&value),
             {
-                let mut keys: Vec<String> =
-                    MANDATORY_HIT_KEYS.iter().map(|key| key.to_string()).collect();
+                let mut keys: Vec<String> = MANDATORY_HIT_KEYS
+                    .iter()
+                    .map(|key| key.to_string())
+                    .collect();
                 keys.push("degraded_reason".to_string());
                 keys.sort();
                 keys
@@ -141,7 +143,9 @@ fn every_hit_carries_the_ten_mandatory_keys_and_nothing_from_a_lower_layer() {
             "no internal field (tags, created_at/updated_at view, score_parts) leaks into a hit"
         );
         assert!(
-            value.get("degraded_reason").is_some_and(serde_json::Value::is_null),
+            value
+                .get("degraded_reason")
+                .is_some_and(serde_json::Value::is_null),
             "a healthy row carries degraded_reason = null"
         );
     }
@@ -285,7 +289,10 @@ const CLOSED_VOCABULARY: [&str; 17] = [
 #[test]
 fn the_degraded_reason_vocabulary_is_closed_and_matches_the_audited_names() {
     let names: Vec<&str> = DegradedReason::ALL.iter().map(|r| r.as_str()).collect();
-    assert_eq!(names, CLOSED_VOCABULARY, "exactly these names, in this order");
+    assert_eq!(
+        names, CLOSED_VOCABULARY,
+        "exactly these names, in this order"
+    );
     // The first eight are `MEMORY_REASONS`, verbatim and in the same order.
     assert_eq!(
         &names[..8],
@@ -340,7 +347,10 @@ fn no_provider_answers_on_the_keyword_path_and_says_no_semantic_provider() {
     );
     assert_eq!(result.plan_trace.fusion_name, "Keyword-Only");
     for hit in &result.results {
-        assert_eq!(hit.degraded_reason, Some(DegradedReason::NoSemanticProvider));
+        assert_eq!(
+            hit.degraded_reason,
+            Some(DegradedReason::NoSemanticProvider)
+        );
         assert_eq!(hit.semantic_score, 0.0);
         assert_eq!(hit.rerank_score, 0.0);
         assert_eq!(hit.fusion_score, hit.keyword_score);
@@ -367,7 +377,11 @@ fn an_empty_pool_is_an_explainable_empty_with_no_candidates() {
     let result = retriever.search(&SearchRequest::new("servidor"));
     assert!(result.results.is_empty());
     assert_eq!(result.degraded_reason, Some(DegradedReason::NoCandidates));
-    assert!(result.degraded_reasons.contains(&DegradedReason::NoCandidates));
+    assert!(
+        result
+            .degraded_reasons
+            .contains(&DegradedReason::NoCandidates)
+    );
     assert!(result.abstained, "an empty pool abstains");
     assert_eq!(result.abstain_reason, Some(AbstainReason::LowLexicalSignal));
 }
@@ -525,7 +539,7 @@ const QUERY_ROWS: [QueryRow; 10] = [
         query_class: "lexical",
     },
     QueryRow {
-        query: "¿Qué cambió en la configuración desde octubre?", 
+        query: "¿Qué cambió en la configuración desde octubre?",
         normalized: "que cambio en la configuracion desde octubre",
         n_terms: 4,
         has_identifier: false,
@@ -795,7 +809,10 @@ fn the_additive_rust_only_cues_are_documented_and_deterministic() {
     // vectors come from a vocabulary the Python extractor does not run, and
     // nothing else about the row moves.
     let episodic = analyze("cuándo ocurrió la sesión");
-    assert_eq!(episodic.episodic_cues, owned(&["cuando", "ocurrio", "sesion"]));
+    assert_eq!(
+        episodic.episodic_cues,
+        owned(&["cuando", "ocurrio", "sesion"])
+    );
     assert_eq!(episodic.intent_cues, Vec::<String>::new());
     let first = analyze("cuándo ocurrió la sesión");
     assert_eq!(
@@ -870,10 +887,7 @@ fn reciprocal_rank_fusion_matches_the_audited_reference_row_bit_for_bit() {
             0.047379032258064516,
         ]
     );
-    assert_eq!(
-        rhizoma_retrieval::RRFFusion::default().name(),
-        "RRF(k=60)"
-    );
+    assert_eq!(rhizoma_retrieval::RRFFusion::default().name(), "RRF(k=60)");
     assert_eq!(rhizoma_retrieval::DEFAULT_RRF_K, 60);
 }
 
@@ -1066,7 +1080,10 @@ fn find_duplicates_matches_the_audited_reference_group() {
 #[test]
 fn tiering_matches_the_audited_reference_rows() {
     let cases: [(&[f64], &[&str]); 5] = [
-        (&[0.9, 0.5, 0.4, 0.3, 0.2], &["smart", "weak", "weak", "weak", "weak"]),
+        (
+            &[0.9, 0.5, 0.4, 0.3, 0.2],
+            &["smart", "weak", "weak", "weak", "weak"],
+        ),
         (&[0.3, 0.3, 0.3], &["weak", "weak", "weak"]),
         (&[0.7], &["weak"]),
         (&[0.9, 0.1], &["smart", "weak"]),
@@ -1142,8 +1159,16 @@ fn the_keyword_only_engine_path_is_deterministic_across_runs() {
     let query = "servidor reinicia la cache";
     let run = || {
         let records = RecordSet::new(vec![
-            candidate("r1", "el servidor reinicia la cache del servidor", MemoryKind::Semantic),
-            candidate("r2", "el servidor reinicia la cache lentamente", MemoryKind::Semantic),
+            candidate(
+                "r1",
+                "el servidor reinicia la cache del servidor",
+                MemoryKind::Semantic,
+            ),
+            candidate(
+                "r2",
+                "el servidor reinicia la cache lentamente",
+                MemoryKind::Semantic,
+            ),
             candidate("r3", "el grafo conecta entidades", MemoryKind::Semantic),
         ]);
         let clock = SteppingClock::new(1_000, 5);

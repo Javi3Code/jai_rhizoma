@@ -48,12 +48,18 @@ fn the_keyword_only_path_answers_with_no_vector_or_embedding_provider() {
     let result = retriever.search(&SearchRequest::new("servidor reinicia la cache"));
 
     assert_eq!(result.results.len(), 2, "the keyword path answers");
-    assert_eq!(result.degraded_reason, Some(DegradedReason::NoSemanticProvider));
+    assert_eq!(
+        result.degraded_reason,
+        Some(DegradedReason::NoSemanticProvider)
+    );
     assert_eq!(result.plan_trace.rule_id, rhizoma_retrieval::RuleId::R0);
     assert_eq!(result.plan_trace.fusion_name, "Keyword-Only");
     assert_eq!(result.plan_trace.strategies, vec![Strategy::LexicalOnly]);
     for hit in &result.results {
-        assert_eq!(hit.degraded_reason, Some(DegradedReason::NoSemanticProvider));
+        assert_eq!(
+            hit.degraded_reason,
+            Some(DegradedReason::NoSemanticProvider)
+        );
         assert_eq!(hit.semantic_score, 0.0);
         assert_eq!(hit.rerank_score, 0.0);
         assert_eq!(hit.provider, "lexical_only");
@@ -64,7 +70,10 @@ fn the_keyword_only_path_answers_with_no_vector_or_embedding_provider() {
         assert!(hit.keyword_score > 0.0);
     }
     // The degradation is stated on the trace and in the stage notes too.
-    assert_eq!(result.plan_trace.degraded_reasons, vec![DegradedReason::NoSemanticProvider]);
+    assert_eq!(
+        result.plan_trace.degraded_reasons,
+        vec![DegradedReason::NoSemanticProvider]
+    );
     assert!(
         result
             .plan_trace
@@ -92,7 +101,10 @@ fn the_keyword_only_path_works_with_no_retriever_provider_at_all() {
     // No network, no provider, no error: an answer and a reason.
     let result = retriever.search(&SearchRequest::new("cache").with_top_k(1));
     assert_eq!(result.results.len(), 1);
-    assert_eq!(result.degraded_reason, Some(DegradedReason::NoSemanticProvider));
+    assert_eq!(
+        result.degraded_reason,
+        Some(DegradedReason::NoSemanticProvider)
+    );
 }
 
 #[test]
@@ -113,8 +125,18 @@ fn an_empty_pool_is_an_explainable_empty() {
     let result = retriever.search(&SearchRequest::new("servidor"));
     assert!(result.results.is_empty());
     assert_eq!(result.degraded_reason, Some(DegradedReason::NoCandidates));
-    assert!(result.degraded_reasons.contains(&DegradedReason::NoCandidates));
-    assert!(result.plan_trace.stages.iter().any(|s| s.stage == "candidates"));
+    assert!(
+        result
+            .degraded_reasons
+            .contains(&DegradedReason::NoCandidates)
+    );
+    assert!(
+        result
+            .plan_trace
+            .stages
+            .iter()
+            .any(|s| s.stage == "candidates")
+    );
 }
 
 #[test]
@@ -134,7 +156,10 @@ fn a_record_provider_error_degrades_to_an_empty_result_and_says_why() {
     };
     let result = retriever.search(&SearchRequest::new("servidor"));
     assert!(result.results.is_empty());
-    assert_eq!(result.degraded_reason, Some(DegradedReason::MemoryUnavailable));
+    assert_eq!(
+        result.degraded_reason,
+        Some(DegradedReason::MemoryUnavailable)
+    );
 }
 
 #[test]
@@ -158,7 +183,11 @@ fn an_embedder_failure_degrades_to_the_keyword_floor() {
         clock: &clock,
     };
     let result = retriever.search(&SearchRequest::new("servidor reinicia la cache"));
-    assert_eq!(result.results.len(), 2, "an embedder failure never empties the answer");
+    assert_eq!(
+        result.results.len(),
+        2,
+        "an embedder failure never empties the answer"
+    );
     assert_eq!(result.degraded_reason, Some(DegradedReason::ProviderError));
     assert_eq!(result.plan_trace.fusion_name, "Keyword-Only");
     for hit in &result.results {
@@ -216,10 +245,7 @@ fn a_vector_source_error_degrades_and_never_fails_hard() {
 fn a_dimension_mismatch_degrades_with_the_closed_reason() {
     let records = records();
     let embedder = BagEmbedder::working();
-    let vectors = TableVectors::new(vec![
-        (id("r1"), vec![1.0, 0.0]),
-        (id("r2"), vec![0.0, 1.0]),
-    ]);
+    let vectors = TableVectors::new(vec![(id("r1"), vec![1.0, 0.0]), (id("r2"), vec![0.0, 1.0])]);
     let clock = SteppingClock::new(0, 1);
     let selector = RulePlanSelector::new();
     let retriever = Retriever {
@@ -233,7 +259,10 @@ fn a_dimension_mismatch_degrades_with_the_closed_reason() {
         clock: &clock,
     };
     let result = retriever.search(&SearchRequest::new("servidor reinicia la cache"));
-    assert_eq!(result.degraded_reason, Some(DegradedReason::DimensionMismatch));
+    assert_eq!(
+        result.degraded_reason,
+        Some(DegradedReason::DimensionMismatch)
+    );
     assert_eq!(result.results.len(), 2);
     assert_eq!(result.plan_trace.fusion_name, "Keyword-Only");
 }

@@ -7,7 +7,7 @@ mod common;
 
 use rhizoma_domain::{FixedClock, MemoryKind};
 use rhizoma_retrieval::{
-    Capabilities, Candidate, DedupConfig, RecordSet, Retriever, RuleId, RulePlanSelector,
+    Candidate, Capabilities, DedupConfig, RecordSet, Retriever, RuleId, RulePlanSelector,
     SearchRequest, Strategy, Tier, analyze,
 };
 
@@ -22,12 +22,7 @@ fn close(actual: f64, expected: f64) -> bool {
 
 fn pool() -> RecordSet {
     RecordSet::new(vec![
-        candidate(
-            "r1",
-            "el servidor reinicia la cache",
-            MemoryKind::Semantic,
-        )
-        .with_title("cache"),
+        candidate("r1", "el servidor reinicia la cache", MemoryKind::Semantic).with_title("cache"),
         candidate(
             "r2",
             "el servidor reinicia la cache lentamente",
@@ -67,20 +62,25 @@ fn the_default_plan_reproduces_the_audited_weighted_fusion() {
 
     assert_eq!(result.plan_trace.rule_id, RuleId::R8);
     assert_eq!(result.plan_trace.strategies, vec![Strategy::HybridWeighted]);
-    assert_eq!(result.plan_trace.fusion_name, "Weighted(k=0.2, s=0.5, r=0.3)");
+    assert_eq!(
+        result.plan_trace.fusion_name,
+        "Weighted(k=0.2, s=0.5, r=0.3)"
+    );
     assert_eq!(result.plan_trace.rerank_depth, 20);
     assert_eq!(result.results.len(), 2);
 
     for hit in &result.results {
-        let expected =
-            0.2 * hit.keyword_score + 0.5 * hit.semantic_score + 0.3 * hit.rerank_score;
+        let expected = 0.2 * hit.keyword_score + 0.5 * hit.semantic_score + 0.3 * hit.rerank_score;
         assert!(
             close(hit.fusion_score, expected),
             "fusion_score {} == 0.2/0.5/0.3 weighted sum {}",
             hit.fusion_score,
             expected
         );
-        assert!(close(hit.hybrid_score, hit.fusion_score), "no boost on the default path");
+        assert!(
+            close(hit.hybrid_score, hit.fusion_score),
+            "no boost on the default path"
+        );
     }
     let top = &result.results[0];
     assert_eq!(top.id, id("r1"));
@@ -120,10 +120,12 @@ fn a_conceptual_query_takes_the_vector_primary_plan_and_keeps_the_same_combiner(
         result.plan_trace.strategies,
         vec![Strategy::Semantic, Strategy::LexicalOnly]
     );
-    assert_eq!(result.plan_trace.fusion_name, "Weighted(k=0.2, s=0.5, r=0.3)");
+    assert_eq!(
+        result.plan_trace.fusion_name,
+        "Weighted(k=0.2, s=0.5, r=0.3)"
+    );
     for hit in &result.results {
-        let expected =
-            0.2 * hit.keyword_score + 0.5 * hit.semantic_score + 0.3 * hit.rerank_score;
+        let expected = 0.2 * hit.keyword_score + 0.5 * hit.semantic_score + 0.3 * hit.rerank_score;
         assert!(close(hit.fusion_score, expected));
     }
 }
@@ -159,8 +161,11 @@ fn rerank_runs_over_exactly_the_rerank_depth_window() {
         clock: &clock,
     };
     // Depth 4 with top_k 5: the pool is 5 candidates, only 4 are reranked.
-    let result = retriever
-        .search(&SearchRequest::new("servidor cache").with_top_k(5).with_rerank_depth(4));
+    let result = retriever.search(
+        &SearchRequest::new("servidor cache")
+            .with_top_k(5)
+            .with_rerank_depth(4),
+    );
     let calls = reranker.recorded();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].len(), 4, "rerank_depth bounds the rerank window");
@@ -171,7 +176,10 @@ fn rerank_runs_over_exactly_the_rerank_depth_window() {
         .iter()
         .filter(|hit| hit.rerank_score == 0.0)
         .count();
-    assert_eq!(outside, 1, "the candidate outside the rerank window keeps 0.0");
+    assert_eq!(
+        outside, 1,
+        "the candidate outside the rerank window keeps 0.0"
+    );
 
     // The audited default depth is 20 and the provider never sees more.
     let default_depth = retriever.search(&SearchRequest::new("servidor cache").with_top_k(25));
@@ -213,9 +221,7 @@ fn the_ranked_output_is_stable_under_input_permutation() {
             clock: &clock,
         };
         let mut result = retriever.search(&SearchRequest::new("servidor cache"));
-        result
-            .results
-            .sort_by(|left, right| left.id.cmp(&right.id));
+        result.results.sort_by(|left, right| left.id.cmp(&right.id));
         result
     };
     let first = planned(&base);
@@ -295,7 +301,10 @@ fn the_explanation_trace_carries_plan_id_stage_scores_and_latency() {
     assert_eq!(result.plan_trace.rule_id, RuleId::R8);
     assert_eq!(result.plan_trace.top_k, 10);
     assert_eq!(result.plan_trace.pool_width, 20);
-    assert!(result.plan_trace.total_duration_ms > 0.0, "injected clock latency");
+    assert!(
+        result.plan_trace.total_duration_ms > 0.0,
+        "injected clock latency"
+    );
     for stage in &result.plan_trace.stages {
         assert!(
             stage.duration_ms > 0.0,
@@ -305,7 +314,11 @@ fn the_explanation_trace_carries_plan_id_stage_scores_and_latency() {
     }
     for name in ["plan", "candidates", "keyword", "fusion", "tiers", "select"] {
         assert!(
-            result.plan_trace.stages.iter().any(|stage| stage.stage == name),
+            result
+                .plan_trace
+                .stages
+                .iter()
+                .any(|stage| stage.stage == name),
             "stage {name} is in the trace"
         );
         assert!(result.plan_trace.stage_duration_ms(name) > 0.0);
@@ -337,7 +350,10 @@ fn the_explanation_trace_carries_plan_id_stage_scores_and_latency() {
             breakdown.total,
             hit.fusion_score
         );
-        assert_eq!(breakdown.formula_version, rhizoma_intelligence::RANK_FORMULA_VERSION);
+        assert_eq!(
+            breakdown.formula_version,
+            rhizoma_intelligence::RANK_FORMULA_VERSION
+        );
     }
 }
 
@@ -378,7 +394,9 @@ fn a_temporal_plan_applies_the_recency_decay_multiplier() {
         capabilities: Capabilities::full(),
         clock: &clock,
     };
-    let result = retriever.search(&SearchRequest::new("¿Qué cambió en la configuración desde octubre?"));
+    let result = retriever.search(&SearchRequest::new(
+        "¿Qué cambió en la configuración desde octubre?",
+    ));
     assert_eq!(result.plan_trace.rule_id, RuleId::R2);
     assert_eq!(
         result.plan_trace.strategies,
@@ -396,7 +414,10 @@ fn a_temporal_plan_applies_the_recency_decay_multiplier() {
         .expect("old is in the pool");
     assert!(new_explanation.memory_boost > 0.95);
     assert!(old_explanation.memory_boost < 0.01);
-    assert!(close(new_explanation.temporal, new_explanation.memory_boost));
+    assert!(close(
+        new_explanation.temporal,
+        new_explanation.memory_boost
+    ));
     assert!(close(
         new_explanation.hybrid,
         new_explanation.fusion * new_explanation.memory_boost
@@ -426,14 +447,19 @@ fn a_temporal_plan_without_dated_candidates_records_no_temporal_fields() {
         capabilities: Capabilities::full(),
         clock: &clock,
     };
-    let result = retriever.search(&SearchRequest::new("¿Qué cambió en la configuración desde octubre?"));
+    let result = retriever.search(&SearchRequest::new(
+        "¿Qué cambió en la configuración desde octubre?",
+    ));
     assert_eq!(result.plan_trace.rule_id, RuleId::R2);
     assert_eq!(
         result.degraded_reason,
         Some(rhizoma_domain::DegradedReason::NoTemporalFields)
     );
     for explanation in &result.explanations {
-        assert!(close(explanation.memory_boost, 1.0), "undated boost is the identity");
+        assert!(
+            close(explanation.memory_boost, 1.0),
+            "undated boost is the identity"
+        );
     }
 }
 
@@ -470,17 +496,25 @@ fn a_graph_plan_carries_the_graph_signal_in_the_third_fusion_slot() {
         capabilities: Capabilities::full(),
         clock: &clock,
     };
-    let result = retriever.search(&SearchRequest::new("¿Qué proyectos utilizan el mismo proveedor?"));
+    let result = retriever.search(&SearchRequest::new(
+        "¿Qué proyectos utilizan el mismo proveedor?",
+    ));
     assert_eq!(result.plan_trace.rule_id, RuleId::R3);
     assert_eq!(
         result.plan_trace.strategies,
         vec![Strategy::GraphExpand, Strategy::HybridWeighted]
     );
-    assert_eq!(result.plan_trace.fusion_name, "Weighted(k=0.2, s=0.5, r=0.3)");
+    assert_eq!(
+        result.plan_trace.fusion_name,
+        "Weighted(k=0.2, s=0.5, r=0.3)"
+    );
     let requests = graph.recorded();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].max_depth, 1, "bounded one-hop expansion");
-    assert!(reranker.recorded().is_empty(), "the third slot carries the graph signal");
+    assert!(
+        reranker.recorded().is_empty(),
+        "the third slot carries the graph signal"
+    );
     let p2 = result
         .explanations
         .iter()
@@ -517,13 +551,19 @@ fn a_graph_provider_failure_degrades_with_the_closed_reason() {
         capabilities: Capabilities::full(),
         clock: &clock,
     };
-    let result = retriever.search(&SearchRequest::new("¿Qué proyectos utilizan el mismo proveedor?"));
+    let result = retriever.search(&SearchRequest::new(
+        "¿Qué proyectos utilizan el mismo proveedor?",
+    ));
     assert_eq!(result.plan_trace.rule_id, RuleId::R3);
     assert_eq!(
         result.degraded_reason,
         Some(rhizoma_domain::DegradedReason::GraphProviderUnavailable)
     );
-    assert_eq!(result.results.len(), 1, "the keyword/semantic path still answers");
+    assert_eq!(
+        result.results.len(),
+        1,
+        "the keyword/semantic path still answers"
+    );
 }
 
 #[test]
@@ -645,7 +685,10 @@ fn the_pool_width_requested_from_the_provider_is_independent_of_top_k() {
     let result = retriever.search(&SearchRequest::new("servidor cache").with_top_k(3));
     let recorded = records.recorded();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].pool_width, 20, "pool_width = max(top_k, rerank_depth)");
+    assert_eq!(
+        recorded[0].pool_width, 20,
+        "pool_width = max(top_k, rerank_depth)"
+    );
     assert_eq!(result.results.len(), 3, "top_k bounds the returned rows");
     assert_eq!(result.plan_trace.pool_width, 20);
     assert_eq!(result.plan_trace.top_k, 3);
@@ -664,7 +707,11 @@ fn the_dedup_stage_is_off_by_default_and_suppresses_duplicates_when_enabled() {
             "el servidor reinicia la cache automaticamente",
             MemoryKind::Semantic,
         ),
-        candidate("other", "grafos y relaciones del proyecto", MemoryKind::Semantic),
+        candidate(
+            "other",
+            "grafos y relaciones del proyecto",
+            MemoryKind::Semantic,
+        ),
     ]);
     let clock = SteppingClock::new(0, 1);
     let selector = RulePlanSelector::new();
@@ -692,14 +739,24 @@ fn the_dedup_stage_is_off_by_default_and_suppresses_duplicates_when_enabled() {
         2,
         "the pool keeps the records whose content matches the query terms"
     );
-    assert!(without.plan_trace.stages.iter().any(|stage| stage.stage == "dedup" && !stage.ran));
-
-    let with = retriever.search(
-        &SearchRequest::new("servidor cache").with_dedup(DedupConfig::default()),
+    assert!(
+        without
+            .plan_trace
+            .stages
+            .iter()
+            .any(|stage| stage.stage == "dedup" && !stage.ran)
     );
+
+    let with =
+        retriever.search(&SearchRequest::new("servidor cache").with_dedup(DedupConfig::default()));
     assert_eq!(with.results.len(), 1, "the duplicate is suppressed");
     assert_eq!(with.results[0].id, id("dup-high"));
-    assert!(with.plan_trace.stages.iter().any(|stage| stage.stage == "dedup" && stage.ran));
+    assert!(
+        with.plan_trace
+            .stages
+            .iter()
+            .any(|stage| stage.stage == "dedup" && stage.ran)
+    );
 }
 
 #[test]
@@ -724,8 +781,7 @@ fn the_bm25_override_scores_with_the_audited_bm25_formula() {
         capabilities: Capabilities::keyword_only(),
         clock: &clock,
     };
-    let result =
-        retriever.search(&SearchRequest::new("cache").with_strategy(Strategy::Bm25));
+    let result = retriever.search(&SearchRequest::new("cache").with_strategy(Strategy::Bm25));
     assert_eq!(result.plan_trace.rule_id, RuleId::Explicit);
     assert_eq!(result.plan_trace.strategies, vec![Strategy::Bm25]);
     assert_eq!(result.plan_trace.fusion_name, "Keyword-Only");

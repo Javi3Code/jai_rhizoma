@@ -11,7 +11,9 @@ mod common;
 
 use proptest::prelude::*;
 use rhizoma_domain::MemoryKind;
-use rhizoma_retrieval::{Candidate, Capabilities, SearchRequest, Retriever, RuleId, RulePlanSelector};
+use rhizoma_retrieval::{
+    Candidate, Capabilities, Retriever, RuleId, RulePlanSelector, SearchRequest,
+};
 
 use common::{SteppingClock, candidate, ts};
 

@@ -78,7 +78,12 @@ impl ScopeGuard {
     ///
     /// Returns [`ContextError::ScopeViolation`] naming `agent`, `action` and
     /// `subject` when the domain scope refuses the action.
-    pub fn authorize(&self, scope: &Scope, action: ScopeAction, subject: &str) -> ContextResult<()> {
+    pub fn authorize(
+        &self,
+        scope: &Scope,
+        action: ScopeAction,
+        subject: &str,
+    ) -> ContextResult<()> {
         match scope.authorize(&self.agent, action) {
             Ok(()) => Ok(()),
             Err(_) => Err(ContextError::ScopeViolation {

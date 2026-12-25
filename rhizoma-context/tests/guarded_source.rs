@@ -184,7 +184,10 @@ fn allow_unscoped_is_an_explicit_policy_only() {
         GuardedCandidateSource::new(InMemorySource::new(rows), ada()).with_allow_unscoped(true);
     let allowed = permissive.search("q", 10);
     assert_eq!(
-        allowed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        allowed
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
         vec!["1", "2"]
     );
     assert_eq!(permissive.denied_count(), 1);
@@ -194,7 +197,10 @@ fn allow_unscoped_is_an_explicit_policy_only() {
 fn malformed_row_scopes_are_denied_and_counted_never_leaked() {
     let source = InMemorySource::new(vec![
         scoped("1", shared_ada_bob()),
-        candidate("2", CandidateScope::Malformed("unknown kind 'bogus'".to_string())),
+        candidate(
+            "2",
+            CandidateScope::Malformed("unknown kind 'bogus'".to_string()),
+        ),
         scoped("3", Scope::Shared(Vec::new())),
     ]);
     let mut guard = GuardedCandidateSource::new(source, ada()).with_allow_unscoped(true);
@@ -265,11 +271,19 @@ fn enforce_scope_preserves_order_and_splits_allowed_denied() {
     ];
     let filter = enforce_scope(&rows, &ada(), false);
     assert_eq!(
-        filter.allowed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        filter
+            .allowed
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
         vec!["2", "3"]
     );
     assert_eq!(
-        filter.denied.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        filter
+            .denied
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
         vec!["1", "4"]
     );
     assert_eq!(

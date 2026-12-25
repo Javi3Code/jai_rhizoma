@@ -47,7 +47,10 @@ fn gist_coverage_is_the_exact_occurrence_weighted_fraction() {
     let (episodes, schema) = pinned_schema();
     // Source tokens: alpha(2) beta(2) gamma(1) = 5 occurrences; the gist
     // covers alpha and beta = 4 of them.
-    assert_eq!(gist_coverage(&episodes, &schema).expect("measures"), 4.0 / 5.0);
+    assert_eq!(
+        gist_coverage(&episodes, &schema).expect("measures"),
+        4.0 / 5.0
+    );
 }
 
 #[test]
@@ -72,9 +75,15 @@ fn gist_coverage_boundaries_are_zero_and_one() {
 fn gist_coverage_ignores_non_source_episodes_and_episode_order() {
     let (mut episodes, schema) = pinned_schema();
     episodes.push(episode("e9", "Outsider", "gamma delta", &["other"]));
-    assert_eq!(gist_coverage(&episodes, &schema).expect("measures"), 4.0 / 5.0);
+    assert_eq!(
+        gist_coverage(&episodes, &schema).expect("measures"),
+        4.0 / 5.0
+    );
     episodes.reverse();
-    assert_eq!(gist_coverage(&episodes, &schema).expect("measures"), 4.0 / 5.0);
+    assert_eq!(
+        gist_coverage(&episodes, &schema).expect("measures"),
+        4.0 / 5.0
+    );
 }
 
 #[test]
@@ -90,17 +99,27 @@ fn gist_coverage_all_is_per_schema_and_ordered() {
     assert_eq!(coverage.len(), schemas.len());
     assert_eq!(coverage.len(), 2);
     for (measured, schema) in coverage.iter().zip(schemas.iter()) {
-        assert_eq!(*measured, gist_coverage(&episodes, schema).expect("measures"));
+        assert_eq!(
+            *measured,
+            gist_coverage(&episodes, schema).expect("measures")
+        );
         assert!((0.0..=1.0).contains(measured));
     }
-    assert!(gist_coverage_all(&episodes, &[]).expect("measures").is_empty());
+    assert!(
+        gist_coverage_all(&episodes, &[])
+            .expect("measures")
+            .is_empty()
+    );
 }
 
 #[test]
 fn compression_ratio_is_schema_tokens_over_source_tokens() {
     let (episodes, schema) = pinned_schema();
     // Schema tokens: 2; episode tokens: 2 + 3 = 5.
-    assert_eq!(compression_ratio(&episodes, &schema).expect("measures"), 2.0 / 5.0);
+    assert_eq!(
+        compression_ratio(&episodes, &schema).expect("measures"),
+        2.0 / 5.0
+    );
 
     // A derived gist is a subset of its sources' tokens: bounded by 1.0.
     let full = derive_schemas_with(&episodes, 1, 10).expect("derives");
@@ -111,7 +130,10 @@ fn compression_ratio_is_schema_tokens_over_source_tokens() {
     // Zero boundary: sources without tokens.
     let stopword_only = vec![episode("e1", "First", "the of", &["grp"])];
     let hand = hand_built("schema:grp", "alpha", &["e1"]);
-    assert_eq!(compression_ratio(&stopword_only, &hand).expect("measures"), 0.0);
+    assert_eq!(
+        compression_ratio(&stopword_only, &hand).expect("measures"),
+        0.0
+    );
     assert_eq!(compression_ratio(&[], &hand).expect("measures"), 0.0);
 
     // Hand-built records are not clamped above 1.0: report what the data says.
