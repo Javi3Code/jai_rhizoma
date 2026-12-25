@@ -1,0 +1,59 @@
+[
+  {
+    "id": "ext-1",
+    "title": "Deploy notes",
+    "content": "Deploy runs on Fridays",
+    "tags": ["Deploy Ops", "#Ops", "!!!"],
+    "created_at": "2026-01-02T03:04:05Z",
+    "salience": 0.9,
+    "valence": 0.2,
+    "team": "core"
+  },
+  {
+    "id": "ext-2",
+    "title": "blank",
+    "content": "   "
+  },
+  {
+    "text": "alias body",
+    "name": "Alias title",
+    "labels": "Ops, Core",
+    "salience": 5,
+    "valence": -3,
+    "extra": "x"
+  },
+  {
+    "id": "body-alias",
+    "body": "content carried by the body alias",
+    "date": "2026-03-01T00:00:00Z"
+  },
+  {
+    "id": "dup-old",
+    "content": "the cache restarts the server on monday morning because the config changed",
+    "created_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "dup-new",
+    "content": "the cache restarts the server on monday morning because the config changed today",
+    "created_at": "2026-02-01T00:00:00Z"
+  },
+  {
+    "id": "es-1",
+    "content": "Configuracion del servidor reinicia la cache en el arranque",
+    "created_at": "2026-01-01T00:00:00Z"
+  },
+  {
+    "id": "es-2",
+    "content": "Configuración del servidor reinicia la caché en el arranque",
+    "created_at": "2026-02-01T00:00:00Z"
+  },
+  {
+    "id": "one",
+    "content": "solo memory",
+    "labels": ["Solo", "#solo"],
+    "metadata": "not-consumed"
+  },
+  {
+    "title": "no content"
+  }
+]

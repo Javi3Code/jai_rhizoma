@@ -1,106 +1,170 @@
 #!/usr/bin/env bash
 # HELP_BEGIN
-# Install the Rhizoma local suite: the CLI launchers, the Pi/Gentle Shell
-# extension copies, and the local-first bootstrap. The agent skills are
-# local-only material under the git-ignored .agents/ directory (a clone from
-# GitHub ships none): the installer installs skill copies only when they are present locally and reports honestly when there are none.
+# Install the Rhizoma Rust distribution: the `rhiz` CLI and its audited legacy
+# alias `jai-ctx`. Rust-first, idempotent and offline-capable. This installer
+# replaces the Python-era coming-started suite installer: it builds the Rust
+# workspace (or reuses an existing release build), installs the two binaries
+# into the prefix atomically, and never reads, writes or prints settings,
+# credentials or user memory.
 #
 # Usage:
-#   ./install.sh               install / clean reinstall (idempotent suite
-#                              profile: run it twice and the second run
-#                              reports everything unchanged)
-#   ./install.sh --dry-run     show what would change, touch nothing
-#   ./install.sh --uninstall   remove the installed extension copy, the
-#                              installed skill copies and the CLI launchers
-#                              this installer owns
+#   ./install.sh                     reproducible build: `cargo build --release
+#                                    --offline` against the committed Cargo.lock,
+#                                    then install `rhiz`/`jai-ctx` atomically
+#   ./install.sh --allow-online-fetch
+#                                    one-time `cargo build --release` (no
+#                                    --offline) to populate the cargo cache on
+#                                    a connected host; afterwards plain
+#                                    ./install.sh works offline again
+#   ./install.sh --no-build          install the binaries already present in
+#                                    target/release (default: $REPO/target/release,
+#                                    or $CARGO_TARGET_DIR/release when set)
+#   ./install.sh --prefix <dir>      install into <dir> (default ~/.local/bin)
+#   ./install.sh --dry-run           show what would change, touch nothing
+#   ./install.sh --extensions        opt-in: after the binaries, sync the Rust-era
+#                                    Pi/Gentle Shell extension from pi/rhizoma/ into
+#                                    ~/.pi/agent/extensions/rhizoma and
+#                                    ~/.gentle-shell/agent/extensions/rhizoma
+#                                    atomically (idempotent; never writes settings,
+#                                    skills, the Engram DB or Gaia state)
+#   ./install.sh --gentle-shell      alias of --extensions
+#   ./install.sh --check             report the installed binaries' paths, kinds
+#                                    and versions, the release build state and the
+#                                    extension state; never builds, installs or
+#                                    modifies anything
+#   ./install.sh --uninstall         remove ONLY the Rust binaries symlinks this
+#                                    installer installed, and restore any backed-up
+#                                    Python-era shim; also remove ONLY extension
+#                                    copies this installer installed (foreign files
+#                                    are backed up/restored); never touches
+#                                    settings, skills, the Engram DB, Gaia state,
+#                                    Rust stores or the Python source
+#   ./install.sh --help              this text
 #
 # What a (re)install does:
-#   - copies the extension (index.ts, settings.example.json, README.md) into
-#     $PI_HOME/extensions/rhizoma, removing stale files of a previous installed
-#     copy — never the live settings.json, never the local material under
-#     scripts/. The scripts/nan_api_key.sh key helper is local-only material
-#     (scripts/ is git-ignored, like .agents/, by owner decision): it is copied
-#     only when this repository carries it locally, and otherwise reported as
-#     skipped — the install still succeeds without it
-#   - installs the agent skills from the repository's .agents/skills/ (local,
-#     git-ignored material — not committed) into ~/.agents/skills/<name>/,
-#     replacing any previous installed copy of each skill; when none are
-#     present (a fresh clone ships none) the step reports
-#     "skills installed: 0" and continues
-#   - installs the CLI launchers ~/.local/bin/rhiz and the legacy alias
-#     ~/.local/bin/jai-ctx: small POSIX sh shims that exec
-#     "${RHIZOMA_PYTHON:-python3}" -m rhizoma_cli with PYTHONPATH at the
-#     repository src. Each shim carries the ownership marker line
-#     "# rhizoma-launcher: <name>" — that line is what marks a launcher as
-#     ours. A file at a launcher path without the marker is foreign: the
-#     install reports a conflict (exit 1) and never overwrites it. A file that
-#     differs from the generated shim is updated; an identical one is left
-#     unchanged; both are made executable.
-#   - local-first bootstrap: the settings path is resolved from the shipped
-#     chain (RHIZOMA_SETTINGS > legacy SMART_RETRIEVAL_SETTINGS >
-#     ~/.pi/agent/rhizoma.json > the legacy files). When no settings file
-#     exists there, the shipped `rhiz init` writes one (local-first: both
-#     endpoints on loopback); an existing file is kept byte-identical and
-#     reported as `settings: kept <path>`; a malformed one is refused loudly
-#     (exit 1) without being modified. The shipped `rhiz doctor --no-probe`
-#     then reports readiness (ok + issues) into the installer output.
-#   - reports legacy pre-rename extension directories and leaves them intact
-#   - writes $PI_HOME/rhizoma.json (never overwriting an existing file;
-#     pre-rename settings files are migrated first), validates it through
-#     settings_bridge.py and runs one offline smoke call
+#   1. build: `cargo build --release --offline` in the repository (committed
+#      Cargo.lock, no network). When the offline build fails because the cargo
+#      registry cache or a vendored directory is missing, the installer stops
+#      with a clear error pointing at docs/deployment/README.md
+#      (section "Offline install") and names `--allow-online-fetch` as the
+#      one-time cache-population path. `--no-build` skips the build entirely.
+#   2. per binary (rhiz, jai-ctx):
+#      - a file already identical to the release binary is left unchanged and
+#        recorded in the manifest (idempotent: a second run changes nothing);
+#      - a Python-era shim (a POSIX sh launcher carrying the ownership marker
+#        line "# rhizoma-launcher: <name>") or a symlink is backed up into
+#        $XDG_DATA_HOME/rhizoma2/installer-backups/<UTC timestamp>/<name>
+#        before being replaced, so the cut-over stays reversible while the
+#        Python system remains installed;
+#      - a previous Rust binary this installer recorded in its manifest is
+#        replaced;
+#      - any other file at the path is foreign: the installer reports a
+#        conflict, changes nothing and exits 1.
+#   3. each binary is installed atomically (copy to a temp file in the target
+#      directory, chmod 755, then mv over the destination).
+#   4. the install is recorded in $XDG_DATA_HOME/rhizoma2/installer/manifest.tsv
+#      (name, path, sha256, version, shim backup path, timestamp) — that record
+#      is what `--check` reports and what `--uninstall` uses.
+#   5. with --extensions (or --gentle-shell), pi/rhizoma/ is synced into
+#      ~/.pi/agent/extensions/rhizoma and ~/.gentle-shell/agent/extensions/rhizoma
+#      file by file, atomically; a previous file this installer recorded is
+#      replaced, an identical file is left unchanged, and any foreign file is
+#      backed up into $XDG_DATA_HOME/rhizoma2/installer-backups/<UTC timestamp>/
+#      extensions/<host>/ before being replaced. Ownership is recorded in
+#      $XDG_DATA_HOME/rhizoma2/installer/extensions-manifest.tsv.
 #
 # Report format: one line per item with its action verb (created, updated,
-# unchanged, kept, removed, skipped, conflict), ending with a summary line.
-# No credential is ever read or printed. Exit 0 on success, non-zero on
-# conflict or failure (the shipped convention).
+# unchanged, backed-up, kept, removed, skipped, conflict) and a final summary
+# line. Exit 0 on success, 1 on a conflict or failure, 2 on a usage refusal.
+# Nothing here needs root, and nothing outside the prefix,
+# $XDG_DATA_HOME/rhizoma2/, the repository's own target directory and (with
+# --extensions) the two host extension directories is written. No credential,
+# settings file or memory store is read or printed.
 #
-# --uninstall removes the installed extension dir, only the installed skill
-# copies whose names match the repository's skills, and the launchers whose
-# marker line marks them as ours; foreign launcher files are kept. Your
-# settings file, the repository skills and unrelated skills under
-# ~/.agents/skills/ are kept.
-#
-# Nothing here needs root, and nothing outside your home agent dirs
-# ($PI_HOME, ~/.agents/skills and ~/.local/bin) is touched. No credential is
-# read or printed.
+# --uninstall removes only what the manifests record (the Rust binaries or
+# symlinks this installer put in place, and any extension copy this installer
+# installed) and restores a backed-up Python shim or backed-up foreign
+# extension file when one was saved. Your settings file, agent skills, the
+# Engram database, Gaia state, the Rust stores and the Python source tree are
+# never deleted; the backup directory is retained.
 # HELP_END
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PI_HOME="${PI_HOME:-$HOME/.pi/agent}"
-EXT_DST="$PI_HOME/extensions/rhizoma"
-SETTINGS="$PI_HOME/rhizoma.json"
-AGENTS_SKILLS="$REPO_ROOT/.agents/skills"
-USER_SKILLS="$HOME/.agents/skills"
-LAUNCH_DIR="$HOME/.local/bin"
-PYTHON="${PYTHON:-python3}"
-
-# The CLI launchers this installer owns: the product CLI and the legacy alias.
-LAUNCHER_NAMES="rhiz jai-ctx"
-# The ownership marker: every generated shim carries a line starting with this
-# prefix ("# rhizoma-launcher: <name>"). A file at a launcher path without the
-# marker is foreign and never overwritten (conflict); with it, the installer
-# may update or remove the file.
-LAUNCHER_MARKER_PREFIX='# rhizoma-launcher:'
+# The two binaries of `rhizoma-cli`: the product CLI and its audited legacy
+# alias, both built from the same crate.
+BINARIES="rhiz jai-ctx"
+# The ownership marker of the Python-era shims: a file carrying this line was
+# written by the Python installer and is backed up, never clobbered silently.
+SHIM_MARKER_PREFIX='# rhizoma-launcher:'
+# Where the release build lands (cargo honours CARGO_TARGET_DIR).
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+RELEASE_DIR="$CARGO_TARGET_DIR/release"
+DOCS_README="$REPO_ROOT/docs/deployment/README.md"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+STATE_DIR="$DATA_HOME/rhizoma2/installer"
+MANIFEST="$STATE_DIR/manifest.tsv"
+EXT_SRC="$REPO_ROOT/pi/rhizoma"
+EXT_MANIFEST="$STATE_DIR/extensions-manifest.tsv"
+BACKUP_ROOT="$DATA_HOME/rhizoma2/installer-backups"
+DEFAULT_PREFIX="$HOME/.local/bin"
 
 DRY=0
 UNINSTALL=0
-for arg in "$@"; do
-  case "$arg" in
+CHECK=0
+NO_BUILD=0
+ONLINE=0
+EXT=0
+PREFIX="$DEFAULT_PREFIX"
+PREFIX_FLAG=0
+
+usage_error() { echo "error: $*" >&2; exit 2; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --dry-run) DRY=1 ;;
     --uninstall) UNINSTALL=1 ;;
+    --check) CHECK=1 ;;
+    --no-build) NO_BUILD=1 ;;
+    --allow-online-fetch) ONLINE=1 ;;
+    --extensions|--gentle-shell) EXT=1 ;;
+    --prefix)
+      [ "$#" -ge 2 ] || usage_error "--prefix requires a directory argument"
+      PREFIX="$2"; PREFIX_FLAG=1; shift
+      ;;
+    --prefix=*)
+      PREFIX="${1#--prefix=}"; PREFIX_FLAG=1
+      ;;
     -h|--help)
       awk '/^# HELP_BEGIN$/ { show = 1; next } /^# HELP_END$/ { show = 0 } show' \
         "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
-    *) echo "unknown option: $arg" >&2; exit 2 ;;
+    *) usage_error "unknown option: $1" ;;
   esac
+  shift
 done
 
+if [ "$CHECK" = 1 ] && [ "$UNINSTALL" = 1 ]; then
+  usage_error "--check and --uninstall are mutually exclusive"
+fi
+
+# Normalise the prefix: expand a leading ~, make it absolute, drop a trailing /.
+case "$PREFIX" in
+  "~") PREFIX="$HOME" ;;
+  "~/"*) PREFIX="$HOME/${PREFIX#\~/}" ;;
+esac
+case "$PREFIX" in
+  /*) ;;
+  *) PREFIX="$PWD/$PREFIX" ;;
+esac
+PREFIX="${PREFIX%/}"
+[ -n "$PREFIX" ] || PREFIX="/"
+
+NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
 say() { printf '%s\n' "$*"; }
-run() { if [ "$DRY" = 1 ]; then say "  would: $*"; else "$@"; fi; }
 
 # One counter per action verb of the report format; the summary line ends the run.
 created=0
@@ -109,492 +173,1080 @@ unchanged=0
 kept=0
 removed=0
 skipped=0
+backed_up=0
+restored=0
 conflicts=0
 failures=0
 
 summary() {
   say ""
-  say "summary: created=$created updated=$updated unchanged=$unchanged kept=$kept removed=$removed skipped=$skipped conflicts=$conflicts"
+  say "summary: created=$created updated=$updated unchanged=$unchanged kept=$kept removed=$removed skipped=$skipped backed-up=$backed_up restored=$restored conflicts=$conflicts"
 }
 
-# Legacy pre-rename extension directories: report them, never delete them —
-# they may hold user material from before the rename.
-report_legacy_dirs() {
-  for legacy in "$PI_HOME/extensions/jai-context-retrieval" "$PI_HOME/extensions/smart-retrieval"; do
-    if [ -d "$legacy" ]; then
-      say "  note: legacy pre-rename extension dir left intact: $legacy"
-      say "        (user material — never deleted by this installer; remove it yourself if unwanted)"
+# --- small read-only helpers ---------------------------------------------------
+
+file_hash() {
+  # Stable content identity for the manifest: sha256 when a tool exists,
+  # POSIX cksum otherwise. Never inspects the content beyond hashing it.
+  if [ ! -f "$1" ]; then
+    printf 'absent'
+    return 0
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    cksum "$1" | awk '{print "cksum-" $1 "-" $2}'
+  fi
+}
+
+short_hash() {
+  if [ "$1" = "absent" ] || [ -z "$1" ]; then
+    printf 'none'
+  else
+    printf '%s' "$1" | cut -c1-12
+  fi
+}
+
+file_kind() {
+  # absent | symlink | python-shim | file | other
+  if [ -L "$1" ]; then
+    printf 'symlink'
+  elif [ -f "$1" ]; then
+    if grep -q "^${SHIM_MARKER_PREFIX}" "$1" 2>/dev/null; then
+      printf 'python-shim'
+    else
+      printf 'file'
     fi
-  done
+  elif [ -e "$1" ]; then
+    printf 'other'
+  else
+    printf 'absent'
+  fi
 }
 
-# Sanity: the pieces the extension and the bootstrap shell out to must exist here.
-for required in tools/settings/settings_bridge.py tools/mcp/rhizoma_mcp.py src/rhizoma_core.py src/rhizoma_cli.py; do
-  [ -f "$REPO_ROOT/$required" ] || { echo "error: $required missing — is this the repository root?" >&2; exit 1; }
-done
-
-# --- the CLI launchers (suite profile, product-evolution E8/S16) -------------
-
-launcher_content() {
-  # The deterministic shim body for launcher $1: POSIX sh, the ownership
-  # marker line, PYTHONPATH at the repository src, and the interpreter
-  # resolution "${RHIZOMA_PYTHON:-python3}" (no virtualenv requirement).
-  name="$1"
-  printf '%s\n' '#!/bin/sh'
-  printf '%s\n' "# rhizoma-launcher: $name"
-  printf '%s\n' '# Managed by rhizoma install.sh — a reinstall rewrites this file.'
-  printf '%s\n' '# The marker line above is the ownership marker: remove it and the'
-  printf '%s\n' '# installer treats this file as foreign and never touches it.'
-  printf '%s\n' '# Resolution: "${RHIZOMA_PYTHON:-python3}" -m rhizoma_cli, PYTHONPATH at the repo src.'
-  printf '%s\n' "PYTHONPATH=\"$REPO_ROOT/src\""
-  printf '%s\n' 'export PYTHONPATH'
-  printf '%s\n' 'exec "${RHIZOMA_PYTHON:-python3}" -m rhizoma_cli "$@"'
+package_version() {
+  # The Rust distribution version shipped by this checkout (rhizoma-cli).
+  if [ -f "$REPO_ROOT/rhizoma-cli/Cargo.toml" ]; then
+    local v
+    v="$(sed -n '/^\[package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+      "$REPO_ROOT/rhizoma-cli/Cargo.toml" | head -1)"
+    printf '%s' "${v:-unknown}"
+  else
+    printf 'unknown'
+  fi
 }
 
-is_owned_launcher() {
-  # A regular file carrying the ownership marker line.
-  [ -f "$1" ] && grep -q "^${LAUNCHER_MARKER_PREFIX}" "$1" 2>/dev/null
+python_suite_version() {
+  # The Python suite version still installed alongside (pyproject.toml).
+  if [ -f "$REPO_ROOT/pyproject.toml" ]; then
+    local v
+    v="$(sed -n '/^\[project\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+      "$REPO_ROOT/pyproject.toml" | head -1)"
+    printf '%s' "${v:-unknown}"
+  else
+    printf 'unknown'
+  fi
 }
 
-write_launcher() {
-  # Atomic write of the generated shim to $dst, executable.
-  name="$1"
-  dst="$2"
-  tmp="$dst.tmp.$$"
-  launcher_content "$name" > "$tmp"
-  chmod +x "$tmp"
-  mv -f "$tmp" "$dst"
+# --- the install manifest ------------------------------------------------------
+# Tab-separated records, one per binary this installer installed:
+#   install <name> <path> <sha256> <version> <shim-backup-path|-> <installed-at>
+# The manifest is the single record of ownership: `--check` reads it and
+# `--uninstall` acts only on what it lists.
+
+manifest_entries() {
+  if [ -f "$MANIFEST" ]; then
+    grep -v '^#' "$MANIFEST" 2>/dev/null || true
+  fi
 }
 
-install_launcher() {
-  name="$1"
-  dst="$LAUNCH_DIR/$name"
-  if [ -e "$dst" ] || [ -L "$dst" ]; then
-    if is_owned_launcher "$dst"; then
-      if [ "$DRY" = 1 ]; then
-        if launcher_content "$name" | cmp -s - "$dst"; then
-          say "  launcher: unchanged $dst"
-          unchanged=$((unchanged + 1))
-        else
-          say "  would update launcher: $dst"
-          updated=$((updated + 1))
-        fi
-      elif launcher_content "$name" | cmp -s - "$dst"; then
-        say "  launcher: unchanged $dst"
-        unchanged=$((unchanged + 1))
-        [ -x "$dst" ] || chmod +x "$dst"
+manifest_entry() {
+  manifest_entries | awk -F'\t' -v n="$1" \
+    '$1 == "install" && $2 == n { line = $0 } END { if (line != "") print line }'
+}
+
+mfield() { printf '%s\n' "$1" | cut -f"$2"; }
+
+manifest_put() { # name path sha version backup
+  [ "$DRY" = 1 ] && return 0
+  local tmp="$MANIFEST.tmp.$$"
+  mkdir -p "$STATE_DIR"
+  {
+    printf '# rhizoma-installer-manifest v1\n'
+    manifest_entries | awk -F'\t' -v n="$1" '!($1 == "install" && $2 == n)'
+    printf 'install\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$NOW"
+  } > "$tmp"
+  mv -f "$tmp" "$MANIFEST"
+}
+
+manifest_drop() { # name
+  [ "$DRY" = 1 ] && return 0
+  [ -f "$MANIFEST" ] || return 0
+  local tmp="$MANIFEST.tmp.$$"
+  mkdir -p "$STATE_DIR"
+  {
+    printf '# rhizoma-installer-manifest v1\n'
+    manifest_entries | awk -F'\t' -v n="$1" '!($1 == "install" && $2 == n)'
+  } > "$tmp"
+  mv -f "$tmp" "$MANIFEST"
+}
+
+# --- extension manifest and sync helpers ---------------------------------------
+# Tab-separated extension records, one per installed file:
+#   extinstall <host> <relpath> <path> <sha256> <backup-path|-> <installed-at>
+# The manifest is the ownership record for the host extension copies: --check
+# reads it and --uninstall removes only what it records while the content still
+# matches the recorded sha256.
+
+ext_hosts() {
+  printf 'pi\t%s\n' "$HOME/.pi/agent/extensions/rhizoma"
+  printf 'gentle-shell\t%s\n' "$HOME/.gentle-shell/agent/extensions/rhizoma"
+}
+
+ext_host_dir() { # host
+  case "$1" in
+    pi) printf '%s' "$HOME/.pi/agent/extensions/rhizoma" ;;
+    gentle-shell) printf '%s' "$HOME/.gentle-shell/agent/extensions/rhizoma" ;;
+    *) return 1 ;;
+  esac
+}
+
+ext_manifest_entries() {
+  if [ -f "$EXT_MANIFEST" ]; then
+    grep -v '^#' "$EXT_MANIFEST" 2>/dev/null || true
+  fi
+}
+
+ext_manifest_entry() { # host relpath
+  ext_manifest_entries | awk -F'\t' -v h="$1" -v r="$2" \
+    '$1 == "extinstall" && $2 == h && $3 == r { line = $0 } END { if (line != "") print line }'
+}
+
+ext_manifest_put() { # host relpath path sha backup
+  [ "$DRY" = 1 ] && return 0
+  local tmp="$EXT_MANIFEST.tmp.$$"
+  mkdir -p "$STATE_DIR"
+  {
+    printf '# rhizoma-installer-extensions-manifest v1\n'
+    ext_manifest_entries | awk -F'\t' -v h="$1" -v r="$2" \
+      '!($1 == "extinstall" && $2 == h && $3 == r)'
+    printf 'extinstall\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$NOW"
+  } > "$tmp"
+  mv -f "$tmp" "$EXT_MANIFEST"
+}
+
+ext_manifest_drop() { # host relpath
+  [ "$DRY" = 1 ] && return 0
+  [ -f "$EXT_MANIFEST" ] || return 0
+  local tmp="$EXT_MANIFEST.tmp.$$"
+  mkdir -p "$STATE_DIR"
+  {
+    printf '# rhizoma-installer-extensions-manifest v1\n'
+    ext_manifest_entries | awk -F'\t' -v h="$1" -v r="$2" \
+      '!($1 == "extinstall" && $2 == h && $3 == r)'
+  } > "$tmp"
+  mv -f "$tmp" "$EXT_MANIFEST"
+}
+
+ext_source_files() {
+  [ -d "$EXT_SRC" ] || return 0
+  (cd "$EXT_SRC" && find . -type f ! -name '.DS_Store' | LC_ALL=C sort | sed 's|^\./||')
+}
+
+ext_plan_action() { # host relpath -> create|unchanged-own|unchanged-foreign|update-own|replace-foreign|conflict
+  local host="$1" rel="$2" src="$EXT_SRC/$rel" dir dst entry h src_h
+  dir="$(ext_host_dir "$host")"
+  dst="$dir/$rel"
+  if [ -L "$dst" ]; then printf 'replace-foreign'; return 0; fi
+  if [ -e "$dst" ] && [ ! -f "$dst" ]; then printf 'conflict'; return 0; fi
+  if [ -f "$dst" ]; then
+    src_h="$(file_hash "$src")"
+    h="$(file_hash "$dst")"
+    entry="$(ext_manifest_entry "$host" "$rel")"
+    if [ "$h" = "$src_h" ]; then
+      if [ -n "$entry" ] && [ "$(mfield "$entry" 4)" = "$dst" ] && [ "$(mfield "$entry" 5)" = "$h" ]; then
+        printf 'unchanged-own'
       else
-        write_launcher "$name" "$dst"
-        say "  launcher: updated $dst"
-        updated=$((updated + 1))
+        printf 'unchanged-foreign'
       fi
     else
-      say "  launcher: conflict $dst (exists and is not managed by this installer — left untouched)"
-      conflicts=$((conflicts + 1))
+      if [ -n "$entry" ] && [ "$(mfield "$entry" 4)" = "$dst" ] && [ "$(mfield "$entry" 5)" = "$h" ]; then
+        printf 'update-own'
+      else
+        printf 'replace-foreign'
+      fi
     fi
+    return 0
+  fi
+  printf 'create'
+}
+
+backup_extension_file() { # host relpath src
+  local host="$1" rel="$2" src="$3" stamp dir dest
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  dir="$BACKUP_ROOT/$stamp/extensions/$host"
+  dest="$dir/$rel"
+  mkdir -p "$(dirname "$dest")"
+  cp -pP "$src" "$dest"
+  printf '%s' "$dest"
+}
+
+install_file_atomic() { # src dst
+  local src="$1" dst="$2" tmp
+  mkdir -p "$(dirname "$dst")"
+  tmp="$dst.rhizoma-tmp.$$"
+  if ! cp "$src" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$dst"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+ext_preflight() {
+  [ -d "$EXT_SRC" ] || {
+    echo "error: extension source missing: $EXT_SRC" >&2
+    exit 1
+  }
+  local files conflict_list host dir rel action conflict_path
+  files="$(ext_source_files)"
+  if [ -z "$files" ]; then
+    echo "error: extension source has no files: $EXT_SRC" >&2
+    exit 1
+  fi
+  conflict_list=""
+  while IFS=$'\t' read -r host dir; do
+    [ -n "$host" ] || continue
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      action="$(ext_plan_action "$host" "$rel")"
+      if [ "$action" = "conflict" ]; then
+        conflict_list="${conflict_list}${dir}/${rel}"$'\n'
+      fi
+    done <<EOF_FILES
+$files
+EOF_FILES
+  done <<EOF_HOSTS
+$(ext_hosts)
+EOF_HOSTS
+  if [ -n "$conflict_list" ]; then
+    while IFS= read -r conflict_path; do
+      [ -n "$conflict_path" ] || continue
+      say "  conflict $conflict_path (unexpected file type at an extension target — left untouched)"
+      conflicts=$((conflicts + 1))
+    done <<EOF_CONFLICTS
+$conflict_list
+EOF_CONFLICTS
+    say "  no file was changed: an extension target is not a regular file (move it away and retry)"
+    summary
+    exit 1
+  fi
+}
+
+sync_extensions() {
+  say ""
+  say "extensions : sync $EXT_SRC -> host extension dirs (--extensions)"
+  local files host dir rel src dst action entry mbackup h backup
+  local e_type e_host e_rel e_path e_sha e_backup e_ts hcur
+  files="$(ext_source_files)"
+  while IFS=$'\t' read -r host dir; do
+    [ -n "$host" ] || continue
+    say "host       : $host -> $dir"
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      src="$EXT_SRC/$rel"
+      dst="$dir/$rel"
+      action="$(ext_plan_action "$host" "$rel")"
+      entry="$(ext_manifest_entry "$host" "$rel")"
+      mbackup="-"
+      if [ -n "$entry" ]; then
+        mbackup="$(mfield "$entry" 6)"
+        [ -n "$mbackup" ] || mbackup="-"
+      fi
+      case "$action" in
+        create)
+          if [ "$DRY" = 1 ]; then
+            say "  would create $dst (extension file from $src)"
+          else
+            if ! install_file_atomic "$src" "$dst"; then
+              echo "error: could not install extension file $dst from $src" >&2
+              exit 1
+            fi
+            h="$(file_hash "$dst")"
+            ext_manifest_put "$host" "$rel" "$dst" "$h" "-"
+            say "  created $dst (extension file from $src)"
+          fi
+          created=$((created + 1))
+          ;;
+        unchanged-own)
+          if [ "$DRY" = 1 ]; then
+            say "  would keep $dst (unchanged: installed extension file)"
+          else
+            say "  unchanged $dst (installed extension file)"
+          fi
+          unchanged=$((unchanged + 1))
+          ;;
+        unchanged-foreign)
+          if [ "$DRY" = 1 ]; then
+            say "  would keep $dst (unchanged: identical to source; not recorded as installer-owned)"
+          else
+            say "  unchanged $dst (identical to source; not recorded as installer-owned)"
+          fi
+          unchanged=$((unchanged + 1))
+          ;;
+        update-own)
+          if [ "$DRY" = 1 ]; then
+            say "  would update $dst (previous extension file installed by this installer)"
+          else
+            if ! install_file_atomic "$src" "$dst"; then
+              echo "error: could not install extension file $dst from $src" >&2
+              exit 1
+            fi
+            h="$(file_hash "$dst")"
+            ext_manifest_put "$host" "$rel" "$dst" "$h" "$mbackup"
+            say "  updated $dst (extension file from $src)"
+          fi
+          updated=$((updated + 1))
+          ;;
+        replace-foreign)
+          if [ "$DRY" = 1 ]; then
+            say "  would back up the existing foreign file $dst into $BACKUP_ROOT/<timestamp>/extensions/$host/$rel"
+            say "  would update $dst (extension file from $src)"
+          else
+            if ! backup="$(backup_extension_file "$host" "$rel" "$dst")"; then
+              echo "error: could not back up foreign extension file $dst; nothing was changed for it" >&2
+              exit 1
+            fi
+            if ! install_file_atomic "$src" "$dst"; then
+              echo "error: could not install extension file $dst from $src" >&2
+              exit 1
+            fi
+            h="$(file_hash "$dst")"
+            ext_manifest_put "$host" "$rel" "$dst" "$h" "$backup"
+            say "  backed-up $dst -> $backup"
+            say "  updated $dst (extension file from $src; the previous foreign file is kept in the backup)"
+          fi
+          backed_up=$((backed_up + 1))
+          updated=$((updated + 1))
+          ;;
+        *)
+          say "  conflict $dst (unexpected state — left untouched)"
+          conflicts=$((conflicts + 1))
+          ;;
+      esac
+    done <<EOF_FILES
+$files
+EOF_FILES
+
+    while IFS=$'\t' read -r e_type e_host e_rel e_path e_sha e_backup e_ts; do
+      [ "$e_type" = "extinstall" ] || continue
+      [ "$e_host" = "$host" ] || continue
+      if printf '%s\n' "$files" | grep -Fxq "$e_rel"; then
+        continue
+      fi
+      [ -n "$e_path" ] || continue
+      if [ ! -e "$e_path" ] && [ ! -L "$e_path" ]; then
+        if [ "$DRY" = 1 ]; then
+          say "  would drop the manifest entry for stale $e_path"
+        else
+          ext_manifest_drop "$host" "$e_rel"
+        fi
+        skipped=$((skipped + 1))
+        continue
+      fi
+      if [ -f "$e_path" ] && [ "$(file_hash "$e_path")" = "$e_sha" ]; then
+        if [ "$DRY" = 1 ]; then
+          say "  would remove stale $e_path (extension file installed by this installer)"
+        else
+          rm -f "$e_path"
+          say "  removed stale $e_path (extension file installed by this installer)"
+          ext_manifest_drop "$host" "$e_rel"
+        fi
+        removed=$((removed + 1))
+      else
+        say "  kept $e_path (stale source file differs from what this installer installed — left untouched)"
+        kept=$((kept + 1))
+      fi
+    done <<EOF_EXT_ENTRIES
+$(ext_manifest_entries)
+EOF_EXT_ENTRIES
+  done <<EOF_HOSTS
+$(ext_hosts)
+EOF_HOSTS
+}
+
+uninstall_extensions() {
+  local entries e_type e_host e_rel e_path e_sha e_backup e_ts kind hcur state_gone backup host dir
+  entries="$(ext_manifest_entries)"
+  [ -n "$entries" ] || return 0
+  say ""
+  say "extensions: removing only the extension copies this installer installed (manifest-recorded)"
+  say "manifest   : $EXT_MANIFEST"
+  while IFS=$'\t' read -r e_type e_host e_rel e_path e_sha e_backup e_ts; do
+    [ "$e_type" = "extinstall" ] || continue
+    [ -n "$e_path" ] || continue
+    backup="$e_backup"
+    [ -n "$backup" ] || backup="-"
+    kind="$(file_kind "$e_path")"
+    state_gone=0
+    case "$kind" in
+      absent)
+        say "  already absent $e_path"
+        state_gone=1
+        skipped=$((skipped + 1))
+        ;;
+      file)
+        hcur="$(file_hash "$e_path")"
+        if [ "$hcur" = "$e_sha" ]; then
+          if [ "$DRY" = 1 ]; then
+            say "  would remove $e_path (extension file installed by this installer)"
+          else
+            rm -f "$e_path"
+            say "  removed $e_path (extension file installed by this installer)"
+          fi
+          removed=$((removed + 1))
+          state_gone=1
+        else
+          say "  kept $e_path (content differs from what this installer installed — left untouched)"
+          say "        (recorded sha256 $(short_hash "$e_sha"), current $(short_hash "$hcur"))"
+          kept=$((kept + 1))
+        fi
+        ;;
+      *)
+        say "  kept $e_path (unexpected file type — left untouched)"
+        kept=$((kept + 1))
+        ;;
+    esac
+    if [ "$state_gone" = 1 ]; then
+      if [ "$backup" != "-" ] && [ -e "$backup" ]; then
+        if [ "$DRY" = 1 ]; then
+          say "  would restore $backup -> $e_path (backup retained)"
+        else
+          mkdir -p "$(dirname "$e_path")"
+          cp -pP "$backup" "$e_path"
+          say "  restored $e_path from $backup (backup retained)"
+        fi
+        restored=$((restored + 1))
+      fi
+      if [ "$DRY" = 1 ]; then
+        say "  would drop the extension manifest entry for $e_host/$e_rel"
+      else
+        ext_manifest_drop "$e_host" "$e_rel"
+      fi
+    fi
+  done <<EOF_EXT_ENTRIES
+$entries
+EOF_EXT_ENTRIES
+
+  while IFS=$'\t' read -r host dir; do
+    [ -n "$host" ] || continue
+    if [ -d "$dir" ] && [ -z "$(ls -A "$dir" 2>/dev/null)" ]; then
+      if [ "$DRY" = 1 ]; then
+        say "  would remove empty directory $dir"
+      else
+        rmdir "$dir" 2>/dev/null || true
+        say "  removed empty directory $dir"
+      fi
+    fi
+  done <<EOF_HOSTS
+$(ext_hosts)
+EOF_HOSTS
+}
+
+do_check_extensions() {
+  local files host dir rel src dst kind entry h src_h
+  local synced=0 missing=0 stale=0 foreign=0 unmanaged=0
+  local hs hm hstale hforeign hunmanaged
+  files="$(ext_source_files)"
+  say "extensions  : pi/rhizoma -> host extension dirs (opt-in: --extensions / --gentle-shell)"
+  if [ ! -d "$EXT_SRC" ]; then
+    say "  source     : $EXT_SRC (missing)"
+  else
+    say "  source     : $EXT_SRC (present, $(printf '%s\n' "$files" | grep -c .) files)"
+  fi
+  while IFS=$'\t' read -r host dir; do
+    [ -n "$host" ] || continue
+    hs=0; hm=0; hstale=0; hforeign=0; hunmanaged=0
+    if [ -z "$files" ]; then
+      say "  $host: $dir — missing source files"
+      continue
+    fi
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      src="$EXT_SRC/$rel"
+      dst="$dir/$rel"
+      entry="$(ext_manifest_entry "$host" "$rel")"
+      kind="$(file_kind "$dst")"
+      if [ "$kind" = "absent" ]; then
+        hm=$((hm + 1)); missing=$((missing + 1))
+      elif [ "$kind" = "file" ]; then
+        src_h="$(file_hash "$src")"
+        h="$(file_hash "$dst")"
+        if [ "$h" = "$src_h" ]; then
+          if [ -n "$entry" ] && [ "$(mfield "$entry" 4)" = "$dst" ] && [ "$(mfield "$entry" 5)" = "$h" ]; then
+            hs=$((hs + 1)); synced=$((synced + 1))
+          else
+            hunmanaged=$((hunmanaged + 1)); unmanaged=$((unmanaged + 1))
+          fi
+        else
+          if [ -n "$entry" ] && [ "$(mfield "$entry" 4)" = "$dst" ] && [ "$(mfield "$entry" 5)" = "$h" ]; then
+            hstale=$((hstale + 1)); stale=$((stale + 1))
+          else
+            hforeign=$((hforeign + 1)); foreign=$((foreign + 1))
+          fi
+        fi
+      else
+        hforeign=$((hforeign + 1)); foreign=$((foreign + 1))
+      fi
+    done <<EOF_FILES
+$files
+EOF_FILES
+    if [ "$hm" -eq "$(printf '%s\n' "$files" | grep -c .)" ]; then
+      printf '  %-12s: %s — not installed\n' "$host" "$dir"
+    elif [ "$hstale" -eq 0 ] && [ "$hforeign" -eq 0 ] && [ "$hunmanaged" -eq 0 ] && [ "$hm" -eq 0 ]; then
+      printf '  %-12s: %s — installed (in sync: %s files)\n' "$host" "$dir" "$hs"
+    else
+      printf '  %-12s: %s — DRIFT (synced=%s missing=%s stale=%s foreign=%s unmanaged=%s)\n' \
+        "$host" "$dir" "$hs" "$hm" "$hstale" "$hforeign" "$hunmanaged"
+    fi
+  done <<EOF_HOSTS
+$(ext_hosts)
+EOF_HOSTS
+  say "  files      : synced=$synced missing=$missing stale=$stale foreign=$foreign unmanaged=$unmanaged"
+  say "  manifest   : $EXT_MANIFEST ($( [ -f "$EXT_MANIFEST" ] && printf 'present' || printf 'absent' ))"
+}
+
+# --- the release build ---------------------------------------------------------
+
+build_release() {
+  if [ "$NO_BUILD" = 1 ]; then
+    say "build      : skipped (--no-build; installing the existing $RELEASE_DIR binaries)"
     return 0
   fi
   if [ "$DRY" = 1 ]; then
-    say "  would create launcher: $dst"
-    created=$((created + 1))
-    return 0
-  fi
-  mkdir -p "$LAUNCH_DIR"
-  write_launcher "$name" "$dst"
-  say "  launcher: created $dst"
-  created=$((created + 1))
-}
-
-uninstall_launcher() {
-  name="$1"
-  dst="$LAUNCH_DIR/$name"
-  if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
-    return 0
-  fi
-  if is_owned_launcher "$dst"; then
-    if [ "$DRY" = 1 ]; then
-      say "  would remove owned launcher: $dst"
-      removed=$((removed + 1))
+    if [ "$ONLINE" = 1 ]; then
+      say "build      : would run cargo build --release (--allow-online-fetch: one-time online fetch)"
     else
-      rm -f "$dst"
-      say "  removed launcher: $dst"
-      removed=$((removed + 1))
+      say "build      : would run cargo build --release --offline"
     fi
-  else
-    say "  launcher: kept $dst (foreign file — not managed by this installer)"
-    kept=$((kept + 1))
+    return 0
   fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "error: cargo not found on PATH — the Rust toolchain (MSRV 1.85) is required to build." >&2
+    echo "  Either install Rust (https://rustup.rs) and re-run this installer, or run it on a host" >&2
+    echo "  that already has target/release binaries and pass --no-build." >&2
+    echo "  Offline install details: $DOCS_README (section 'Offline install')." >&2
+    exit 1
+  fi
+  if [ "$ONLINE" = 1 ]; then
+    say "build      : cargo build --release (--allow-online-fetch: one-time cache population)"
+    if ! (cd "$REPO_ROOT" && cargo build --release); then
+      echo "error: cargo build --release failed." >&2
+      echo "  See $DOCS_README (section 'Offline install')." >&2
+      exit 1
+    fi
+    say "build      : done — the cargo cache is populated; later runs work offline again"
+    return 0
+  fi
+  say "build      : cargo build --release --offline"
+  if ! (cd "$REPO_ROOT" && cargo build --release --offline); then
+    echo "error: offline release build failed: 'cargo build --release --offline' did not succeed." >&2
+    echo "  The cargo registry cache (or a vendored directory) is missing or incomplete on this host." >&2
+    echo "  Fix, one of:" >&2
+    echo "    - populate the cache once: ./install.sh --allow-online-fetch" >&2
+    echo "    - vendor the crates on a connected host and build against the vendor dir" >&2
+    echo "    - or reuse an existing build: ./install.sh --no-build" >&2
+    echo "  Details: $DOCS_README (section 'Offline install')." >&2
+    exit 1
+  fi
+  say "build      : done (offline, committed Cargo.lock)"
 }
 
-# The settings path the shipped product resolves first (the chain of
-# pi/rhizoma/index.ts settingsPath() and rhiz CLI _default_settings_path):
-# RHIZOMA_SETTINGS > legacy SMART_RETRIEVAL_SETTINGS > rhizoma.json > the
-# legacy files. When nothing exists, the canonical default is the init target.
-resolve_settings_path() {
-  if [ -n "${RHIZOMA_SETTINGS:-}" ]; then
-    printf '%s' "$RHIZOMA_SETTINGS"
-    return 0
+# --- install -------------------------------------------------------------------
+
+plan_action() {
+  # Decide what to do with $PREFIX/$name without touching anything:
+  # create | replace-shim | replace-symlink | unchanged | chmod | update-own | conflict
+  local name="$1" src="$RELEASE_DIR/$name" dst="$PREFIX/$name" kind entry h
+  kind="$(file_kind "$dst")"
+  case "$kind" in
+    absent) printf 'create' ;;
+    python-shim) printf 'replace-shim' ;;
+    symlink)
+      if [ "$(readlink "$dst" 2>/dev/null || true)" = "$src" ]; then
+        printf 'unchanged'
+      else
+        printf 'replace-symlink'
+      fi
+      ;;
+    file)
+      if [ -f "$src" ] && cmp -s "$src" "$dst"; then
+        if [ -x "$dst" ]; then printf 'unchanged'; else printf 'chmod'; fi
+      else
+        entry="$(manifest_entry "$name")"
+        h="$(file_hash "$dst")"
+        if [ -n "$entry" ] && [ "$(mfield "$entry" 3)" = "$dst" ] && [ "$(mfield "$entry" 4)" = "$h" ]; then
+          printf 'update-own'
+        else
+          printf 'conflict'
+        fi
+      fi
+      ;;
+    *) printf 'conflict' ;;
+  esac
+}
+
+backup_existing() {
+  # Copy (never move) the existing file or symlink into a timestamped backup
+  # directory and print the backup path. Copying keeps a file that is about to
+  # be replaced, and preserves a symlink as a symlink.
+  local name="$1" src="$2" stamp dir dest
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  dir="$BACKUP_ROOT/$stamp"
+  if [ -e "$dir" ]; then dir="$BACKUP_ROOT/$stamp-$$"; fi
+  dest="$dir/$name"
+  mkdir -p "$dir"
+  cp -pP "$src" "$dest"
+  printf '%s' "$dest"
+}
+
+install_binary() {
+  # Atomic install: copy into a temp file in the target directory, make it
+  # executable, then rename over the destination.
+  local src="$1" dst="$2" tmp
+  mkdir -p "$(dirname "$dst")"
+  tmp="$dst.rhizoma-tmp.$$"
+  if ! cp "$src" "$tmp"; then
+    rm -f "$tmp"
+    return 1
   fi
-  if [ -n "${SMART_RETRIEVAL_SETTINGS:-}" ]; then
-    printf '%s' "$SMART_RETRIEVAL_SETTINGS"
-    return 0
+  if ! chmod 755 "$tmp"; then
+    rm -f "$tmp"
+    return 1
   fi
-  if [ -f "$SETTINGS" ]; then
-    printf '%s' "$SETTINGS"
-    return 0
+  mv -f "$tmp" "$dst"
+}
+
+do_install() {
+  say "installer  : Rust distribution (rhiz + jai-ctx)"
+  say "repository : $REPO_ROOT"
+  say "prefix     : $PREFIX"
+  say "release dir: $RELEASE_DIR"
+  say "manifest   : $MANIFEST"
+  say ""
+
+  build_release
+
+  # The binaries must exist before anything in the prefix is touched.
+  local name src dst kind action entry mpath msha mbackup h version backup
+  local missing=""
+  for name in $BINARIES; do
+    [ -f "$RELEASE_DIR/$name" ] || missing="$missing $name"
+  done
+  if [ -n "$missing" ]; then
+    if [ "$DRY" = 1 ] && [ "$NO_BUILD" = 0 ]; then
+      say "  note: release binaries not built yet:$missing (the build step would produce them)"
+    else
+      echo "error: release binary missing:$missing in $RELEASE_DIR" >&2
+      echo "  Build them first: cargo build --release --offline (or ./install.sh without --no-build)." >&2
+      echo "  Details: $DOCS_README (section 'Offline install')." >&2
+      exit 1
+    fi
   fi
-  for legacy in "$PI_HOME/jai-context-retrieval.json" "$PI_HOME/smart-retrieval.json"; do
-    if [ -f "$legacy" ]; then
-      printf '%s' "$legacy"
-      return 0
+
+  # Pre-flight: classify every destination before changing anything, so a
+  # conflict leaves the whole prefix byte-identical.
+  local conflict_list=""
+  for name in $BINARIES; do
+    action="$(plan_action "$name")"
+    if [ "$action" = "conflict" ]; then
+      conflict_list="$conflict_list $name"
     fi
   done
-  printf '%s' "$SETTINGS"
+  if [ -n "$conflict_list" ]; then
+    for name in $conflict_list; do
+      say "  conflict $PREFIX/$name (exists, is not a Python shim and is not recorded as installed by this installer — left untouched)"
+      conflicts=$((conflicts + 1))
+    done
+    say "  no file was changed: a foreign file sits at an install path (move it away or use --prefix)"
+    summary
+    exit 1
+  fi
+
+  if [ "$EXT" = 1 ]; then
+    ext_preflight
+  fi
+
+  say "install: $PREFIX"
+  version="$(package_version)"
+  for name in $BINARIES; do
+    src="$RELEASE_DIR/$name"
+    dst="$PREFIX/$name"
+    action="$(plan_action "$name")"
+    entry="$(manifest_entry "$name")"
+    mbackup="-"
+    if [ -n "$entry" ]; then
+      mbackup="$(mfield "$entry" 6)"
+      [ -n "$mbackup" ] || mbackup="-"
+    fi
+    case "$action" in
+      create)
+        if [ "$DRY" = 1 ]; then
+          say "  would create $dst (Rust binary $name, version $version, from $src)"
+        else
+          if ! install_binary "$src" "$dst"; then
+            echo "error: could not install $dst from $src" >&2
+            exit 1
+          fi
+          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$version" "$mbackup"
+          say "  created $dst (Rust binary $name, version $version, from $src)"
+        fi
+        created=$((created + 1))
+        ;;
+      replace-shim|replace-symlink)
+        kind="$(file_kind "$dst")"
+        if [ "$DRY" = 1 ]; then
+          say "  would back up the existing $kind $dst into $BACKUP_ROOT/<timestamp>/$name"
+          say "  would update $dst -> Rust binary $name (version $version)"
+        else
+          if ! backup="$(backup_existing "$name" "$dst")"; then
+            echo "error: could not back up $dst before replacing it; nothing was changed" >&2
+            exit 1
+          fi
+          if ! install_binary "$src" "$dst"; then
+            echo "error: could not install $dst from $src" >&2
+            exit 1
+          fi
+          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$version" "$backup"
+          say "  backed-up $dst -> $backup"
+          say "  updated $dst (Rust binary $name, version $version; the previous $kind is kept in the backup)"
+        fi
+        backed_up=$((backed_up + 1))
+        updated=$((updated + 1))
+        ;;
+      unchanged)
+        kind="$(file_kind "$dst")"
+        if [ "$DRY" = 1 ]; then
+          say "  would keep $dst (unchanged: already the Rust binary $name, version $version)"
+        else
+          say "  unchanged $dst (Rust binary $name, version $version)"
+        fi
+        unchanged=$((unchanged + 1))
+        if [ "$kind" = "file" ]; then
+          h="$(file_hash "$dst")"
+        else
+          h="$(file_hash "$src")"
+        fi
+        # Adopt into the manifest when the record is missing, stale or moved,
+        # keeping any shim backup already recorded for this name.
+        if [ -z "$entry" ] || [ "$(mfield "$entry" 3)" != "$dst" ] \
+          || [ "$(mfield "$entry" 4)" != "$h" ] || [ "$(mfield "$entry" 5)" != "$version" ]; then
+          if [ "$DRY" != 1 ]; then
+            manifest_put "$name" "$dst" "$h" "$version" "$mbackup"
+          fi
+        fi
+        ;;
+      chmod)
+        if [ "$DRY" = 1 ]; then
+          say "  would make $dst executable (unchanged content: Rust binary $name, version $version)"
+        else
+          chmod 755 "$dst"
+          h="$(file_hash "$dst")"
+          manifest_put "$name" "$dst" "$h" "$version" "$mbackup"
+          say "  updated $dst (made executable; Rust binary $name, version $version)"
+        fi
+        updated=$((updated + 1))
+        ;;
+      update-own)
+        if [ "$DRY" = 1 ]; then
+          say "  would update $dst (previous Rust binary of this installer -> version $version)"
+        else
+          if ! install_binary "$src" "$dst"; then
+            echo "error: could not install $dst from $src" >&2
+            exit 1
+          fi
+          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$version" "$mbackup"
+          say "  updated $dst (Rust binary $name, version $version)"
+        fi
+        updated=$((updated + 1))
+        ;;
+      *)
+        say "  conflict $dst (unexpected state — left untouched)"
+        conflicts=$((conflicts + 1))
+        ;;
+    esac
+  done
+
+  if [ "$EXT" = 1 ]; then
+    sync_extensions
+  fi
+
+  summary
+  if [ "$conflicts" -gt 0 ] || [ "$failures" -gt 0 ]; then
+    exit 1
+  fi
+  if [ "$EXT" = 1 ]; then
+    say ""
+    say "done. The Rust binaries are installed in $PREFIX and the extension is synced to:"
+    say "  - $HOME/.pi/agent/extensions/rhizoma"
+    say "  - $HOME/.gentle-shell/agent/extensions/rhizoma"
+    say "User settings ($HOME/.pi/agent/*.json), agent skills, the Engram DB and Gaia"
+    say "state were neither read nor modified by this installer."
+    say "rhizoma-mcp is not installed by this installer: place target/release/rhizoma-mcp"
+    say "on PATH (for example ~/.local/bin/rhizoma-mcp) or set mcpBinary in settings."
+  else
+    say ""
+    say "done. The Rust binaries are installed in $PREFIX."
+    say "The Python system is untouched and still available: settings, Pi/Gentle Shell"
+    say "extensions, agent skills, the Engram DB, Gaia state and $REPO_ROOT/src were"
+    say "neither read nor modified by this installer."
+  fi
+  say ""
+  say "Next:"
+  say "  - if $PREFIX is not on your PATH, add it"
+  say "  - report the installed state at any time with: $0 --check"
+  say "  - undo just this install (restores the Python shims) with: $0 --uninstall"
+  say "  - Portable: no root needed; doc: $DOCS_README"
 }
 
 # --- uninstall -----------------------------------------------------------------
 
-if [ "$UNINSTALL" = 1 ]; then
-  say "uninstall: removing the installed extension, the installed skill copies and the owned CLI launchers"
-  say "  extension dir : $EXT_DST"
-  run rm -rf "$EXT_DST"
-  # Remove only the installed skill copies this installer owns: the directory
-  # names of the repository's skills. Unrelated skills are never touched.
-  removed_skills=0
-  for skill in "$AGENTS_SKILLS"/*/; do
-    [ -d "$skill" ] || continue
-    [ -f "$skill/SKILL.md" ] || continue
-    name="$(basename "$skill")"
-    dst="$USER_SKILLS/$name"
-    if [ -d "$dst" ]; then
-      say "  installed skill : $dst"
-      run rm -rf "$dst"
-      removed=$((removed + 1))
-      removed_skills=$((removed_skills + 1))
-    fi
-  done
-  say "  installed skills removed: $removed_skills"
-  # The launchers: only the marker-detected ones are ours; a foreign file at a
-  # launcher path is kept, exactly as the extension and skills are kept.
-  say "  CLI launchers : $LAUNCH_DIR"
-  for name in $LAUNCHER_NAMES; do
-    uninstall_launcher "$name"
-  done
-  report_legacy_dirs
-  say "kept $SETTINGS (your settings file; delete it yourself if you want it gone)"
-  say "kept $AGENTS_SKILLS (the repository skills — source material, never deleted)"
-  say "kept unrelated skills under $USER_SKILLS"
-  summary
-  exit 0
-fi
-
-# --- install ---------------------------------------------------------------------
-
-say "repository : $REPO_ROOT"
-say "pi home    : $PI_HOME"
-say "extension  : $EXT_DST"
-say "settings   : $SETTINGS"
-say "user skills: $USER_SKILLS"
-say "launchers  : $LAUNCH_DIR"
-
-say ""
-say "1/7 installing the agent skills (.agents/skills/ -> $USER_SKILLS/)"
-# The repository skills are local, git-ignored material (.agents/* is ignored),
-# so a fresh host has none until this step copies them. An installed copy that
-# already matches the repository copy is left untouched (unchanged); a missing
-# or drifting one is replaced cleanly: the previous installed dir is removed
-# (only inside $USER_SKILLS, never inside the repository) and the repo version
-# copied recursively, so files the repo copy no longer has cannot survive.
-installed_skills=0
-for skill in "$AGENTS_SKILLS"/*/; do
-  [ -d "$skill" ] || continue
-  [ -f "$skill/SKILL.md" ] || continue
-  src="${skill%/}"
-  name="$(basename "$src")"
-  dst="$USER_SKILLS/$name"
-  files="$(find "$src" -type f | wc -l | tr -d ' ')"
-  if [ "$DRY" = 1 ]; then
-    if [ -d "$dst" ] && diff -rq "$src" "$dst" >/dev/null 2>&1; then
-      say "  would keep skill '$name': $dst already matches the repository copy"
-    else
-      say "  would install skill '$name' ($files files): $src -> $dst"
-    fi
-    installed_skills=$((installed_skills + 1))
-    continue
+do_uninstall() {
+  say "uninstall: removes only the Rust binaries this installer installed (manifest-recorded);"
+  say "           everything else — Python shims (restored), settings, extensions, skills,"
+  say "           Engram DB, Gaia state, Rust stores, Python source — is kept"
+  if [ "$PREFIX_FLAG" = 1 ]; then
+    say "  note: --uninstall acts on the paths recorded in $MANIFEST (it does not need --prefix)"
   fi
-  if [ -d "$dst" ] && diff -rq "$src" "$dst" >/dev/null 2>&1; then
-    say "  unchanged skill '$name' ($dst)"
-    unchanged=$((unchanged + 1))
-  else
-    if [ -d "$dst" ]; then action="updated"; else action="created"; fi
-    mkdir -p "$USER_SKILLS"
-    [ ! -d "$dst" ] || rm -rf "$dst"
-    cp -R "$src" "$dst"
-    say "  $action skill '$name' ($files files): $dst"
-    if [ "$action" = "created" ]; then
-      created=$((created + 1))
-    else
-      updated=$((updated + 1))
-    fi
-  fi
-  installed_skills=$((installed_skills + 1))
-done
-say "  skills installed: $installed_skills"
+  say "manifest   : $MANIFEST"
+  say ""
 
-say ""
-say "2/7 installing the extension files (clean over a previous copy)"
-if [ -d "$EXT_DST" ]; then
-  # Stale material of a previous installed copy: everything in the extension dir
-  # that is not in the current manifest (index.ts, settings.example.json,
-  # README.md, and the optional local-only scripts/nan_api_key.sh helper). The
-  # live settings.json, the scripts/ local material and hidden files are never
-  # touched.
-  for entry in "$EXT_DST"/*; do
-    [ -e "$entry" ] || continue
-    name="$(basename "$entry")"
-    case "$name" in
-      index.ts|settings.example.json|README.md|settings.json|scripts) continue ;;
+  local name entry dst sha backup kind h symlink_target state_gone
+  for name in $BINARIES; do
+    entry="$(manifest_entry "$name")"
+    if [ -z "$entry" ]; then
+      dst="$PREFIX/$name"
+      if [ -e "$dst" ] || [ -L "$dst" ]; then
+        say "  kept $dst (not installed by this installer: no manifest entry — left untouched)"
+        kept=$((kept + 1))
+      else
+        say "  nothing to remove for '$name' (no manifest entry, no file at $dst)"
+        skipped=$((skipped + 1))
+      fi
+      continue
+    fi
+    dst="$(mfield "$entry" 3)"
+    sha="$(mfield "$entry" 4)"
+    backup="$(mfield "$entry" 6)"
+    [ -n "$backup" ] || backup="-"
+    kind="$(file_kind "$dst")"
+
+    case "$kind" in
+      absent)
+        say "  already absent $dst"
+        state_gone=1
+        ;;
+      python-shim)
+        # The Python shim is back in place (restored by hand or by an earlier
+        # uninstall): keep it and forget the record so a re-run is clean.
+        say "  kept $dst (Python shim, not a Rust binary)"
+        kept=$((kept + 1))
+        state_gone=1
+        ;;
+      symlink)
+        symlink_target="$(readlink "$dst" 2>/dev/null || true)"
+        case "$symlink_target" in
+          "$RELEASE_DIR"/*)
+            if [ "$DRY" = 1 ]; then
+              say "  would remove symlink $dst -> $symlink_target"
+            else
+              rm -f "$dst"
+              say "  removed symlink $dst -> $symlink_target"
+            fi
+            removed=$((removed + 1))
+            state_gone=1
+            ;;
+          *)
+            say "  kept $dst (symlink -> ${symlink_target:-?} does not point at $RELEASE_DIR — not this installer's)"
+            kept=$((kept + 1))
+            state_gone=0
+            ;;
+        esac
+        ;;
+      file)
+        h="$(file_hash "$dst")"
+        if [ "$h" = "$sha" ]; then
+          if [ "$DRY" = 1 ]; then
+            say "  would remove $dst (Rust binary installed by this installer)"
+          else
+            rm -f "$dst"
+            say "  removed $dst (Rust binary installed by this installer)"
+          fi
+          removed=$((removed + 1))
+          state_gone=1
+        else
+          say "  kept $dst (content differs from what this installer installed — left untouched)"
+          say "        (recorded sha256 $(short_hash "$sha"), current $(short_hash "$h"))"
+          kept=$((kept + 1))
+          state_gone=0
+        fi
+        ;;
+      *)
+        say "  kept $dst (unexpected file type — left untouched)"
+        kept=$((kept + 1))
+        state_gone=0
+        ;;
     esac
-    if [ "$DRY" = 1 ]; then
-      say "  would remove stale: $name"
-    else
-      rm -rf "$entry"
-      say "  removed $name (stale material of a previous installed copy)"
-      removed=$((removed + 1))
+
+    if [ "$state_gone" = 1 ]; then
+      if [ "$backup" != "-" ] && [ -e "$backup" ]; then
+        if [ "$DRY" = 1 ]; then
+          say "  would restore $backup -> $dst (backup retained)"
+        else
+          mkdir -p "$(dirname "$dst")"
+          cp -pP "$backup" "$dst"
+          say "  restored $dst from $backup (backup retained)"
+        fi
+        restored=$((restored + 1))
+      fi
+      if [ "$DRY" = 1 ]; then
+        say "  would drop the manifest entry for '$name'"
+      else
+        manifest_drop "$name"
+      fi
     fi
   done
-else
-  if [ "$DRY" = 1 ]; then
-    say "  would create extension dir: $EXT_DST"
-  else
-    mkdir -p "$EXT_DST"
-    say "  created extension dir: $EXT_DST"
-    created=$((created + 1))
-  fi
-fi
-for f in index.ts settings.example.json README.md; do
-  src="$REPO_ROOT/pi/rhizoma/$f"
-  dst="$EXT_DST/$f"
-  if [ "$DRY" = 1 ]; then
-    if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
-      say "  would keep $f (unchanged)"
-    else
-      say "  would copy $f -> $dst"
-    fi
-    continue
-  fi
-  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
-    say "  unchanged $f"
-    unchanged=$((unchanged + 1))
-  else
-    if [ -f "$dst" ]; then action="updated"; else action="created"; fi
-    cp "$src" "$dst"
-    say "  $action $f"
-    if [ "$action" = "created" ]; then
-      created=$((created + 1))
-    else
-      updated=$((updated + 1))
-    fi
-  fi
-done
-# Key helper: the extension resolves it at <ext>/scripts (installed) or repo
-# scripts/, and the helper is local-only material (scripts/ is git-ignored, like
-# .agents/ by owner decision): a clone from GitHub ships none, so the copy is
-# conditional and an absent helper is reported skipped, never a failure. The
-# keyless loopback provider (Jai inference / omlx) needs no key at all, and the
-# helper only exists for a remote keyed provider.
-src_helper="$REPO_ROOT/scripts/nan_api_key.sh"
-dst_helper="$EXT_DST/scripts/nan_api_key.sh"
-if [ ! -f "$src_helper" ]; then
-  if [ "$DRY" = 1 ]; then
-    say "  would skip scripts/nan_api_key.sh (local-only material, not present in this copy)"
-  else
-    say "  skipped scripts/nan_api_key.sh (local-only material, not present in this copy)"
-    skipped=$((skipped + 1))
-  fi
-elif [ "$DRY" = 1 ]; then
-  say "  would copy scripts/nan_api_key.sh -> $dst_helper"
-else
-  mkdir -p "$EXT_DST/scripts"
-  if [ -f "$dst_helper" ] && cmp -s "$src_helper" "$dst_helper"; then
-    say "  unchanged scripts/nan_api_key.sh"
-    unchanged=$((unchanged + 1))
-  else
-    if [ -f "$dst_helper" ]; then action="updated"; else action="created"; fi
-    cp "$src_helper" "$dst_helper"
-    say "  $action scripts/nan_api_key.sh"
-    if [ "$action" = "created" ]; then
-      created=$((created + 1))
-    else
-      updated=$((updated + 1))
-    fi
-  fi
-  chmod +x "$dst_helper"
-fi
-report_legacy_dirs
 
-say ""
-say "3/7 writing settings (never overwriting an existing file)"
-# Migration chain (S4): the pre-rename settings files keep their config. The
-# first one that exists is migrated to the new rhizoma.json with its repoRoot
-# refreshed, so an existing install keeps its own configuration instead of
-# silently falling back to shipped defaults. The extension prefers the new
-# file and only reads the legacy ones when the new is absent, so without this
-# migration an existing config would be ignored.
-LEGACY_SETTINGS=""
-for candidate in "$PI_HOME/jai-context-retrieval.json" "$PI_HOME/smart-retrieval.json"; do
-  if [ -f "$candidate" ]; then LEGACY_SETTINGS="$candidate"; break; fi
-done
-if [ -f "$SETTINGS" ]; then
-  if [ "$DRY" = 1 ]; then
-    say "  would keep $SETTINGS (never overwriting an existing file)"
-  else
-    say "  kept $SETTINGS"
-    kept=$((kept + 1))
+  local had_ext=0
+  if [ -n "$(ext_manifest_entries)" ]; then
+    had_ext=1
   fi
-elif [ -n "$LEGACY_SETTINGS" ]; then
-  # Migrate the pre-rename settings file so an existing install keeps its own
-  # configuration instead of silently falling back to shipped defaults.
-  if [ "$DRY" = 1 ]; then
-    say "  would migrate $LEGACY_SETTINGS -> $SETTINGS (repoRoot=$REPO_ROOT)"
-  else
-    "$PYTHON" - "$LEGACY_SETTINGS" "$SETTINGS" "$REPO_ROOT" <<'PY'
-import json, sys
-src, dst, root = sys.argv[1], sys.argv[2], sys.argv[3]
-data = json.load(open(src, encoding="utf-8"))
-data["repoRoot"] = root
-with open(dst, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, indent=2)
-    fh.write("\n")
-PY
-    say "  created $SETTINGS (migrated from $LEGACY_SETTINGS, existing config preserved)"
-    created=$((created + 1))
-    say "  kept $LEGACY_SETTINGS (pre-rename file, left in place)"
-    kept=$((kept + 1))
-  fi
-else
-  # repoRoot is mandatory for a copied install: a copy has no relative route home.
-  if [ "$DRY" = 1 ]; then
-    say "  would write $SETTINGS with repoRoot=$REPO_ROOT"
-  else
-    "$PYTHON" - "$REPO_ROOT/pi/rhizoma/settings.example.json" "$SETTINGS" "$REPO_ROOT" <<'PY'
-import json, sys
-src, dst, root = sys.argv[1], sys.argv[2], sys.argv[3]
-data = json.load(open(src, encoding="utf-8"))
-data["repoRoot"] = root
-with open(dst, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, indent=2)
-    fh.write("\n")
-PY
-    say "  created $SETTINGS (repoRoot=$REPO_ROOT)"
-    created=$((created + 1))
-  fi
-fi
+  uninstall_extensions
 
-say ""
-say "4/7 validating the settings against the real schema"
-if [ "$DRY" = 1 ]; then
-  say "  would run: settings_bridge.py $SETTINGS"
-else
-  if ! "$PYTHON" "$REPO_ROOT/tools/settings/settings_bridge.py" "$SETTINGS" >/dev/null; then
-    echo "error: settings failed validation (see message above)" >&2
+  say ""
+  say "kept user state (never touched by this installer):"
+  say "  settings    : $HOME/.pi/agent/rhizoma.json"
+  if [ "$had_ext" = 1 ]; then
+    say "  extensions  : $HOME/.pi/agent/extensions/rhizoma (installer-owned copies removed above; foreign files kept)"
+  else
+    say "  extensions  : $HOME/.pi/agent/extensions/rhizoma"
+  fi
+  say "  skills      : $HOME/.agents/skills"
+  say "  Engram DB   : $HOME/.engram/engram.db"
+  say "  Gaia state  : $HOME/.local/share/rhizoma"
+  say "  Rust stores : $DATA_HOME/rhizoma2"
+  say "  Python src  : $REPO_ROOT/src"
+  say "  shim backups: $BACKUP_ROOT (retained; delete it yourself if unwanted)"
+  summary
+  if [ "$conflicts" -gt 0 ] || [ "$failures" -gt 0 ]; then
     exit 1
   fi
-  say "  valid"
-fi
+  exit 0
+}
 
-say ""
-say "5/7 installing the CLI launchers ($LAUNCH_DIR)"
-for name in $LAUNCHER_NAMES; do
-  install_launcher "$name"
-done
+# --- check ---------------------------------------------------------------------
 
-say ""
-say "6/7 local-first bootstrap (settings chain, rhiz init when missing, rhiz doctor)"
-# Resolve the settings path from the shipped chain, then: an existing file is
-# kept byte-identical (never touched), a missing one is written by the shipped
-# `rhiz init` (local-first: both endpoints on loopback), and a malformed one is
-# refused loudly without being modified. The bootstrap runs before the smoke
-# call so a malformed settings file is reported cleanly, never through a
-# traceback from a later step.
-resolved="$(resolve_settings_path)"
-if [ -f "$resolved" ]; then
-  if ! "$PYTHON" -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$resolved" >/dev/null 2>&1; then
-    say "  error: settings: malformed $resolved — left untouched"
-    echo "error: settings: malformed $resolved — left untouched; fix or remove it manually" >&2
-    exit 1
-  fi
-  if [ "$DRY" = 1 ]; then
-    say "  settings: kept $resolved (dry run: verified parseable; never modified)"
+do_check() {
+  say "check: report only — nothing is built, installed, modified or removed"
+  say "repository  : $REPO_ROOT"
+  say "prefix      : $PREFIX"
+  say "release dir : $RELEASE_DIR"
+  if [ -f "$MANIFEST" ]; then
+    say "manifest    : $MANIFEST (present)"
   else
-    say "  settings: kept $resolved"
+    say "manifest    : $MANIFEST (absent — nothing recorded as installed by this installer)"
   fi
-  kept=$((kept + 1))
-else
-  if [ "$DRY" = 1 ]; then
-    say "  would run: rhiz init --path $resolved (local-first bootstrap)"
-  else
-    if ! PYTHONPATH="$REPO_ROOT/src" "$PYTHON" -m rhizoma_cli init --path "$resolved" >/dev/null; then
-      echo "error: rhiz init failed for $resolved" >&2
-      exit 1
+  local rv pv name dst src kind entry msha mversion h build_h build_state
+  local present=0 rust=0 shims=0 foreign=0 missing=0 version desc
+  rv="$(package_version)"
+  pv="$(python_suite_version)"
+  say "versions    : Rust rhizoma-cli $rv (rhizoma-cli/Cargo.toml); Python suite $pv (pyproject.toml)"
+  say ""
+  for name in $BINARIES; do
+    dst="$PREFIX/$name"
+    src="$RELEASE_DIR/$name"
+    kind="$(file_kind "$dst")"
+    entry="$(manifest_entry "$name")"
+    msha=""; mversion=""
+    if [ -n "$entry" ]; then
+      msha="$(mfield "$entry" 4)"
+      mversion="$(mfield "$entry" 5)"
     fi
-    say "  settings: created $resolved (rhiz init, local-first)"
-    created=$((created + 1))
-  fi
-fi
-if [ "$DRY" = 1 ]; then
-  say "  would run: rhiz doctor --no-probe"
-else
-  doc_rc=0
-  doc_json="$(PYTHONPATH="$REPO_ROOT/src" "$PYTHON" -m rhizoma_cli doctor --no-probe 2>/dev/null)" || doc_rc=$?
-  if [ "$doc_rc" = 0 ]; then
-    doc_report="$("$PYTHON" - "$doc_json" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-issues = doc.get("issues") or []
-print(f"ok={str(bool(doc.get('ok'))).lower()}, issues={len(issues)}")
-for issue in issues:
-    print(f"    issue: {issue}")
-PY
-)"
-    say "  doctor: $doc_report"
-  else
-    say "  doctor: failed (rhiz doctor exit $doc_rc — run 'rhiz doctor --no-probe' for the report)"
-    failures=$((failures + 1))
-  fi
-fi
+    h="$(file_hash "$dst")"
+    build_h="$(file_hash "$src")"
+    if [ "$build_h" = "absent" ]; then
+      build_state="absent"
+    elif [ "$build_h" = "$h" ]; then
+      build_state="present, matches the installed file"
+    else
+      build_state="present, differs from the installed file"
+    fi
+    case "$kind" in
+      absent)
+        missing=$((missing + 1))
+        version="none"
+        desc="missing"
+        ;;
+      python-shim)
+        shims=$((shims + 1))
+        present=$((present + 1))
+        version="$pv"
+        desc="kind=python-shim (the Python suite launcher; still available)"
+        ;;
+      symlink)
+        present=$((present + 1))
+        version="unknown"
+        case "$(readlink "$dst" 2>/dev/null || true)" in
+          "$RELEASE_DIR"/*) rust=$((rust + 1)); desc="kind=symlink -> $(readlink "$dst") (Rust binary)" ;;
+          *) foreign=$((foreign + 1)); desc="kind=symlink -> $(readlink "$dst" 2>/dev/null || printf '?') (foreign)" ;;
+        esac
+        ;;
+      file)
+        present=$((present + 1))
+        if [ -n "$msha" ] && [ "$msha" = "$h" ]; then
+          rust=$((rust + 1))
+          version="$mversion"
+          desc="kind=rust-binary (installed by this installer)"
+        elif [ "$build_h" != "absent" ] && [ "$build_h" = "$h" ]; then
+          rust=$((rust + 1))
+          version="$rv"
+          desc="kind=rust-binary (matches the current release build)"
+        else
+          foreign=$((foreign + 1))
+          version="unknown"
+          desc="kind=file (not a Python shim and not recorded by this installer)"
+        fi
+        ;;
+      *)
+        foreign=$((foreign + 1))
+        present=$((present + 1))
+        version="unknown"
+        desc="kind=other (unexpected file type)"
+        ;;
+    esac
+    printf '  %-8s %s\n' "$name:" "$dst"
+    printf '           %s, version=%s, sha256=%s\n' "$desc" "$version" "$(short_hash "$h")"
+    printf '           release build: %s (sha256=%s)\n' "$build_state" "$(short_hash "$build_h")"
+  done
+  say ""
+  say "summary: present=$present rust=$rust shims=$shims foreign=$foreign missing=$missing manifest=$( [ -f "$MANIFEST" ] && printf 'present' || printf 'absent' ) conflicts=$conflicts"
+  say ""
+  do_check_extensions
+  exit 0
+}
 
-say ""
-say "7/7 end-to-end smoke test (one real call, no Pi needed)"
-if [ "$DRY" = 1 ]; then
-  say "  would run: settings_bridge.py $SETTINGS --call smart_search"
-else
-  out="$("$PYTHON" "$REPO_ROOT/tools/settings/settings_bridge.py" "$SETTINGS" \
-        --call smart_search --args '{"query":"smoke test","keyword_results":[{"id":1,"title":"t","content":"c","keyword_score":1.0}]}')"
-  case "$out" in
-    *"hybrid_score"*) say "  ok: returned a ranked result with the full contract" ;;
-    *) echo "error: unexpected output: $out" >&2; exit 1 ;;
-  esac
-fi
+# --- dispatch ------------------------------------------------------------------
 
-summary
-if [ "$conflicts" -gt 0 ] || [ "$failures" -gt 0 ]; then
-  exit 1
+if [ "$CHECK" = 1 ]; then
+  do_check
 fi
-
-say ""
-say "done."
-say ""
-say "Next: reload the Pi session (new tools appear without reinstalling). Then:"
-say "  - the tools are 'smart_search' and 'find_related' (transport=native)"
-if [ "$installed_skills" -gt 0 ]; then
-  say "  - the skills are installed under $USER_SKILLS (a session reload picks them up)"
-else
-  say "  - no agent skills were installed: .agents/skills/ is local-only material and this copy ships none"
+if [ "$UNINSTALL" = 1 ]; then
+  do_uninstall
 fi
-say "  - the CLI is $LAUNCH_DIR/rhiz (legacy alias jai-ctx); if that dir is not on"
-say "    your PATH, add it, or set RHIZOMA_PYTHON to point the launchers at your Python"
-say "  - to switch to the MCP route, set \"transport\": \"mcp\" in $SETTINGS"
-say "  - to use a remote keyed provider, keep the local scripts/nan_api_key.sh helper (scripts/ is local-only material, never committed); the default loopback Jai inference needs no key"
-say "  - to turn the plugin off without uninstalling, set \"enabled\": false"
-say "  - to undo: $0 --uninstall"
+do_install

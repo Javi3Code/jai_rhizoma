@@ -1,0 +1,17 @@
+[package]
+name = "rhizoma-intelligence"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rhizoma-domain = { path = "../rhizoma-domain" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints.cargo]
+unused_dependencies = "allow"

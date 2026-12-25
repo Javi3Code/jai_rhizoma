@@ -1,376 +1,314 @@
 /**
- * rhizoma — Pi extension.
+ * rhizoma — Rust-era Pi / Gentle Shell extension.
  *
- * Exposes `smart_search`, `find_related` and `build_context` to Pi / Gentle
- * Shell, configured by a single settings file. Composition, not duplication:
- * retrieval, fusion, providers and tiering all live in `src/`, and this file
- * only decides how the capability is reached.
+ * Registers the Rust `rhizoma-mcp` binary as the MCP server `rhizoma`, so the
+ * host sees `mcp__rhizoma__*` for the six frozen tools (`smart_search`,
+ * `find_related`, `build_context`, `prospective_due`, `transactive_who_knows`,
+ * `schema_derive`). There is no Python dependency, no Python shim and no
+ * settings bridge: the Rust binary speaks JSON-RPC over stdio and reads the
+ * same Rhizoma settings chain (`RHIZOMA_*` > legacy env > workspace
+ * `.rhizoma.json` > global settings file).
  *
- * Three activation questions this answers explicitly:
- *   - `enabled`   master switch. When false, nothing is registered at all.
- *   - `transport` which route is used: native tools, or the MCP server. Never
- *                 both, because registering both exposes the same capability
- *                 twice (`smart_search` and `mcp__rhizoma__smart_search`)
- *                 and invites the model to call whichever it notices first.
- *   - `enableSmartSearch` / `enableFindRelated` which tools are loaded at all.
- *                 Both default to on; `false` removes that one tool from the
- *                 native registration, and the MCP server applies the same two
- *                 switches to its own `tools/list`.
- *
- * `build_context` (T15 / audit S6) has no switch and is always loaded, on both
- * transports: the two tool switches above cannot hide it.
+ * The settings file is user state: `~/.pi/agent/rhizoma.json` when present,
+ * else the legacy files in the same chain, else the bundled
+ * `settings.example.json`. Credentials never belong in it — a
+ * credential-shaped key or URL userinfo stops the extension from loading.
  */
 
-import { execSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Type } from "typebox";
 
-/** Resolve NaN API key via the local helper script (no external tool exposure in this file). */
-function resolveNanKey(env: Record<string, string>): string | null {
-  if ("NAN_API_KEY" in env) return env["NAN_API_KEY"];
-
-  // Repo layout: pi/rhizoma/../../scripts; installed layout: <ext>/scripts.
-  const scriptPath = [
-    path.join(HERE, "..", "..", "scripts", "nan_api_key.sh"),
-    path.join(HERE, "scripts", "nan_api_key.sh"),
-  ].find((p) => existsSync(p));
-  if (!scriptPath) return null;
-
-  try {
-    const output = execSync(`"${scriptPath}"`, { encoding: "utf8" }).trim();
-    return output || null;
-  } catch {
-    return null;
-  }
-}
-
-/** Extend the spawn env so every Python subprocess sees NAN_API_KEY. */
-function extendEnv(env: Record<string, string>): void {
-  const key = resolveNanKey(env);
-  if (key) env["NAN_API_KEY"] = key;
-}
-
-/** Directory of this extension, so nothing depends on the caller's cwd. */
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const AGENT_DIR = path.join(process.env.HOME ?? "~", ".pi", "agent");
+const HOME = process.env.HOME || os.homedir();
+const AGENT_DIR = path.join(HOME, ".pi", "agent");
 const USER_SETTINGS = path.join(AGENT_DIR, "rhizoma.json");
-/** Legacy settings file from the jai-context-retrieval rename. settingsPath()
- *  reads this only when the new `rhizoma.json` is absent, so an install that
- *  never migrated keeps working (S4). */
 const LEGACY_JAI_CONTEXT_SETTINGS = path.join(AGENT_DIR, "jai-context-retrieval.json");
-/** Legacy settings file from the pre-rename smart-retrieval era. Read only
- *  when both newer files are absent, for the same reason. */
 const LEGACY_SMART_RETRIEVAL_SETTINGS = path.join(AGENT_DIR, "smart-retrieval.json");
 const BUNDLED_SETTINGS = path.join(HERE, "settings.example.json");
+const DEFAULT_LOCAL_STORE = "~/.local/share/rhizoma2/store.sqlite3";
+const EXPOSURES = ["direct", "codemode", "deferred", "hidden"] as const;
+
+type Exposure = (typeof EXPOSURES)[number];
 
 type Settings = {
   enabled: boolean;
-  transport: "native" | "mcp";
-  reviewMode: boolean | null;
-  /** Absolute path to this repository. Required when the extension is copied
-   *  rather than symlinked, because a copy has no relative route back. */
+  mcpBinary: string;
+  mcpArgs: string[];
+  exposure: Exposure;
+  timeout: number | null;
+  cwd: string | null;
   repoRoot: string | null;
-  /** Per-tool switches (T2). `false` is the only value that removes a tool;
-   *  absent or `null` loads it, so an install that never mentions them
-   *  registers exactly the two tools it registered before. The same two keys
-   *  reach the MCP server through the bridge (RHIZOMA_ENABLE_*), so either
-   *  transport publishes the same list. */
-  enableSmartSearch: boolean | null;
-  enableFindRelated: boolean | null;
-  /** Capability switches the resolver declares (`src/capabilities.py`) and the
-   *  settings bridge maps (audit-2026-12 S3). `modelPlacement` turns on the
-   *  optional model-backed placement planner (`RHIZOMA_MODEL_PLACEMENT`);
-   *  `outputGuardrail` turns on the MCP output guardrail
-   *  (`RHIZOMA_OUTPUT_GUARDRAIL`). Both default to off; `null` or absent
-   *  emits nothing. The extension reads neither key itself — it validates the
-   *  file through the bridge, which is the single mapping. */
-  modelPlacement?: boolean | null;
-  outputGuardrail?: boolean | null;
-  /** Standalone LocalStore path (audit-2026-12 S4). The bridge maps this key to
-   *  `RHIZOMA_LOCAL_STORE_PATH`; when set, the MCP candidate path reads this
-   *  `LocalStore` instead of Engram, so Rhizoma runs with no Engram, no API key
-   *  and no network. The extension reads neither this key nor the variable
-   *  itself — it validates the file through the bridge, which is the single
-   *  mapping. `null` or absent emits nothing, keeping the Engram default. */
-  localStorePath?: string | null;
-  /** Gaia, the opt-in symbolic memory caretaker (``odd/tasks/gaia.md`` G2).
-   *  The bridge maps the family to `RHIZOMA_GAIA_*`; the CLI (`rhiz gaia ...`)
-   *  reads it. `gaiaEnabled` is the approval `rhiz gaia provision` writes;
-   *  the rest configure the caretaker's store, state dir, budgets and the
-   *  optional agent of the turn (the agent's credential never ships here — it
-   *  stays in the environment as `RHIZOMA_GAIA_AGENT_API_KEY`, legacy
-   *  `NAN_API_KEY`). The extension reads none of these keys itself — it
-   *  validates the file through the bridge, which is the single mapping.
-   *  `null` or absent emits nothing: the caretaker ships off and
-   *  unprovisioned. */
-  gaiaEnabled?: boolean | null;
-  gaiaStorePath?: string | null;
-  gaiaStateDir?: string | null;
-  gaiaBatchSize?: number | null;
-  gaiaMaxStateBytes?: number | null;
-  gaiaAgentModel?: string | null;
-  gaiaAgentBaseUrl?: string | null;
-  /** The retrieval mode: `read` (default) delegates and writes nothing; `full`
-   *  lets the module own its sidecars. The bridge maps this key, and the
-   *  legacy `jaiContextMode` below, to `RHIZOMA_MODE`. */
+  localStorePath: string | null;
+  localOnly: boolean;
+  embedBaseUrl: string | null;
+  embedModel: string | null;
+  rerankBaseUrl: string | null;
+  rerankModel: string | null;
+  keywordIndex: boolean | null;
+  engramBound: boolean | null;
+  outputGuardrail: boolean | null;
+  modelPlacement: string | null;
   rhizomaMode: string | null;
-  /** Legacy spelling of `rhizomaMode` (S4): an existing settings file keeps
-   *  working, and loadSettings() reads it into `rhizomaMode` when the new key
-   *  is absent or null. */
-  jaiContextMode?: string | null;
-  [key: string]: unknown;
+  ann: boolean | null;
 };
 
-function resolveRepoRoot(settings: Settings): string {
-  if (settings.repoRoot) {
-    return settings.repoRoot.startsWith("~")
-      ? path.join(process.env.HOME ?? "~", settings.repoRoot.slice(1))
-      : settings.repoRoot;
-  }
-  const guess = path.resolve(HERE, "..", "..");
-  if (!existsSync(path.join(guess, "tools", "settings", "settings_bridge.py"))) {
-    throw new Error(
-      "rhizoma: cannot find the repository. Set \"repoRoot\" in the settings file to its absolute path.",
-    );
-  }
-  return guess;
+function expandTilde(value: string): string {
+  if (value === "~") return HOME;
+  if (value.startsWith("~/")) return path.join(HOME, value.slice(2));
+  return value;
 }
 
 function settingsPath(): string {
-  if (process.env.RHIZOMA_SETTINGS) return process.env.RHIZOMA_SETTINGS;
-  // Legacy env override (S4): the pre-rename spelling keeps working, behind
-  // the new one.
-  if (process.env.SMART_RETRIEVAL_SETTINGS) return process.env.SMART_RETRIEVAL_SETTINGS;
+  if (process.env.RHIZOMA_SETTINGS) return expandTilde(process.env.RHIZOMA_SETTINGS.trim());
+  if (process.env.SMART_RETRIEVAL_SETTINGS) {
+    return expandTilde(process.env.SMART_RETRIEVAL_SETTINGS.trim());
+  }
   if (existsSync(USER_SETTINGS)) return USER_SETTINGS;
-  // Legacy fallbacks: read only when the new settings file is absent, so an
-  // install that never migrated keeps working. Each is a single live guard.
   if (existsSync(LEGACY_JAI_CONTEXT_SETTINGS)) return LEGACY_JAI_CONTEXT_SETTINGS;
   if (existsSync(LEGACY_SMART_RETRIEVAL_SETTINGS)) return LEGACY_SMART_RETRIEVAL_SETTINGS;
   return BUNDLED_SETTINGS;
 }
 
-/**
- * Validate and translate settings by asking the Python bridge, so the schema
- * check has exactly one implementation. A bad value must stop the extension
- * from loading rather than silently run on defaults.
- */
-function loadSettings(file: string): { settings: Settings; env: Record<string, string> } {
-  const raw = JSON.parse(readFileSync(file, "utf8")) as Settings;
-  if ("apiKey" in raw || "NAN_API_KEY" in raw) {
-    throw new Error(
-      "rhizoma: settings must not contain an API key. Set NAN_API_KEY in the environment.",
-    );
-  }
-  const settings: Settings = {
-    enabled: true,
-    transport: "native",
-    reviewMode: null,
-    repoRoot: null,
-    rhizomaMode: null,
-    enableSmartSearch: null,
-    enableFindRelated: null,
-    ...raw,
-  };
-  // Legacy fallback (S4): an existing settings file carries the pre-rename
-  // `jaiContextMode`; the new head key is `rhizomaMode`. When the new key is
-  // absent or null, the legacy value is read into it so one code path sees a
-  // single key. The bridge maps either key to `RHIZOMA_MODE`, so an existing
-  // file keeps working whether or not it was migrated.
-  if (settings.rhizomaMode == null && settings.jaiContextMode != null) {
-    settings.rhizomaMode = settings.jaiContextMode;
-  }
-  if (!["native", "mcp"].includes(settings.transport)) {
-    throw new Error(
-      `rhizoma: transport must be "native" or "mcp", got ${JSON.stringify(settings.transport)}`,
-    );
-  }
-
-  const bridge = path.join(resolveRepoRoot(settings), "tools", "settings", "settings_bridge.py");
-  const validation = spawnSync("python3", [bridge, file], { encoding: "utf8" });
-  if (validation.status !== 0) {
-    throw new Error(`rhizoma: invalid settings — ${(validation.stderr || "").trim()}`);
-  }
-  const env: Record<string, string> = {};
-  for (const line of validation.stdout.split("\n")) {
-    const eq = line.indexOf("=");
-    if (eq > 0) env[line.slice(0, eq)] = line.slice(eq + 1);
-  }
-  return { settings, env };
-}
-
-/** Whether a per-tool switch loads its tool: absent or `null` means yes.
- *  Only an explicit `false` removes a tool, which is what keeps an install that
- *  never mentions the switches byte-identical to one from before they existed. */
-function toolEnabled(setting: boolean | null | undefined): boolean {
-  return setting !== false;
-}
-
-function callBridge(bridge: string, file: string, tool: string, args: unknown): string {
-  const childEnv: Record<string, string> = { ...process.env };
-  extendEnv(childEnv);
-  const run = spawnSync(
-    "python3",
-    [bridge, file, "--call", tool, "--args", JSON.stringify(args)],
-    { encoding: "utf8", env: childEnv },
+/** A credential-shaped *name* is refused wherever it appears in the file. */
+function credentialShapedKey(key: string): boolean {
+  const squashed = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (squashed.includes("apikey")) return true;
+  const words = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return words.some(
+    (word) => word === "token" || word === "secret" || word === "password" || word === "passwd",
   );
-  if (run.status !== 0) {
-    throw new Error(`${tool} failed: ${(run.stderr || "").trim() || `exit ${run.status}`}`);
-  }
-  return run.stdout.trim();
 }
 
-const smartSearchParams = Type.Object({
-  query: Type.String({ description: "Natural-language query" }),
-  keyword_results: Type.Optional(
-    Type.Array(Type.Record(Type.String(), Type.Any()), {
-      description: "Candidates from mem_search; omit to let EngramSource read ~/.engram/engram.db",
-    }),
-  ),
-  top_k: Type.Optional(Type.Integer({ description: "How many results to return" })),
-  scope: Type.Optional(Type.Record(Type.String(), Type.Any())),
-});
+function walkKeys(value: unknown, file: string, prefix: string): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => walkKeys(item, file, `${prefix}[${index}]`));
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (credentialShapedKey(key)) {
+      throw new Error(
+        `rhizoma: settings must not contain a credential-shaped key (${prefix}${prefix ? "." : ""}${key}) in ${file}; credentials stay in the environment.`,
+      );
+    }
+    walkKeys(child, file, `${prefix}${prefix ? "." : ""}${key}`);
+  }
+}
 
-const findRelatedParams = Type.Object({
-  obs_id: Type.Integer({ description: "Observation to find neighbours for" }),
-  content: Type.Optional(Type.String({ description: "Its content, if you already fetched it" })),
-  corpus: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Any()))),
-  top_k: Type.Optional(Type.Integer()),
-  scope: Type.Optional(Type.Record(Type.String(), Type.Any())),
-});
+function validateUrl(name: string, value: string): void {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`rhizoma: ${name} must be an http(s) URL with a host, got ${JSON.stringify(value)}`);
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`rhizoma: ${name} must use http or https, got ${JSON.stringify(value)}`);
+  }
+  if (!url.hostname) {
+    throw new Error(`rhizoma: ${name} must carry a host, got ${JSON.stringify(value)}`);
+  }
+  if (url.username || url.password) {
+    throw new Error(`rhizoma: ${name} must not carry user info (credentials stay out of settings files).`);
+  }
+}
 
-const SMART_SEARCH_DESCRIPTION =
-  "Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings.";
+function asString(raw: Record<string, unknown>, key: string, file: string): string | null {
+  const value = raw[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new Error(`rhizoma: ${key} must be a string or null in ${file}`);
+  }
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
 
-const SMART_SEARCH_PROMPT_SNIPPET = "smart_search: re-rank memories by meaning when keyword search is too broad";
+function asBoolean(raw: Record<string, unknown>, key: string, file: string): boolean | null {
+  const value = raw[key];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "boolean") {
+    throw new Error(`rhizoma: ${key} must be a boolean or null in ${file}`);
+  }
+  return value;
+}
 
-const FIND_RELATED_DESCRIPTION =
-  "Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists.";
+function loadSettings(file: string): Settings {
+  if (!existsSync(file)) {
+    throw new Error(`rhizoma: settings file not found: ${file}`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(file, "utf8"));
+  } catch (error) {
+    throw new Error(`rhizoma: invalid settings JSON in ${file}: ${(error as Error).message}`);
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`rhizoma: settings must be a JSON object in ${file}`);
+  }
+  const data = raw as Record<string, unknown>;
+  walkKeys(data, file, "");
 
-const FIND_RELATED_PROMPT_SNIPPET = "find_related: semantic neighbours of one memory after reading it, or before saving a topic";
+  const enabled = asBoolean(data, "enabled", file) ?? true;
+  const mcpBinary = asString(data, "mcpBinary", file) ?? "rhizoma-mcp";
+  let mcpArgs: string[] = [];
+  if (data.mcpArgs !== undefined && data.mcpArgs !== null) {
+    if (!Array.isArray(data.mcpArgs) || !data.mcpArgs.every((item) => typeof item === "string")) {
+      throw new Error(`rhizoma: mcpArgs must be an array of strings in ${file}`);
+    }
+    mcpArgs = data.mcpArgs as string[];
+  }
+  const exposureRaw = asString(data, "exposure", file) ?? "direct";
+  if (!(EXPOSURES as readonly string[]).includes(exposureRaw)) {
+    throw new Error(`rhizoma: exposure must be one of ${EXPOSURES.join(", ")} in ${file}`);
+  }
+  let timeout: number | null = null;
+  if (data.timeout !== undefined && data.timeout !== null) {
+    if (typeof data.timeout !== "number" || !Number.isFinite(data.timeout) || data.timeout <= 0) {
+      throw new Error(`rhizoma: timeout must be a positive number of seconds in ${file}`);
+    }
+    timeout = data.timeout;
+  }
+  const cwd = asString(data, "cwd", file);
+  const repoRoot = asString(data, "repoRoot", file);
+  const localStorePath =
+    data.localStorePath === undefined ? DEFAULT_LOCAL_STORE : asString(data, "localStorePath", file);
+  const localOnly = asBoolean(data, "localOnly", file) ?? true;
+  const embedBaseUrl = asString(data, "embedBaseUrl", file);
+  const rerankBaseUrl = asString(data, "rerankBaseUrl", file);
+  if (embedBaseUrl !== null) validateUrl("embedBaseUrl", embedBaseUrl);
+  if (rerankBaseUrl !== null) validateUrl("rerankBaseUrl", rerankBaseUrl);
 
-const BUILD_CONTEXT_DESCRIPTION =
-  "Assemble the definitive token-budgeted context for one prompt from ranked memories. It runs the same retrieval as smart_search — embeddings, rerank, calibrated fusion, optional scope filter — and packs the results into a strict max_tokens budget, ordered by relevance, trust and recency, deduplicated by id and content. It returns the bundle text, the included items, the dropped ones and the token counts. Use it when a prompt needs one packed context instead of a ranked list.";
+  return {
+    enabled,
+    mcpBinary,
+    mcpArgs,
+    exposure: exposureRaw as Exposure,
+    timeout,
+    cwd,
+    repoRoot,
+    localStorePath,
+    localOnly,
+    embedBaseUrl,
+    embedModel: asString(data, "embedModel", file),
+    rerankBaseUrl,
+    rerankModel: asString(data, "rerankModel", file),
+    keywordIndex: asBoolean(data, "keywordIndex", file),
+    engramBound: asBoolean(data, "engramBound", file),
+    outputGuardrail: asBoolean(data, "outputGuardrail", file),
+    modelPlacement: asString(data, "modelPlacement", file),
+    rhizomaMode: asString(data, "rhizomaMode", file),
+    ann: asBoolean(data, "ann", file),
+  };
+}
 
-const BUILD_CONTEXT_PROMPT_SNIPPET = "build_context: assemble the token-budgeted context for one prompt from ranked memories, under a strict max_tokens budget";
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-const buildContextParams = Type.Object({
-  query: Type.String({ description: "Natural-language query" }),
-  max_tokens: Type.Integer({ description: "Strict token budget for the assembled context" }),
-  top_k: Type.Optional(Type.Integer({ description: "How many results to retrieve" })),
-  scope: Type.Optional(Type.Record(Type.String(), Type.Any())),
-});
-
-export default function register(pi: any): void {
-  const file = settingsPath();
-  const { settings, env } = loadSettings(file);
-  const repoRoot = resolveRepoRoot(settings);
-  const bridge = path.join(repoRoot, "tools", "settings", "settings_bridge.py");
-  const mcpServer = path.join(repoRoot, "tools", "mcp", "rhizoma_mcp.py");
-
-  if (settings.reviewMode !== null) {
-    // The native review switch is owned by gentle-ai and toggled from the app's
-    // Review chip. A plugin cannot honestly flip it, so say so instead of
-    // pretending, and never let this setting break retrieval.
-    console.warn(
-      "rhizoma: reviewMode is ignored — the native review switch is human-owned " +
-        "(Gentle Shell: the Review chip beside the permissions chip).",
+function resolveMcpBinary(settings: Settings): string {
+  const configured = (process.env.RHIZOMA_MCP_BINARY || settings.mcpBinary).trim();
+  if (configured.includes("/") || configured.startsWith("~")) {
+    const candidate = expandTilde(configured);
+    if (isExecutableFile(candidate)) return candidate;
+    throw new Error(
+      `rhizoma: MCP binary not found or not executable at ${candidate}. Install target/release/rhizoma-mcp (for example ~/.local/bin/rhizoma-mcp) or fix "mcpBinary" in the settings file.`,
     );
   }
+  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const candidates = [
+    ...pathDirs.map((dir) => path.join(dir, configured)),
+    path.join(HOME, ".local", "bin", configured),
+  ];
+  const repoRoot = settings.repoRoot || process.env.RHIZOMA_REPO_ROOT;
+  if (repoRoot && repoRoot.trim() !== "") {
+    candidates.push(path.join(expandTilde(repoRoot.trim()), "target", "release", configured));
+  }
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  throw new Error(
+    `rhizoma: MCP binary "${configured}" not found on PATH or in ~/.local/bin. Build it with 'cargo build --release --offline' and install it as an executable (for example ~/.local/bin/rhizoma-mcp), or set "mcpBinary" (or RHIZOMA_MCP_BINARY) to its absolute path.`,
+  );
+}
+
+function buildChildEnv(settings: Settings, file: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === "string") env[key] = value;
+  }
+  // Respect explicit environment overrides (the resolver's env head wins),
+  // while making the bundled preset effective when no user file exists.
+  const setDefault = (key: string, value: string | null): void => {
+    if (value === null || value === "") return;
+    if (env[key] !== undefined && env[key] !== "") return;
+    env[key] = value;
+  };
+  setDefault("RHIZOMA_SETTINGS", file);
+  if (settings.localStorePath) {
+    setDefault("RHIZOMA_LOCAL_STORE_PATH", expandTilde(settings.localStorePath));
+  }
+  if (settings.localOnly) setDefault("RHIZOMA_LOCAL_ONLY", "1");
+  setDefault("RHIZOMA_EMBED_BASE_URL", settings.embedBaseUrl);
+  setDefault("RHIZOMA_EMBED_MODEL", settings.embedModel);
+  setDefault("RHIZOMA_RERANK_BASE_URL", settings.rerankBaseUrl);
+  setDefault("RHIZOMA_RERANK_MODEL", settings.rerankModel);
+  if (settings.keywordIndex === true) setDefault("RHIZOMA_KEYWORD_INDEX", "1");
+  if (settings.engramBound === true) setDefault("RHIZOMA_ENGRAM_BOUND", "1");
+  if (settings.outputGuardrail === true) setDefault("RHIZOMA_OUTPUT_GUARDRAIL", "1");
+  if (settings.ann === true) setDefault("RHIZOMA_ANN", "1");
+  setDefault("RHIZOMA_MODEL_PLACEMENT", settings.modelPlacement);
+  setDefault("RHIZOMA_MODE", settings.rhizomaMode);
+  const workspace = settings.cwd ?? process.env.RHIZOMA_WORKSPACE ?? null;
+  if (workspace) setDefault("RHIZOMA_WORKSPACE", expandTilde(workspace));
+  return env;
+}
+
+export default function register(pi: {
+  registerMcpServer: (name: string, config: Record<string, unknown>) => void;
+}): void {
+  const file = settingsPath();
+  const settings = loadSettings(file);
 
   if (!settings.enabled) {
-    console.info(`rhizoma: disabled by ${file} (enabled=false); no tools registered.`);
+    console.info(`rhizoma: disabled by ${file} (enabled=false); no MCP server registered.`);
     return;
   }
 
-  // Standalone uniformity (audit-v020 S4): say so when the settings file
-  // configures a LocalStore, instead of letting the Engram-flavoured tool
-  // descriptions imply a store that is not being read. The candidate path
-  // (MCP and bridge alike) reads the configured LocalStore instead of Engram.
-  if (settings.localStorePath) {
+  const command = resolveMcpBinary(settings);
+  const env = buildChildEnv(settings, file);
+  const config: Record<string, unknown> = {
+    command,
+    args: settings.mcpArgs,
+    env,
+    exposure: settings.exposure,
+    description:
+      "Rhizoma local-first memory and retrieval over the canonical SQLite store: semantic search, related-memory discovery, token-budgeted context and the frozen memory-OS tools.",
+  };
+  if (settings.timeout !== null) config.timeout = settings.timeout;
+  const cwd = settings.cwd ?? process.env.RHIZOMA_WORKSPACE ?? null;
+  if (cwd) config.cwd = expandTilde(cwd);
+
+  pi.registerMcpServer("rhizoma", config);
+  console.info(
+    `rhizoma: registered MCP server 'rhizoma' (tools mcp__rhizoma__*) -> ${command} ` +
+      `(settings=${file}, store=${settings.localStorePath ?? "(server default)"}, localOnly=${settings.localOnly}).`,
+  );
+  if (settings.localOnly) {
     console.info(
-      `rhizoma: standalone mode — candidates read from the configured LocalStore ` +
-        `(${settings.localStorePath}), not Engram; keyword fallback ranks with no ` +
-        `API key, and find_related needs a semantic ranker — without one it returns ` +
-        `an empty result carrying its documented empty reason (an explainable ` +
-        `empty, not a degradation).`,
+      "rhizoma: local-only observability — Rust rhizoma-observability keeps export_enabled=false " +
+        "(redacted local metrics/traces/doctor only; no external telemetry export).",
     );
   }
-
-  if (settings.transport === "mcp") {
-    pi.registerMcpServer("rhizoma", {
-      command: "python3",
-      args: [mcpServer],
-      env,
-      exposure: "direct",
-      description: "Semantic search, related-memory discovery and token-budgeted context assembly over Engram memory.",
-    });
-    console.info("rhizoma: registered as an MCP server (transport=mcp).");
-    return;
-  }
-
-  // Each tool is its own loadable unit (T2): a switch that is off removes the tool
-  // from what Pi sees, instead of leaving a tool the model must be told not to
-  // call. Declaration order is the order they are registered.
-  const tools = [
-    {
-      name: "smart_search",
-      enabled: toolEnabled(settings.enableSmartSearch),
-      register: () =>
-        pi.registerTool({
-          name: "smart_search",
-          label: "Smart Search",
-          description: SMART_SEARCH_DESCRIPTION,
-          parameters: smartSearchParams,
-          promptSnippet: SMART_SEARCH_PROMPT_SNIPPET,
-          execute: async (_id: string, params: Record<string, unknown>) => ({
-            content: [{ type: "text", text: callBridge(bridge, file, "smart_search", params) }],
-            details: {},
-          }),
-        }),
-    },
-    {
-      name: "find_related",
-      enabled: toolEnabled(settings.enableFindRelated),
-      register: () =>
-        pi.registerTool({
-          name: "find_related",
-          label: "Find Related Memories",
-          description: FIND_RELATED_DESCRIPTION,
-          parameters: findRelatedParams,
-          promptSnippet: FIND_RELATED_PROMPT_SNIPPET,
-          execute: async (_id: string, params: Record<string, unknown>) => ({
-            content: [{ type: "text", text: callBridge(bridge, file, "find_related", params) }],
-            details: {},
-          }),
-        }),
-    },
-    {
-      // T15 / audit S6: no switch, always loaded — the two tool switches above
-      // cannot hide it. The bridge runs the same instrumented path as MCP.
-      name: "build_context",
-      enabled: true,
-      register: () =>
-        pi.registerTool({
-          name: "build_context",
-          label: "Build Context",
-          description: BUILD_CONTEXT_DESCRIPTION,
-          parameters: buildContextParams,
-          promptSnippet: BUILD_CONTEXT_PROMPT_SNIPPET,
-          execute: async (_id: string, params: Record<string, unknown>) => ({
-            content: [{ type: "text", text: callBridge(bridge, file, "build_context", params) }],
-            details: {},
-          }),
-        }),
-    },
-  ];
-
-  const loaded = tools.filter((tool) => tool.enabled);
-  for (const tool of loaded) tool.register();
-
-  console.info(
-    `rhizoma: registered ${loaded.map((tool) => tool.name).join(", ")} ` +
-      `(transport=native, settings=${file}).`,
-  );
 }

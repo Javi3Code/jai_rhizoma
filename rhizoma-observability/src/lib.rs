@@ -1,0 +1,32 @@
+//! `rhizoma-observability` — tracing/logging facade with redaction by construction.
+//!
+//! Zero internal dependencies (ADR-003): every crate may depend on it without
+//! creating a hub cycle. No telemetry exporter and no network path exists in this
+//! phase; content is redacted before it is stored or emitted.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod doctor;
+pub mod event;
+pub mod metrics;
+pub mod redact;
+pub mod sinks;
+pub mod trace;
+
+pub use config::{
+    DEFAULT_MAX_FIELD_BYTES, DEFAULT_MAX_MESSAGE_BYTES, MAX_BOUND_BYTES, ObservabilityConfig,
+    ObservabilityError, ObservabilityResult, ObserverHandle, truncate_utf8,
+};
+pub use doctor::{DOCTOR_DISCLOSURE, DOCTOR_SCHEMA_ID, DoctorCheck, ObservabilityDoctorReport};
+pub use event::{Event, EventSink, Level, Observer};
+pub use metrics::{
+    DEFAULT_MAX_METRICS, METRICS_DISCLOSURE, METRICS_SCHEMA_ID, MetricsExport, MetricsRegistry,
+    digest_hex,
+};
+pub use redact::{REDACTED, RedactionPolicy, SENSITIVE_KEY_TOKENS};
+pub use sinks::{DEFAULT_IN_MEMORY_CAPACITY, InMemorySink, NoopSink, TracingSink};
+pub use trace::{
+    KEYWORD_ONLY_DISCLOSURE, MAX_TRACE_ID_BYTES, MAX_TRACE_SCORES, MAX_TRACE_STAGES,
+    RetrievalTrace, SEMANTIC_DISCLOSURE, TRACE_SCHEMA_ID, TraceScore, TraceStage, TraceStageName,
+};

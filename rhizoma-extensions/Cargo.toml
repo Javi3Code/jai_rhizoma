@@ -1,0 +1,50 @@
+[package]
+name = "rhizoma-extensions"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+rhizoma-domain = { path = "../rhizoma-domain" }
+rhizoma-observability = { path = "../rhizoma-observability" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# FASE 6 heavy crate: never in the default build. Optional, behind the
+# non-default `sandbox` feature and only at this designated site (ADR-003,
+# ADR-010, §2.14). See rhizoma-domain/tests/workspace_dag.rs.
+wasmtime = { version = "=32.0.0", optional = true, default-features = false, features = [
+    "component-model",
+    "cranelift",
+    "runtime",
+    "std",
+    "wat",
+] }
+
+[features]
+default = []
+# Enables the Wasmtime component sandbox (`sandbox` module) and its tests.
+sandbox = ["dep:wasmtime"]
+
+[[test]]
+name = "manifest_policy"
+path = "tests/manifest_policy.rs"
+
+[[test]]
+name = "sandbox_security"
+path = "tests/sandbox_security.rs"
+required-features = ["sandbox"]
+
+[[test]]
+name = "sandbox_limits"
+path = "tests/sandbox_limits.rs"
+required-features = ["sandbox"]
+
+[[example]]
+name = "sandbox_measure"
+path = "examples/sandbox_measure.rs"
+required-features = ["sandbox"]
+
+[lints.cargo]
+unused_dependencies = "allow"

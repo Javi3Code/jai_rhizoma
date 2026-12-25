@@ -1,0 +1,65 @@
+[workspace]
+resolver = "3"
+members = [
+    "rhizoma-domain",
+    "rhizoma-observability",
+    "rhizoma-storage",
+    "rhizoma-temporal",
+    "rhizoma-index",
+    "rhizoma-vector",
+    "rhizoma-graph",
+    "rhizoma-intelligence",
+    "rhizoma-ai",
+    "rhizoma-extensions",
+    "rhizoma-memory",
+    "rhizoma-retrieval",
+    "rhizoma-sync",
+    "rhizoma-context",
+    "rhizoma-consolidation",
+    "rhizoma-server",
+    "rhizoma-mcp",
+    "rhizoma-cli"
+]
+exclude = ["gpui-memory-view", "fuzz"]
+default-members = [
+    "rhizoma-domain",
+    "rhizoma-observability",
+    "rhizoma-storage",
+    "rhizoma-temporal",
+    "rhizoma-index",
+    "rhizoma-vector",
+    "rhizoma-graph",
+    "rhizoma-intelligence",
+    "rhizoma-ai",
+    "rhizoma-extensions",
+    "rhizoma-memory",
+    "rhizoma-retrieval",
+    "rhizoma-sync",
+    "rhizoma-context",
+    "rhizoma-consolidation",
+    "rhizoma-server",
+    "rhizoma-mcp",
+    "rhizoma-cli"
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+tracing = "0.1.44"
+proptest = "1.12.0"
+rusqlite = { version = "0.38", features = ["bundled", "modern_sqlite"] }
+flate2 = "1.1"
+unicode-segmentation = "1.12"
+tempfile = "3.27"
+criterion = "0.8"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"

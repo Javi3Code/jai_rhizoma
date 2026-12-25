@@ -1,0 +1,83 @@
+{
+  "recorded_from": "src/rhizoma/memory/memory_migration.py adapt_record/adapt_batch and src/rhizoma/core/dedup.py find_duplicates (read-only authoring record; the Rust suite does not invoke Python)",
+  "rejected": [
+    { "index": 1, "reason": "missing_content" },
+    { "index": 9, "reason": "missing_content" }
+  ],
+  "kept": [
+    {
+      "id": "ext-1",
+      "title": "Deploy notes",
+      "content": "Deploy runs on Fridays",
+      "tags": ["deploy-ops", "ops"],
+      "salience": 0.9,
+      "valence": 0.2,
+      "valid_from": "2026-01-02T03:04:05Z",
+      "metadata": { "team": "core" }
+    },
+    {
+      "id": "migration-9caffc01a22bef18",
+      "title": "Alias title",
+      "content": "alias body",
+      "tags": ["ops-core"],
+      "salience": 1.0,
+      "valence": -1.0,
+      "valid_from": null,
+      "metadata": { "extra": "x" }
+    },
+    {
+      "id": "body-alias",
+      "title": "body-alias",
+      "content": "content carried by the body alias",
+      "tags": [],
+      "salience": 0.0,
+      "valence": 0.0,
+      "valid_from": "2026-03-01T00:00:00Z",
+      "metadata": {}
+    },
+    {
+      "id": "dup-new",
+      "title": "dup-new",
+      "content": "the cache restarts the server on monday morning because the config changed today",
+      "tags": [],
+      "salience": 0.0,
+      "valence": 0.0,
+      "valid_from": "2026-02-01T00:00:00Z",
+      "metadata": {}
+    },
+    {
+      "id": "es-2",
+      "title": "es-2",
+      "content": "Configuración del servidor reinicia la caché en el arranque",
+      "tags": [],
+      "salience": 0.0,
+      "valence": 0.0,
+      "valid_from": "2026-02-01T00:00:00Z",
+      "metadata": {}
+    },
+    {
+      "id": "one",
+      "title": "one",
+      "content": "solo memory",
+      "tags": ["solo"],
+      "salience": 0.0,
+      "valence": 0.0,
+      "valid_from": null,
+      "metadata": { "metadata": "not-consumed" }
+    }
+  ],
+  "invalidated": [
+    {
+      "id": "dup-old",
+      "superseded_by": "dup-new",
+      "similarity": 0.9090909090909091,
+      "content": "the cache restarts the server on monday morning because the config changed"
+    },
+    {
+      "id": "es-1",
+      "superseded_by": "es-2",
+      "similarity": 1.0,
+      "content": "Configuracion del servidor reinicia la cache en el arranque"
+    }
+  ]
+}
