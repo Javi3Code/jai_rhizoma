@@ -4,6 +4,8 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
+# Both bins share src/main.rs; `rhiz` is the default (`cargo run -p rhizoma-cli`).
+default-run = "rhiz"
 
 [[bin]]
 name = "rhiz"
