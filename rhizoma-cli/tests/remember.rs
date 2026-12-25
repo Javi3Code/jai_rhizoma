@@ -29,7 +29,11 @@ fn remember(sandbox: &Sandbox, id: &str, content: &str) -> common::Run {
 #[test]
 fn remember_writes_a_validated_record_and_journals_it() {
     let sandbox = Sandbox::new("remember");
-    let run = remember(&sandbox, "mem-one", "the deployment ships a zero-dependency wheel");
+    let run = remember(
+        &sandbox,
+        "mem-one",
+        "the deployment ships a zero-dependency wheel",
+    );
     let report = run.expect_ok();
     assert_eq!(report["command"], "remember");
     assert_eq!(report["id"], "mem-one");
@@ -43,15 +47,24 @@ fn remember_writes_a_validated_record_and_journals_it() {
 
     let journal = undo_journal(&sandbox.store);
     let text = fs::read_to_string(&journal).expect("the undo journal exists");
-    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
     assert_eq!(lines.len(), 1, "one journaled entry per write");
     let entry: serde_json::Value = serde_json::from_str(lines[0]).expect("journal line is JSON");
     assert_eq!(entry["kind"], "remember");
     assert_eq!(entry["key"], "mem-one");
     assert!(entry["before"].is_null(), "a create has no prior row");
     assert_eq!(entry["after"]["id"], "mem-one");
-    assert_eq!(entry["after"]["content"], "the deployment ships a zero-dependency wheel");
-    assert!(entry["ts"].as_str().is_some_and(|ts| ts.ends_with('Z')), "an ISO-8601 instant");
+    assert_eq!(
+        entry["after"]["content"],
+        "the deployment ships a zero-dependency wheel"
+    );
+    assert!(
+        entry["ts"].as_str().is_some_and(|ts| ts.ends_with('Z')),
+        "an ISO-8601 instant"
+    );
 }
 
 #[test]
@@ -62,7 +75,10 @@ fn remember_refuses_a_credential_before_writing_anything() {
     let stderr = run.expect_error();
     assert!(stderr.contains("secret patterns"), "{stderr}");
     assert!(stderr.contains("openai-style-key"), "{stderr}");
-    assert!(!stderr.contains(secret), "the refusal never echoes the credential: {stderr}");
+    assert!(
+        !stderr.contains(secret),
+        "the refusal never echoes the credential: {stderr}"
+    );
     assert!(!run.stdout.contains(secret));
     assert!(
         !sandbox.store.exists(),
@@ -82,7 +98,11 @@ fn remember_refuses_a_credential_assignment_and_a_credential_url() {
     assert!(stderr.contains("credential-assignment"), "{stderr}");
     assert!(!stderr.contains("hunter2hunter2"), "{stderr}");
 
-    let run = remember(&sandbox, "mem-b", "database at postgres://ada:s3cr3tpass@db.internal/app");
+    let run = remember(
+        &sandbox,
+        "mem-b",
+        "database at postgres://ada:s3cr3tpass@db.internal/app",
+    );
     let stderr = run.expect_error();
     assert!(stderr.contains("credential-url"), "{stderr}");
     assert!(!stderr.contains("s3cr3tpass"), "{stderr}");
@@ -192,7 +212,8 @@ fn remember_without_content_is_a_usage_error() {
     )
     .expect_usage();
     assert!(stderr.contains("needs content"), "{stderr}");
-    let stderr = rhiz_run(&sandbox, &["remember", "--store", &store, "--content", "x"]).expect_usage();
+    let stderr =
+        rhiz_run(&sandbox, &["remember", "--store", &store, "--content", "x"]).expect_usage();
     assert!(stderr.contains("needs --type"), "{stderr}");
 }
 
@@ -214,7 +235,15 @@ fn remember_uses_the_configured_local_store_path() {
     let store = sandbox.store_str();
     let run = common::run_env(
         &sandbox,
-        &["remember", "--content", "configured store", "--type", "long_term", "--id", "mem-env"],
+        &[
+            "remember",
+            "--content",
+            "configured store",
+            "--type",
+            "long_term",
+            "--id",
+            "mem-env",
+        ],
         &[("RHIZOMA_LOCAL_STORE_PATH", &store)],
     );
     let report = run.expect_ok();
@@ -240,7 +269,14 @@ fn undo_refuses_every_write_argument() {
     let store = sandbox.store_str();
     let stderr = rhiz_run(
         &sandbox,
-        &["remember", "--store", &store, "--undo", "--type", "long_term"],
+        &[
+            "remember",
+            "--store",
+            &store,
+            "--undo",
+            "--type",
+            "long_term",
+        ],
     )
     .expect_usage();
     assert!(stderr.contains("takes no write arguments"), "{stderr}");
@@ -258,7 +294,10 @@ fn undo_reverses_a_create_and_is_itself_reversible() {
     let sandbox = Sandbox::new("undo-reversible");
     assert_eq!(remember(&sandbox, "mem-undo", "reversible content").code, 0);
 
-    let undo = rhiz_run(&sandbox, &["remember", "--store", &sandbox.store_str(), "--undo"]);
+    let undo = rhiz_run(
+        &sandbox,
+        &["remember", "--store", &sandbox.store_str(), "--undo"],
+    );
     let report = undo.expect_ok();
     assert_eq!(report["undone"], true);
     assert_eq!(report["key"], "mem-undo");
@@ -267,7 +306,10 @@ fn undo_reverses_a_create_and_is_itself_reversible() {
     assert_eq!(report["status_after"], "purged");
     assert_eq!(report["journal_seq"], 2);
 
-    let undo_again = rhiz_run(&sandbox, &["remember", "--store", &sandbox.store_str(), "--undo"]);
+    let undo_again = rhiz_run(
+        &sandbox,
+        &["remember", "--store", &sandbox.store_str(), "--undo"],
+    );
     let report = undo_again.expect_ok();
     assert_eq!(report["undone"], true);
     assert_eq!(report["inverse"], "write-back");
@@ -284,9 +326,15 @@ fn undo_reverses_a_create_and_is_itself_reversible() {
         .collect();
     assert_eq!(entries.len(), 3);
     assert_eq!(entries[1]["kind"], "remember-undo");
-    assert!(entries[1]["after"].is_null(), "the undo of a create leaves the key absent");
+    assert!(
+        entries[1]["after"].is_null(),
+        "the undo of a create leaves the key absent"
+    );
     assert_eq!(entries[2]["kind"], "remember-undo");
-    assert!(entries[2]["before"].is_null(), "the undo of the undo replaced an absent key");
+    assert!(
+        entries[2]["before"].is_null(),
+        "the undo of the undo replaced an absent key"
+    );
     assert_eq!(entries[2]["after"]["content"], "reversible content");
 }
 
@@ -317,7 +365,10 @@ fn undo_removes_the_record_from_search() {
         "the written record is searchable: {document}"
     );
 
-    let undo = rhiz_run(&sandbox, &["remember", "--store", &sandbox.store_str(), "--undo"]);
+    let undo = rhiz_run(
+        &sandbox,
+        &["remember", "--store", &sandbox.store_str(), "--undo"],
+    );
     let report = undo.expect_ok();
     assert_eq!(report["undone"], true);
     assert_eq!(report["key"], "mem-undo-search");
@@ -356,10 +407,16 @@ fn undo_refuses_on_drift_and_leaves_store_and_journal_unchanged() {
     assert_eq!(remember(&sandbox, "mem-drift", "second content").code, 0);
     fs::write(&journal, &original_journal).expect("rewind the journal");
 
-    let run = rhiz_run(&sandbox, &["remember", "--store", &sandbox.store_str(), "--undo"]);
+    let run = rhiz_run(
+        &sandbox,
+        &["remember", "--store", &sandbox.store_str(), "--undo"],
+    );
     let stderr = run.expect_error();
     assert!(stderr.contains("refused"), "{stderr}");
-    assert!(stderr.contains("changed behind the journal's back"), "{stderr}");
+    assert!(
+        stderr.contains("changed behind the journal's back"),
+        "{stderr}"
+    );
     assert!(stderr.contains("unchanged"), "{stderr}");
     assert_eq!(
         fs::read_to_string(&journal).expect("journal"),
@@ -382,7 +439,9 @@ fn undo_refuses_on_drift_and_leaves_store_and_journal_unchanged() {
     let document = search.expect_ok();
     let results = document["results"].as_array().expect("results array");
     assert!(
-        results.iter().any(|hit| hit["id"] == "mem-drift" && hit["content"] == "second content"),
+        results
+            .iter()
+            .any(|hit| hit["id"] == "mem-drift" && hit["content"] == "second content"),
         "the store keeps the journaled-away write: {document}"
     );
 }
@@ -393,7 +452,10 @@ fn a_corrupt_journal_is_a_runtime_refusal() {
     assert_eq!(remember(&sandbox, "mem-corrupt", "content").code, 0);
     let journal = undo_journal(&sandbox.store);
     fs::write(&journal, "not json at all\n").expect("corrupt the journal");
-    let run = rhiz_run(&sandbox, &["remember", "--store", &sandbox.store_str(), "--undo"]);
+    let run = rhiz_run(
+        &sandbox,
+        &["remember", "--store", &sandbox.store_str(), "--undo"],
+    );
     let stderr = run.expect_error();
     assert!(stderr.contains("corrupt"), "{stderr}");
 }

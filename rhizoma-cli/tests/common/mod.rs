@@ -177,7 +177,10 @@ pub fn rhiz_bin() -> PathBuf {
         }
     }
     if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
-        let target = PathBuf::from(manifest).join("..").join("target").join("debug");
+        let target = PathBuf::from(manifest)
+            .join("..")
+            .join("target")
+            .join("debug");
         for name in ["rhiz", "rhizoma-cli"] {
             let candidate = target.join(name);
             if candidate.is_file() {
@@ -217,7 +220,8 @@ fn base_command(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> Comma
 fn finish(mut child: std::process::Child, stdin: Option<&str>) -> Run {
     if let Some(text) = stdin {
         if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(text.as_bytes()).expect("could not write stdin");
+            pipe.write_all(text.as_bytes())
+                .expect("could not write stdin");
         }
     }
     let output = child.wait_with_output().expect("the CLI did not run");
@@ -249,7 +253,12 @@ pub fn run_stdin_env(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)], std
 }
 
 /// Runs the CLI with environment overrides and piped stdin.
-pub fn run_full(sandbox: &Sandbox, args: &[&str], env: &[(&str, &str)], stdin: Option<&str>) -> Run {
+pub fn run_full(
+    sandbox: &Sandbox,
+    args: &[&str],
+    env: &[(&str, &str)],
+    stdin: Option<&str>,
+) -> Run {
     let mut command = base_command(sandbox, args, env);
     if stdin.is_some() {
         command.stdin(Stdio::piped());

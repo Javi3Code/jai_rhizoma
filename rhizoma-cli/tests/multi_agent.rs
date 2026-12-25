@@ -36,7 +36,14 @@ fn agents_register_and_list_emit_one_json_document() {
     let store = sandbox.store_str();
     let register = rhiz_run(
         &sandbox,
-        &["agents", "register", "--store", &store, "--agent", "agent:alice"],
+        &[
+            "agents",
+            "register",
+            "--store",
+            &store,
+            "--agent",
+            "agent:alice",
+        ],
     );
     assert_eq!(register.code, 0, "stderr: {}", register.stderr);
     let payload = register.json();
@@ -48,14 +55,28 @@ fn agents_register_and_list_emit_one_json_document() {
 
     let repeat = rhiz_run(
         &sandbox,
-        &["agents", "register", "--store", &store, "--agent", "agent:alice"],
+        &[
+            "agents",
+            "register",
+            "--store",
+            &store,
+            "--agent",
+            "agent:alice",
+        ],
     );
     assert_eq!(repeat.code, 0);
     assert_eq!(repeat.json()["created"], false);
 
     let bob = rhiz_run(
         &sandbox,
-        &["agents", "register", "--store", &store, "--agent", "agent:bob"],
+        &[
+            "agents",
+            "register",
+            "--store",
+            &store,
+            "--agent",
+            "agent:bob",
+        ],
     );
     assert_eq!(bob.code, 0);
 
@@ -101,7 +122,14 @@ fn workspaces_create_add_members_assign_and_list() {
 
     let create = rhiz_run(
         &sandbox,
-        &["workspaces", "create", "--store", &store, "--workspace", "ws-team"],
+        &[
+            "workspaces",
+            "create",
+            "--store",
+            &store,
+            "--workspace",
+            "ws-team",
+        ],
     );
     assert_eq!(create.code, 0, "stderr: {}", create.stderr);
     assert_eq!(create.json()["created"], true);
@@ -148,7 +176,10 @@ fn workspaces_create_add_members_assign_and_list() {
         payload["workspaces"][0]["members"],
         serde_json::json!(["agent:alice", "agent:bob"])
     );
-    assert_eq!(payload["workspaces"][0]["records"], serde_json::json!(["rec-alice"]));
+    assert_eq!(
+        payload["workspaces"][0]["records"],
+        serde_json::json!(["rec-alice"])
+    );
 
     // An unknown workspace is a loud runtime refusal naming it.
     let unknown = rhiz_run(
@@ -236,14 +267,7 @@ fn shares_grant_revoke_transfer_and_the_shared_record_is_attributable() {
 
     let listed = rhiz_run(
         &sandbox,
-        &[
-            "shares",
-            "list",
-            "--store",
-            &store,
-            "--record",
-            "rec-alice",
-        ],
+        &["shares", "list", "--store", &store, "--record", "rec-alice"],
     );
     assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
     assert_eq!(listed.json()["count"], 1);
@@ -252,7 +276,14 @@ fn shares_grant_revoke_transfer_and_the_shared_record_is_attributable() {
     // Transfer builds the audited envelope and grants the receiver write access.
     let create = rhiz_run(
         &sandbox,
-        &["workspaces", "create", "--store", &store, "--workspace", "ws-b"],
+        &[
+            "workspaces",
+            "create",
+            "--store",
+            &store,
+            "--workspace",
+            "ws-b",
+        ],
     );
     assert_eq!(create.code, 0);
     let transfer = rhiz_run(
@@ -279,9 +310,11 @@ fn shares_grant_revoke_transfer_and_the_shared_record_is_attributable() {
     assert_eq!(payload["envelope"]["sender"], "agent:alice");
     assert_eq!(payload["envelope"]["receiver"], "agent:bob");
     assert_eq!(payload["envelope"]["payload"]["record_id"], "rec-alice");
-    assert!(payload["envelope"]["audit_id"]
-        .as_str()
-        .is_some_and(|id| id.starts_with("env:")));
+    assert!(
+        payload["envelope"]["audit_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("env:"))
+    );
     assert_eq!(payload["audit_inserted"], true);
     assert_eq!(payload["share_inserted"], true);
     assert_eq!(payload["workspace_assigned"], true);
@@ -362,6 +395,10 @@ fn multi_agent_verbs_are_documented_in_help() {
     ] {
         let run = rhiz_run(&sandbox, &[verb, "--help"]);
         assert_eq!(run.code, 0, "{verb} --help");
-        assert!(run.stdout.contains(operation), "{verb} help: {}", run.stdout);
+        assert!(
+            run.stdout.contains(operation),
+            "{verb} help: {}",
+            run.stdout
+        );
     }
 }

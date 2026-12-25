@@ -122,7 +122,11 @@ fn every_verb_has_its_own_help() {
     let sandbox = Sandbox::new("verb-help");
     for verb in VERBS {
         let run = rhiz_run(&sandbox, &[verb, "--help"]);
-        assert_eq!(run.code, 0, "`{verb} --help` exits 0, stderr: {}", run.stderr);
+        assert_eq!(
+            run.code, 0,
+            "`{verb} --help` exits 0, stderr: {}",
+            run.stderr
+        );
         assert!(
             run.stdout.starts_with(&format!("rhiz {verb} -- ")),
             "`{verb} --help` starts with its own header:\n{}",
@@ -203,9 +207,15 @@ fn a_repeated_single_value_option_is_a_usage_error() {
 fn a_positional_arity_violation_is_a_usage_error() {
     let sandbox = Sandbox::new("arity");
     let stderr = rhiz_run(&sandbox, &["restore"]).expect_usage();
-    assert!(stderr.contains("restore expects 1 positional argument"), "{stderr}");
+    assert!(
+        stderr.contains("restore expects 1 positional argument"),
+        "{stderr}"
+    );
     let stderr = rhiz_run(&sandbox, &["envelope", "merge", "only-one"]).expect_usage();
-    assert!(stderr.contains("envelope merge expects 2 positional argument"), "{stderr}");
+    assert!(
+        stderr.contains("envelope merge expects 2 positional argument"),
+        "{stderr}"
+    );
     let stderr = rhiz_run(&sandbox, &["remember", "body", "--content", "both"]).expect_usage();
     assert!(stderr.contains("not both"), "{stderr}");
 }
@@ -290,7 +300,10 @@ fn credentials_are_never_printed_in_a_provider_report() {
         &sandbox,
         &["doctor", "--no-probe"],
         &[
-            ("RHIZOMA_EMBED_BASE_URL", "http://user:hunter2pass@example.com/v1"),
+            (
+                "RHIZOMA_EMBED_BASE_URL",
+                "http://user:hunter2pass@example.com/v1",
+            ),
             ("RHIZOMA_EMBED_API_KEY", secret),
             ("NAN_API_KEY", secret),
         ],

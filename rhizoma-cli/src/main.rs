@@ -74,7 +74,10 @@ fn compact(value: &serde_json::Value) -> String {
 
 fn write_stdout(text: &str) -> bool {
     let mut stdout = std::io::stdout().lock();
-    match stdout.write_all(text.as_bytes()).and_then(|()| stdout.flush()) {
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
         Ok(()) => true,
         Err(error) => {
             let mut stderr = std::io::stderr().lock();
@@ -89,7 +92,10 @@ fn fail(error: &CliError) -> i32 {
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "rhiz: {}", error.message());
     if code == EXIT_USAGE {
-        let _ = writeln!(stderr, "usage: rhiz COMMAND [OPTIONS]  (run `rhiz --help` for the verb list)");
+        let _ = writeln!(
+            stderr,
+            "usage: rhiz COMMAND [OPTIONS]  (run `rhiz --help` for the verb list)"
+        );
     }
     let _ = stderr.flush();
     code

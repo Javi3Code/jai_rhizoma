@@ -42,7 +42,11 @@ fn doctor_reports_the_resolved_provider_configuration() {
     assert_eq!(report["embed"]["detail"], "probe skipped (--no-probe)");
     assert_eq!(report["rerank"]["loopback"], false);
     assert_eq!(report["local_store"]["configured"], false);
-    assert!(report["issues"].as_array().is_some_and(|issues| !issues.is_empty()));
+    assert!(
+        report["issues"]
+            .as_array()
+            .is_some_and(|issues| !issues.is_empty())
+    );
 }
 
 #[test]
@@ -109,7 +113,9 @@ fn doctor_rejects_a_non_loopback_endpoint_under_the_local_only_guard() {
             .as_array()
             .expect("issues")
             .iter()
-            .any(|issue| issue.as_str().is_some_and(|issue| issue.starts_with("local-only mode"))),
+            .any(|issue| issue
+                .as_str()
+                .is_some_and(|issue| issue.starts_with("local-only mode"))),
         "{report}"
     );
 }
@@ -121,7 +127,10 @@ fn doctor_reports_a_configured_but_unavailable_store_loudly() {
     let run = run_env(
         &sandbox,
         &["doctor", "--no-probe"],
-        &[("RHIZOMA_LOCAL_STORE_PATH", missing.to_str().expect("utf-8 path"))],
+        &[(
+            "RHIZOMA_LOCAL_STORE_PATH",
+            missing.to_str().expect("utf-8 path"),
+        )],
     );
     assert_eq!(run.code, 1);
     let report: serde_json::Value =
@@ -197,7 +206,10 @@ fn init_local_only_durably_writes_the_guard_and_refuses_a_remote_endpoint() {
     let written: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("settings file")).expect("json");
     assert_eq!(written["localOnly"], true);
-    assert_eq!(written["localStorePath"], "~/.local/share/rhizoma/store.sqlite3");
+    assert_eq!(
+        written["localStorePath"],
+        "~/.local/share/rhizoma/store.sqlite3"
+    );
     assert_eq!(written["embedModel"], "custom-embed");
 
     let remote_path = sandbox.path("remote.json");
@@ -214,7 +226,8 @@ fn init_local_only_durably_writes_the_guard_and_refuses_a_remote_endpoint() {
     );
     assert_eq!(run.code, 1);
     assert!(
-        run.stderr.contains("local-only mode (RHIZOMA_LOCAL_ONLY) requires a loopback endpoint"),
+        run.stderr
+            .contains("local-only mode (RHIZOMA_LOCAL_ONLY) requires a loopback endpoint"),
         "{:?}",
         run.stderr
     );
@@ -235,7 +248,10 @@ fn init_local_only_durably_writes_the_guard_and_refuses_a_remote_endpoint() {
             "http://example.com/v1",
         ],
     );
-    assert_eq!(run.expect_ok()["embed"]["base_url"], "http://example.com/v1");
+    assert_eq!(
+        run.expect_ok()["embed"]["base_url"],
+        "http://example.com/v1"
+    );
 
     // The guard from the environment refuses the same endpoint too.
     let env_path = sandbox.path("env-guard.json");
@@ -308,9 +324,16 @@ fn capabilities_reads_the_resolved_catalogue() {
     assert_eq!(first["exit_codes"]["ok"], 0);
     assert_eq!(first["exit_codes"]["error"], 1);
     assert_eq!(first["exit_codes"]["usage"], 2);
-    assert_eq!(first["scope"]["workspace_root"], workspace.to_str().expect("utf-8 path"));
+    assert_eq!(
+        first["scope"]["workspace_root"],
+        workspace.to_str().expect("utf-8 path")
+    );
     let published = first["tools_published"].as_array().expect("published");
-    assert_eq!(published.len(), 6, "the six frozen tools are published by default");
+    assert_eq!(
+        published.len(),
+        6,
+        "the six frozen tools are published by default"
+    );
     for tool in [
         "smart_search",
         "find_related",
@@ -319,7 +342,10 @@ fn capabilities_reads_the_resolved_catalogue() {
         "transactive_who_knows",
         "schema_derive",
     ] {
-        assert!(published.iter().any(|entry| entry == tool), "{tool} is published");
+        assert!(
+            published.iter().any(|entry| entry == tool),
+            "{tool} is published"
+        );
     }
     assert!(first["denied"].as_array().is_some_and(Vec::is_empty));
     let fingerprint = first["contract_fingerprint"].as_str().expect("fingerprint");
@@ -346,8 +372,11 @@ fn capabilities_honours_a_workspace_tool_switch() {
     let sandbox = Sandbox::new("capabilities-switch");
     let workspace = sandbox.path("workspace");
     fs::create_dir_all(&workspace).expect("workspace dir");
-    fs::write(workspace.join(".rhizoma.json"), "{\"enableSmartSearch\": false}")
-        .expect("workspace settings");
+    fs::write(
+        workspace.join(".rhizoma.json"),
+        "{\"enableSmartSearch\": false}",
+    )
+    .expect("workspace settings");
     let report = rhiz_run(
         &sandbox,
         &[
@@ -445,7 +474,10 @@ fn gaia_provision_writes_the_settings_keys_and_provisions_the_state_dir() {
     let report = run.expect_ok();
     assert_eq!(report["operation"], "provision");
     assert_eq!(report["written"], true);
-    assert_eq!(report["available"], true, "the caretaker is wired in this build");
+    assert_eq!(
+        report["available"], true,
+        "the caretaker is wired in this build"
+    );
     assert_eq!(report["created"], true);
     assert_eq!(report["installed"], false);
     assert!(
@@ -455,20 +487,34 @@ fn gaia_provision_writes_the_settings_keys_and_provisions_the_state_dir() {
         "{report}"
     );
     assert!(
-        report["cron"].as_str().is_some_and(|line| line.starts_with("0 * * * *")),
+        report["cron"]
+            .as_str()
+            .is_some_and(|line| line.starts_with("0 * * * *")),
         "{report}"
     );
-    assert!(state_dir.join("state.json").is_file(), "the checkpoint was provisioned");
+    assert!(
+        state_dir.join("state.json").is_file(),
+        "the checkpoint was provisioned"
+    );
     assert!(state_dir.join("ephemeral").is_dir());
     assert!(state_dir.join("quarantine").is_dir());
     assert!(state_dir.join("backups").is_dir());
-    assert!(!store.exists(), "provision never creates the canonical store");
+    assert!(
+        !store.exists(),
+        "provision never creates the canonical store"
+    );
     let written: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("settings")).expect("json");
     assert_eq!(written["keep"], true, "existing keys are preserved");
     assert_eq!(written["gaiaEnabled"], true);
-    assert_eq!(written["gaiaStorePath"], store.to_str().expect("utf-8 path"));
-    assert_eq!(written["gaiaStateDir"], state_dir.to_str().expect("utf-8 path"));
+    assert_eq!(
+        written["gaiaStorePath"],
+        store.to_str().expect("utf-8 path")
+    );
+    assert_eq!(
+        written["gaiaStateDir"],
+        state_dir.to_str().expect("utf-8 path")
+    );
     assert_eq!(written["gaiaBatchSize"], 25);
 
     // A dry run never writes the settings nor provisions the state dir.
@@ -547,7 +593,10 @@ fn gaia_status_and_trace_are_real_readouts() {
     let state = state_dir.to_str().expect("utf-8 path");
 
     // `status` needs no opt-in and creates no caretaker state.
-    let run = rhiz_run(&sandbox, &["gaia", "status", "--store", &store, "--state-dir", state]);
+    let run = rhiz_run(
+        &sandbox,
+        &["gaia", "status", "--store", &store, "--state-dir", state],
+    );
     let status = run.expect_ok();
     assert_eq!(status["operation"], "status");
     assert_eq!(status["op"], "status");
@@ -556,10 +605,16 @@ fn gaia_status_and_trace_are_real_readouts() {
     assert_eq!(status["counters"]["runs"], 0);
     assert_eq!(status["store_rows"], 2);
     assert_eq!(status["store"], store);
-    assert!(!state_dir.exists(), "a readout never creates caretaker state");
+    assert!(
+        !state_dir.exists(),
+        "a readout never creates caretaker state"
+    );
 
     // `run` without the opt-in refuses loudly, naming the remedy.
-    let run = rhiz_run(&sandbox, &["gaia", "run", "--store", &store, "--state-dir", state]);
+    let run = rhiz_run(
+        &sandbox,
+        &["gaia", "run", "--store", &store, "--state-dir", state],
+    );
     let stderr = run.expect_error();
     assert!(stderr.contains("gaia is not enabled"), "{stderr}");
     assert!(stderr.contains("provision"), "{stderr}");
@@ -569,17 +624,31 @@ fn gaia_status_and_trace_are_real_readouts() {
     let enabled = [("RHIZOMA_GAIA_ENABLED", "1")];
     let run = run_env(
         &sandbox,
-        &["gaia", "run", "--store", &store, "--state-dir", state, "--batch-size", "1"],
+        &[
+            "gaia",
+            "run",
+            "--store",
+            &store,
+            "--state-dir",
+            state,
+            "--batch-size",
+            "1",
+        ],
         &enabled,
     );
     let first = run.expect_ok();
     assert_eq!(first["op"], "run");
     assert_eq!(first["operation"], "run");
     assert_eq!(first["available"], true);
-    assert_eq!(first["window"]["count"], 1, "the cycle is bounded by batch_size");
+    assert_eq!(
+        first["window"]["count"], 1,
+        "the cycle is bounded by batch_size"
+    );
     assert!(first["cursor_after"].is_string(), "the cursor advanced");
     assert!(
-        first["footprint_bytes"].as_u64().is_some_and(|bytes| bytes > 0),
+        first["footprint_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0),
         "the observed footprint is reported: {first}"
     );
     assert_eq!(first["ops"]["reorder"]["planner"], "deterministic");
@@ -587,7 +656,16 @@ fn gaia_status_and_trace_are_real_readouts() {
 
     let run = run_env(
         &sandbox,
-        &["gaia", "run", "--store", &store, "--state-dir", state, "--batch-size", "1"],
+        &[
+            "gaia",
+            "run",
+            "--store",
+            &store,
+            "--state-dir",
+            state,
+            "--batch-size",
+            "1",
+        ],
         &enabled,
     );
     let second = run.expect_ok();
@@ -597,23 +675,55 @@ fn gaia_status_and_trace_are_real_readouts() {
     );
     assert_ne!(second["run_id"], first["run_id"]);
 
-    let run = rhiz_run(&sandbox, &["gaia", "status", "--store", &store, "--state-dir", state]);
+    let run = rhiz_run(
+        &sandbox,
+        &["gaia", "status", "--store", &store, "--state-dir", state],
+    );
     let status = run.expect_ok();
     assert_eq!(status["exists"], true);
-    assert!(status["counters"]["runs"].as_u64().is_some_and(|runs| runs >= 2));
-    assert!(status["footprint"]["total_bytes"].as_u64().is_some_and(|bytes| bytes > 0));
+    assert!(
+        status["counters"]["runs"]
+            .as_u64()
+            .is_some_and(|runs| runs >= 2)
+    );
+    assert!(
+        status["footprint"]["total_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0)
+    );
 
     let run = rhiz_run(
         &sandbox,
-        &["gaia", "trace", "--store", &store, "--state-dir", state, "--limit", "5"],
+        &[
+            "gaia",
+            "trace",
+            "--store",
+            &store,
+            "--state-dir",
+            state,
+            "--limit",
+            "5",
+        ],
     );
     let trace = run.expect_ok();
     assert_eq!(trace["op"], "trace");
     assert_eq!(trace["operation"], "trace");
     assert_eq!(trace["available"], true);
-    assert!(trace["entry_count"].as_u64().is_some_and(|n| (1..=5).contains(&n)));
-    assert!(trace["footprint_bytes"].as_u64().is_some_and(|bytes| bytes > 0));
-    assert!(trace["timeline"]["total_recorded"].as_u64().is_some_and(|n| n >= 1));
+    assert!(
+        trace["entry_count"]
+            .as_u64()
+            .is_some_and(|n| (1..=5).contains(&n))
+    );
+    assert!(
+        trace["footprint_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0)
+    );
+    assert!(
+        trace["timeline"]["total_recorded"]
+            .as_u64()
+            .is_some_and(|n| n >= 1)
+    );
 
     let run = run_env(
         &sandbox,
@@ -623,7 +733,10 @@ fn gaia_status_and_trace_are_real_readouts() {
     let review = run.expect_ok();
     assert_eq!(review["op"], "review");
     assert_eq!(review["available"], true);
-    assert_eq!(review["store_mutated"], false, "review never mutates the store");
+    assert_eq!(
+        review["store_mutated"], false,
+        "review never mutates the store"
+    );
     assert!(review["counts"].is_object(), "{review}");
     assert!(review["window"].is_object(), "{review}");
 }
@@ -634,10 +747,18 @@ fn gaia_caretaker_operations_refuse_without_the_opt_in() {
     let store = sandbox.store_str();
     let state_dir = sandbox.path("gaia-state");
     let state = state_dir.to_str().expect("utf-8 path");
-    for operation in ["run", "review", "cure", "reorder", "purge", "restore", "expire"] {
-        let run = rhiz_run(&sandbox, &["gaia", operation, "--store", &store, "--state-dir", state]);
+    for operation in [
+        "run", "review", "cure", "reorder", "purge", "restore", "expire",
+    ] {
+        let run = rhiz_run(
+            &sandbox,
+            &["gaia", operation, "--store", &store, "--state-dir", state],
+        );
         let stderr = run.expect_error();
-        assert!(stderr.contains("gaia is not enabled"), "{operation}: {stderr}");
+        assert!(
+            stderr.contains("gaia is not enabled"),
+            "{operation}: {stderr}"
+        );
         assert!(stderr.contains("provision"), "{operation}: {stderr}");
         assert!(
             !sandbox.store.exists(),
@@ -667,7 +788,9 @@ fn gaia_cure_reorder_purge_restore_and_expire_run_the_real_caretaker() {
     assert_eq!(cured["op"], "cure");
     assert_eq!(cured["available"], true);
     assert!(
-        cured["counts"]["superseded"].as_u64().is_some_and(|n| n >= 1),
+        cured["counts"]["superseded"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
         "the duplicate pair collapses by supersession: {cured}"
     );
     assert!(cured["plan_id"].is_string(), "{cured}");
@@ -681,7 +804,11 @@ fn gaia_cure_reorder_purge_restore_and_expire_run_the_real_caretaker() {
     assert_eq!(reordered["op"], "reorder");
     assert_eq!(reordered["planner"], "deterministic");
     assert_eq!(reordered["model_calls"], 0);
-    assert!(reordered["ranking"].as_array().is_some_and(|rows| !rows.is_empty()));
+    assert!(
+        reordered["ranking"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    );
 
     let run = run_env(
         &sandbox,
@@ -705,7 +832,16 @@ fn gaia_cure_reorder_purge_restore_and_expire_run_the_real_caretaker() {
 
     let run = run_env(
         &sandbox,
-        &["gaia", "restore", "--store", &store, "--state-dir", state, "--key", "absent-row"],
+        &[
+            "gaia",
+            "restore",
+            "--store",
+            &store,
+            "--state-dir",
+            state,
+            "--key",
+            "absent-row",
+        ],
         &enabled,
     );
     let restored = run.expect_ok();
@@ -718,14 +854,20 @@ fn gaia_cure_reorder_purge_restore_and_expire_run_the_real_caretaker() {
     );
     let expired = run.expect_ok();
     assert_eq!(expired["op"], "expire");
-    assert_eq!(expired["counts"]["deleted"], 0, "nothing has reached its expiry");
+    assert_eq!(
+        expired["counts"]["deleted"], 0,
+        "nothing has reached its expiry"
+    );
 }
 
 #[test]
 fn gaia_option_values_are_validated_as_usage_errors() {
     let sandbox = Sandbox::new("gaia-usage");
     let store = sandbox.store_str();
-    let run = rhiz_run(&sandbox, &["gaia", "trace", "--store", &store, "--limit", "0"]);
+    let run = rhiz_run(
+        &sandbox,
+        &["gaia", "trace", "--store", &store, "--limit", "0"],
+    );
     let stderr = run.expect_usage();
     assert!(stderr.contains("within 1..=200"), "{stderr}");
     let run = rhiz_run(
@@ -734,7 +876,10 @@ fn gaia_option_values_are_validated_as_usage_errors() {
     );
     let stderr = run.expect_usage();
     assert!(stderr.contains("--batch-size"), "{stderr}");
-    let run = rhiz_run(&sandbox, &["gaia", "status", "--store", &store, "--batch-size", "x"]);
+    let run = rhiz_run(
+        &sandbox,
+        &["gaia", "status", "--store", &store, "--batch-size", "x"],
+    );
     let stderr = run.expect_usage();
     assert!(stderr.contains("must be an integer"), "{stderr}");
 }

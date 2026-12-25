@@ -51,7 +51,9 @@ fn migrate_imports_an_export_and_reports_the_integrity_buckets() {
     let document = search.expect_ok();
     let results = document["results"].as_array().expect("results");
     assert!(
-        results.iter().any(|hit| hit["content"] == "the deployment ships a wheel"),
+        results
+            .iter()
+            .any(|hit| hit["content"] == "the deployment ships a wheel"),
         "the migrated record is searchable: {document}"
     );
 
@@ -136,7 +138,10 @@ fn export_view_demo_writes_the_rhizoma_view_schema_and_an_html_view() {
     assert!(page.starts_with("<!DOCTYPE html>"), "{page}");
     assert!(page.contains("Nodes (2)"), "{page}");
     assert!(page.contains("demo-deployment"), "{page}");
-    assert!(!page.contains("http://"), "the view makes no external request: {page}");
+    assert!(
+        !page.contains("http://"),
+        "the view makes no external request: {page}"
+    );
     assert!(!page.contains("<script"), "the view is static: {page}");
 }
 
@@ -518,7 +523,11 @@ fn cache_maintenance_covers_stats_verify_compact_and_reset() {
     assert!(!sandbox.path("embeddings.json.journal").exists());
     let folded: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&snapshot).expect("snapshot")).expect("json");
-    assert_eq!(folded["bbb"], serde_json::json!([0.9, 0.9]), "the journal wins: {folded}");
+    assert_eq!(
+        folded["bbb"],
+        serde_json::json!([0.9, 0.9]),
+        "the journal wins: {folded}"
+    );
     assert_eq!(folded["ccc"], serde_json::json!([0.5, 0.6]));
     assert_eq!(folded["sidecar_version"], 1);
 
@@ -541,7 +550,10 @@ fn cache_maintenance_covers_stats_verify_compact_and_reset() {
     assert_eq!(reset["entries_removed"], 3);
     assert!(reset["bytes_freed"].as_u64().is_some_and(|bytes| bytes > 0));
     assert!(!snapshot.exists(), "the derived cache is purged");
-    assert!(backup.is_file(), "the verified backup sits at the chosen path");
+    assert!(
+        backup.is_file(),
+        "the verified backup sits at the chosen path"
+    );
     let backed_up: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&backup).expect("backup")).expect("json");
     assert_eq!(backed_up["ccc"], serde_json::json!([0.5, 0.6]));
@@ -651,7 +663,10 @@ fn envelope_merge_is_append_only_and_idempotent() {
     let report = run.expect_ok();
     assert_eq!(report["added_records"], 0);
     assert_eq!(report["already_present_records"], 1);
-    assert!(report.get("out").is_none(), "no --out writes nothing: {report}");
+    assert!(
+        report.get("out").is_none(),
+        "no --out writes nothing: {report}"
+    );
 
     // A conflicting record keeps the local row and preserves the incoming one.
     let run = rhiz_run(
@@ -675,7 +690,10 @@ fn envelope_merge_is_append_only_and_idempotent() {
         .find(|record| record["id"] == "r3")
         .cloned()
         .expect("r3 is kept");
-    assert_eq!(kept["content"], "local wins", "the local record wins the conflict");
+    assert_eq!(
+        kept["content"], "local wins",
+        "the local record wins the conflict"
+    );
 }
 
 #[test]
