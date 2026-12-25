@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rhizoma_observability::RecordKind::{Ingest, Query};
 use rhizoma_observability::RecordOutcome as RO;
 use rhizoma_observability::{
-    LedgerConfig, LedgerError, LedgerRecord, RecordKind, RecordOutcome, UsageLedger, digest_hex,
-    read_ledger,
+    LEDGER_DISCLOSURE, LedgerConfig, LedgerError, LedgerRecord, RecordKind, RecordOutcome,
+    UsageLedger, digest_hex, read_ledger,
 };
 use std::sync::{Arc, Barrier};
 
@@ -436,6 +436,119 @@ fn record_ingest_stamps_the_epoch_it_opened_under_concurrency() {
         assert!(line["run_id"].as_str().expect("run_id").starts_with("run-"));
     }
     assert_eq!(epochs_with_records.len(), 8);
+}
+
+#[test]
+fn the_ledger_and_its_reader_expose_the_plain_language_disclosure() {
+    let scratch = Scratch::new("disclosure");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger.record(Query, RO::Ok, "q1", None).unwrap();
+
+    assert_eq!(ledger.disclosure(), LEDGER_DISCLOSURE);
+
+    // The read path carries the disclosure too, on a populated snapshot…
+    let snapshot = read_ledger(&path).expect("the persisted file must be readable");
+    assert_eq!(snapshot.disclosure(), LEDGER_DISCLOSURE);
+
+    // …and on the empty read of a missing file.
+    let empty = read_ledger(&scratch.path("missing.jsonl")).expect("a missing file reads empty");
+    assert_eq!(empty.disclosure(), LEDGER_DISCLOSURE);
+}
+
+#[test]
+#[cfg(unix)]
+fn rewrite_preserves_the_ledger_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("permissions");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger.record(Query, RO::Ok, "q1", Some("alpha")).unwrap();
+    ledger.record(Ingest, RO::Ok, "i1", Some("gamma")).unwrap();
+
+    // Restrict the ledger file: the pruning rewrite must not widen it.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let report = ledger.prune_raw_payloads(1).unwrap();
+    assert_eq!(report.pruned(), 1);
+
+    let mode = fs::metadata(&path)
+        .expect("the ledger must exist")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "the rewritten ledger must keep its restricted 0600 permissions, got {mode:o}"
+    );
+    // The rewrite committed: the retained payload survived and no scratch is left.
+    assert!(fs::read_to_string(&path).unwrap().contains("gamma"));
+    assert!(!scratch.path("ledger.jsonl.tmp").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_failed_append_advances_no_counters_and_leaves_no_identifier_gaps() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("counter-order");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger.record(Query, RO::Ok, "q1", None).unwrap(); // epoch 0, seq 0 durable
+
+    // Make the ledger file unwritable: every append must fail loudly.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let error = ledger
+        .open_epoch("run-b", "1.1.0", 2_000)
+        .expect_err("an unwritable ledger must refuse the epoch");
+    assert!(matches!(error, LedgerError::Storage(_)), "got {error:?}");
+    let error = ledger
+        .record(Query, RO::Ok, "q2", None)
+        .expect_err("an unwritable ledger must refuse the record");
+    assert!(matches!(error, LedgerError::Storage(_)), "got {error:?}");
+
+    // In-memory state and the file are unchanged: nothing was half-written.
+    assert_eq!(ledger.epochs().len(), 1);
+    assert_eq!(ledger.records().len(), 1);
+    assert_eq!(file_lines(&path).len(), 2);
+
+    // Restore writability: the next identifiers continue without gaps.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(ledger.open_epoch("run-b", "1.1.0", 2_000).unwrap(), 1);
+    assert_eq!(ledger.record(Query, RO::Ok, "q2", None).unwrap(), 1);
+    let lines = file_lines(&path);
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[2]["type"], "epoch");
+    assert_eq!(lines[2]["epoch"], 1);
+    assert_eq!(lines[3]["type"], "record");
+    assert_eq!(lines[3]["seq"], 1);
+}
+
+#[test]
+fn read_ledger_distinguishes_a_missing_file_from_a_metadata_error() {
+    let scratch = Scratch::new("metadata-error");
+
+    // A missing file reads as an empty ledger, not an error.
+    let empty =
+        read_ledger(&scratch.path("missing.jsonl")).expect("a missing file must read empty");
+    assert!(empty.epochs().is_empty());
+    assert!(empty.records().is_empty());
+    assert!(empty.aggregates().is_empty());
+
+    // A path under a regular file is a metadata failure, never a silent empty.
+    fs::write(scratch.path("not-a-dir"), b"x").unwrap();
+    let blocked = scratch.path("not-a-dir").join("ledger.jsonl");
+    let error = read_ledger(&blocked).expect_err("a metadata error must not read empty");
+    assert!(
+        matches!(error, LedgerError::Storage(_)),
+        "a metadata error must be the typed storage error, got {error:?}"
+    );
+
+    // Constructing an enabled ledger over the same blocked path is loud too.
+    let error = UsageLedger::new(LedgerConfig::new(&blocked).with_enabled(true))
+        .expect_err("a blocked ledger path must refuse construction");
+    assert!(matches!(error, LedgerError::Storage(_)), "got {error:?}");
 }
 
 #[test]
