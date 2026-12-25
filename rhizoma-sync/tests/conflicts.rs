@@ -15,8 +15,10 @@ fn concurrent_write_produces_conflict_record_with_both_sources() {
     let mut ra = Replica::new(agent("agent:a"));
     let mut rb = Replica::new(agent("agent:b"));
     let rec = id("rec-1");
-    ra.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
-    rb.import_oplog_json(&ra.export_oplog_json().unwrap()).unwrap();
+    ra.create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
+    rb.import_oplog_json(&ra.export_oplog_json().unwrap())
+        .unwrap();
 
     ra.set_field(
         &rec,
@@ -40,11 +42,19 @@ fn concurrent_write_produces_conflict_record_with_both_sources() {
 
     for replica in [&ra, &rb] {
         let conflicts = replica.conflicts_for(&rec);
-        assert_eq!(conflicts.len(), 1, "one conflict record for the content field");
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "one conflict record for the content field"
+        );
         let conflict = &conflicts[0];
         assert_eq!(conflict.record_id, rec);
         assert_eq!(conflict.field, FieldName::Content);
-        assert_eq!(conflict.versions.len(), 2, "both competing versions survive");
+        assert_eq!(
+            conflict.versions.len(),
+            2,
+            "both competing versions survive"
+        );
         let mut actors: Vec<String> = conflict
             .versions
             .iter()
@@ -84,17 +94,39 @@ fn causally_later_write_resolves_the_conflict_and_clears_the_record() {
     let mut ra = Replica::new(agent("agent:a"));
     let mut rb = Replica::new(agent("agent:b"));
     let rec = id("rec-1");
-    ra.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
-    rb.import_oplog_json(&ra.export_oplog_json().unwrap()).unwrap();
+    ra.create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
+    rb.import_oplog_json(&ra.export_oplog_json().unwrap())
+        .unwrap();
 
-    ra.set_field(&rec, FieldName::Content, serde_json::json!("A-edit"), ts(1_010)).unwrap();
-    rb.set_field(&rec, FieldName::Content, serde_json::json!("B-edit"), ts(1_011)).unwrap();
-    ra.import_oplog_json(&rb.export_oplog_json().unwrap()).unwrap();
+    ra.set_field(
+        &rec,
+        FieldName::Content,
+        serde_json::json!("A-edit"),
+        ts(1_010),
+    )
+    .unwrap();
+    rb.set_field(
+        &rec,
+        FieldName::Content,
+        serde_json::json!("B-edit"),
+        ts(1_011),
+    )
+    .unwrap();
+    ra.import_oplog_json(&rb.export_oplog_json().unwrap())
+        .unwrap();
     assert_eq!(ra.conflicts_for(&rec).len(), 1);
 
     // A saw B's write, so this write causally dominates both concurrent versions.
-    ra.set_field(&rec, FieldName::Content, serde_json::json!("A-final"), ts(1_020)).unwrap();
-    rb.import_oplog_json(&ra.export_oplog_json().unwrap()).unwrap();
+    ra.set_field(
+        &rec,
+        FieldName::Content,
+        serde_json::json!("A-final"),
+        ts(1_020),
+    )
+    .unwrap();
+    rb.import_oplog_json(&ra.export_oplog_json().unwrap())
+        .unwrap();
 
     for replica in [&ra, &rb] {
         assert!(
@@ -113,14 +145,37 @@ fn conflict_rows_are_persisted_as_data_and_survive_reload() {
     let mut ra = Replica::open(agent("agent:a"), open_store(dir.path(), "a.db")).unwrap();
     let mut rb = Replica::open(agent("agent:b"), open_store(dir.path(), "b.db")).unwrap();
     let rec = id("rec-1");
-    ra.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
-    rb.import_oplog_json(&ra.export_oplog_json().unwrap()).unwrap();
-    ra.set_field(&rec, FieldName::Content, serde_json::json!("A-edit"), ts(1_010)).unwrap();
-    rb.set_field(&rec, FieldName::Content, serde_json::json!("B-edit"), ts(1_011)).unwrap();
-    ra.import_oplog_json(&rb.export_oplog_json().unwrap()).unwrap();
+    ra.create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
+    rb.import_oplog_json(&ra.export_oplog_json().unwrap())
+        .unwrap();
+    ra.set_field(
+        &rec,
+        FieldName::Content,
+        serde_json::json!("A-edit"),
+        ts(1_010),
+    )
+    .unwrap();
+    rb.set_field(
+        &rec,
+        FieldName::Content,
+        serde_json::json!("B-edit"),
+        ts(1_011),
+    )
+    .unwrap();
+    ra.import_oplog_json(&rb.export_oplog_json().unwrap())
+        .unwrap();
 
-    let rows = ra.store().expect("store attached").conflicts(Some("rec-1")).unwrap();
-    assert_eq!(rows.len(), 1, "conflict row persisted in the additive table");
+    let rows = ra
+        .store()
+        .expect("store attached")
+        .conflicts(Some("rec-1"))
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "conflict row persisted in the additive table"
+    );
     assert_eq!(rows[0].field, "content");
     assert!(rows[0].versions_json.contains("A-edit"));
     assert!(rows[0].versions_json.contains("B-edit"));
@@ -128,8 +183,7 @@ fn conflict_rows_are_persisted_as_data_and_survive_reload() {
     let expected = ra.state().clone();
     let expected_conflicts = ra.conflicts();
     drop(ra);
-    let reopened =
-        Replica::open(agent("agent:a"), open_store(dir.path(), "a.db")).unwrap();
+    let reopened = Replica::open(agent("agent:a"), open_store(dir.path(), "a.db")).unwrap();
     assert_eq!(reopened.state(), &expected);
     assert_eq!(reopened.conflicts(), expected_conflicts);
 }
@@ -144,7 +198,8 @@ fn observed_remove_tag_or_set_converges_and_survives_reordering() {
     base.tags.insert("t1".to_string());
     base.tags.insert("t2".to_string());
     ra.create_record(base, ts(1_000)).unwrap();
-    rb.import_oplog_json(&ra.export_oplog_json().unwrap()).unwrap();
+    rb.import_oplog_json(&ra.export_oplog_json().unwrap())
+        .unwrap();
 
     let remove_t0 = ra.remove_tag(&rec, "t0", ts(1_010)).unwrap();
     let remove_t1 = rb.remove_tag(&rec, "t1", ts(1_011)).unwrap();
@@ -152,7 +207,13 @@ fn observed_remove_tag_or_set_converges_and_survives_reordering() {
     let add_b = rb.add_tag(&rec, "tagB", ts(1_013)).unwrap();
 
     assert_eq!(
-        ra.state().records.values().next().unwrap().tags().live_tags(),
+        ra.state()
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .tags()
+            .live_tags(),
         std::collections::BTreeSet::from(["t1".to_string(), "t2".to_string(), "tagA".to_string()])
     );
 
@@ -179,11 +240,27 @@ fn observed_remove_tag_or_set_converges_and_survives_reordering() {
 
     // Reordering the whole log yields the same live tags.
     let mut forward = Replica::new(agent("agent:f"));
-    forward.apply_remote(&[remove_t0.clone(), remove_t1.clone(), add_a.clone(), add_b.clone()]).unwrap();
-    forward.import_oplog_json(&rb.export_oplog_json().unwrap()).unwrap();
+    forward
+        .apply_remote(&[
+            remove_t0.clone(),
+            remove_t1.clone(),
+            add_a.clone(),
+            add_b.clone(),
+        ])
+        .unwrap();
+    forward
+        .import_oplog_json(&rb.export_oplog_json().unwrap())
+        .unwrap();
     forward.import_oplog_json(&export_a).unwrap();
     let mut reversed = Replica::new(agent("agent:r"));
-    reversed.apply_remote(&[add_b.clone(), add_a.clone(), remove_t1.clone(), remove_t0.clone()]).unwrap();
+    reversed
+        .apply_remote(&[
+            add_b.clone(),
+            add_a.clone(),
+            remove_t1.clone(),
+            remove_t0.clone(),
+        ])
+        .unwrap();
     reversed.import_oplog_json(&export_a).unwrap();
     reversed.import_oplog_json(&export_b).unwrap();
     assert_eq!(
@@ -193,17 +270,22 @@ fn observed_remove_tag_or_set_converges_and_survives_reordering() {
 
     // Remove-then-re-add of the same tag value survives as a new element id.
     let mut rc = Replica::new(agent("agent:c"));
-    rc.import_oplog_json(&ra.export_oplog_json().unwrap()).unwrap();
+    rc.import_oplog_json(&ra.export_oplog_json().unwrap())
+        .unwrap();
     rc.remove_tag(&rec, "tagA", ts(1_020)).unwrap();
     let re_add = rc.add_tag(&rec, "tagA", ts(1_021)).unwrap();
     let mut keeper = Replica::new(agent("agent:k"));
-    keeper.import_oplog_json(&rc.export_oplog_json().unwrap()).unwrap();
-    assert!(keeper
-        .materialize(&rec)
-        .unwrap()
-        .unwrap()
-        .tags
-        .contains("tagA"));
+    keeper
+        .import_oplog_json(&rc.export_oplog_json().unwrap())
+        .unwrap();
+    assert!(
+        keeper
+            .materialize(&rec)
+            .unwrap()
+            .unwrap()
+            .tags
+            .contains("tagA")
+    );
     assert_eq!(re_add.record_id(), &rec);
 }
 
@@ -231,8 +313,10 @@ fn two_agents_with_shared_workspace_records_carry_conflict_sources() {
     let mut ra = Replica::new(agent("agent:a"));
     let mut rb = Replica::new(agent("agent:b"));
     let rec = id("rec-shared");
-    ra.create_record(record("rec-shared", "base"), ts(1_000)).unwrap();
-    rb.import_oplog_json(&ra.export_oplog_json().unwrap()).unwrap();
+    ra.create_record(record("rec-shared", "base"), ts(1_000))
+        .unwrap();
+    rb.import_oplog_json(&ra.export_oplog_json().unwrap())
+        .unwrap();
     ra.set_field(
         &rec,
         FieldName::Importance,
@@ -247,7 +331,8 @@ fn two_agents_with_shared_workspace_records_carry_conflict_sources() {
         ts(1_011),
     )
     .unwrap();
-    ra.import_oplog_json(&rb.export_oplog_json().unwrap()).unwrap();
+    ra.import_oplog_json(&rb.export_oplog_json().unwrap())
+        .unwrap();
     let conflicts = ra.conflicts_for(&rec);
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].field, FieldName::Importance);

@@ -1,4 +1,4 @@
-use rhizoma_sync::measure::{format_report, run_workload, DEFAULT_WORKLOAD};
+use rhizoma_sync::measure::{DEFAULT_WORKLOAD, format_report, run_workload};
 
 #[test]
 fn fixed_own_scenario_workload_is_deterministic_and_converges() {

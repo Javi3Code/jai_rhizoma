@@ -31,7 +31,10 @@ mod source;
 mod transform;
 mod zlib;
 
-pub use pipeline::{ImportConfig, MigrationPlan, PlanSource, import, plan_import, resume_import, stored_import_report};
+pub use pipeline::{
+    ImportConfig, MigrationPlan, PlanSource, import, plan_import, resume_import,
+    stored_import_report,
+};
 pub use report::{
     Counts, ImportError, ImportReport, RejectedRow, SourceKind, SourceReport, VerifySummary,
 };

@@ -192,7 +192,11 @@ pub(crate) fn duplicate_groups(contents: &[String]) -> Vec<Vec<usize>> {
     for members in buckets.values() {
         for (left_position, &left) in members.iter().enumerate() {
             for &right in &members[left_position + 1..] {
-                let pair = if left < right { (left, right) } else { (right, left) };
+                let pair = if left < right {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
                 proposed.insert(pair);
             }
         }
@@ -254,13 +258,7 @@ mod tests {
     fn tokenization_folds_accents_and_punctuation_like_python() {
         assert_eq!(
             normalize_tokens("Configuración del servidor, ¡reinicia_la caché!"),
-            vec![
-                "configuracion",
-                "del",
-                "servidor",
-                "reinicia_la",
-                "cache"
-            ]
+            vec!["configuracion", "del", "servidor", "reinicia_la", "cache"]
         );
         assert_eq!(normalize_tokens(""), Vec::<String>::new());
     }

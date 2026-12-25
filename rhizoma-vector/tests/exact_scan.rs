@@ -73,7 +73,12 @@ fn synthetic_vector(seed: usize, dimension: usize) -> Vec<f32> {
 
 fn synthetic_pool(count: usize, dimension: usize) -> Vec<VectorEntry> {
     (0..count)
-        .map(|index| entry(&format!("vec-{index:04}"), synthetic_vector(index, dimension)))
+        .map(|index| {
+            entry(
+                &format!("vec-{index:04}"),
+                synthetic_vector(index, dimension),
+            )
+        })
         .collect()
 }
 
@@ -196,7 +201,11 @@ fn exact_scan_refuses_dimension_mismatch_and_invalid_vectors() {
         "unexpected error: {error:?}"
     );
 
-    let error = error_of(exact_scan(&[1.0, f32::NAN], &[entry("a", vec![1.0, 1.0])], 1));
+    let error = error_of(exact_scan(
+        &[1.0, f32::NAN],
+        &[entry("a", vec![1.0, 1.0])],
+        1,
+    ));
     assert!(matches!(error, VectorError::NonFinite { index: 1, .. }));
 }
 
@@ -205,8 +214,8 @@ fn vector_entry_constructor_validates_its_vector() {
     let error = VectorEntry::new(id("a"), Vec::new()).expect_err("empty vector is refused");
     assert!(matches!(error, VectorError::ZeroDimension));
 
-    let error =
-        VectorEntry::new(id("a"), vec![1.0, f32::INFINITY]).expect_err("non-finite vector is refused");
+    let error = VectorEntry::new(id("a"), vec![1.0, f32::INFINITY])
+        .expect_err("non-finite vector is refused");
     assert!(matches!(
         error,
         VectorError::NonFinite { index: 1, value } if value.is_infinite()

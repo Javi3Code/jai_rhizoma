@@ -82,7 +82,9 @@ impl MockServer {
             .local_addr()
             .expect("loopback listener has a local address")
             .port();
-        listener.set_nonblocking(true).expect("nonblocking listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_requests = Arc::clone(&requests);
@@ -98,10 +100,7 @@ impl MockServer {
                     Ok((stream, _)) => {
                         let reply = replies[served].clone();
                         if let Some(request) = serve_one(stream, &reply) {
-                            thread_requests
-                                .lock()
-                                .expect("requests lock")
-                                .push(request);
+                            thread_requests.lock().expect("requests lock").push(request);
                         }
                         served += 1;
                     }

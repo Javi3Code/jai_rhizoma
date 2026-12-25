@@ -36,8 +36,12 @@ fn valid_body(kind: MemoryKind) -> KindBody {
             .expect("valid episodic body"),
         ),
         MemoryKind::Semantic => KindBody::Semantic(
-            SemanticBody::new("theme", "UI theme preference", Some("preferences".to_string()))
-                .expect("valid semantic body"),
+            SemanticBody::new(
+                "theme",
+                "UI theme preference",
+                Some("preferences".to_string()),
+            )
+            .expect("valid semantic body"),
         ),
         MemoryKind::Procedural => KindBody::Procedural(
             ProceduralBody::new(
@@ -253,7 +257,13 @@ fn rejects_invalid_relation_weight_and_accepts_a_valid_relation() {
         source(),
     )
     .expect_err("weight above 1 must fail");
-    assert!(matches!(err, DomainError::InvalidScore { field: "relation.weight", .. }));
+    assert!(matches!(
+        err,
+        DomainError::InvalidScore {
+            field: "relation.weight",
+            ..
+        }
+    ));
 
     let mut record = base_record();
     record.relations.push(relation);
@@ -262,7 +272,10 @@ fn rejects_invalid_relation_weight_and_accepts_a_valid_relation() {
     record.relations[0].weight = f64::NAN;
     assert!(matches!(
         record.validate(),
-        Err(DomainError::InvalidScore { field: "relation.weight", .. })
+        Err(DomainError::InvalidScore {
+            field: "relation.weight",
+            ..
+        })
     ));
 }
 
@@ -278,7 +291,10 @@ fn rejects_invalid_source_and_metadata_keys() {
     ));
     assert!(matches!(
         SourceRef::new("local", None, Some("".to_string())),
-        Err(DomainError::InvalidId { kind: "original_key", .. })
+        Err(DomainError::InvalidId {
+            kind: "original_key",
+            ..
+        })
     ));
 
     let mut record = base_record();
@@ -314,7 +330,10 @@ fn rejects_invalid_source_and_metadata_keys() {
         .insert(String::new(), serde_json::Value::Bool(true));
     assert!(matches!(
         record.validate(),
-        Err(DomainError::InvalidId { kind: "metadata", .. })
+        Err(DomainError::InvalidId {
+            kind: "metadata",
+            ..
+        })
     ));
 }
 
@@ -394,13 +413,19 @@ fn with_invalidation_rejects_an_instant_before_record_time() {
     let err = record
         .with_invalidation(ts(99))
         .expect_err("earlier than record time must fail");
-    assert!(matches!(err, DomainError::InvalidInvalidation(_)), "{err:?}");
+    assert!(
+        matches!(err, DomainError::InvalidInvalidation(_)),
+        "{err:?}"
+    );
 
     let invalidated = record.with_invalidation(ts(150)).expect("invalidate");
     let err = invalidated
         .with_invalidation(ts(200))
         .expect_err("double invalidation must fail");
-    assert!(matches!(err, DomainError::InvalidInvalidation(_)), "{err:?}");
+    assert!(
+        matches!(err, DomainError::InvalidInvalidation(_)),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -408,14 +433,16 @@ fn record_serde_roundtrip_preserves_every_field() {
     let mut record = base_record();
     record.tags = BTreeSet::from(["prefs".to_string()]);
     record.entities = BTreeSet::from([EntityKey::new("person:ada").expect("valid")]);
-    record.relations = vec![Relation::new(
-        MemoryId::new("mem-1").expect("valid"),
-        MemoryId::new("mem-2").expect("valid"),
-        RelationKind::Mentions,
-        0.75,
-        source(),
-    )
-    .expect("valid relation")];
+    record.relations = vec![
+        Relation::new(
+            MemoryId::new("mem-1").expect("valid"),
+            MemoryId::new("mem-2").expect("valid"),
+            RelationKind::Mentions,
+            0.75,
+            source(),
+        )
+        .expect("valid relation"),
+    ];
     record.references = vec![MemoryId::new("mem-2").expect("valid")];
     record.metadata.insert(
         "origin".to_string(),
@@ -448,7 +475,10 @@ fn record_deserialization_rejects_out_of_range_scores() {
     let mut back: MemoryRecord = serde_json::from_value(value).expect("deserialize");
     assert!(matches!(
         back.validate(),
-        Err(DomainError::InvalidScore { field: "confidence", .. })
+        Err(DomainError::InvalidScore {
+            field: "confidence",
+            ..
+        })
     ));
     back.confidence = 1.0;
     assert_eq!(back.validate(), Ok(()));
@@ -520,36 +550,44 @@ fn prospective_requires_a_due_instant_or_a_trigger() {
         .expect_err("no due_at and no trigger must fail");
     assert!(matches!(
         missing,
-        DomainError::InvalidKindBody { kind: "prospective", .. }
+        DomainError::InvalidKindBody {
+            kind: "prospective",
+            ..
+        }
     ));
     assert!(matches!(
         ProspectiveBody::new("pending", None, Some("   ".to_string()), None),
-        Err(DomainError::InvalidKindBody { kind: "prospective", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "prospective",
+            ..
+        })
     ));
 
     let by_time = ProspectiveBody::new("pending", Some(ts(500)), None, None)
         .expect("due_at alone is a valid bound");
     assert!(record_with(MemoryKind::Prospective, KindBody::Prospective(by_time)).is_ok());
 
-    let by_trigger = ProspectiveBody::new("pending", None, Some("when tests pass".to_string()), None)
-        .expect("trigger alone is a valid bound");
+    let by_trigger =
+        ProspectiveBody::new("pending", None, Some("when tests pass".to_string()), None)
+            .expect("trigger alone is a valid bound");
     assert!(record_with(MemoryKind::Prospective, KindBody::Prospective(by_trigger)).is_ok());
 
     // a deserialized record with an unbounded prospective body is rejected too
     let mut record = record_with(MemoryKind::Prospective, valid_body(MemoryKind::Prospective))
         .expect("valid record");
-    record.body = KindBody::Prospective(
-        ProspectiveBody {
-            kind_version: 1,
-            status: "pending".to_string(),
-            due_at: None,
-            trigger: None,
-            completed_at: None,
-        },
-    );
+    record.body = KindBody::Prospective(ProspectiveBody {
+        kind_version: 1,
+        status: "pending".to_string(),
+        due_at: None,
+        trigger: None,
+        completed_at: None,
+    });
     assert!(matches!(
         record.validate(),
-        Err(DomainError::InvalidKindBody { kind: "prospective", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "prospective",
+            ..
+        })
     ));
 }
 
@@ -558,18 +596,28 @@ fn temporal_requires_at_least_one_state_with_ordered_windows() {
     let empty = TemporalBody::new(Vec::new()).expect_err("no state must fail");
     assert!(matches!(
         empty,
-        DomainError::InvalidKindBody { kind: "temporal", .. }
+        DomainError::InvalidKindBody {
+            kind: "temporal",
+            ..
+        }
     ));
 
-    let inverted = TemporalBody::new(vec![TemporalState::new("light", Some(ts(20)), Some(ts(10)))])
-        .expect_err("inverted window must fail");
+    let inverted = TemporalBody::new(vec![TemporalState::new(
+        "light",
+        Some(ts(20)),
+        Some(ts(10)),
+    )])
+    .expect_err("inverted window must fail");
     assert!(matches!(inverted, DomainError::InvalidTimeRange(_)));
 
     let blank = TemporalBody::new(vec![TemporalState::new("  ", None, None)])
         .expect_err("blank state value must fail");
     assert!(matches!(
         blank,
-        DomainError::InvalidKindBody { kind: "temporal", .. }
+        DomainError::InvalidKindBody {
+            kind: "temporal",
+            ..
+        }
     ));
 
     let one_state = TemporalBody::new(vec![TemporalState::new("light", Some(ts(10)), None)])
@@ -582,19 +630,28 @@ fn working_requires_an_owner_session_and_a_positive_ttl() {
     let no_session = WorkingBody::new("", 30_000, 0).expect_err("blank owner_session must fail");
     assert!(matches!(
         no_session,
-        DomainError::InvalidKindBody { kind: "working", .. }
+        DomainError::InvalidKindBody {
+            kind: "working",
+            ..
+        }
     ));
 
     let blank_session = WorkingBody::new("   ", 30_000, 0).expect_err("blank session must fail");
     assert!(matches!(
         blank_session,
-        DomainError::InvalidKindBody { kind: "working", .. }
+        DomainError::InvalidKindBody {
+            kind: "working",
+            ..
+        }
     ));
 
     let zero_ttl = WorkingBody::new("session-1", 0, 1_024).expect_err("zero ttl must fail");
     assert!(matches!(
         zero_ttl,
-        DomainError::InvalidKindBody { kind: "working", .. }
+        DomainError::InvalidKindBody {
+            kind: "working",
+            ..
+        }
     ));
 
     let valid = WorkingBody::new("session-1", 1, 0).expect("ttl 1 and empty budget are allowed");
@@ -611,7 +668,10 @@ fn working_requires_an_owner_session_and_a_positive_ttl() {
     });
     assert!(matches!(
         record.validate(),
-        Err(DomainError::InvalidKindBody { kind: "working", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "working",
+            ..
+        })
     ));
 }
 
@@ -622,7 +682,10 @@ fn relational_requires_two_distinct_endpoints() {
         .expect_err("degenerate self-relation must fail");
     assert!(matches!(
         err,
-        DomainError::InvalidKindBody { kind: "relational", .. }
+        DomainError::InvalidKindBody {
+            kind: "relational",
+            ..
+        }
     ));
 
     let pair = (entity("person:ada"), entity("project:rhizoma"));
@@ -638,7 +701,10 @@ fn relational_requires_two_distinct_endpoints() {
     });
     assert!(matches!(
         record.validate(),
-        Err(DomainError::InvalidKindBody { kind: "relational", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "relational",
+            ..
+        })
     ));
 }
 
@@ -653,7 +719,10 @@ fn metamemory_rejects_user_fact_claims_and_unbounded_calibration() {
     .expect_err("metamemory must not carry subject claims");
     assert!(matches!(
         with_claims,
-        DomainError::InvalidKindBody { kind: "metamemory", .. }
+        DomainError::InvalidKindBody {
+            kind: "metamemory",
+            ..
+        }
     ));
 
     for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
@@ -688,7 +757,10 @@ fn metamemory_rejects_user_fact_claims_and_unbounded_calibration() {
     });
     assert!(matches!(
         record.validate(),
-        Err(DomainError::InvalidKindBody { kind: "metamemory", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "metamemory",
+            ..
+        })
     ));
 }
 
@@ -696,25 +768,40 @@ fn metamemory_rejects_user_fact_claims_and_unbounded_calibration() {
 fn episodic_semantic_and_procedural_bodies_require_their_minimal_fields() {
     assert!(matches!(
         EpisodicBody::new("  ", Vec::new(), Vec::new(), None),
-        Err(DomainError::InvalidKindBody { kind: "episodic", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "episodic",
+            ..
+        })
     ));
 
     assert!(matches!(
         SemanticBody::new("", "a definition", None),
-        Err(DomainError::InvalidKindBody { kind: "semantic", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "semantic",
+            ..
+        })
     ));
     assert!(matches!(
         SemanticBody::new("concept", "   ", None),
-        Err(DomainError::InvalidKindBody { kind: "semantic", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "semantic",
+            ..
+        })
     ));
 
     assert!(matches!(
         ProceduralBody::new(Vec::new(), Vec::new(), None),
-        Err(DomainError::InvalidKindBody { kind: "procedural", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "procedural",
+            ..
+        })
     ));
     assert!(matches!(
         ProceduralBody::new(vec![" ".to_string()], Vec::new(), None),
-        Err(DomainError::InvalidKindBody { kind: "procedural", .. })
+        Err(DomainError::InvalidKindBody {
+            kind: "procedural",
+            ..
+        })
     ));
 
     assert!(SemanticBody::new("concept", "definition", None).is_ok());
@@ -728,17 +815,25 @@ fn body_kind_version_must_equal_the_current_schema_version() {
     for version in [0, 2, u32::MAX] {
         let mut body = base.clone();
         body.kind_version = version;
-        let err = body.validate().expect_err("unsupported body version must fail");
+        let err = body
+            .validate()
+            .expect_err("unsupported body version must fail");
         assert!(matches!(
             err,
-            DomainError::InvalidKindBody { kind: "semantic", .. }
+            DomainError::InvalidKindBody {
+                kind: "semantic",
+                ..
+            }
         ));
 
         let mut record = base_record();
         record.body = KindBody::Semantic(body);
         assert!(matches!(
             record.validate(),
-            Err(DomainError::InvalidKindBody { kind: "semantic", .. })
+            Err(DomainError::InvalidKindBody {
+                kind: "semantic",
+                ..
+            })
         ));
     }
     assert_eq!(rhizoma_domain::record::KIND_BODY_VERSION, 1);

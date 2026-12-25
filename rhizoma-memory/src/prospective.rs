@@ -93,11 +93,13 @@ fn instant_millis(raw: &str) -> i64 {
 /// The injected clock of every time-aware function: a timezone-aware ISO-8601
 /// instant, validated loudly.
 fn now_instant(now: &str) -> MemoryResult<i64> {
-    parse_aware_instant(now).map(rhizoma_domain::Timestamp::millis).map_err(|_| {
-        invalid(format!(
-            "now must be a timezone-aware ISO-8601 instant, got {now:?}"
-        ))
-    })
+    parse_aware_instant(now)
+        .map(rhizoma_domain::Timestamp::millis)
+        .map_err(|_| {
+            invalid(format!(
+                "now must be a timezone-aware ISO-8601 instant, got {now:?}"
+            ))
+        })
 }
 
 /// What fires one intention: a time trigger or an event trigger.
@@ -517,7 +519,12 @@ fn order_key(intention: &Intention) -> (bool, i64, i64, &str) {
         .as_deref()
         .map(instant_millis)
         .unwrap_or(MIN_TIMESTAMP_MILLIS);
-    (intention.due_at.is_none(), due, created, intention.id.as_str())
+    (
+        intention.due_at.is_none(),
+        due,
+        created,
+        intention.id.as_str(),
+    )
 }
 
 fn ordered(intentions: &[Intention]) -> Vec<Intention> {
@@ -543,7 +550,10 @@ pub fn due_intentions(intentions: &[Intention], now: &str) -> MemoryResult<Vec<I
         .filter(|item| {
             item.status.is_pending()
                 && item.trigger_kind == TriggerKind::At
-                && item.due_at.as_deref().is_some_and(|due| instant_millis(due) <= instant)
+                && item
+                    .due_at
+                    .as_deref()
+                    .is_some_and(|due| instant_millis(due) <= instant)
         })
         .cloned()
         .collect();
@@ -618,7 +628,13 @@ fn curate(
     let updated = target.clone().with_status(status, completed_at)?;
     Ok(intentions
         .iter()
-        .map(|item| if item.id == updated.id { updated.clone() } else { item.clone() })
+        .map(|item| {
+            if item.id == updated.id {
+                updated.clone()
+            } else {
+                item.clone()
+            }
+        })
         .collect())
 }
 
@@ -747,7 +763,10 @@ impl ProspectiveMemory {
     /// Returns [`MemoryError::Configuration`] when two intentions share an id.
     pub fn new(intentions: Vec<Intention>) -> MemoryResult<Self> {
         for (position, item) in intentions.iter().enumerate() {
-            if intentions[..position].iter().any(|earlier| earlier.id == item.id) {
+            if intentions[..position]
+                .iter()
+                .any(|earlier| earlier.id == item.id)
+            {
                 return Err(invalid(format!(
                     "duplicate intention id {:?}; intention ids must be unique",
                     item.id

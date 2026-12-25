@@ -27,8 +27,8 @@
 //! clock: no network, no external service, nothing written inside the worktree.
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -38,14 +38,20 @@ use rhizoma_domain::{
     Timestamp,
 };
 use rhizoma_memory::{
-    MemoryEngine, RetentionConfig, RetentionPolicyEngine, lifecycle::authorize,
-    metamemory_readback,
+    MemoryEngine, RetentionConfig, RetentionPolicyEngine, lifecycle::authorize, metamemory_readback,
 };
 use rhizoma_storage::{Store, StoreConfig};
 
 /// Fixed topic vocabulary for deterministic metamemory records.
 const TOPICS: [&str; 8] = [
-    "rust", "sqlite", "retrieval", "storage", "graph", "temporal", "context", "fusion",
+    "rust",
+    "sqlite",
+    "retrieval",
+    "storage",
+    "graph",
+    "temporal",
+    "context",
+    "fusion",
 ];
 
 /// Deterministic SplitMix64 step (same generator family as the crate tests).
@@ -113,8 +119,12 @@ fn semantic_record(index: usize, owner: &AgentId, at: Timestamp) -> MemoryRecord
         format!("record {index} about {topic}"),
         MemoryKind::Semantic,
         KindBody::Semantic(
-            SemanticBody::new("concept", format!("definition {index}"), Some(topic.to_string()))
-                .expect("valid semantic body"),
+            SemanticBody::new(
+                "concept",
+                format!("definition {index}"),
+                Some(topic.to_string()),
+            )
+            .expect("valid semantic body"),
         ),
         Scope::Global,
         owner.clone(),
@@ -213,11 +223,7 @@ fn fixture(size: usize, owner: &AgentId) -> Bounds {
         } else {
             semantic_record(index, owner, now)
         };
-        records.push(
-            engine
-                .create(owner, record)
-                .expect("create fixture record"),
-        );
+        records.push(engine.create(owner, record).expect("create fixture record"));
     }
     Bounds {
         engine,
@@ -245,9 +251,7 @@ fn criterion_benches(c: &mut Criterion) {
         group.measurement_time(Duration::from_millis(700));
         group.sample_size(10);
         group.bench_function("scope_check_read_global", |b| {
-            b.iter(|| {
-                black_box(authorize(black_box(&global), &owner, ScopeAction::Read).is_ok())
-            });
+            b.iter(|| black_box(authorize(black_box(&global), &owner, ScopeAction::Read).is_ok()));
         });
         group.bench_function("scope_check_read_private_own", |b| {
             b.iter(|| {
@@ -260,9 +264,7 @@ fn criterion_benches(c: &mut Criterion) {
             });
         });
         group.bench_function("scope_check_write_shared", |b| {
-            b.iter(|| {
-                black_box(authorize(black_box(&shared), &owner, ScopeAction::Write).is_ok())
-            });
+            b.iter(|| black_box(authorize(black_box(&shared), &owner, ScopeAction::Write).is_ok()));
         });
         group.finish();
     }
@@ -323,7 +325,11 @@ fn criterion_benches(c: &mut Criterion) {
         // The default inert path of `apply_retention` (automation off).
         group.bench_function(BenchmarkId::new("retention_apply_disabled", size), |b| {
             b.iter(|| {
-                black_box(engine.apply_retention(&owner).expect("disabled retention report"))
+                black_box(
+                    engine
+                        .apply_retention(&owner)
+                        .expect("disabled retention report"),
+                )
             });
         });
 
@@ -331,7 +337,11 @@ fn criterion_benches(c: &mut Criterion) {
         let query = RecordQuery::default();
         group.bench_function(BenchmarkId::new("metamemory_readback", size), |b| {
             b.iter(|| {
-                black_box(engine.metamemory(&owner, black_box(&query)).expect("metamemory readback"))
+                black_box(
+                    engine
+                        .metamemory(&owner, black_box(&query))
+                        .expect("metamemory readback"),
+                )
             });
         });
 

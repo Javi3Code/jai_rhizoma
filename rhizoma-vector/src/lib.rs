@@ -37,7 +37,6 @@ pub use error::{VectorError, VectorResult};
 pub use ivf::{IVF_SNAPSHOT_VERSION, IvfConfig, IvfIndex};
 pub use math::{cosine_similarity, dot, l2, norm, validate_vector};
 pub use quantize::{
-    QuantizedVector, dequantize, hamming_distance, pack_sign_bits, quantize_int8,
-    unpack_sign_bits,
+    QuantizedVector, dequantize, hamming_distance, pack_sign_bits, quantize_int8, unpack_sign_bits,
 };
 pub use scan::{ScoredId, VectorEntry, exact_scan};

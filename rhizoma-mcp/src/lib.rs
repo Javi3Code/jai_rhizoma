@@ -54,9 +54,7 @@ pub use guardrail::{
     RULE_INSTRUCTION_OVERRIDE, RULE_ROLE_MARKER, STRIP_TOKEN, Sanitized, WRAPPER_CLOSE,
     WRAPPER_OPEN, guard_result, sanitize, scan,
 };
-pub use protocol::{
-    LineOutcome, MAX_LINE_BYTES, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
-};
+pub use protocol::{LineOutcome, MAX_LINE_BYTES, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION};
 pub use server::McpServer;
 pub use tools::{
     DEFAULT_FIND_RELATED_TOP_K, MULTI_AGENT_TOOL_ORDER, TOOL_ORDER, disabled_tool_message,

@@ -10,11 +10,15 @@ fn ts(millis: i64) -> Timestamp {
 fn timestamp_accepts_its_documented_range() {
     assert_eq!(ts(0).millis(), 0);
     assert_eq!(
-        Timestamp::from_millis(-62_135_596_800_000).expect("minimum").millis(),
+        Timestamp::from_millis(-62_135_596_800_000)
+            .expect("minimum")
+            .millis(),
         -62_135_596_800_000
     );
     assert_eq!(
-        Timestamp::from_millis(253_402_300_799_999).expect("maximum").millis(),
+        Timestamp::from_millis(253_402_300_799_999)
+            .expect("maximum")
+            .millis(),
         253_402_300_799_999
     );
     assert!(matches!(
@@ -32,7 +36,10 @@ fn timestamp_serde_roundtrip_and_rejects_out_of_range() {
     let t = ts(1_700_000_000_000);
     let json = serde_json::to_string(&t).expect("serialize");
     assert_eq!(json, "1700000000000");
-    assert_eq!(serde_json::from_str::<Timestamp>(&json).expect("deserialize"), t);
+    assert_eq!(
+        serde_json::from_str::<Timestamp>(&json).expect("deserialize"),
+        t
+    );
     assert!(serde_json::from_str::<Timestamp>("253402300800000").is_err());
 }
 
@@ -102,7 +109,9 @@ fn bi_temporal_as_of_reconstructs_on_record_time() {
     assert!(bt.is_valid_at(ts(100)));
     assert!(bt.is_valid_at(ts(500)));
 
-    let closed = bt.invalidate(ts(200)).expect("invalidate after record time");
+    let closed = bt
+        .invalidate(ts(200))
+        .expect("invalidate after record time");
     assert_eq!(closed.invalidated_at, Some(ts(200)));
     assert_eq!(closed.record_time, ts(100));
     assert!(closed.is_valid_at(ts(100)));
@@ -118,20 +127,33 @@ fn bi_temporal_as_of_reconstructs_on_record_time() {
 #[test]
 fn invalidate_rejects_non_monotonic_and_double_invalidation() {
     let bt = BiTemporal::new(ts(100));
-    let err = bt.invalidate(ts(99)).expect_err("earlier instant must fail");
-    assert!(matches!(err, DomainError::InvalidInvalidation(_)), "{err:?}");
+    let err = bt
+        .invalidate(ts(99))
+        .expect_err("earlier instant must fail");
+    assert!(
+        matches!(err, DomainError::InvalidInvalidation(_)),
+        "{err:?}"
+    );
 
     let closed = bt.invalidate(ts(100)).expect("equal instant is monotonic");
     assert_eq!(closed.invalidated_at, Some(ts(100)));
-    let err = closed.invalidate(ts(200)).expect_err("double invalidation must fail");
-    assert!(matches!(err, DomainError::InvalidInvalidation(_)), "{err:?}");
+    let err = closed
+        .invalidate(ts(200))
+        .expect_err("double invalidation must fail");
+    assert!(
+        matches!(err, DomainError::InvalidInvalidation(_)),
+        "{err:?}"
+    );
 }
 
 #[test]
 fn supersedes_requires_a_closed_previous_version() {
     let first = BiTemporal::new(ts(100));
     let successor = BiTemporal::new(ts(200));
-    assert!(!successor.supersedes(&first), "open previous cannot be superseded");
+    assert!(
+        !successor.supersedes(&first),
+        "open previous cannot be superseded"
+    );
 
     let closed_first = first.invalidate(ts(150)).expect("invalidate");
     assert!(successor.supersedes(&closed_first));
@@ -152,7 +174,9 @@ fn with_validity_and_event_time_validate_their_window() {
         .expect_err("inverted validity window must fail");
     assert!(matches!(err, DomainError::InvalidTimeRange(_)), "{err:?}");
 
-    let ok = bt.with_validity(Some(ts(90)), Some(ts(190))).expect("valid window");
+    let ok = bt
+        .with_validity(Some(ts(90)), Some(ts(190)))
+        .expect("valid window");
     assert_eq!(ok.valid_from, Some(ts(90)));
     assert_eq!(ok.valid_until, Some(ts(190)));
     assert!(ok.validate().is_ok());
@@ -179,7 +203,9 @@ fn bi_temporal_validate_rejects_inconsistent_state() {
 #[test]
 fn bi_temporal_serde_roundtrip() {
     let bt = BiTemporal::new(ts(100))
-        .with_event_time(TimeRange::new(Some(ts(10)), Some(ts(20)), Granularity::Minute).expect("valid"))
+        .with_event_time(
+            TimeRange::new(Some(ts(10)), Some(ts(20)), Granularity::Minute).expect("valid"),
+        )
         .with_validity(Some(ts(5)), Some(ts(95)))
         .expect("valid")
         .invalidate(ts(300))

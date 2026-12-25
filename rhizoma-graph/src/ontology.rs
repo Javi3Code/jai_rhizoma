@@ -159,14 +159,12 @@ impl Ontology {
             let ready = remaining
                 .iter()
                 .find(|key| {
-                    self.types
-                        .get(*key)
-                        .is_some_and(|concept| {
-                            concept
-                                .parents
-                                .iter()
-                                .all(|parent| emitted_set.contains(parent))
-                        })
+                    self.types.get(*key).is_some_and(|concept| {
+                        concept
+                            .parents
+                            .iter()
+                            .all(|parent| emitted_set.contains(parent))
+                    })
                 })
                 .cloned();
             let Some(chosen) = ready else {

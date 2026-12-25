@@ -60,11 +60,7 @@ impl StoreRepository {
 
     /// Reconstructs the version that was the known state at `as_of` on the
     /// record-time axis (ADR-005).
-    pub fn get_as_of(
-        &self,
-        id: &MemoryId,
-        as_of: Timestamp,
-    ) -> MemoryResult<Option<MemoryRecord>> {
+    pub fn get_as_of(&self, id: &MemoryId, as_of: Timestamp) -> MemoryResult<Option<MemoryRecord>> {
         Ok(self.store.get(id, Some(as_of.millis()))?)
     }
 }
@@ -79,9 +75,7 @@ impl MemoryRepository for StoreRepository {
     }
 
     fn delete(&self, id: &MemoryId) -> DomainResult<bool> {
-        self.store
-            .delete(id, self.clock.now())
-            .map_err(port_error)
+        self.store.delete(id, self.clock.now()).map_err(port_error)
     }
 
     fn list(&self, query: &RecordQuery) -> DomainResult<Vec<MemoryRecord>> {

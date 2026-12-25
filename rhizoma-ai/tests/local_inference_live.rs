@@ -22,7 +22,7 @@ use rhizoma_ai::local_inference::{
 use rhizoma_ai::{
     ConsentRecord, ConsentRegistry, DEFAULT_LOOPBACK_BASE_URL, EmbedRequest, Embedder,
     LocalHashEmbedder, LoopbackProvider, MODEL_DIGEST_EMBED_CPU, MODEL_DIGEST_RERANK_CPU,
-    ProviderConfig, Reranker, RerankRequest,
+    ProviderConfig, RerankRequest, Reranker,
 };
 
 /// The fixed small corpus: eight documents, three of them relevant to one of
@@ -43,7 +43,10 @@ const CORPUS: [&str; 8] = [
 /// relevant document: the corpus measures semantic retrieval, not lexical
 /// overlap (which is what the deterministic floor carries).
 const QUERIES: [(&str, usize); 3] = [
-    ("how do I point the client at a local server without credentials", 0),
+    (
+        "how do I point the client at a local server without credentials",
+        0,
+    ),
     ("how many numbers describe each passage", 2),
     ("does reordering candidates make the results better", 3),
 ];
@@ -165,10 +168,8 @@ fn measured_parity_of_the_local_tier_against_the_loopback_proxy() {
         .embed(&EmbedRequest::documents(&documents))
         .expect("the loopback tier embeds the corpus");
     assert_eq!(local_vectors.len(), reference_vectors.len());
-    for (index, (local_vector, reference_vector)) in local_vectors
-        .iter()
-        .zip(&reference_vectors)
-        .enumerate()
+    for (index, (local_vector, reference_vector)) in
+        local_vectors.iter().zip(&reference_vectors).enumerate()
     {
         assert_eq!(
             local_vector.values(),

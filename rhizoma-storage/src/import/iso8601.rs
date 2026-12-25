@@ -117,7 +117,10 @@ mod tests {
 
     #[test]
     fn parses_the_audited_iso_shapes() {
-        assert_eq!(parse_millis("2026-01-02T03:04:05Z"), Some(1_767_323_045_000));
+        assert_eq!(
+            parse_millis("2026-01-02T03:04:05Z"),
+            Some(1_767_323_045_000)
+        );
         assert_eq!(
             parse_millis("2026-01-02T03:04:05+00:00"),
             Some(1_767_323_045_000)

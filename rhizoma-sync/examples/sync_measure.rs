@@ -4,12 +4,24 @@
 //! Numbers are synthetic, single-run, two-replica, in-process figures and must
 //! be quoted with those caveats (see `rhizoma_sync::measure`).
 
-use rhizoma_sync::measure::{format_report, run_workload, Workload};
+use rhizoma_sync::measure::{Workload, format_report, run_workload};
 
 fn main() {
     let workloads = [
-        ("n=1000", Workload { n_records: 1_000, reps: 20 }),
-        ("n=10000", Workload { n_records: 10_000, reps: 5 }),
+        (
+            "n=1000",
+            Workload {
+                n_records: 1_000,
+                reps: 20,
+            },
+        ),
+        (
+            "n=10000",
+            Workload {
+                n_records: 10_000,
+                reps: 5,
+            },
+        ),
     ];
     for (label, workload) in workloads {
         match run_workload(&workload) {

@@ -21,9 +21,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rhizoma_retrieval::{
-    Candidate, CandidateRequest, RecordProvider, RetrievalResult,
-};
+use rhizoma_retrieval::{Candidate, CandidateRequest, RecordProvider, RetrievalResult};
 use rhizoma_storage::Store;
 
 /// The hard bound on the process-level cache: at most this many entries, oldest
@@ -143,11 +141,7 @@ pub struct CachedRecordProvider {
 impl CachedRecordProvider {
     /// Wraps `inner` with the pool cache keyed by `store`'s content fingerprint.
     #[must_use]
-    pub fn new(
-        store: Arc<Store>,
-        inner: Arc<dyn RecordProvider>,
-        cache: CandidateCache,
-    ) -> Self {
+    pub fn new(store: Arc<Store>, inner: Arc<dyn RecordProvider>, cache: CandidateCache) -> Self {
         Self {
             inner,
             store,

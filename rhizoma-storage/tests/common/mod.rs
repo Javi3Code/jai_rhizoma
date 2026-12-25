@@ -5,7 +5,7 @@
 
 use rhizoma_domain::{
     AgentId, EntityKey, EpisodicBody, KindBody, MemoryId, MemoryRecord, MemoryStatus,
-    MetamemoryBody, ProceduralBody, ProspectiveBody, RelationalBody, RelationKind, SemanticBody,
+    MetamemoryBody, ProceduralBody, ProspectiveBody, RelationKind, RelationalBody, SemanticBody,
     SourceRef, TemporalBody, TemporalState, Timestamp, WorkingBody,
 };
 
@@ -36,7 +36,9 @@ pub fn record(id_raw: &str, content: &str, at_ms: i64) -> MemoryRecord {
         id(id_raw),
         content,
         rhizoma_domain::MemoryKind::Semantic,
-        KindBody::Semantic(SemanticBody::new("concept", format!("definition of {content}"), None).unwrap()),
+        KindBody::Semantic(
+            SemanticBody::new("concept", format!("definition of {content}"), None).unwrap(),
+        ),
         rhizoma_domain::Scope::Global,
         agent("agent:test"),
         source(),
@@ -74,8 +76,12 @@ pub fn record_of_every_kind(index: usize) -> MemoryRecord {
             .unwrap(),
         ),
         MemoryKind::Semantic => KindBody::Semantic(
-            SemanticBody::new("rust-edition", "edition 2024", Some("preferences".to_string()))
-                .unwrap(),
+            SemanticBody::new(
+                "rust-edition",
+                "edition 2024",
+                Some("preferences".to_string()),
+            )
+            .unwrap(),
         ),
         MemoryKind::Procedural => KindBody::Procedural(
             ProceduralBody::new(
@@ -93,8 +99,13 @@ pub fn record_of_every_kind(index: usize) -> MemoryRecord {
             .unwrap(),
         ),
         MemoryKind::Prospective => KindBody::Prospective(
-            ProspectiveBody::new("pending", Some(ts(9_000)), Some("release".to_string()), None)
-                .unwrap(),
+            ProspectiveBody::new(
+                "pending",
+                Some(ts(9_000)),
+                Some("release".to_string()),
+                None,
+            )
+            .unwrap(),
         ),
         MemoryKind::Working => {
             KindBody::Working(WorkingBody::new("session-working", 60_000, 2048).unwrap())
@@ -130,9 +141,8 @@ pub fn record_of_every_kind(index: usize) -> MemoryRecord {
     .unwrap();
     record.updated_at = ts(20_000 + index as i64);
     record.bi_temporal.record_time = ts(20_000 + index as i64);
-    record.bi_temporal.event_time = Some(
-        TimeRange::new(Some(ts(1_000)), Some(ts(5_000)), Granularity::Hour).unwrap(),
-    );
+    record.bi_temporal.event_time =
+        Some(TimeRange::new(Some(ts(1_000)), Some(ts(5_000)), Granularity::Hour).unwrap());
     record.bi_temporal = record
         .bi_temporal
         .with_validity(Some(ts(3_000)), Some(ts(8_000)))

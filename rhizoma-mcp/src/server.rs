@@ -16,18 +16,16 @@ use std::sync::Arc;
 use rhizoma_domain::{Clock, RhizomaSettings, SystemClock};
 use rhizoma_observability::{NoopSink, ObservabilityConfig, ObserverHandle};
 use rhizoma_retrieval::{Capabilities, RecordProvider};
-use rhizoma_server::{
-    AppParts, AppState, RetrievalProviders, ServerConfig, StoreRecordProvider,
-};
+use rhizoma_server::{AppParts, AppState, RetrievalProviders, ServerConfig, StoreRecordProvider};
 use rhizoma_storage::{Store, StoreConfig};
 use serde_json::{Map, Value};
 
-use crate::cache::{CacheStats, CandidateCache, CachedRecordProvider};
+use crate::cache::{CacheStats, CachedRecordProvider, CandidateCache};
 use crate::error::{INVALID_PARAMS, INVALID_REQUEST, McpError, McpResult};
 use crate::guardrail::{GuardMode, guard_result};
 use crate::protocol::{
-    LineOutcome, MAX_LINE_BYTES, error_response, initialize_result, ok_response,
-    read_bounded_line, serialize,
+    LineOutcome, MAX_LINE_BYTES, error_response, initialize_result, ok_response, read_bounded_line,
+    serialize,
 };
 use crate::tools::published_descriptors;
 

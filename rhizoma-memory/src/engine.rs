@@ -27,9 +27,7 @@ use crate::lifecycle::{
 use crate::metamemory::{self, MetamemoryReadback};
 use crate::rebuild::{DerivedIndexHook, RebuildContext, RebuildReport};
 use crate::repository::StoreRepository;
-use crate::retention::{
-    RetentionDecision, RetentionEntry, RetentionPolicyEngine, RetentionReport,
-};
+use crate::retention::{RetentionDecision, RetentionEntry, RetentionPolicyEngine, RetentionReport};
 
 /// The unified memory engine: canonical store + injected clock + resolved
 /// settings, plus the retention policy engine.
@@ -214,12 +212,7 @@ impl MemoryEngine {
 
     /// Closes the current version of `id` at `at` (status `Superseded`),
     /// appending the attributed closing version. History is never erased.
-    pub fn invalidate(
-        &self,
-        actor: &AgentId,
-        id: &MemoryId,
-        at: Timestamp,
-    ) -> MemoryResult<bool> {
+    pub fn invalidate(&self, actor: &AgentId, id: &MemoryId, at: Timestamp) -> MemoryResult<bool> {
         let _guard = self.lock_writes();
         let Some(current) = self.store.get(id, None)? else {
             return Ok(false);
@@ -343,10 +336,11 @@ impl MemoryEngine {
         };
         let mut rebuilt = Vec::with_capacity(hooks.len());
         for hook in hooks {
-            hook.rebuild(&context).map_err(|error| MemoryError::IndexRebuild {
-                index: hook.name().to_string(),
-                reason: error.to_string(),
-            })?;
+            hook.rebuild(&context)
+                .map_err(|error| MemoryError::IndexRebuild {
+                    index: hook.name().to_string(),
+                    reason: error.to_string(),
+                })?;
             rebuilt.push(hook.name().to_string());
         }
         Ok(RebuildReport {

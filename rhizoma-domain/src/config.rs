@@ -432,17 +432,23 @@ pub fn resolve_settings(
         None => layer_string(&layers, &["gaiaStateDir"])?,
     };
     let gaia_batch_size = match env_positive_int(env, &GAIA_BATCH_SIZE_ENV_CHAIN)? {
-        Some((key, value)) => Some(usize::try_from(value).map_err(|_| ConfigError::InvalidInteger {
-            key,
-            value: value.to_string(),
-        })?),
-        None => match layer_positive_int(&layers, &["gaiaBatchSize"])? {
-            Some(value) => Some(
+        Some((key, value)) => {
+            Some(
                 usize::try_from(value).map_err(|_| ConfigError::InvalidInteger {
-                    key: "gaiaBatchSize".to_string(),
+                    key,
                     value: value.to_string(),
                 })?,
-            ),
+            )
+        }
+        None => match layer_positive_int(&layers, &["gaiaBatchSize"])? {
+            Some(value) => {
+                Some(
+                    usize::try_from(value).map_err(|_| ConfigError::InvalidInteger {
+                        key: "gaiaBatchSize".to_string(),
+                        value: value.to_string(),
+                    })?,
+                )
+            }
             None => None,
         },
     };
@@ -522,10 +528,7 @@ impl Layer {
                 Some(other) => {
                     return Err(ConfigError::MalformedFile {
                         path: path.clone(),
-                        reason: format!(
-                            "{key} must be a boolean, got {}",
-                            json_type_name(other)
-                        ),
+                        reason: format!("{key} must be a boolean, got {}", json_type_name(other)),
                     });
                 }
             }
@@ -587,10 +590,7 @@ impl Layer {
                 Some(other) => {
                     return Err(ConfigError::MalformedFile {
                         path: path.clone(),
-                        reason: format!(
-                            "{key} must be a string, got {}",
-                            json_type_name(other)
-                        ),
+                        reason: format!("{key} must be a string, got {}", json_type_name(other)),
                     });
                 }
             }
@@ -735,20 +735,13 @@ fn parse_positive_int(raw: &str) -> Option<u64> {
         return None;
     }
     let value: u64 = raw.parse().ok()?;
-    if value >= 1 {
-        Some(value)
-    } else {
-        None
-    }
+    if value >= 1 { Some(value) } else { None }
 }
 
 /// The strict positive-integer environment rule: blank is absence, any other
 /// non-positive-integer value is a loud [`ConfigError::InvalidInteger`] naming
 /// the key. Returns the deciding key and its parsed value.
-fn env_positive_int(
-    env: &dyn Env,
-    chain: &[&str],
-) -> Result<Option<(String, u64)>, ConfigError> {
+fn env_positive_int(env: &dyn Env, chain: &[&str]) -> Result<Option<(String, u64)>, ConfigError> {
     for key in chain {
         if let Some(raw) = env.get(key) {
             let value = raw.trim();

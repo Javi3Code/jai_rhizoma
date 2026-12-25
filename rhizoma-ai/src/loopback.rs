@@ -32,11 +32,9 @@ use std::time::Duration;
 use rhizoma_domain::{Env, RhizomaSettings};
 use serde_json::{Value, json};
 
-use crate::config::{
-    LOOPBACK_HOSTS, PROVIDER_NAME, ProviderConfig, is_loopback_endpoint,
-};
+use crate::config::{LOOPBACK_HOSTS, PROVIDER_NAME, ProviderConfig, is_loopback_endpoint};
 use crate::error::{ProviderError, ProviderResult};
-use crate::provider::{EmbedRequest, Embedder, Reranker, RerankRequest};
+use crate::provider::{EmbedRequest, Embedder, RerankRequest, Reranker};
 use crate::types::{CapabilityKind, Embedding, ProviderKind, RerankScore};
 
 /// Bound on the response header block.
@@ -189,12 +187,12 @@ impl LoopbackProvider {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let mut stream = TcpStream::connect_timeout(&endpoint.address, timeout)
             .map_err(|error| io_failure(capability, timeout_ms, "connect", &error))?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|error| io_failure(capability, timeout_ms, "configure read timeout", &error))?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|error| io_failure(capability, timeout_ms, "configure write timeout", &error))?;
+        stream.set_read_timeout(Some(timeout)).map_err(|error| {
+            io_failure(capability, timeout_ms, "configure read timeout", &error)
+        })?;
+        stream.set_write_timeout(Some(timeout)).map_err(|error| {
+            io_failure(capability, timeout_ms, "configure write timeout", &error)
+        })?;
         let _ = stream.set_nodelay(true);
 
         let mut head = format!(
@@ -484,12 +482,12 @@ fn read_response(
     if chunked {
         body = decode_chunked(stream, body, capability, timeout_ms)?;
     } else if let Some(raw_length) = headers.get("content-length") {
-        let length = raw_length.parse::<usize>().map_err(|_| {
-            ProviderError::MalformedResponse {
+        let length = raw_length
+            .parse::<usize>()
+            .map_err(|_| ProviderError::MalformedResponse {
                 capability,
                 detail: format!("invalid Content-Length header `{raw_length}`"),
-            }
-        })?;
+            })?;
         if length > MAX_BODY_BYTES {
             return Err(ProviderError::MalformedResponse {
                 capability,
@@ -568,12 +566,11 @@ fn decode_chunked(
         };
         let header = String::from_utf8_lossy(&buffer[..line_end]).into_owned();
         let token = header.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(token, 16).map_err(|_| {
-            ProviderError::MalformedResponse {
+        let size =
+            usize::from_str_radix(token, 16).map_err(|_| ProviderError::MalformedResponse {
                 capability,
                 detail: format!("invalid chunk size `{token}`"),
-            }
-        })?;
+            })?;
         buffer.drain(..line_end + 2);
         if size == 0 {
             break;
@@ -652,10 +649,7 @@ fn parse_embeddings(
     expected: usize,
     value: &Value,
 ) -> ProviderResult<Vec<Embedding>> {
-    let malformed = |detail: String| ProviderError::MalformedResponse {
-        capability,
-        detail,
-    };
+    let malformed = |detail: String| ProviderError::MalformedResponse { capability, detail };
     let object = value
         .as_object()
         .ok_or_else(|| malformed("response body is not a JSON object".to_string()))?;
@@ -695,16 +689,12 @@ fn parse_embeddings(
             .and_then(Value::as_array)
             .ok_or_else(|| malformed(format!("data item {position} has no `embedding` array")))?;
         if raw_values.is_empty() {
-            return Err(malformed(format!(
-                "embedding at index {index} is empty"
-            )));
+            return Err(malformed(format!("embedding at index {index} is empty")));
         }
         let mut vector = Vec::with_capacity(raw_values.len());
         for raw in raw_values {
             let number = raw.as_f64().ok_or_else(|| {
-                malformed(format!(
-                    "embedding value at index {index} is not a number"
-                ))
+                malformed(format!("embedding value at index {index} is not a number"))
             })?;
             let narrowed = number as f32;
             if !narrowed.is_finite() {
@@ -748,10 +738,7 @@ fn parse_rerank(
     documents: usize,
     value: &Value,
 ) -> ProviderResult<Vec<RerankScore>> {
-    let malformed = |detail: String| ProviderError::MalformedResponse {
-        capability,
-        detail,
-    };
+    let malformed = |detail: String| ProviderError::MalformedResponse { capability, detail };
     let object = value
         .as_object()
         .ok_or_else(|| malformed("response body is not a JSON object".to_string()))?;

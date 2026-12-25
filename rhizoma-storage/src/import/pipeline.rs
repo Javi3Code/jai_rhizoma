@@ -12,11 +12,9 @@ use serde_json::Value;
 use super::dedup::{duplicate_groups, similarity_between};
 use super::hash::fingerprint_bytes;
 use super::journal::{ImportJournal, JournalSource};
-use super::report::{
-    Counts, ImportError, ImportReport, RejectedRow, SourceReport, VerifySummary,
-};
+use super::report::{Counts, ImportError, ImportReport, RejectedRow, SourceReport, VerifySummary};
 use super::source::{ImportSource, Probe};
-use super::transform::{truncate_token, transform, Outcome, SourceContext};
+use super::transform::{Outcome, SourceContext, transform, truncate_token};
 use crate::store::Store;
 
 /// Configuration of one import run.
@@ -99,10 +97,7 @@ pub fn plan_import(
         .collect::<Result<_, _>>()?;
     let combined = combined_fingerprint(&probes);
     let run_id = run_id_for(policy_version, &combined);
-    let rows_expected = probes
-        .iter()
-        .map(|probe| probe.rows_expected)
-        .sum::<u64>();
+    let rows_expected = probes.iter().map(|probe| probe.rows_expected).sum::<u64>();
     Ok(MigrationPlan {
         run_id,
         policy_version,
@@ -359,9 +354,12 @@ fn run(
     let backup_path = if config.skip_backup {
         None
     } else {
-        Some(config.backup_path.clone().unwrap_or_else(|| {
-            sibling_path(&store_path, "import-backup.sqlite3")
-        }))
+        Some(
+            config
+                .backup_path
+                .clone()
+                .unwrap_or_else(|| sibling_path(&store_path, "import-backup.sqlite3")),
+        )
     };
     let journal_path = config
         .journal_path
@@ -532,9 +530,7 @@ fn run(
                             }
                             None => batch_records.push(record.clone()),
                         }
-                        journal
-                            .emitted_ids
-                            .insert(record.id.as_str().to_string());
+                        journal.emitted_ids.insert(record.id.as_str().to_string());
                         if transformed {
                             journal.sources[index].counts.transformed += 1;
                         } else {
@@ -552,14 +548,7 @@ fn run(
                         });
                     }
                     Outcome::Rejected { reason, detail } => {
-                        push_rejection(
-                            &mut journal,
-                            index,
-                            probe,
-                            source_key,
-                            &reason,
-                            &detail,
-                        );
+                        push_rejection(&mut journal, index, probe, source_key, &reason, &detail);
                     }
                 }
             }

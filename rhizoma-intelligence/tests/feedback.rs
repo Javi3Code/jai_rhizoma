@@ -110,7 +110,10 @@ fn usefulness_is_clamped_to_the_unit_interval() {
     let minus_one = FeedbackModel::neutral()
         .apply(&event(RankSignal::Vector, -1.0), &config)
         .expect("valid");
-    assert_eq!(low.params, minus_one.params, "usefulness below -1 reads as -1");
+    assert_eq!(
+        low.params, minus_one.params,
+        "usefulness below -1 reads as -1"
+    );
 }
 
 #[test]
@@ -129,10 +132,16 @@ fn apply_then_revert_returns_the_previous_model_exactly() {
     assert_eq!(back_to_first.version, 1);
 
     let back_to_neutral = back_to_first.revert().expect("second step to undo");
-    assert_eq!(back_to_neutral, neutral, "apply/revert is an exact roundtrip");
+    assert_eq!(
+        back_to_neutral, neutral,
+        "apply/revert is an exact roundtrip"
+    );
     assert!(back_to_neutral.is_neutral());
     assert_eq!(back_to_neutral.revert(), None, "nothing left to revert");
-    assert_eq!(second.version, 2, "revert never mutates the model it undoes");
+    assert_eq!(
+        second.version, 2,
+        "revert never mutates the model it undoes"
+    );
 }
 
 #[test]
@@ -206,8 +215,12 @@ fn malformed_events_and_configs_are_rejected() {
 fn applying_is_deterministic_and_scale_handles_non_finite_scores() {
     let config = FeedbackConfig::default();
     let event = event(RankSignal::Temporal, 0.6);
-    let a = FeedbackModel::neutral().apply(&event, &config).expect("valid");
-    let b = FeedbackModel::neutral().apply(&event, &config).expect("valid");
+    let a = FeedbackModel::neutral()
+        .apply(&event, &config)
+        .expect("valid");
+    let b = FeedbackModel::neutral()
+        .apply(&event, &config)
+        .expect("valid");
     assert_eq!(a, b, "no randomness, no clock: same event, same model");
 
     assert_eq!(a.scale(RankSignal::Temporal, f64::NAN), 0.0);
@@ -314,7 +327,11 @@ fn learning_is_gated_by_the_minimum_evidence() {
         "every gated event is explained: {:?}",
         report.explanations
     );
-    assert_eq!(model, FeedbackModel::neutral(), "a gated learn changes nothing");
+    assert_eq!(
+        model,
+        FeedbackModel::neutral(),
+        "a gated learn changes nothing"
+    );
     assert_eq!(model.history_len(), 0);
 
     // Exactly at the threshold the events apply, in input order.
@@ -494,7 +511,10 @@ fn learning_stays_bounded_and_explains_every_event() {
     };
     let mut raised = FeedbackModel::neutral();
     for _ in 0..50 {
-        let report = raised.learn(&[event_at(RankSignal::Temporal, 5.0, 1_000, "rec-1")], &config);
+        let report = raised.learn(
+            &[event_at(RankSignal::Temporal, 5.0, 1_000, "rec-1")],
+            &config,
+        );
         assert_eq!(report.applied, 1);
     }
     assert_eq!(
@@ -504,7 +524,10 @@ fn learning_stays_bounded_and_explains_every_event() {
 
     let mut lowered = FeedbackModel::neutral();
     for _ in 0..50 {
-        lowered.learn(&[event_at(RankSignal::Temporal, -5.0, 1_000, "rec-1")], &config);
+        lowered.learn(
+            &[event_at(RankSignal::Temporal, -5.0, 1_000, "rec-1")],
+            &config,
+        );
     }
     assert_eq!(lowered.params.temporal, 0.75, "bounded at 1 - max_delta");
 
@@ -525,9 +548,17 @@ fn learning_stays_bounded_and_explains_every_event() {
     assert_eq!(report.explanations.len(), 3);
     assert_eq!(report.explanations[0].record_id, "rec-nan");
     assert!(!report.explanations[0].applied);
-    assert!(report.explanations[0].reason.contains("non-finite usefulness"));
+    assert!(
+        report.explanations[0]
+            .reason
+            .contains("non-finite usefulness")
+    );
     assert!(!report.explanations[1].applied);
-    assert!(report.explanations[1].reason.contains("non-finite score_before"));
+    assert!(
+        report.explanations[1]
+            .reason
+            .contains("non-finite score_before")
+    );
     assert!(report.explanations[2].applied);
     assert!(report.explanations[2].reason.contains("applied"));
     assert_eq!(model.version, 1);
@@ -554,7 +585,11 @@ fn learn_with_an_invalid_config_skips_every_event() {
         "unexpected reason: {}",
         report.explanations[0].reason
     );
-    assert_eq!(model, FeedbackModel::neutral(), "no silent partial learning");
+    assert_eq!(
+        model,
+        FeedbackModel::neutral(),
+        "no silent partial learning"
+    );
 }
 
 #[test]

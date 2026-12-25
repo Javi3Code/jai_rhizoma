@@ -1,12 +1,18 @@
-use rhizoma_domain::{AgentId, DomainError, EntityKey, MemoryId, MAX_ENTITY_KEY_LEN, MAX_ID_LEN};
+use rhizoma_domain::{AgentId, DomainError, EntityKey, MAX_ENTITY_KEY_LEN, MAX_ID_LEN, MemoryId};
 
 #[test]
 fn accepts_valid_identifiers() {
     let id = MemoryId::new("mem_01HZX").expect("valid id");
     assert_eq!(id.as_str(), "mem_01HZX");
     assert_eq!(id.to_string(), "mem_01HZX");
-    assert_eq!(AgentId::new("agent-1").expect("valid agent").as_str(), "agent-1");
-    assert_eq!(EntityKey::new("person:ada").expect("valid entity").as_str(), "person:ada");
+    assert_eq!(
+        AgentId::new("agent-1").expect("valid agent").as_str(),
+        "agent-1"
+    );
+    assert_eq!(
+        EntityKey::new("person:ada").expect("valid entity").as_str(),
+        "person:ada"
+    );
 }
 
 #[test]
@@ -76,7 +82,10 @@ fn serde_roundtrip_and_rejects_invalid_on_deserialize() {
 
     let key = EntityKey::new("project:rhizoma").expect("valid");
     let key_json = serde_json::to_string(&key).expect("serialize");
-    assert_eq!(serde_json::from_str::<EntityKey>(&key_json).expect("deserialize"), key);
+    assert_eq!(
+        serde_json::from_str::<EntityKey>(&key_json).expect("deserialize"),
+        key
+    );
 }
 
 #[test]

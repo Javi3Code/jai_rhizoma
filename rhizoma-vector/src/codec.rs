@@ -25,11 +25,7 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// Wraps `payload` in a versioned header and a zlib-compressed body.
-pub(crate) fn encode_blob(
-    magic: &[u8; 4],
-    version: u32,
-    payload: &[u8],
-) -> VectorResult<Vec<u8>> {
+pub(crate) fn encode_blob(magic: &[u8; 4], version: u32, payload: &[u8]) -> VectorResult<Vec<u8>> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
     encoder
         .write_all(payload)
@@ -93,10 +89,7 @@ pub(crate) fn decode_blob(
 }
 
 /// Serializes a payload to JSON bytes for a versioned sidecar.
-pub(crate) fn to_json<T: serde::Serialize>(
-    value: &T,
-    kind: &'static str,
-) -> VectorResult<Vec<u8>> {
+pub(crate) fn to_json<T: serde::Serialize>(value: &T, kind: &'static str) -> VectorResult<Vec<u8>> {
     serde_json::to_vec(value)
         .map_err(|error| VectorError::InvalidInput(format!("cannot serialize {kind}: {error}")))
 }

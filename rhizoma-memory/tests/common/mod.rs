@@ -5,13 +5,13 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use rhizoma_domain::{
     AgentId, Clock, EntityKey, Env, EpisodicBody, Fs, KindBody, MemoryId, MemoryKind, MemoryRecord,
-    MetamemoryBody, ProceduralBody, ProspectiveBody, RelationalBody, RelationKind, RetentionClass,
+    MetamemoryBody, ProceduralBody, ProspectiveBody, RelationKind, RelationalBody, RetentionClass,
     RetentionPolicy, RhizomaSettings, Scope, SemanticBody, SourceRef, TemporalBody, TemporalState,
     Timestamp, WorkingBody,
 };
@@ -71,8 +71,13 @@ pub fn body_for(kind: MemoryKind) -> KindBody {
             .expect("valid temporal body"),
         ),
         MemoryKind::Prospective => KindBody::Prospective(
-            ProspectiveBody::new("pending", Some(ts(90_000)), Some("release".to_string()), None)
-                .expect("valid prospective body"),
+            ProspectiveBody::new(
+                "pending",
+                Some(ts(90_000)),
+                Some("release".to_string()),
+                None,
+            )
+            .expect("valid prospective body"),
         ),
         MemoryKind::Working => KindBody::Working(
             WorkingBody::new("session-working", 60_000, 2048).expect("valid working body"),
@@ -244,8 +249,8 @@ impl Fixture {
             local_store_path: Some(path.to_string_lossy().to_string()),
             ..RhizomaSettings::default()
         };
-        let engine = MemoryEngine::new(Arc::clone(&store), clock_dyn, settings)
-            .with_retention(retention);
+        let engine =
+            MemoryEngine::new(Arc::clone(&store), clock_dyn, settings).with_retention(retention);
         Fixture {
             dir,
             store,

@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use rhizoma_domain::{
-    AgentId, KindBody, MemoryId, MemoryRecord, MemoryKind, Scope, SemanticBody, SourceRef,
+    AgentId, KindBody, MemoryId, MemoryKind, MemoryRecord, Scope, SemanticBody, SourceRef,
     Timestamp,
 };
 
@@ -35,7 +35,10 @@ pub fn record(id_raw: &str, content: &str, tags: &[&str], updated_at_ms: i64) ->
         at,
     )
     .expect("valid record");
-    record.tags = tags.iter().map(|tag| (*tag).to_string()).collect::<BTreeSet<_>>();
+    record.tags = tags
+        .iter()
+        .map(|tag| (*tag).to_string())
+        .collect::<BTreeSet<_>>();
     record.validate().expect("valid record");
     record
 }

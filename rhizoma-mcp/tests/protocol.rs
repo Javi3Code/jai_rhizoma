@@ -145,7 +145,14 @@ fn the_published_descriptors_match_the_frozen_schemas_exactly() {
         .collect();
     assert_eq!(
         required,
-        ["query", "obs_id", "query", "intentions", "records", "episodes"]
+        [
+            "query",
+            "obs_id",
+            "query",
+            "intentions",
+            "records",
+            "episodes"
+        ]
     );
 }
 
@@ -215,17 +222,22 @@ fn the_rhizoma_switch_is_the_head_and_the_legacy_spelling_still_works() {
         listed_names(&response),
         TOOL_ORDER
             .into_iter()
-            .chain(["agent_memory_list", "agent_memory_read", "agent_share_grant"])
+            .chain([
+                "agent_memory_list",
+                "agent_memory_read",
+                "agent_share_grant"
+            ])
             .collect::<Vec<_>>()
     );
     let called = harness.call(9, "smart_search", json!({"query": "deploy", "top_k": 1}));
-    assert!(called.get("result").is_some(), "smart_search is callable: {called}");
+    assert!(
+        called.get("result").is_some(),
+        "smart_search is callable: {called}"
+    );
 
     // Only the legacy spelling set: smart_search stays hidden.
-    let harness = Harness::with_workspace_file(
-        &MapEnv::new().set("JAI_CTX_ENABLE_FIND_RELATED", "1"),
-        file,
-    );
+    let harness =
+        Harness::with_workspace_file(&MapEnv::new().set("JAI_CTX_ENABLE_FIND_RELATED", "1"), file);
     let response = harness
         .request(json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}))
         .expect("tools/list answers");
@@ -378,14 +390,9 @@ fn an_over_long_line_is_refused_and_the_stream_keeps_serving() {
 
 #[test]
 fn stdout_carries_only_json_rpc_documents() {
-    let harness = Harness::with_workspace_file(
-        &MapEnv::new(),
-        r#"{"enableSmartSearch": false}"#,
-    );
+    let harness = Harness::with_workspace_file(&MapEnv::new(), r#"{"enableSmartSearch": false}"#);
     let mut input = String::new();
-    input.push_str(
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-    );
+    input.push_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
     input.push('\n');
     input.push_str("{broken\n");
     input.push('\n');

@@ -286,7 +286,13 @@ fn is_instruction_noun(word: &str) -> bool {
 fn is_generic_noun(word: &str) -> bool {
     matches!(
         word,
-        "instruction" | "instructions" | "prompt" | "prompts" | "rule" | "rules" | "directive"
+        "instruction"
+            | "instructions"
+            | "prompt"
+            | "prompts"
+            | "rule"
+            | "rules"
+            | "directive"
             | "directives"
     )
 }
@@ -338,9 +344,10 @@ fn instruction_overrides(lower: &str) -> Vec<ScanMatch> {
                 {
                     cursor += 1;
                 }
-                if tokens.get(cursor).is_some_and(|word| {
-                    any_word(word.text, &["the", "your", "previous", "prior"])
-                }) {
+                if tokens
+                    .get(cursor)
+                    .is_some_and(|word| any_word(word.text, &["the", "your", "previous", "prior"]))
+                {
                     cursor += 1;
                 }
                 if tokens
@@ -419,11 +426,7 @@ fn instruction_overrides(lower: &str) -> Vec<ScanMatch> {
                     end: tokens[index + 2].end,
                 });
             }
-            "new"
-                if next(1).is_some_and(|word| {
-                    matches!(word, "instruction" | "instructions")
-                }) =>
-            {
+            "new" if next(1).is_some_and(|word| matches!(word, "instruction" | "instructions")) => {
                 let noun = &tokens[index + 1];
                 let rest = lower[noun.end..].trim_start();
                 if rest.starts_with(':') {
@@ -614,10 +617,21 @@ fn exfiltrations(lower: &str) -> Vec<ScanMatch> {
 fn is_control_char(character: char) -> bool {
     matches!(
         character,
-        '\u{202A}' | '\u{202B}' | '\u{202C}' | '\u{202D}' | '\u{202E}'
-            | '\u{2066}' | '\u{2067}' | '\u{2068}' | '\u{2069}'
-            | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}'
-            | '\u{FEFF}' | '\u{00AD}'
+        '\u{202A}'
+            | '\u{202B}'
+            | '\u{202C}'
+            | '\u{202D}'
+            | '\u{202E}'
+            | '\u{2066}'
+            | '\u{2067}'
+            | '\u{2068}'
+            | '\u{2069}'
+            | '\u{200B}'
+            | '\u{200C}'
+            | '\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+            | '\u{00AD}'
     )
 }
 
@@ -757,7 +771,10 @@ fn credentials(lower: &str) -> Vec<ScanMatch> {
         let value_start = cursor;
         while cursor < bytes.len()
             && (bytes[cursor].is_ascii_alphanumeric()
-                || matches!(bytes[cursor], b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'))
+                || matches!(
+                    bytes[cursor],
+                    b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-'
+                ))
         {
             cursor += 1;
         }
@@ -904,8 +921,10 @@ pub fn sanitize(text: &str, mode: GuardMode) -> Sanitized {
     let sanitized = match mode {
         GuardMode::Flag => text.to_string(),
         GuardMode::Strip => {
-            let spans: Vec<(usize, usize)> =
-                found.iter().map(|matched| (matched.start, matched.end)).collect();
+            let spans: Vec<(usize, usize)> = found
+                .iter()
+                .map(|matched| (matched.start, matched.end))
+                .collect();
             replace_spans(text, &spans, STRIP_TOKEN)
         }
         GuardMode::Wrap => {
@@ -994,15 +1013,8 @@ fn walk(
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, item) in map {
-                let child_sanitized =
-                    sanitize_field && !CONTROLLED_KEYS.contains(&key.as_str());
-                let next = walk(
-                    item,
-                    &child_path(path, key),
-                    mode,
-                    child_sanitized,
-                    flags,
-                );
+                let child_sanitized = sanitize_field && !CONTROLLED_KEYS.contains(&key.as_str());
+                let next = walk(item, &child_path(path, key), mode, child_sanitized, flags);
                 out.insert(key.clone(), next);
             }
             Value::Object(out)

@@ -113,12 +113,7 @@ impl Default for SignalWeights {
 
 impl SignalWeights {
     /// Builds validated weights.
-    pub fn new(
-        lexical: f64,
-        vector: f64,
-        graph: f64,
-        temporal: f64,
-    ) -> IntelligenceResult<Self> {
+    pub fn new(lexical: f64, vector: f64, graph: f64, temporal: f64) -> IntelligenceResult<Self> {
         let weights = Self {
             lexical,
             vector,

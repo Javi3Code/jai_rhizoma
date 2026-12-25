@@ -97,13 +97,13 @@ pub mod tags;
 pub mod version;
 
 pub use error::{SyncError, SyncResult};
-pub use measure::{MeasurementReport, Workload, DEFAULT_WORKLOAD};
+pub use measure::{DEFAULT_WORKLOAD, MeasurementReport, Workload};
 pub use oplog::{CompactionReport, OpEntry, OpLog, OpPayload};
 pub use register::{
     ConflictRecord, ConflictVersion, FieldName, FieldRegister, MergeOutcome, MergePolicy,
     PerFieldMergePolicy, RecordVersion, RegisterVersion,
 };
-pub use replica::{MergeReport, Replica, META_CHECKPOINT_KEY};
-pub use state::{ApplyOutcome, ApplyStatus, ReplicaState, RecordState};
+pub use replica::{META_CHECKPOINT_KEY, MergeReport, Replica};
+pub use state::{ApplyOutcome, ApplyStatus, RecordState, ReplicaState};
 pub use tags::{TagElementId, TagOrSet};
 pub use version::{OpStamp, VersionVector};

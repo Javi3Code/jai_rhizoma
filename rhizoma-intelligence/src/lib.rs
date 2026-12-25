@@ -40,8 +40,9 @@ pub use feedback::{
     FeedbackParams, FeedbackSnapshot, LearningConfig, LearningExplanation, LearningReport,
 };
 pub use importance::{
-    DEFAULT_RECENCY_HALF_LIFE_MS, IMPORTANCE_FORMULA_VERSION, ImportanceComponent, ImportanceInputs,
-    ImportanceScorer, ImportanceSignal, ImportanceTerm, ImportanceWeights, recency_factor,
+    DEFAULT_RECENCY_HALF_LIFE_MS, IMPORTANCE_FORMULA_VERSION, ImportanceComponent,
+    ImportanceInputs, ImportanceScorer, ImportanceSignal, ImportanceTerm, ImportanceWeights,
+    recency_factor,
 };
 pub use rank_score::{
     AbstainReason, DEFAULT_MIN_MARGIN, DEFAULT_MIN_TOP_SCORE, LexicalGate, RANK_FORMULA_VERSION,

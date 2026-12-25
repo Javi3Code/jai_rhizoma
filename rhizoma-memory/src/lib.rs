@@ -48,22 +48,22 @@ pub use procedural_feedback::{
     DEFAULT_CONFIDENCE_STEP, DEFAULT_IMPORTANCE_STEP, DEFAULT_REVISION_MIN_SUCCESS_RATE,
     DEFAULT_REVISION_MIN_TRIALS, OutcomeConfig, OutcomeProposal, Procedure, ProcedureMemory,
     RevisionConfig, RevisionReason, RevisionSuggestion, Step, propose_record_outcome,
-    rank_procedures, record_outcome, suggest_revisions, success_rate,
+    rank_procedures, record_outcome, success_rate, suggest_revisions,
 };
-pub use rebuild::{DerivedIndexHook, RebuildContext, RebuildReport};
-pub use repository::StoreRepository;
 pub use prospective::{
     Intention, IntentionDraft, IntentionStatus, ProspectiveMemory, STATUSES, TRIGGER_KINDS,
     TriggerKind, cancel_intention, complete_intention, due_intentions, pending_intentions,
     trigger_event, upcoming_intentions,
 };
+pub use rebuild::{DerivedIndexHook, RebuildContext, RebuildReport};
+pub use repository::StoreRepository;
 pub use retention::{
     DEFAULT_IMPORTANCE_FLOOR, RetentionConfig, RetentionDecision, RetentionEntry,
     RetentionPolicyEngine, RetentionReport,
 };
 pub use rhizoma_domain::RetentionClass;
 pub use transactive::{
-    KnowsRecord, OVERLAP_POINT_PER_TOKEN, SCOPE_KINDS, SCORE_CAP_POINTS, ScopeKind, ScopeSummaryRow,
-    TAG_EXACT_POINTS, TOPIC_EXACT_POINTS, TransactiveIndex, build_index, owners_for_scope_kind,
-    scope_summary, topic_holders, who_knows,
+    KnowsRecord, OVERLAP_POINT_PER_TOKEN, SCOPE_KINDS, SCORE_CAP_POINTS, ScopeKind,
+    ScopeSummaryRow, TAG_EXACT_POINTS, TOPIC_EXACT_POINTS, TransactiveIndex, build_index,
+    owners_for_scope_kind, scope_summary, topic_holders, who_knows,
 };

@@ -111,10 +111,7 @@ pub fn world_valid_at(temporal: &BiTemporal, at: Timestamp) -> bool {
 ///    a later-recorded version supersedes an earlier one and a version number
 ///    breaks ties for versions recorded at the same instant.
 /// 3. No candidate means a no-data period: `None`.
-pub fn as_of_reconstruct(
-    versions: &[TemporalVersion],
-    query_ms: i64,
-) -> Option<&TemporalVersion> {
+pub fn as_of_reconstruct(versions: &[TemporalVersion], query_ms: i64) -> Option<&TemporalVersion> {
     versions
         .iter()
         .filter(|version| version.is_valid_at_millis(query_ms))

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use rhizoma_ai::{
     CapabilityKind, EmbedRequest, Embedder, LoopbackProvider, ProviderConfig, ProviderError,
-    ProviderKind, Reranker, RerankRequest, is_loopback_endpoint,
+    ProviderKind, RerankRequest, Reranker, is_loopback_endpoint,
 };
 use rhizoma_domain::{Env, RhizomaSettings};
 
@@ -67,7 +67,10 @@ fn is_loopback_endpoint_accepts_only_the_three_loopback_hosts() {
         "http://[::1]:8082/v1",
         "https://LOCALHOST/v1",
     ] {
-        assert!(is_loopback_endpoint(url), "{url} must be a loopback endpoint");
+        assert!(
+            is_loopback_endpoint(url),
+            "{url} must be a loopback endpoint"
+        );
     }
     for url in [
         "",
@@ -104,7 +107,10 @@ fn local_only_guard_refuses_a_remote_endpoint_with_the_audited_message() {
          to a loopback endpoint, or unset RHIZOMA_LOCAL_ONLY."
     );
     assert_eq!(error.capability(), CapabilityKind::Embed);
-    assert_eq!(error.degraded_reason(), rhizoma_domain::DegradedReason::ProviderError);
+    assert_eq!(
+        error.degraded_reason(),
+        rhizoma_domain::DegradedReason::ProviderError
+    );
 }
 
 #[test]
@@ -214,7 +220,10 @@ fn a_stated_credential_makes_a_remote_endpoint_available_and_is_never_rendered()
     );
 
     let rendered = format!("{config:?}");
-    assert!(!rendered.contains("sk-secret-value"), "a key is never rendered");
+    assert!(
+        !rendered.contains("sk-secret-value"),
+        "a key is never rendered"
+    );
     assert!(rendered.contains("***"));
     assert!(!config.fingerprint().contains("sk-secret-value"));
     assert!(!config.rerank_fingerprint().contains("sk-secret-value"));
@@ -267,13 +276,19 @@ fn a_malformed_numeric_setting_is_loud_and_names_the_variable() {
     let env = MapEnv::new(&[("RHIZOMA_TIMEOUT", "soon")]);
     let error = ProviderConfig::from_settings(&RhizomaSettings::default(), &env)
         .expect_err("a non-numeric timeout must be refused loudly");
-    assert_eq!(error.to_string(), "RHIZOMA_TIMEOUT must be a number, got 'soon'");
+    assert_eq!(
+        error.to_string(),
+        "RHIZOMA_TIMEOUT must be a number, got 'soon'"
+    );
     assert_eq!(error.capability(), CapabilityKind::Embed);
 
     let env = MapEnv::new(&[("NAN_MAX_RETRIES", "many")]);
     let error = ProviderConfig::from_settings(&RhizomaSettings::default(), &env)
         .expect_err("a non-integer retry count must be refused loudly");
-    assert_eq!(error.to_string(), "NAN_MAX_RETRIES must be an integer, got 'many'");
+    assert_eq!(
+        error.to_string(),
+        "NAN_MAX_RETRIES must be an integer, got 'many'"
+    );
 
     let env = MapEnv::new(&[("RHIZOMA_TIMEOUT", "-1")]);
     let error = ProviderConfig::from_settings(&RhizomaSettings::default(), &env)

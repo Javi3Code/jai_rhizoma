@@ -90,12 +90,10 @@ impl Manifest {
                 }
                 continue;
             }
-            let (key, value_start) = split_key_value(line)
-                .unwrap_or_else(|| panic!("{label}:{line_no}: expected `key = value`, got `{line}`"));
-            assert!(
-                !key.is_empty(),
-                "{label}:{line_no}: empty key in `{line}`"
-            );
+            let (key, value_start) = split_key_value(line).unwrap_or_else(|| {
+                panic!("{label}:{line_no}: expected `key = value`, got `{line}`")
+            });
+            assert!(!key.is_empty(), "{label}:{line_no}: empty key in `{line}`");
             assert!(
                 !value_start.is_empty(),
                 "{label}:{line_no}: missing value for `{key}`"
@@ -121,10 +119,9 @@ impl Manifest {
             }
             let (table_label, table) = match &section {
                 Section::None => unreachable!("section presence was asserted above"),
-                Section::Table(name) => (
-                    format!("[{name}]"),
-                    tables.entry(name.clone()).or_default(),
-                ),
+                Section::Table(name) => {
+                    (format!("[{name}]"), tables.entry(name.clone()).or_default())
+                }
                 Section::ArrayTable { name, index } => (
                     format!("[[{name}]]"),
                     array_tables
@@ -438,11 +435,7 @@ fn load_workspace() -> WorkspacePolicy {
 
 fn parse_dependencies(manifest: &Manifest, label: &str) -> Vec<Dependency> {
     for section in manifest.tables.keys() {
-        for prefix in [
-            "dependencies.",
-            "dev-dependencies.",
-            "build-dependencies.",
-        ] {
+        for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
             assert!(
                 !section.starts_with(prefix),
                 "{label}: dependency subtable `[{section}]` is not supported by the policy reader; declare dependencies inline as `name = {{ ... }}`"
@@ -663,7 +656,10 @@ fn workspace_manifest_resolver_profiles_and_member_sets_are_policy_compliant() {
         "workspace edition must be `2024` in root Cargo.toml `[workspace.package]`"
     );
     assert!(
-        workspace.exclude.iter().any(|entry| entry == "gpui-memory-view"),
+        workspace
+            .exclude
+            .iter()
+            .any(|entry| entry == "gpui-memory-view"),
         "`[workspace] exclude` must contain `gpui-memory-view`, got {:?}",
         workspace.exclude
     );
@@ -778,7 +774,10 @@ fn synthetic_heavy_dep(optional: bool) -> Dependency {
     }
 }
 
-fn synthetic_features(default: &[&str], non_default: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+fn synthetic_features(
+    default: &[&str],
+    non_default: &[(&str, &[&str])],
+) -> BTreeMap<String, Vec<String>> {
     let mut features = BTreeMap::new();
     features.insert(
         "default".to_string(),
@@ -829,7 +828,10 @@ fn default_enabled_heavy_dependency_is_refused() {
         "the refusal must name the default-feature rule, got `{reason}`"
     );
 
-    let transitive_default = synthetic_features(&["everything"], &[("everything", &["sandbox"]), ("sandbox", &["dep:wasmtime"])]);
+    let transitive_default = synthetic_features(
+        &["everything"],
+        &[("everything", &["sandbox"]), ("sandbox", &["dep:wasmtime"])],
+    );
     let reason = heavy_dependency_violation(
         "rhizoma-extensions",
         &synthetic_heavy_dep(true),

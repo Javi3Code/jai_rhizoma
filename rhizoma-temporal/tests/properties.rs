@@ -7,19 +7,17 @@ fn ts(millis: i64) -> Timestamp {
 }
 
 fn event_strategy() -> impl Strategy<Value = Option<TimeRange>> {
-    prop::option::of((0i64..1_000, 0i64..1_000, prop::bool::ANY)).prop_map(
-        |maybe| {
-            maybe.map(|(a, b, point)| {
-                let (start, end) = if a <= b { (a, b) } else { (b, a) };
-                if point || start == end {
-                    TimeRange::point(ts(start))
-                } else {
-                    TimeRange::new(Some(ts(start)), Some(ts(end)), Granularity::Second)
-                        .expect("ordered range")
-                }
-            })
-        },
-    )
+    prop::option::of((0i64..1_000, 0i64..1_000, prop::bool::ANY)).prop_map(|maybe| {
+        maybe.map(|(a, b, point)| {
+            let (start, end) = if a <= b { (a, b) } else { (b, a) };
+            if point || start == end {
+                TimeRange::point(ts(start))
+            } else {
+                TimeRange::new(Some(ts(start)), Some(ts(end)), Granularity::Second)
+                    .expect("ordered range")
+            }
+        })
+    })
 }
 
 fn version_strategy() -> impl Strategy<Value = TemporalVersion> {

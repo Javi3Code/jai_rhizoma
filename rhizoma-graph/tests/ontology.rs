@@ -8,7 +8,9 @@ use rhizoma_graph::{GraphError, Ontology};
 #[test]
 fn subtype_closure_is_reflexive_transitive_and_multiple_inheritance_aware() {
     let mut ontology = Ontology::new();
-    ontology.register_type("agent", &[]).expect("register agent");
+    ontology
+        .register_type("agent", &[])
+        .expect("register agent");
     ontology
         .register_type("person", &["agent"])
         .expect("register person");
@@ -25,11 +27,19 @@ fn subtype_closure_is_reflexive_transitive_and_multiple_inheritance_aware() {
     }
     // Transitive through both parent chains.
     assert!(ontology.is_subtype("employee", "person").expect("known"));
-    assert!(ontology.is_subtype("employee", "organisation").expect("known"));
+    assert!(
+        ontology
+            .is_subtype("employee", "organisation")
+            .expect("known")
+    );
     assert!(ontology.is_subtype("employee", "agent").expect("known"));
     assert!(ontology.is_subtype("person", "agent").expect("known"));
     // Siblings and reverse direction are not subtypes.
-    assert!(!ontology.is_subtype("person", "organisation").expect("known"));
+    assert!(
+        !ontology
+            .is_subtype("person", "organisation")
+            .expect("known")
+    );
     assert!(!ontology.is_subtype("agent", "person").expect("known"));
     // Ancestors exclude the type itself, sorted.
     assert_eq!(
@@ -90,11 +100,7 @@ fn topological_order_cache_is_invalidated_on_schema_mutation() {
         .expect("register leaf");
     assert_eq!(
         ontology.types_in_order(),
-        vec![
-            "root".to_string(),
-            "middle".to_string(),
-            "leaf".to_string()
-        ]
+        vec!["root".to_string(), "middle".to_string(), "leaf".to_string()]
     );
     // Cached calls return the identical deterministic order.
     assert_eq!(ontology.types_in_order(), ontology.types_in_order());
@@ -104,7 +110,9 @@ fn topological_order_cache_is_invalidated_on_schema_mutation() {
 fn topological_order_breaks_ties_lexicographically() {
     let mut ontology = Ontology::new();
     ontology.register_type("zeta", &[]).expect("register zeta");
-    ontology.register_type("alpha", &[]).expect("register alpha");
+    ontology
+        .register_type("alpha", &[])
+        .expect("register alpha");
     ontology.register_type("beta", &[]).expect("register beta");
     ontology
         .register_type("child", &["zeta", "alpha"])
@@ -133,12 +141,8 @@ fn self_parent_and_cycle_registration_are_refused_without_mutation() {
     assert_eq!(ontology.type_count(), 0);
 
     ontology.register_type("a", &[]).expect("register a");
-    ontology
-        .register_type("b", &["a"])
-        .expect("register b");
-    ontology
-        .register_type("c", &["b"])
-        .expect("register c");
+    ontology.register_type("b", &["a"]).expect("register b");
+    ontology.register_type("c", &["b"]).expect("register c");
     let order_before = ontology.types_in_order();
 
     let error = ontology
@@ -184,10 +188,15 @@ fn unknown_parent_and_unknown_type_are_refused_loudly() {
     let error = ontology
         .register_type("person", &["ghost"])
         .expect_err("unknown parent must be refused");
-    assert!(matches!(error, GraphError::UnknownParent { .. }), "got {error}");
+    assert!(
+        matches!(error, GraphError::UnknownParent { .. }),
+        "got {error}"
+    );
     assert_eq!(ontology.type_count(), 0);
 
-    ontology.register_type("agent", &[]).expect("register agent");
+    ontology
+        .register_type("agent", &[])
+        .expect("register agent");
     let error = ontology
         .is_subtype("ghost", "agent")
         .expect_err("unknown child must be refused");
@@ -217,7 +226,10 @@ fn blank_names_are_refused() {
     let error = ontology
         .register_type("   ", &[])
         .expect_err("blank type name must be refused");
-    assert_eq!(error.to_string(), "ontology type name needs a non-blank string");
+    assert_eq!(
+        error.to_string(),
+        "ontology type name needs a non-blank string"
+    );
 
     let error = ontology
         .register_type("person", &["  "])

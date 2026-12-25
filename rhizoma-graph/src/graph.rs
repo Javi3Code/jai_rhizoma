@@ -363,7 +363,8 @@ fn decode_node(kind: &str, key: &str) -> GraphResult<NodeRef> {
 }
 
 fn decode_provenance(raw: &str) -> GraphResult<SourceRef> {
-    serde_json::from_str(raw).map_err(|error| GraphError::CorruptEdge(format!("corrupt provenance: {error}")))
+    serde_json::from_str(raw)
+        .map_err(|error| GraphError::CorruptEdge(format!("corrupt provenance: {error}")))
 }
 
 fn load_edges(conn: &Connection) -> GraphResult<Vec<GraphEdge>> {
@@ -608,9 +609,8 @@ fn scan_canonical_records(conn: &Connection) -> GraphResult<Vec<CanonicalGraphRo
     if !table_exists(conn, "records")? {
         return Err(GraphError::MissingCanonicalTable("records"));
     }
-    let mut statement = conn.prepare(
-        "SELECT id, entities, relations, kind, body, source FROM records ORDER BY id",
-    )?;
+    let mut statement = conn
+        .prepare("SELECT id, entities, relations, kind, body, source FROM records ORDER BY id")?;
     let rows = statement
         .query_map([], |row| {
             Ok(CanonicalGraphRow {
@@ -711,10 +711,9 @@ fn derive_edges(row: &CanonicalGraphRow) -> GraphResult<Vec<GraphEdge>> {
                 ))
             })?;
             edges.push(
-                GraphEdge::new(from, to, relational.relation_kind, 1.0, source.clone())
-                    .map_err(|error| {
-                        GraphError::CorruptCanonical(format!("record {:?}: {error}", row.id))
-                    })?,
+                GraphEdge::new(from, to, relational.relation_kind, 1.0, source.clone()).map_err(
+                    |error| GraphError::CorruptCanonical(format!("record {:?}: {error}", row.id)),
+                )?,
             );
         }
     }

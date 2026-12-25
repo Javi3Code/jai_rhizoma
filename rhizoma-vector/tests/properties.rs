@@ -5,20 +5,15 @@ use std::cmp::Ordering;
 
 use proptest::prelude::*;
 use rhizoma_domain::MemoryId;
-use rhizoma_vector::{
-    IvfConfig, IvfIndex, ScoredId, VectorEntry, cosine_similarity, exact_scan,
-};
+use rhizoma_vector::{IvfConfig, IvfIndex, ScoredId, VectorEntry, cosine_similarity, exact_scan};
 
 fn component() -> impl Strategy<Value = f32> {
     prop::sample::select(vec![-2.0f32, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0])
 }
 
 fn entry(raw: &str, vector: Vec<f32>) -> VectorEntry {
-    VectorEntry::new(
-        MemoryId::new(raw).expect("generated id is valid"),
-        vector,
-    )
-    .expect("generated entry is valid")
+    VectorEntry::new(MemoryId::new(raw).expect("generated id is valid"), vector)
+        .expect("generated entry is valid")
 }
 
 fn exhaustive(query: &[f32], pool: &[VectorEntry], top_k: usize) -> Vec<(MemoryId, f32)> {
@@ -73,8 +68,14 @@ fn scan_case() -> impl Strategy<Value = (Vec<f32>, Vec<VectorEntry>, usize)> {
 }
 
 fn ivf_case() -> impl Strategy<Value = (Vec<f32>, Vec<VectorEntry>, usize, u64, usize)> {
-    (1usize..=3, 1usize..=10, 1usize..=4, any::<u64>(), 0usize..=5).prop_flat_map(
-        |(dimension, count, n_cells, seed, top_k)| {
+    (
+        1usize..=3,
+        1usize..=10,
+        1usize..=4,
+        any::<u64>(),
+        0usize..=5,
+    )
+        .prop_flat_map(|(dimension, count, n_cells, seed, top_k)| {
             (
                 prop::collection::vec(component(), dimension..=dimension),
                 prop::collection::vec(
@@ -90,8 +91,7 @@ fn ivf_case() -> impl Strategy<Value = (Vec<f32>, Vec<VectorEntry>, usize, u64, 
                         .collect();
                     (query, pool, n_cells, seed, top_k)
                 })
-        },
-    )
+        })
 }
 
 proptest! {

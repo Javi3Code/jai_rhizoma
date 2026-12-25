@@ -40,7 +40,12 @@ fn synthetic_vector(seed: usize, dimension: usize) -> Vec<f32> {
 
 fn synthetic_pool(count: usize, dimension: usize) -> Vec<VectorEntry> {
     (0..count)
-        .map(|index| entry(&format!("vec-{index:04}"), synthetic_vector(index, dimension)))
+        .map(|index| {
+            entry(
+                &format!("vec-{index:04}"),
+                synthetic_vector(index, dimension),
+            )
+        })
         .collect()
 }
 
@@ -86,7 +91,9 @@ fn full_probe_reproduces_exact_scan_scores_byte_for_byte() {
     for top_k in [0usize, 1, 5, 10, 64, 100] {
         let exact = exact_scan(&query, &pool, top_k).expect("exact scan succeeds");
         for nprobe in [index.n_cells(), index.n_cells() + 1, index.n_cells() + 7] {
-            let approx = index.search(&query, nprobe, top_k).expect("search succeeds");
+            let approx = index
+                .search(&query, nprobe, top_k)
+                .expect("search succeeds");
             assert_same_bits(&approx, &exact);
         }
     }
@@ -98,7 +105,10 @@ fn ivf_build_and_search_are_deterministic_for_a_seed() {
     let query = fixture_query(6);
     let first = IvfIndex::build(&pool, config(5, 42)).expect("builds");
     let second = IvfIndex::build(&pool, config(5, 42)).expect("builds");
-    assert_eq!(first.encode().expect("encodes"), second.encode().expect("encodes"));
+    assert_eq!(
+        first.encode().expect("encodes"),
+        second.encode().expect("encodes")
+    );
     let first_hits = first.search(&query, 2, 7).expect("search succeeds");
     let second_hits = second.search(&query, 2, 7).expect("search succeeds");
     assert_same_bits(&first_hits, &second_hits);
@@ -119,7 +129,10 @@ fn partial_probe_scans_a_bounded_set_of_cells_and_keeps_the_ranking_valid() {
 
     let hits = index.search(&query, 1, 5).expect("search succeeds");
     assert!(hits.len() <= 5);
-    assert!(!hits.is_empty(), "a one-cell probe must still find candidates");
+    assert!(
+        !hits.is_empty(),
+        "a one-cell probe must still find candidates"
+    );
     let mut seen = std::collections::BTreeSet::new();
     for hit in &hits {
         assert!(seen.insert(hit.id.clone()), "duplicate id {}", hit.id);
@@ -139,7 +152,10 @@ fn partial_probe_scans_a_bounded_set_of_cells_and_keeps_the_ranking_valid() {
             "ranking violates score-descending/id-ascending: {a:?} before {b:?}"
         );
     }
-    assert!(hits.len() < pool.len(), "one probe cannot reach every entry");
+    assert!(
+        hits.len() < pool.len(),
+        "one probe cannot reach every entry"
+    );
 
     assert!(
         index
@@ -295,7 +311,13 @@ fn corrupt_snapshots_are_refused_without_panicking() {
     flipped[last] ^= 0xFF;
     let error = error_of(IvfIndex::decode(&flipped));
     assert!(
-        matches!(error, VectorError::Corrupt { kind: "ivf snapshot", .. }),
+        matches!(
+            error,
+            VectorError::Corrupt {
+                kind: "ivf snapshot",
+                ..
+            }
+        ),
         "unexpected error: {error:?}"
     );
 

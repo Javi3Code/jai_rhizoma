@@ -22,7 +22,11 @@ fn the_score_explains_every_component_and_its_total() {
 
     assert_eq!(signal.formula_version, IMPORTANCE_FORMULA_VERSION);
     assert_eq!(signal.missing, Vec::<ImportanceComponent>::new());
-    assert_eq!(signal.terms.len(), 5, "one term per component, no omissions");
+    assert_eq!(
+        signal.terms.len(),
+        5,
+        "one term per component, no omissions"
+    );
     let components: Vec<ImportanceComponent> =
         signal.terms.iter().map(|term| term.component).collect();
     assert_eq!(components, ImportanceComponent::ALL.to_vec());
@@ -31,7 +35,10 @@ fn the_score_explains_every_component_and_its_total() {
     assert!(close(values[0], 0.8), "base passes through");
     assert!(close(values[1], 1.0), "age zero is undecayed");
     assert!(close(values[2], 0.9), "confidence passes through");
-    assert!(close(values[3], 0.75), "relation degree saturates as d/(1+d)");
+    assert!(
+        close(values[3], 0.75),
+        "relation degree saturates as d/(1+d)"
+    );
     assert!(close(values[4], 0.5), "feedback boost is signed");
 
     let weights: Vec<f64> = signal.terms.iter().map(|term| term.weight).collect();
@@ -44,7 +51,10 @@ fn the_score_explains_every_component_and_its_total() {
         assert!(close(term.contribution, term.weight * term.value));
     }
     // 0.4*0.8 + 0.2*1.0 + 0.2*0.9 + 0.1*0.75 + 0.1*0.5
-    assert!(close(signal.total, 0.825), "total is the sum of contributions");
+    assert!(
+        close(signal.total, 0.825),
+        "total is the sum of contributions"
+    );
 }
 
 #[test]

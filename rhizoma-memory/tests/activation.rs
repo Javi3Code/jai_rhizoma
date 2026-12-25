@@ -106,7 +106,11 @@ fn seeds_start_at_exactly_one() {
         ActivationEdge::new(nid("b"), nid("a"), "mentions", 0.5).with_valid_from(NOW),
     ];
     let scores = spread(&cycle, &["a"]);
-    assert_eq!(scores[&nid("a")], 1.0, "a seed reachable from itself stays 1.0");
+    assert_eq!(
+        scores[&nid("a")],
+        1.0,
+        "a seed reachable from itself stays 1.0"
+    );
     assert_close(scores[&nid("b")], 0.25);
 }
 
@@ -123,10 +127,7 @@ fn one_hop_neighbour_gets_decay_times_weight_times_time_factor() {
 
 #[test]
 fn two_hop_is_smaller_than_one_hop() {
-    let edges = vec![
-        rel_at("a", "b", 1.0, NOW),
-        rel_at("b", "c", 1.0, NOW),
-    ];
+    let edges = vec![rel_at("a", "b", 1.0, NOW), rel_at("b", "c", 1.0, NOW)];
     let params = ActivationParams {
         hops: 2,
         ..Default::default()
@@ -161,8 +162,12 @@ fn time_decay_halves_at_half_life_days() {
         decay_per_hop: 1.0,
         ..Default::default()
     };
-    let at_half_life =
-        spread_with(&[rel_at("a", "b", 1.0, HALF_LIFE_BEFORE)], &["a"], params, now());
+    let at_half_life = spread_with(
+        &[rel_at("a", "b", 1.0, HALF_LIFE_BEFORE)],
+        &["a"],
+        params,
+        now(),
+    );
     assert_close(at_half_life[&nid("b")], 0.5);
     let older = spread_with(&[rel_at("a", "b", 1.0, OLDER)], &["a"], params, now());
     let younger = spread_with(&[rel_at("a", "b", 1.0, YOUNGER)], &["a"], params, now());
@@ -205,10 +210,7 @@ fn edge_invalidated_at_or_before_now_is_excluded_and_future_is_included() {
 
 #[test]
 fn min_weight_filters_edges_exactly_at_the_boundary() {
-    let edges = vec![
-        rel_at("a", "weak", 0.4, NOW),
-        rel_at("a", "edge", 0.5, NOW),
-    ];
+    let edges = vec![rel_at("a", "weak", 0.4, NOW), rel_at("a", "edge", 0.5, NOW)];
     let scores = spread(&edges, &["a"]);
     assert!(!scores.contains_key(&nid("weak")));
     assert!(scores.contains_key(&nid("edge")));
@@ -254,7 +256,11 @@ fn total_factor_budget_caps_additions_per_hop_exactly() {
     };
     let scores = spread_with(&edges, &["a", "b"], params, now());
     assert_eq!(key_set(&scores), text_set(&["a", "b", "a1", "a2"]));
-    assert_eq!(scores.len() - 2, 2, "total_factor * len(seeds) = 2 additions per hop");
+    assert_eq!(
+        scores.len() - 2,
+        2,
+        "total_factor * len(seeds) = 2 additions per hop"
+    );
 }
 
 // --- termination, aggregation and determinism -----------------------------------------
@@ -288,10 +294,7 @@ fn self_loop_reaches_nothing() {
 
 #[test]
 fn multiple_seeds_combine_by_max_aggregation() {
-    let edges = vec![
-        rel_at("a", "x", 1.0, NOW),
-        rel_at("b", "x", 0.5, NOW),
-    ];
+    let edges = vec![rel_at("a", "x", 1.0, NOW), rel_at("b", "x", 0.5, NOW)];
     let params = ActivationParams {
         hops: 1,
         ..Default::default()
@@ -548,10 +551,7 @@ fn opt_in_gate_is_inert_by_default() {
 
 #[test]
 fn prime_working_context_primes_by_threshold_and_budget() {
-    let edges = vec![
-        rel_at("a", "b", 1.0, NOW),
-        rel_at("a", "c", 0.5, NOW),
-    ];
+    let edges = vec![rel_at("a", "b", 1.0, NOW), rel_at("a", "c", 0.5, NOW)];
     let config = ActivationConfig {
         enabled: true,
         min_activation: 0.3,

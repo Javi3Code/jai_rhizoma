@@ -19,7 +19,9 @@ fn quantize_int8_keeps_the_error_within_the_per_component_bound() {
     let quantized = quantize_int8(&vector).expect("finite vector quantizes");
     assert_eq!(quantized.codes.len(), vector.len());
 
-    let max_abs = vector.iter().fold(0.0f32, |acc, value| acc.max(value.abs()));
+    let max_abs = vector
+        .iter()
+        .fold(0.0f32, |acc, value| acc.max(value.abs()));
     let expected_scale = max_abs / 127.0;
     assert!(
         (quantized.scale - expected_scale).abs() <= f32::EPSILON * expected_scale.max(1.0),
@@ -104,10 +106,7 @@ fn sign_bit_packing_sets_and_reads_the_documented_bits() {
         vec![true, false, false, true, false, true, false, true, true]
     );
     assert_eq!(hamming_distance(&packed, &[0, 0]).expect("same length"), 5);
-    assert_eq!(
-        hamming_distance(&packed, &packed).expect("same length"),
-        0
-    );
+    assert_eq!(hamming_distance(&packed, &packed).expect("same length"), 0);
     assert_eq!(hamming_distance(&[0], &[0xFF]).expect("same length"), 8);
 }
 

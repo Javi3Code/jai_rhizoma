@@ -191,11 +191,15 @@ fn open_read_only(path: &Path) -> Result<Connection, ImportError> {
     }
     let conn = Connection::open_with_flags(
         read_only_uri(path),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(sqlite_error)?;
-    conn.busy_timeout(Duration::from_millis(5_000)).map_err(sqlite_error)?;
-    conn.execute_batch("PRAGMA query_only = ON;").map_err(sqlite_error)?;
+    conn.busy_timeout(Duration::from_millis(5_000))
+        .map_err(sqlite_error)?;
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(sqlite_error)?;
     Ok(conn)
 }
 
@@ -236,7 +240,11 @@ fn wal_path(path: &Path) -> Option<PathBuf> {
 fn fingerprint_file(path: &Path) -> Result<String, ImportError> {
     let mut bytes = fs::read(path)?;
     if let Some(wal) = wal_path(path) {
-        if wal.is_file() && path.extension().is_some_and(|ext| ext == "sqlite3" || ext == "db") {
+        if wal.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext == "sqlite3" || ext == "db")
+        {
             bytes.push(0);
             bytes.extend_from_slice(&fs::read(wal)?);
         }
@@ -395,7 +403,10 @@ fn gaia_fingerprint(dir: &Path) -> Result<String, ImportError> {
     data.extend_from_slice(b"state.json");
     data.push(0);
     data.extend_from_slice(&fs::read(&state)?);
-    for file in gaia_quarantine_files(dir).into_iter().chain(gaia_artifacts(dir)) {
+    for file in gaia_quarantine_files(dir)
+        .into_iter()
+        .chain(gaia_artifacts(dir))
+    {
         data.extend_from_slice(file.file_name().unwrap_or_default().as_encoded_bytes());
         data.push(0);
         data.extend_from_slice(&fs::read(&file)?);
@@ -472,10 +483,7 @@ fn probe_json_array(path: &Path) -> Result<Probe, ImportError> {
 
 fn probe_jsonl(path: &Path) -> Result<Probe, ImportError> {
     let text = fs::read_to_string(path)?;
-    let rows = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count() as u64;
+    let rows = text.lines().filter(|line| !line.trim().is_empty()).count() as u64;
     Ok(Probe {
         kind: SourceKind::JsonlExport,
         path: path.to_path_buf(),
@@ -700,34 +708,35 @@ fn read_local_store(path: &Path, probe: &Probe) -> Result<Vec<RawRow>, ImportErr
         let id = sql_text(&row.get::<_, SqlValue>(1).map_err(sqlite_error)?).unwrap_or_default();
         let title = sql_text(&row.get::<_, SqlValue>(2).map_err(sqlite_error)?).unwrap_or_default();
         let content_value = row.get::<_, SqlValue>(3).map_err(sqlite_error)?;
-        let source_label = sql_text(&row.get::<_, SqlValue>(4).map_err(sqlite_error)?).unwrap_or_default();
-        let tags_raw = sql_text(&row.get::<_, SqlValue>(5).map_err(sqlite_error)?).unwrap_or_default();
+        let source_label =
+            sql_text(&row.get::<_, SqlValue>(4).map_err(sqlite_error)?).unwrap_or_default();
+        let tags_raw =
+            sql_text(&row.get::<_, SqlValue>(5).map_err(sqlite_error)?).unwrap_or_default();
         let valid_from = sql_text(&row.get::<_, SqlValue>(6).map_err(sqlite_error)?);
         let salience = sql_json_number(&row.get::<_, SqlValue>(7).map_err(sqlite_error)?);
         let valence = sql_json_number(&row.get::<_, SqlValue>(8).map_err(sqlite_error)?);
-        let metadata_raw = sql_text(&row.get::<_, SqlValue>(9).map_err(sqlite_error)?).unwrap_or_default();
+        let metadata_raw =
+            sql_text(&row.get::<_, SqlValue>(9).map_err(sqlite_error)?).unwrap_or_default();
         let created_at = sql_text(&row.get::<_, SqlValue>(10).map_err(sqlite_error)?);
         let updated_at = sql_text(&row.get::<_, SqlValue>(11).map_err(sqlite_error)?);
 
         let (content, decoded) = match content_value {
             SqlValue::Text(text) => (text, false),
-            SqlValue::Blob(blob)
-                if version == 2 && blob.starts_with(CONTENT_COMPRESSION_MAGIC) =>
-            {
-                let inflated = match super::zlib::inflate_zlib(&blob[CONTENT_COMPRESSION_MAGIC.len()..])
-                {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        rows.push(RawRow {
-                            key,
-                            payload: RawPayload::Rejected {
-                                reason: "undecodable_content".to_string(),
-                                detail: error,
-                            },
-                        });
-                        continue;
-                    }
-                };
+            SqlValue::Blob(blob) if version == 2 && blob.starts_with(CONTENT_COMPRESSION_MAGIC) => {
+                let inflated =
+                    match super::zlib::inflate_zlib(&blob[CONTENT_COMPRESSION_MAGIC.len()..]) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            rows.push(RawRow {
+                                key,
+                                payload: RawPayload::Rejected {
+                                    reason: "undecodable_content".to_string(),
+                                    detail: error,
+                                },
+                            });
+                            continue;
+                        }
+                    };
                 match String::from_utf8(inflated) {
                     Ok(text) => (text, true),
                     Err(error) => {
@@ -826,7 +835,11 @@ fn read_engram(path: &Path) -> Result<Vec<RawRow>, ImportError> {
         "normalized_hash",
         "revision_count",
     ];
-    let wanted: Vec<&str> = CORE.iter().copied().chain(OPTIONAL.iter().copied()).collect();
+    let wanted: Vec<&str> = CORE
+        .iter()
+        .copied()
+        .chain(OPTIONAL.iter().copied())
+        .collect();
     let projection: Vec<String> = wanted
         .iter()
         .map(|column| {
@@ -868,7 +881,8 @@ fn read_engram(path: &Path) -> Result<Vec<RawRow>, ImportError> {
                 continue;
             }
         };
-        let tags_raw = sql_text(&row.get::<_, SqlValue>(3).map_err(sqlite_error)?).unwrap_or_default();
+        let tags_raw =
+            sql_text(&row.get::<_, SqlValue>(3).map_err(sqlite_error)?).unwrap_or_default();
         let tags = match parse_tags(&tags_raw) {
             Ok(tags) => tags,
             Err(_) => tags_raw
@@ -877,7 +891,8 @@ fn read_engram(path: &Path) -> Result<Vec<RawRow>, ImportError> {
                 .filter(|part| !part.is_empty())
                 .collect(),
         };
-        let metadata_raw = sql_text(&row.get::<_, SqlValue>(4).map_err(sqlite_error)?).unwrap_or_default();
+        let metadata_raw =
+            sql_text(&row.get::<_, SqlValue>(4).map_err(sqlite_error)?).unwrap_or_default();
         let mut metadata = match parse_object(&metadata_raw) {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -895,7 +910,8 @@ fn read_engram(path: &Path) -> Result<Vec<RawRow>, ImportError> {
         let mut updated_at: Option<String> = None;
         for (offset, column) in OPTIONAL.iter().enumerate() {
             let value = sql_text(
-                &row.get::<_, SqlValue>(CORE.len() + offset).map_err(sqlite_error)?,
+                &row.get::<_, SqlValue>(CORE.len() + offset)
+                    .map_err(sqlite_error)?,
             )
             .unwrap_or_default();
             if value.trim().is_empty() {
@@ -938,9 +954,12 @@ fn read_memory_graph(path: &Path) -> Result<Vec<RawRow>, ImportError> {
     let mut rows_iter = statement.query([]).map_err(sqlite_error)?;
     let mut rows = Vec::new();
     while let Some(row) = rows_iter.next().map_err(sqlite_error)? {
-        let src_id = sql_text(&row.get::<_, SqlValue>(0).map_err(sqlite_error)?).unwrap_or_default();
-        let dst_id = sql_text(&row.get::<_, SqlValue>(1).map_err(sqlite_error)?).unwrap_or_default();
-        let relation_kind = sql_text(&row.get::<_, SqlValue>(2).map_err(sqlite_error)?).unwrap_or_default();
+        let src_id =
+            sql_text(&row.get::<_, SqlValue>(0).map_err(sqlite_error)?).unwrap_or_default();
+        let dst_id =
+            sql_text(&row.get::<_, SqlValue>(1).map_err(sqlite_error)?).unwrap_or_default();
+        let relation_kind =
+            sql_text(&row.get::<_, SqlValue>(2).map_err(sqlite_error)?).unwrap_or_default();
         let weight = sql_json_number(&row.get::<_, SqlValue>(3).map_err(sqlite_error)?);
         let valid_from = sql_text(&row.get::<_, SqlValue>(4).map_err(sqlite_error)?);
         let invalid_at = sql_text(&row.get::<_, SqlValue>(5).map_err(sqlite_error)?);
@@ -951,20 +970,11 @@ fn read_memory_graph(path: &Path) -> Result<Vec<RawRow>, ImportError> {
         let mut metadata: BTreeMap<String, Value> = BTreeMap::new();
         metadata.insert("src_id".to_string(), Value::String(src_id));
         metadata.insert("dst_id".to_string(), Value::String(dst_id));
-        metadata.insert(
-            "kind".to_string(),
-            Value::String(relation_kind.clone()),
-        );
-        metadata.insert(
-            "weight".to_string(),
-            weight.unwrap_or(Value::Null),
-        );
+        metadata.insert("kind".to_string(), Value::String(relation_kind.clone()));
+        metadata.insert("weight".to_string(), weight.unwrap_or(Value::Null));
         metadata.insert(
             "valid_from".to_string(),
-            valid_from
-                .clone()
-                .map(Value::String)
-                .unwrap_or(Value::Null),
+            valid_from.clone().map(Value::String).unwrap_or(Value::Null),
         );
         metadata.insert(
             "invalid_at".to_string(),
@@ -1056,10 +1066,7 @@ fn read_gaia(dir: &Path) -> Result<Vec<RawRow>, ImportError> {
                 Value::String(expires_at.to_string()),
             );
         }
-        metadata.insert(
-            "quarantine_key".to_string(),
-            Value::String(key.clone()),
-        );
+        metadata.insert("quarantine_key".to_string(), Value::String(key.clone()));
         if let Some(map) = observation
             .and_then(|observation| observation.get("metadata"))
             .and_then(Value::as_object)

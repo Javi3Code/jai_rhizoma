@@ -164,16 +164,19 @@ impl EmbeddingCache {
 
     /// Decodes and re-validates a snapshot blob; unknown versions are refused loudly.
     pub fn decode_snapshot(bytes: &[u8]) -> VectorResult<Self> {
-        let json = decode_blob(&SNAPSHOT_MAGIC, SNAPSHOT_KIND, SNAPSHOT_FORMAT_VERSION, bytes)?;
+        let json = decode_blob(
+            &SNAPSHOT_MAGIC,
+            SNAPSHOT_KIND,
+            SNAPSHOT_FORMAT_VERSION,
+            bytes,
+        )?;
         let payload: SnapshotPayload = from_json(&json, SNAPSHOT_KIND)?;
         let mut cache = Self::new();
         for entry in payload.entries {
-            entry
-                .validate()
-                .map_err(|error| VectorError::Corrupt {
-                    kind: SNAPSHOT_KIND,
-                    reason: format!("invalid cache entry: {error}"),
-                })?;
+            entry.validate().map_err(|error| VectorError::Corrupt {
+                kind: SNAPSHOT_KIND,
+                reason: format!("invalid cache entry: {error}"),
+            })?;
             if cache.insert(entry).is_some() {
                 return Err(VectorError::Corrupt {
                     kind: SNAPSHOT_KIND,

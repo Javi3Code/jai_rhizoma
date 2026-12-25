@@ -25,11 +25,18 @@ fn the_breakdown_explains_every_signal_and_its_weighted_total() {
     let breakdown = rank_score(&signals, &balanced(), &gate).expect("valid inputs");
 
     assert_eq!(breakdown.formula_version, RANK_FORMULA_VERSION);
-    assert!(!breakdown.abstained, "a strong lexical signal does not abstain");
+    assert!(
+        !breakdown.abstained,
+        "a strong lexical signal does not abstain"
+    );
     assert_eq!(breakdown.abstain_reason, None);
     assert_eq!(breakdown.missing, Vec::<RankSignal>::new());
     let order: Vec<RankSignal> = breakdown.terms.iter().map(|t| t.signal).collect();
-    assert_eq!(order, RankSignal::ALL.to_vec(), "terms follow the fixed order");
+    assert_eq!(
+        order,
+        RankSignal::ALL.to_vec(),
+        "terms follow the fixed order"
+    );
 
     let contributions: Vec<f64> = breakdown.terms.iter().map(|t| t.contribution).collect();
     assert_eq!(contributions, vec![0.2, 0.15, 0.1, 0.05]);
@@ -43,7 +50,12 @@ fn the_breakdown_explains_every_signal_and_its_weighted_total() {
 fn the_default_weights_reproduce_the_audited_split() {
     let weights = SignalWeights::default();
     assert_eq!(
-        (weights.lexical, weights.vector, weights.graph, weights.temporal),
+        (
+            weights.lexical,
+            weights.vector,
+            weights.graph,
+            weights.temporal
+        ),
         (0.2, 0.5, 0.3, 0.0),
         "keyword 0.2 / semantic 0.5 / third signal 0.3, temporal opt-in"
     );
@@ -68,15 +80,11 @@ fn the_default_weights_reproduce_the_audited_split() {
 #[test]
 fn missing_signals_are_listed_and_contribute_zero() {
     let signals = RankSignals::new().with_vector(0.5);
-    let breakdown = rank_score(&signals, &SignalWeights::default(), &LexicalGate::default())
-        .expect("valid");
+    let breakdown =
+        rank_score(&signals, &SignalWeights::default(), &LexicalGate::default()).expect("valid");
     assert_eq!(
         breakdown.missing,
-        vec![
-            RankSignal::Lexical,
-            RankSignal::Graph,
-            RankSignal::Temporal
-        ],
+        vec![RankSignal::Lexical, RankSignal::Graph, RankSignal::Temporal],
         "every absent signal is reported, in fixed order"
     );
     assert!(close(breakdown.total, 0.25), "0.5 * 0.5");
@@ -91,9 +99,7 @@ fn missing_signals_are_listed_and_contribute_zero() {
 
 #[test]
 fn a_non_finite_signal_is_treated_as_missing() {
-    let signals = RankSignals::new()
-        .with_lexical(f64::NAN)
-        .with_vector(0.5);
+    let signals = RankSignals::new().with_lexical(f64::NAN).with_vector(0.5);
     let breakdown = rank_score(&signals, &SignalWeights::default(), &LexicalGate::default())
         .expect("a malformed signal is not an error");
     assert!(breakdown.missing.contains(&RankSignal::Lexical));
@@ -105,8 +111,8 @@ fn abstention_triggers_below_the_minimum_lexical_top_score() {
     let gate = LexicalGate::default();
     let weights = SignalWeights::default();
 
-    let weak = rank_score(&RankSignals::new().with_lexical(0.05), &weights, &gate)
-        .expect("valid inputs");
+    let weak =
+        rank_score(&RankSignals::new().with_lexical(0.05), &weights, &gate).expect("valid inputs");
     assert!(weak.abstained);
     assert_eq!(weak.abstain_reason, Some(AbstainReason::LowLexicalSignal));
     assert!(
@@ -114,8 +120,8 @@ fn abstention_triggers_below_the_minimum_lexical_top_score() {
         "abstention is a flag and never zeroes the score"
     );
 
-    let boundary = rank_score(&RankSignals::new().with_lexical(0.1), &weights, &gate)
-        .expect("valid inputs");
+    let boundary =
+        rank_score(&RankSignals::new().with_lexical(0.1), &weights, &gate).expect("valid inputs");
     assert!(
         !boundary.abstained,
         "a top score exactly at the threshold is not low"
@@ -209,8 +215,7 @@ fn the_total_is_clamped_to_the_unit_interval() {
         .with_vector(1.0)
         .with_graph(1.0)
         .with_temporal(1.0);
-    let breakdown =
-        rank_score(&signals, &weights, &LexicalGate::default()).expect("valid inputs");
+    let breakdown = rank_score(&signals, &weights, &LexicalGate::default()).expect("valid inputs");
     assert_eq!(breakdown.total, 1.0, "the weighted sum is clamped to 1");
 }
 
@@ -277,9 +282,12 @@ fn the_gate_type_exposes_the_same_decision_and_the_abstention() {
     assert!(gate.abstains(&[]), "no lexical signal abstains");
     assert!(gate.abstains(&[0.09]), "below min_top_score abstains");
     assert!(!gate.abstains(&[0.1]), "exactly at the threshold does not");
-    let breakdown: ScoreBreakdown =
-        rank_score(&RankSignals::new().with_lexical(0.4), &SignalWeights::default(), &gate)
-            .expect("valid inputs");
+    let breakdown: ScoreBreakdown = rank_score(
+        &RankSignals::new().with_lexical(0.4),
+        &SignalWeights::default(),
+        &gate,
+    )
+    .expect("valid inputs");
     assert!(!breakdown.abstained);
     assert_eq!(breakdown.formula_version, RANK_FORMULA_VERSION);
 }

@@ -110,7 +110,10 @@ fn snapshot_roundtrip_is_byte_deterministic() {
     ];
     let forward = integrated(&forward_ops);
     let reverse = integrated(&reverse_ops);
-    assert_eq!(forward, reverse, "insertion order must not change cache state");
+    assert_eq!(
+        forward, reverse,
+        "insertion order must not change cache state"
+    );
 
     let bytes = forward.encode_snapshot().expect("encodes");
     assert_eq!(
@@ -162,7 +165,13 @@ fn corrupt_snapshots_are_refused_without_panicking() {
     flipped[last] ^= 0xFF;
     let error = error_of(EmbeddingCache::decode_snapshot(&flipped));
     assert!(
-        matches!(error, VectorError::Corrupt { kind: "cache snapshot", .. }),
+        matches!(
+            error,
+            VectorError::Corrupt {
+                kind: "cache snapshot",
+                ..
+            }
+        ),
         "unexpected error: {error:?}"
     );
 
@@ -307,7 +316,10 @@ fn journal_with_unknown_version_is_refused_loudly() {
         ),
         "unexpected error: {error:?}"
     );
-    assert_eq!(error.to_string(), "unsupported embedding journal version: 9");
+    assert_eq!(
+        error.to_string(),
+        "unsupported embedding journal version: 9"
+    );
 }
 
 #[test]

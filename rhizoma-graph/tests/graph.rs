@@ -72,7 +72,10 @@ fn ensure_graph_schema_refuses_an_unknown_index_version() {
         ),
         "got {error}"
     );
-    assert_eq!(error.to_string(), "unknown graph index version 999 (expected 1)");
+    assert_eq!(
+        error.to_string(),
+        "unknown graph index version 999 (expected 1)"
+    );
 }
 
 #[test]
@@ -114,12 +117,18 @@ fn edge_validation_refuses_invalid_weights_and_blank_keys() {
             source(),
         )
         .expect_err("invalid weight must be refused");
-        assert!(matches!(error, GraphError::InvalidWeight { .. }), "got {error}");
+        assert!(
+            matches!(error, GraphError::InvalidWeight { .. }),
+            "got {error}"
+        );
     }
     let error = NodeRef::entity("   ").expect_err("blank entity key must be refused");
     assert!(matches!(error, GraphError::BlankKey), "got {error}");
     let error = NodeRef::record_key("  ").expect_err("blank record key must be refused");
-    assert!(matches!(error, GraphError::InvalidKey { .. }), "got {error}");
+    assert!(
+        matches!(error, GraphError::InvalidKey { .. }),
+        "got {error}"
+    );
     assert_eq!(
         adjacency_projection(&conn).expect("project").edge_count(),
         0
@@ -153,27 +162,42 @@ fn neighbors_respect_the_depth_bound() {
         .expect("insert chain edge");
     }
 
-    let depth_one = neighbors(&conn, &nodes[0], &TraversalBounds::new(1, 0.0).expect("bounds"))
-        .expect("traverse");
+    let depth_one = neighbors(
+        &conn,
+        &nodes[0],
+        &TraversalBounds::new(1, 0.0).expect("bounds"),
+    )
+    .expect("traverse");
     assert_eq!(depth_one.len(), 1);
     assert_eq!(depth_one[0].node, nodes[1]);
     assert_eq!(depth_one[0].depth, 1);
     assert_eq!(depth_one[0].weight, 1.0);
 
-    let depth_two = neighbors(&conn, &nodes[0], &TraversalBounds::new(2, 0.0).expect("bounds"))
-        .expect("traverse");
+    let depth_two = neighbors(
+        &conn,
+        &nodes[0],
+        &TraversalBounds::new(2, 0.0).expect("bounds"),
+    )
+    .expect("traverse");
     assert_eq!(
         depth_two.iter().map(|n| n.node.clone()).collect::<Vec<_>>(),
         vec![nodes[1].clone(), nodes[2].clone()]
     );
 
-    let depth_three =
-        neighbors(&conn, &nodes[0], &TraversalBounds::new(3, 0.0).expect("bounds"))
-            .expect("traverse");
+    let depth_three = neighbors(
+        &conn,
+        &nodes[0],
+        &TraversalBounds::new(3, 0.0).expect("bounds"),
+    )
+    .expect("traverse");
     assert_eq!(depth_three.len(), 3);
 
-    let depth_zero = neighbors(&conn, &nodes[0], &TraversalBounds::new(0, 0.0).expect("bounds"))
-        .expect("traverse");
+    let depth_zero = neighbors(
+        &conn,
+        &nodes[0],
+        &TraversalBounds::new(0, 0.0).expect("bounds"),
+    )
+    .expect("traverse");
     assert!(depth_zero.is_empty());
 }
 
@@ -184,27 +208,17 @@ fn neighbors_respect_the_weight_threshold_and_track_bottleneck_weight() {
     let strong = record_node("n-strong");
     let weak = record_node("n-weak");
     let deeper = record_node("n-deeper");
-    upsert_edge(
-        &conn,
-        &edge(&root, &strong, RelationKind::Mentions, 0.9),
-    )
-    .expect("insert strong edge");
-    upsert_edge(
-        &conn,
-        &edge(&root, &weak, RelationKind::Mentions, 0.2),
-    )
-    .expect("insert weak edge");
-    upsert_edge(
-        &conn,
-        &edge(&strong, &deeper, RelationKind::Mentions, 0.6),
-    )
-    .expect("insert deeper edge");
+    upsert_edge(&conn, &edge(&root, &strong, RelationKind::Mentions, 0.9))
+        .expect("insert strong edge");
+    upsert_edge(&conn, &edge(&root, &weak, RelationKind::Mentions, 0.2)).expect("insert weak edge");
+    upsert_edge(&conn, &edge(&strong, &deeper, RelationKind::Mentions, 0.6))
+        .expect("insert deeper edge");
 
     let default_bounds = TraversalBounds::default();
     assert_eq!(default_bounds.min_weight, DEFAULT_MIN_WEIGHT);
 
-    let reached = neighbors(&conn, &root, &TraversalBounds::new(2, 0.5).expect("bounds"))
-        .expect("traverse");
+    let reached =
+        neighbors(&conn, &root, &TraversalBounds::new(2, 0.5).expect("bounds")).expect("traverse");
     assert_eq!(
         reached.iter().map(|n| n.node.clone()).collect::<Vec<_>>(),
         vec![strong.clone(), deeper.clone()]
@@ -216,16 +230,20 @@ fn neighbors_respect_the_weight_threshold_and_track_bottleneck_weight() {
     assert_eq!(reached[1].from, strong);
 
     // Threshold is inclusive: an edge with weight == min_weight is traversed.
-    let inclusive = neighbors(&conn, &root, &TraversalBounds::new(1, 0.9).expect("bounds"))
-        .expect("traverse");
+    let inclusive =
+        neighbors(&conn, &root, &TraversalBounds::new(1, 0.9).expect("bounds")).expect("traverse");
     assert_eq!(
         inclusive.iter().map(|n| n.node.clone()).collect::<Vec<_>>(),
         vec![strong.clone()]
     );
 
     // A higher threshold excludes the strong edge too.
-    let excluded = neighbors(&conn, &root, &TraversalBounds::new(2, 0.95).expect("bounds"))
-        .expect("traverse");
+    let excluded = neighbors(
+        &conn,
+        &root,
+        &TraversalBounds::new(2, 0.95).expect("bounds"),
+    )
+    .expect("traverse");
     assert!(excluded.is_empty());
     assert!(!reached.iter().any(|n| n.node == weak));
 }
@@ -238,8 +256,8 @@ fn neighbors_terminate_on_cycles_and_never_return_the_seed() {
     upsert_edge(&conn, &edge(&a, &b, RelationKind::Contradicts, 1.0)).expect("a -> b");
     upsert_edge(&conn, &edge(&b, &a, RelationKind::Contradicts, 1.0)).expect("b -> a");
 
-    let reached = neighbors(&conn, &a, &TraversalBounds::new(3, 0.0).expect("bounds"))
-        .expect("traverse");
+    let reached =
+        neighbors(&conn, &a, &TraversalBounds::new(3, 0.0).expect("bounds")).expect("traverse");
     assert_eq!(reached.len(), 1);
     assert_eq!(reached[0].node, b);
     assert_eq!(reached[0].depth, 1);
@@ -267,8 +285,11 @@ fn adjacency_projection_indexes_outgoing_edges_deterministically() {
     upsert_edge(&conn, &edge(&a, &b, RelationKind::Mentions, 0.4)).expect("a -> b");
     upsert_edge(&conn, &edge(&a, &c, RelationKind::Precedes, 0.9)).expect("a -> c");
     upsert_edge(&conn, &edge(&b, &c, RelationKind::Mentions, 0.5)).expect("b -> c");
-    upsert_edge(&conn, &edge(&a, &entity_node("Person:Ada"), RelationKind::Mentions, 1.0))
-        .expect("a -> entity");
+    upsert_edge(
+        &conn,
+        &edge(&a, &entity_node("Person:Ada"), RelationKind::Mentions, 1.0),
+    )
+    .expect("a -> entity");
 
     let projection = adjacency_projection(&conn).expect("project");
     assert_eq!(projection.edge_count(), 4);
@@ -366,32 +387,25 @@ fn rebuild_from_records_equals_a_fresh_build() {
     let rec2 = record_node("rec-2");
     let ada = entity_node("Person:Ada");
     let rhizoma = entity_node("Project:Rhizoma");
-    upsert_edge(
-        &fresh,
-        &edge(&rec1, &rec2, RelationKind::Mentions, 0.8),
-    )
-    .expect("relation edge");
-    upsert_edge(
-        &fresh,
-        &edge(&rec1, &ada, RelationKind::Mentions, 1.0),
-    )
-    .expect("entity edge");
-    upsert_edge(
-        &fresh,
-        &edge(&rec1, &rhizoma, RelationKind::Mentions, 1.0),
-    )
-    .expect("entity edge");
-    upsert_edge(
-        &fresh,
-        &edge(&ada, &rhizoma, RelationKind::InProject, 1.0),
-    )
-    .expect("relational body edge");
+    upsert_edge(&fresh, &edge(&rec1, &rec2, RelationKind::Mentions, 0.8)).expect("relation edge");
+    upsert_edge(&fresh, &edge(&rec1, &ada, RelationKind::Mentions, 1.0)).expect("entity edge");
+    upsert_edge(&fresh, &edge(&rec1, &rhizoma, RelationKind::Mentions, 1.0)).expect("entity edge");
+    upsert_edge(&fresh, &edge(&ada, &rhizoma, RelationKind::InProject, 1.0))
+        .expect("relational body edge");
 
     assert_eq!(edge_rows(&conn), edge_rows(&fresh));
     let rebuilt_report = verify_graph(&conn).expect("verify rebuilt");
     let fresh_report = verify_graph(&fresh).expect("verify fresh");
-    assert!(rebuilt_report.ok, "rebuilt problems: {:?}", rebuilt_report.problems);
-    assert!(fresh_report.ok, "fresh problems: {:?}", fresh_report.problems);
+    assert!(
+        rebuilt_report.ok,
+        "rebuilt problems: {:?}",
+        rebuilt_report.problems
+    );
+    assert!(
+        fresh_report.ok,
+        "fresh problems: {:?}",
+        fresh_report.problems
+    );
     assert_eq!(rebuilt_report.edge_count, fresh_report.edge_count);
     assert_eq!(rebuilt_report.node_count, fresh_report.node_count);
 }
@@ -419,7 +433,12 @@ fn rebuild_is_idempotent_and_replaces_stale_edges() {
     // A stale edge that no canonical record supports any more.
     upsert_edge(
         &conn,
-        &edge(&record_node("rec-2"), &record_node("rec-1"), RelationKind::Contradicts, 0.3),
+        &edge(
+            &record_node("rec-2"),
+            &record_node("rec-1"),
+            RelationKind::Contradicts,
+            0.3,
+        ),
     )
     .expect("stale edge");
     assert_eq!(edge_rows(&conn).len(), 1);
@@ -429,7 +448,11 @@ fn rebuild_is_idempotent_and_replaces_stale_edges() {
     assert_eq!(first.edges_written, 2);
     let rows_after_first = edge_rows(&conn);
     assert_eq!(rows_after_first.len(), 2);
-    assert!(!rows_after_first.iter().any(|row| row.contains("contradicts")));
+    assert!(
+        !rows_after_first
+            .iter()
+            .any(|row| row.contains("contradicts"))
+    );
 
     let second = rebuild_from_records(&conn).expect("second rebuild");
     assert_eq!(second.edges_cleared, 2);
@@ -468,7 +491,10 @@ fn rebuild_refuses_corrupt_canonical_json() {
     )
     .expect("insert corrupt canonical row");
     let error = rebuild_from_records(&conn).expect_err("corrupt canonical row must be refused");
-    assert!(matches!(error, GraphError::CorruptCanonical(_)), "got {error}");
+    assert!(
+        matches!(error, GraphError::CorruptCanonical(_)),
+        "got {error}"
+    );
     // Failure is atomic: the rebuild left no partial edges behind.
     ensure_graph_schema(&conn).expect("ensure schema");
     assert_eq!(edge_rows(&conn).len(), 0);
@@ -555,8 +581,14 @@ fn verify_graph_reports_structured_problems_on_a_corrupted_store() {
     assert_eq!(report.edge_count, 3);
     assert!(report.node_count >= 2);
     let kinds: Vec<_> = report.problems.iter().map(|problem| problem.kind).collect();
-    assert!(kinds.contains(&GraphProblemKind::InvalidWeight), "{kinds:?}");
-    assert!(kinds.contains(&GraphProblemKind::UnknownEdgeKind), "{kinds:?}");
+    assert!(
+        kinds.contains(&GraphProblemKind::InvalidWeight),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&GraphProblemKind::UnknownEdgeKind),
+        "{kinds:?}"
+    );
     assert!(kinds.contains(&GraphProblemKind::ExtraEdge), "{kinds:?}");
     assert!(
         report
@@ -602,7 +634,10 @@ fn verify_graph_reports_missing_edge_and_dangling_endpoint() {
     assert!(!report.ok);
     let kinds: Vec<_> = report.problems.iter().map(|problem| problem.kind).collect();
     assert!(kinds.contains(&GraphProblemKind::MissingEdge), "{kinds:?}");
-    assert!(kinds.contains(&GraphProblemKind::DanglingRecordEndpoint), "{kinds:?}");
+    assert!(
+        kinds.contains(&GraphProblemKind::DanglingRecordEndpoint),
+        "{kinds:?}"
+    );
     assert!(kinds.contains(&GraphProblemKind::ExtraEdge), "{kinds:?}");
 }
 

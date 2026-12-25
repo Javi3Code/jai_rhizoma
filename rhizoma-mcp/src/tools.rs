@@ -49,8 +49,8 @@ use rhizoma_memory::transactive::{KnowsRecord, ScopeKind, build_index, who_knows
 use rhizoma_observability::Level;
 use rhizoma_retrieval::{SearchHit, SearchResult};
 use rhizoma_server::config::DEFAULT_SEARCH_TOP_K;
-use rhizoma_storage::{AccessDecision, SharePermission};
 use rhizoma_server::service::{FindRelatedRequest, ScopeFilter, parse_candidate_rows};
+use rhizoma_storage::{AccessDecision, SharePermission};
 use serde_json::{Map, Value, json};
 
 use crate::error::{McpError, McpResult};
@@ -79,9 +79,8 @@ pub const MULTI_AGENT_TOOL_ORDER: [&str; 3] = [
 /// The additive multi-agent tool descriptors with their closed input schemas.
 const MULTI_AGENT_TOOLS_JSON: &str = r##"[{"name":"agent_memory_list","description":"List the memory records one agent may read under the storage-layer isolation (visibility x explicit share grants). Private records stay invisible to every other agent and to other agents sharing the same workspace until an explicit share grant exists. Read-only: no writes, no network. The agent is supplied by the host as data, never an identity proof.","inputSchema":{"type":"object","properties":{"agent":{"type":"string"},"limit":{"type":"integer"}},"required":["agent"]}},{"name":"agent_memory_read","description":"Read one memory record as an explicit agent under the storage-layer isolation. Returns the canonical record with its attributed provenance chain when the agent may read it, and a structured denial response (`scope denied: agent <id> may not read`) when the record exists but the agent holds no read access; an unknown record answers `unknown record: <id>`. Read-only: no writes, no network.","inputSchema":{"type":"object","properties":{"agent":{"type":"string"},"record_id":{"type":"string"}},"required":["agent","record_id"]}},{"name":"agent_share_grant","description":"Issue an explicit share grant (read, write, share or admin) on a record on behalf of an acting agent. The acting agent must hold the Share permission on the record (its scope owner, a share-permitted member, or the holder of a share/admin grant); otherwise the response is a structured denial (`scope denied: agent <id> may not share`). A granted share is attributed on the record provenance chain.","inputSchema":{"type":"object","properties":{"actor":{"type":"string"},"record_id":{"type":"string"},"grantee":{"type":"string"},"permission":{"type":"string","enum":["read","write","share","admin"]}},"required":["actor","record_id","grantee","permission"]}}]"##;
 
-static MULTI_AGENT_TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
-    serde_json::from_str(MULTI_AGENT_TOOLS_JSON).unwrap_or_else(|_| Vec::new())
-});
+static MULTI_AGENT_TOOLS: LazyLock<Vec<Value>> =
+    LazyLock::new(|| serde_json::from_str(MULTI_AGENT_TOOLS_JSON).unwrap_or_else(|_| Vec::new()));
 
 /// The additive multi-agent tool descriptors, in declaration order.
 #[must_use]
@@ -98,9 +97,8 @@ pub fn published_descriptors(settings: &RhizomaSettings) -> Vec<Value> {
     descriptors
 }
 
-static FROZEN_TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
-    serde_json::from_str(FROZEN_TOOLS_JSON).unwrap_or_else(|_| Vec::new())
-});
+static FROZEN_TOOLS: LazyLock<Vec<Value>> =
+    LazyLock::new(|| serde_json::from_str(FROZEN_TOOLS_JSON).unwrap_or_else(|_| Vec::new()));
 
 /// The frozen descriptors of the six published tools, in declaration order.
 #[must_use]
@@ -189,11 +187,7 @@ fn py_repr(value: &Value) -> String {
         Value::String(text) => format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")),
         Value::Array(items) => format!(
             "[{}]",
-            items
-                .iter()
-                .map(py_repr)
-                .collect::<Vec<_>>()
-                .join(", ")
+            items.iter().map(py_repr).collect::<Vec<_>>().join(", ")
         ),
         Value::Object(map) => format!(
             "{{{}}}",
@@ -235,10 +229,7 @@ fn optional_usize(
 }
 
 /// A required positive integer argument with the audited message prefix.
-fn positive_integer(
-    value: Option<&Value>,
-    prefix: &str,
-) -> McpResult<usize> {
+fn positive_integer(value: Option<&Value>, prefix: &str) -> McpResult<usize> {
     let refuse = || McpError::BadArguments(format!("{prefix}, got {}", repr_of(value)));
     let Some(value) = value else {
         return Err(refuse());
@@ -424,8 +415,10 @@ impl McpServer {
             Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
             _ => return Err(McpError::missing_parameter("query")),
         };
-        let max_tokens =
-            positive_integer(arguments.get("max_tokens"), "Parameter max_tokens must be a positive integer")?;
+        let max_tokens = positive_integer(
+            arguments.get("max_tokens"),
+            "Parameter max_tokens must be a positive integer",
+        )?;
         let top_k = optional_usize(arguments, "top_k", DEFAULT_SEARCH_TOP_K, "build_context")?;
         let value = self.state().build_context(&query, max_tokens, top_k)?;
         let mut out = Map::new();
@@ -497,9 +490,12 @@ fn intention_from_mapping(item: &Value, position: usize) -> Result<Intention, St
             unknown.join(", ")
         ));
     }
-    let wrap = |message: String| format!("prospective_due: intention at position {position}: {message}");
+    let wrap =
+        |message: String| format!("prospective_due: intention at position {position}: {message}");
     let mut draft = IntentionDraft {
-        id: string_field(object, "id").map_err(&wrap)?.unwrap_or_default(),
+        id: string_field(object, "id")
+            .map_err(&wrap)?
+            .unwrap_or_default(),
         content: string_field(object, "content")
             .map_err(&wrap)?
             .unwrap_or_default(),
@@ -569,11 +565,10 @@ fn run_prospective_due(arguments: &Map<String, Value>) -> Result<Value, String> 
             .map_err(|error| McpError::memory_message(&error))?;
         payload.insert("triggered".to_string(), json!(intention_ids(&triggered)));
     }
-    let pending =
-        pending_intentions(&items).map_err(|error| McpError::memory_message(&error))?;
+    let pending = pending_intentions(&items).map_err(|error| McpError::memory_message(&error))?;
     payload.insert("pending".to_string(), json!(intention_ids(&pending)));
-    let upcoming = upcoming_intentions(&items, &now)
-        .map_err(|error| McpError::memory_message(&error))?;
+    let upcoming =
+        upcoming_intentions(&items, &now).map_err(|error| McpError::memory_message(&error))?;
     payload.insert("upcoming".to_string(), json!(intention_ids(&upcoming)));
     Ok(Value::Object(payload))
 }
@@ -593,7 +588,9 @@ fn knows_record_from_mapping(item: &Value, position: usize) -> Result<KnowsRecor
             unknown.join(", ")
         ));
     }
-    let wrap = |message: String| format!("transactive_who_knows: record at position {position}: {message}");
+    let wrap = |message: String| {
+        format!("transactive_who_knows: record at position {position}: {message}")
+    };
     let text = |key: &str| -> Result<String, String> {
         match object.get(key) {
             None | Some(Value::Null) => Ok(String::new()),
@@ -607,8 +604,9 @@ fn knows_record_from_mapping(item: &Value, position: usize) -> Result<KnowsRecor
     let id = text("id")?;
     let owner = text("owner")?;
     let scope_kind = match object.get("scope_kind") {
-        Some(Value::String(raw)) => ScopeKind::parse(raw)
-            .map_err(|error| wrap(McpError::memory_message(&error)))?,
+        Some(Value::String(raw)) => {
+            ScopeKind::parse(raw).map_err(|error| wrap(McpError::memory_message(&error)))?
+        }
         Some(other) => {
             return Err(wrap(format!(
                 "KnowsRecord scope_kind must be one of 'agent', 'project', 'user', got {}",
@@ -820,9 +818,9 @@ fn optional_positive_integer(
     match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => match value.as_u64() {
-            Some(number) if number >= 1 => usize::try_from(number)
-                .map(Some)
-                .map_err(|_| format!("schema_derive: {key} must be a positive integer, got {number}")),
+            Some(number) if number >= 1 => usize::try_from(number).map(Some).map_err(|_| {
+                format!("schema_derive: {key} must be a positive integer, got {number}")
+            }),
             Some(number) => Err(format!(
                 "schema_derive: {key} must be a positive integer, got {number}"
             )),
@@ -879,7 +877,6 @@ fn run_schema_derive(arguments: &Map<String, Value>) -> Result<Value, String> {
     Ok(json!({"count": records.len(), "schemas": records}))
 }
 
-
 // --- additive isolated multi-agent tools (FASE 7 T3) ---------------------------------
 
 impl McpServer {
@@ -905,9 +902,10 @@ impl McpServer {
         if let Some(value) = arguments.get("limit") {
             match value.as_u64() {
                 Some(limit) if limit >= 1 => {
-                    query.limit = Some(usize::try_from(limit).map_err(|_| {
-                        "agent_memory_list: limit is out of range".to_string()
-                    })?);
+                    query.limit = Some(
+                        usize::try_from(limit)
+                            .map_err(|_| "agent_memory_list: limit is out of range".to_string())?,
+                    );
                 }
                 _ => {
                     return Err(format!(

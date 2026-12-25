@@ -91,7 +91,10 @@ fn record_id(index: usize) -> MemoryId {
 }
 
 fn base_record(id: &MemoryId, index: usize) -> MemoryRecord {
-    let content = format!("synthetic concept {index:06}: {}", "0123456789abcdef ".repeat(5));
+    let content = format!(
+        "synthetic concept {index:06}: {}",
+        "0123456789abcdef ".repeat(5)
+    );
     let body = SemanticBody::new("concept", format!("definition {index:06}"), None)
         .expect("valid semantic body");
     let mut record = MemoryRecord::new(

@@ -2,9 +2,10 @@
 //! untouched schema v1 tables (`meta`, `records`, `record_history`).
 
 use rhizoma_domain::{
-    AgentId, KindBody, MemoryId, MemoryKind, MemoryRecord, Scope, SemanticBody, SourceRef, Timestamp,
+    AgentId, KindBody, MemoryId, MemoryKind, MemoryRecord, Scope, SemanticBody, SourceRef,
+    Timestamp,
 };
-use rhizoma_storage::{ConflictRow, OplogRow, Store, StoreConfig, StorageError};
+use rhizoma_storage::{ConflictRow, OplogRow, StorageError, Store, StoreConfig};
 use rusqlite::Connection;
 use tempfile::tempdir;
 
@@ -125,7 +126,10 @@ fn additive_tables_keep_legacy_schema_v1_and_preserve_existing_rows() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("legacy.db");
     legacy_database(&path);
-    assert_eq!(table_names(&path), vec!["meta", "record_history", "records"]);
+    assert_eq!(
+        table_names(&path),
+        vec!["meta", "record_history", "records"]
+    );
     let legacy_sql: Vec<(String, String)> = ["meta", "records", "record_history"]
         .iter()
         .map(|table| (table.to_string(), normalize(&table_sql(&path, table))))
@@ -137,7 +141,10 @@ fn additive_tables_keep_legacy_schema_v1_and_preserve_existing_rows() {
     assert!(store.verify().unwrap().is_clean());
     let tables = table_names(&path);
     for expected in ["meta", "records", "record_history", "oplog", "conflicts"] {
-        assert!(tables.contains(&expected.to_string()), "missing table {expected}");
+        assert!(
+            tables.contains(&expected.to_string()),
+            "missing table {expected}"
+        );
     }
     for (table, before) in &legacy_sql {
         assert_eq!(
@@ -161,9 +168,11 @@ fn additive_tables_keep_legacy_schema_v1_and_preserve_existing_rows() {
         .get(&MemoryId::new("rec-1").unwrap(), Some(1_000))
         .unwrap();
 
-    assert!(store
-        .append_oplog_entry("agent:a", 1, 1_010, "{}", "{\"op\":\"x\"}")
-        .unwrap());
+    assert!(
+        store
+            .append_oplog_entry("agent:a", 1, 1_010, "{}", "{\"op\":\"x\"}")
+            .unwrap()
+    );
     store
         .upsert_conflict(
             "rec-1",
@@ -182,7 +191,9 @@ fn additive_tables_keep_legacy_schema_v1_and_preserve_existing_rows() {
     let reopened = Store::open(&path, StoreConfig::default()).unwrap();
     assert_eq!(reopened.schema_version(), 1);
     assert_eq!(
-        reopened.get(&MemoryId::new("rec-1").unwrap(), None).unwrap(),
+        reopened
+            .get(&MemoryId::new("rec-1").unwrap(), None)
+            .unwrap(),
         current_before
     );
     assert_eq!(
@@ -201,9 +212,11 @@ fn oplog_table_is_append_only_idempotent_and_compacts_at_checkpoints() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path().join("sync.db"), StoreConfig::default()).unwrap();
 
-    assert!(store
-        .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"add_tag\"}")
-        .unwrap());
+    assert!(
+        store
+            .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"add_tag\"}")
+            .unwrap()
+    );
     assert!(
         !store
             .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"add_tag\"}")
@@ -231,8 +244,12 @@ fn oplog_table_is_append_only_idempotent_and_compacts_at_checkpoints() {
         Err(StorageError::InvalidInput(_))
     ));
 
-    store.append_oplog_entry("agent:b", 1, 1_003, "{}", "{\"op\":\"b\"}").unwrap();
-    store.append_oplog_entry("agent:a", 2, 1_004, "{}", "{\"op\":\"a2\"}").unwrap();
+    store
+        .append_oplog_entry("agent:b", 1, 1_003, "{}", "{\"op\":\"b\"}")
+        .unwrap();
+    store
+        .append_oplog_entry("agent:a", 2, 1_004, "{}", "{\"op\":\"a2\"}")
+        .unwrap();
     assert_eq!(store.oplog_len().unwrap(), 3);
     let rows: Vec<OplogRow> = store.oplog_entries().unwrap();
     let order: Vec<(String, u64)> = rows.iter().map(|r| (r.actor.clone(), r.counter)).collect();
@@ -276,9 +293,11 @@ fn oplog_identical_append_requires_the_full_row_including_timestamp() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path().join("sync-ts.db"), StoreConfig::default()).unwrap();
 
-    assert!(store
-        .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"add_tag\"}")
-        .unwrap());
+    assert!(
+        store
+            .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"add_tag\"}")
+            .unwrap()
+    );
     assert!(
         !store
             .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"add_tag\"}")
@@ -290,7 +309,11 @@ fn oplog_identical_append_requires_the_full_row_including_timestamp() {
         .append_oplog_entry("agent:a", 1, 1_999, "{}", "{\"op\":\"add_tag\"}")
         .expect_err("same stamp with a different at_ms must be refused, not deduplicated");
     assert!(matches!(error, StorageError::Conflict(_)), "got {error:?}");
-    assert_eq!(store.oplog_len().unwrap(), 1, "refused append leaves the log unchanged");
+    assert_eq!(
+        store.oplog_len().unwrap(),
+        1,
+        "refused append leaves the log unchanged"
+    );
     let rows = store.oplog_entries().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].at_ms, 1_001, "stored timestamp is not overwritten");
@@ -304,7 +327,9 @@ fn conflicts_table_stores_both_versions_and_can_be_cleared() {
 
     let versions = "[{\"actor\":\"agent:a\",\"counter\":1,\"value\":\"A\"},\
                     {\"actor\":\"agent:b\",\"counter\":1,\"value\":\"B\"}]";
-    store.upsert_conflict("rec-1", "content", versions, 1_010).unwrap();
+    store
+        .upsert_conflict("rec-1", "content", versions, 1_010)
+        .unwrap();
     store
         .upsert_conflict(
             "rec-2",
@@ -332,7 +357,9 @@ fn conflicts_table_stores_both_versions_and_can_be_cleared() {
     assert!(store.conflicts(Some("rec-missing")).unwrap().is_empty());
 
     let updated = "[{\"actor\":\"agent:c\",\"counter\":3,\"value\":\"C\"}]";
-    store.upsert_conflict("rec-1", "content", updated, 1_020).unwrap();
+    store
+        .upsert_conflict("rec-1", "content", updated, 1_020)
+        .unwrap();
     let rec1 = store.conflicts(Some("rec-1")).unwrap();
     assert_eq!(rec1.len(), 1);
     assert_eq!(rec1[0].versions_json, updated);
@@ -359,7 +386,9 @@ fn additive_meta_values_are_persisted_and_reserved_keys_are_refused() {
         store.meta_value("sync_checkpoint").unwrap().as_deref(),
         Some("{\"version\":{\"agent:a\":3}}")
     );
-    store.set_meta_value("sync_checkpoint", "{\"version\":{}}").unwrap();
+    store
+        .set_meta_value("sync_checkpoint", "{\"version\":{}}")
+        .unwrap();
     assert_eq!(
         store.meta_value("sync_checkpoint").unwrap().as_deref(),
         Some("{\"version\":{}}")
@@ -370,7 +399,10 @@ fn additive_meta_values_are_persisted_and_reserved_keys_are_refused() {
         let error = store
             .set_meta_value(reserved, "x")
             .expect_err("reserved or blank meta key must be refused");
-        assert!(matches!(error, StorageError::InvalidInput(_)), "got {error:?}");
+        assert!(
+            matches!(error, StorageError::InvalidInput(_)),
+            "got {error:?}"
+        );
     }
     drop(store);
 
@@ -386,9 +418,16 @@ fn additive_meta_values_are_persisted_and_reserved_keys_are_refused() {
 fn sync_tables_survive_backup_and_restore() {
     let dir = tempdir().unwrap();
     let store = Store::open(dir.path().join("src.db"), StoreConfig::default()).unwrap();
-    store.append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"x\"}").unwrap();
     store
-        .upsert_conflict("rec-1", "content", "[{\"actor\":\"agent:a\",\"counter\":1,\"value\":\"x\"}]", 1_002)
+        .append_oplog_entry("agent:a", 1, 1_001, "{}", "{\"op\":\"x\"}")
+        .unwrap();
+    store
+        .upsert_conflict(
+            "rec-1",
+            "content",
+            "[{\"actor\":\"agent:a\",\"counter\":1,\"value\":\"x\"}]",
+            1_002,
+        )
         .unwrap();
     let backup = dir.path().join("backup.db");
     store.backup(&backup).unwrap();

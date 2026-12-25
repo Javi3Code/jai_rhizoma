@@ -191,9 +191,9 @@ pub fn known_local_models() -> Vec<LocalModelSpec> {
 /// table carries one. A model serves only the capability it was recorded for.
 #[must_use]
 pub fn local_model_spec(model_id: &str, capability: ModelCapability) -> Option<LocalModelSpec> {
-    known_local_models().into_iter().find(|spec| {
-        spec.manifest.id == model_id && spec.manifest.capability == capability
-    })
+    known_local_models()
+        .into_iter()
+        .find(|spec| spec.manifest.id == model_id && spec.manifest.capability == capability)
 }
 
 /// The configuration of the local tier: endpoint, model selection, timeout,
@@ -419,9 +419,7 @@ impl LocalInferenceProvider {
         match self.embed(request) {
             Ok(embeddings) => (embeddings, None),
             Err(error) => {
-                let embeddings = LocalHashEmbedder::new()
-                    .embed(request)
-                    .unwrap_or_default();
+                let embeddings = LocalHashEmbedder::new().embed(request).unwrap_or_default();
                 (
                     embeddings,
                     Some(degradation_for(CapabilityKind::Embed, &error)),
@@ -433,7 +431,10 @@ impl LocalInferenceProvider {
     /// Reranks, or answers with the deterministic floor and the closed reason
     /// of the failure. Never fails hard: the floor always answers.
     #[must_use]
-    pub fn rerank_or_floor(&self, request: &RerankRequest) -> (Vec<RerankScore>, Option<Degradation>) {
+    pub fn rerank_or_floor(
+        &self,
+        request: &RerankRequest,
+    ) -> (Vec<RerankScore>, Option<Degradation>) {
         match self.rerank(request) {
             Ok(scores) => (scores, None),
             Err(error) => {
@@ -547,16 +548,15 @@ fn resolve_spec(
     model_capability: ModelCapability,
     config: &LocalInferenceConfig,
 ) -> ProviderResult<LocalModelSpec> {
-    let spec = local_model_spec(model_id, model_capability).ok_or_else(|| {
-        ProviderError::Unavailable {
+    let spec =
+        local_model_spec(model_id, model_capability).ok_or_else(|| ProviderError::Unavailable {
             capability,
             detail: format!(
                 "local model `{model_id}` is not a recorded {} manifest: only a recorded and \
                  consented model can be used, and nothing is downloaded implicitly",
                 model_capability.as_str()
             ),
-        }
-    })?;
+        })?;
     if spec.placement == ModelPlacement::GpuOptIn && !config.gpu_opt_in {
         return Err(ProviderError::Unsupported {
             capability,

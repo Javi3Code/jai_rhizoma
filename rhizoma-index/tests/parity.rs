@@ -32,7 +32,14 @@ fn index_scores_equal_the_exhaustive_keyword_score() {
         record("doc-c", "cat category", &[], 150),
     ];
     let index = InvertedIndex::build(&records);
-    for query in ["alpha", "alpha beta", "rust", "cat", "category", "alpha cat"] {
+    for query in [
+        "alpha",
+        "alpha beta",
+        "rust",
+        "cat",
+        "category",
+        "alpha cat",
+    ] {
         for record in &records {
             let indexed = index
                 .search_exact_keyword(query, None)

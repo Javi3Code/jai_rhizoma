@@ -168,10 +168,7 @@ pub(crate) fn normalize_tag_slug(raw: &str) -> String {
 /// The audited external adapter: external vocabulary -> canonical input.
 pub(crate) fn adapt_external(value: &Value, key: &str, ctx: &SourceContext) -> Outcome {
     let Some(object) = value.as_object() else {
-        return Outcome::reject(
-            "not_a_mapping",
-            "memory migration record must be a mapping",
-        );
+        return Outcome::reject("not_a_mapping", "memory migration record must be a mapping");
     };
 
     let mut transformed = false;
@@ -335,7 +332,10 @@ fn coerce_bounded(value: Option<&Value>, low: f64, high: f64) -> (f64, bool) {
 }
 
 fn sanitize_concept(raw: &str, fallback: &str) -> (String, bool) {
-    let filtered: String = raw.chars().filter(|character| !character.is_control()).collect();
+    let filtered: String = raw
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect();
     let trimmed = filtered.trim();
     let mut concept = trimmed.to_string();
     while concept.len() > 200 {
@@ -372,9 +372,8 @@ pub(crate) fn truncate_token(raw: &str, max: usize) -> String {
 }
 
 fn timestamp_or_epoch(millis: i64) -> Timestamp {
-    Timestamp::from_millis(millis).unwrap_or_else(|_| {
-        Timestamp::from_millis(0).expect("the Unix epoch is a valid timestamp")
-    })
+    Timestamp::from_millis(millis)
+        .unwrap_or_else(|_| Timestamp::from_millis(0).expect("the Unix epoch is a valid timestamp"))
 }
 
 fn finish(input: CanonicalInput, key: &str, ctx: &SourceContext) -> Outcome {
@@ -593,11 +592,23 @@ mod tests {
 
     #[test]
     fn coerce_bounded_clamps_and_rejects_non_finite_values() {
-        assert_eq!(coerce_bounded(Some(&Value::from(0.5)), 0.0, 1.0), (0.5, false));
+        assert_eq!(
+            coerce_bounded(Some(&Value::from(0.5)), 0.0, 1.0),
+            (0.5, false)
+        );
         assert_eq!(coerce_bounded(Some(&Value::from(5)), 0.0, 1.0), (1.0, true));
-        assert_eq!(coerce_bounded(Some(&Value::from("0.5")), 0.0, 1.0), (0.5, true));
-        assert_eq!(coerce_bounded(Some(&Value::Bool(true)), 0.0, 1.0), (0.0, true));
-        assert_eq!(coerce_bounded(Some(&Value::from("nope")), 0.0, 1.0), (0.0, true));
+        assert_eq!(
+            coerce_bounded(Some(&Value::from("0.5")), 0.0, 1.0),
+            (0.5, true)
+        );
+        assert_eq!(
+            coerce_bounded(Some(&Value::Bool(true)), 0.0, 1.0),
+            (0.0, true)
+        );
+        assert_eq!(
+            coerce_bounded(Some(&Value::from("nope")), 0.0, 1.0),
+            (0.0, true)
+        );
         assert_eq!(coerce_bounded(None, -1.0, 1.0), (0.0, false));
     }
 }
