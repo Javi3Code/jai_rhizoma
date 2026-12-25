@@ -134,83 +134,209 @@ const NO_OPTS: &[OptSpec] = &[];
 
 /// The shared `gaia` operation flags (flag > env > settings > default).
 const GAIA_OP_OPTS: &[OptSpec] = &[
-    value("store", "the canonical store path (flag > RHIZOMA_GAIA_STORE_PATH > RHIZOMA_LOCAL_STORE_PATH > the settings chain > the documented default)"),
-    value("state-dir", "the caretaker state directory (flag > RHIZOMA_GAIA_STATE_DIR > the documented default)"),
+    value(
+        "store",
+        "the canonical store path (flag > RHIZOMA_GAIA_STORE_PATH > RHIZOMA_LOCAL_STORE_PATH > the settings chain > the documented default)",
+    ),
+    value(
+        "state-dir",
+        "the caretaker state directory (flag > RHIZOMA_GAIA_STATE_DIR > the documented default)",
+    ),
     value("batch-size", "the bounded window size (positive integer)"),
-    value("max-actions-per-run", "the mutating-action cap per cycle (positive integer)"),
-    value("max-state-bytes", "the total state budget in bytes (positive integer)"),
+    value(
+        "max-actions-per-run",
+        "the mutating-action cap per cycle (positive integer)",
+    ),
+    value(
+        "max-state-bytes",
+        "the total state budget in bytes (positive integer)",
+    ),
     value("agent-model", "the optional agent model identity"),
-    value("agent-base-url", "the optional agent endpoint (http(s), no credential; refused under the local-only guard when not loopback)"),
-    flag("json", "accepted for parity: the CLI always emits one JSON document"),
+    value(
+        "agent-base-url",
+        "the optional agent endpoint (http(s), no credential; refused under the local-only guard when not loopback)",
+    ),
+    flag(
+        "json",
+        "accepted for parity: the CLI always emits one JSON document",
+    ),
 ];
 
 const SEARCH_OPTS: &[OptSpec] = &[
     value("query", "the query text (required unless --batch)"),
     value("top-k", "maximum results, 1..=100 (default: 10)"),
-    value("scope", "a canonical scope filter JSON (\"global\", {\"private\":\"<agent>\"}, {\"shared\":[\"<agent>\"]}); ranked results are filtered to records whose stored scope equals it"),
-    flag("expand", "enable the opt-in semantic candidate expansion for this invocation only; with no semantic provider configured the output is byte-identical (documented honest no-op)"),
-    flag("batch", "batch mode: one JSON request per line on stdin ({\"query\": \"...\", optional \"top_k\" and \"scope\"}) and one JSONL result line per request on stdout, with per-line error isolation; mutually exclusive with --query"),
-    value("store", "the canonical store to read (default: the configured localStorePath)"),
+    value(
+        "scope",
+        "a canonical scope filter JSON (\"global\", {\"private\":\"<agent>\"}, {\"shared\":[\"<agent>\"]}); ranked results are filtered to records whose stored scope equals it",
+    ),
+    flag(
+        "expand",
+        "enable the opt-in semantic candidate expansion for this invocation only; with no semantic provider configured the output is byte-identical (documented honest no-op)",
+    ),
+    flag(
+        "batch",
+        "batch mode: one JSON request per line on stdin ({\"query\": \"...\", optional \"top_k\" and \"scope\"}) and one JSONL result line per request on stdout, with per-line error isolation; mutually exclusive with --query",
+    ),
+    value(
+        "store",
+        "the canonical store to read (default: the configured localStorePath)",
+    ),
 ];
 
 const CONTEXT_OPTS: &[OptSpec] = &[
     value("query", "the query text"),
     value("max-tokens", "the strict token budget (0..=200000)"),
     value("top-k", "maximum candidates, 1..=100 (default: 10)"),
-    value("scope", "a canonical scope filter JSON; candidates are filtered to records whose stored scope equals it"),
-    value("store", "the canonical store to read (default: the configured localStorePath)"),
+    value(
+        "scope",
+        "a canonical scope filter JSON; candidates are filtered to records whose stored scope equals it",
+    ),
+    value(
+        "store",
+        "the canonical store to read (default: the configured localStorePath)",
+    ),
 ];
 
 const REMEMBER_OPTS: &[OptSpec] = &[
-    value("content", "the memory body (mutually exclusive with the positional argument)"),
-    value("type", "the memory type: working, short_term, long_term, knowledge, episodic, relational (the audited functional levels) or the canonical kinds semantic, procedural, temporal, prospective, metamemory"),
-    value("provenance", "where the memory came from (default: rhiz-cli:<project>)"),
-    value("scope", "the canonical scope JSON of the written record (default: {\"private\":\"local\"})"),
-    value("store", "the canonical store to write (default: the configured localStorePath)"),
+    value(
+        "content",
+        "the memory body (mutually exclusive with the positional argument)",
+    ),
+    value(
+        "type",
+        "the memory type: working, short_term, long_term, knowledge, episodic, relational (the audited functional levels) or the canonical kinds semantic, procedural, temporal, prospective, metamemory",
+    ),
+    value(
+        "provenance",
+        "where the memory came from (default: rhiz-cli:<project>)",
+    ),
+    value(
+        "scope",
+        "the canonical scope JSON of the written record (default: {\"private\":\"local\"})",
+    ),
+    value(
+        "store",
+        "the canonical store to write (default: the configured localStorePath)",
+    ),
     value("id", "the record id (default: a generated mem-<32 hex> id)"),
-    flag("undo", "undo the most recent journaled remember; mutually exclusive with every write argument and conditional on the key still matching the journaled write"),
+    flag(
+        "undo",
+        "undo the most recent journaled remember; mutually exclusive with every write argument and conditional on the key still matching the journaled write",
+    ),
 ];
 
 const MIGRATE_OPTS: &[OptSpec] = &[
-    value("from", "the external export to import: JSON array, JSONL, Markdown ## sections, a legacy SQLite source or a Gaia state directory"),
-    flag("resume", "resume an interrupted import from its checkpoint journal"),
-    value("store", "the canonical store to import into (default: the configured localStorePath)"),
-    value("type", "refused: the deterministic import adapter assigns each record's canonical kind per row"),
-    value("provenance", "refused: the deterministic import adapter attributes each record's provenance per row"),
-    value("scope", "refused: the deterministic import adapter assigns each record's canonical scope per row"),
+    value(
+        "from",
+        "the external export to import: JSON array, JSONL, Markdown ## sections, a legacy SQLite source or a Gaia state directory",
+    ),
+    flag(
+        "resume",
+        "resume an interrupted import from its checkpoint journal",
+    ),
+    value(
+        "store",
+        "the canonical store to import into (default: the configured localStorePath)",
+    ),
+    value(
+        "type",
+        "refused: the deterministic import adapter assigns each record's canonical kind per row",
+    ),
+    value(
+        "provenance",
+        "refused: the deterministic import adapter attributes each record's provenance per row",
+    ),
+    value(
+        "scope",
+        "refused: the deterministic import adapter assigns each record's canonical scope per row",
+    ),
 ];
 
 const MIGRATE_RUST_OPTS: &[OptSpec] = &[
-    repeated("from", "an import source to probe/import: JSON array, JSONL, Markdown ## sections, a legacy SQLite source or a Gaia state directory (repeatable; default: discover the local real sources)"),
-    value("store", "the Rust canonical store to write (default: ~/.local/share/rhizoma2/store.sqlite3; never the Python paths)"),
-    value("stage", "pipeline stage: all | probe | backup | import | verify | report | restore-rehearsal (default: all)"),
-    value("backup-dir", "directory retaining the backup bundle(s) (default: <store-dir>/backups)"),
-    flag("no-backup", "explicit safety override: skip the mandatory backup bundle before the first write"),
-    flag("resume", "resume an interrupted import from its import_runs checkpoint journal"),
-    value("backup", "backup bundle directory or SQLite file for restore-rehearsal (default: latest bundle under --backup-dir)"),
-    value("rehearsal-store", "fresh store path for the restore rehearsal (default: <store-dir>/rehearsals/restore-<bundle>.sqlite3)"),
-    flag("json", "accepted for parity: the CLI always emits one JSON document"),
+    repeated(
+        "from",
+        "an import source to probe/import: JSON array, JSONL, Markdown ## sections, a legacy SQLite source or a Gaia state directory (repeatable; default: discover the local real sources)",
+    ),
+    value(
+        "store",
+        "the Rust canonical store to write (default: ~/.local/share/rhizoma2/store.sqlite3; never the Python paths)",
+    ),
+    value(
+        "stage",
+        "pipeline stage: all | probe | backup | import | verify | report | restore-rehearsal (default: all)",
+    ),
+    value(
+        "backup-dir",
+        "directory retaining the backup bundle(s) (default: <store-dir>/backups)",
+    ),
+    flag(
+        "no-backup",
+        "explicit safety override: skip the mandatory backup bundle before the first write",
+    ),
+    flag(
+        "resume",
+        "resume an interrupted import from its import_runs checkpoint journal",
+    ),
+    value(
+        "backup",
+        "backup bundle directory or SQLite file for restore-rehearsal (default: latest bundle under --backup-dir)",
+    ),
+    value(
+        "rehearsal-store",
+        "fresh store path for the restore rehearsal (default: <store-dir>/rehearsals/restore-<bundle>.sqlite3)",
+    ),
+    flag(
+        "json",
+        "accepted for parity: the CLI always emits one JSON document",
+    ),
 ];
 
 const EXPORT_VIEW_OPTS: &[OptSpec] = &[
-    value("out", "the target rhizoma-view/1 graph JSON path (required)"),
-    value("store", "export the canonical store (mutually exclusive with --from-file/--demo; with no source flag the configured localStorePath is read)"),
-    value("html", "also write a self-contained static HTML view of the exported graph to PATH"),
+    value(
+        "out",
+        "the target rhizoma-view/1 graph JSON path (required)",
+    ),
+    value(
+        "store",
+        "export the canonical store (mutually exclusive with --from-file/--demo; with no source flag the configured localStorePath is read)",
+    ),
+    value(
+        "html",
+        "also write a self-contained static HTML view of the exported graph to PATH",
+    ),
     value("from-file", "a JSON array of node records"),
-    value("relations-file", "a JSON array of relation records (with --from-file)"),
+    value(
+        "relations-file",
+        "a JSON array of relation records (with --from-file)",
+    ),
     flag("demo", "emit the tiny seeded demo graph"),
 ];
 
 const BACKUP_OPTS: &[OptSpec] = &[
     value("out", "the bundle path (required)"),
-    value("store", "back up the canonical store at PATH through the store's own atomic backup (mutually exclusive with the source files)"),
-    value("created-at", "the bundle timestamp (ISO-8601; default: now, UTC)"),
+    value(
+        "store",
+        "back up the canonical store at PATH through the store's own atomic backup (mutually exclusive with the source files)",
+    ),
+    value(
+        "created-at",
+        "the bundle timestamp (ISO-8601; default: now, UTC)",
+    ),
 ];
 
 const RESTORE_OPTS: &[OptSpec] = &[
-    value("target", "the target directory (file mode; mutually exclusive with --store)"),
-    value("store", "restore the backup file into the canonical store at PATH through the store's own version-gated atomic restore (mutually exclusive with --target)"),
-    flag("overwrite", "replace existing target files (file mode only)"),
+    value(
+        "target",
+        "the target directory (file mode; mutually exclusive with --store)",
+    ),
+    value(
+        "store",
+        "restore the backup file into the canonical store at PATH through the store's own version-gated atomic restore (mutually exclusive with --target)",
+    ),
+    flag(
+        "overwrite",
+        "replace existing target files (file mode only)",
+    ),
 ];
 
 const CACHE_SUBS: &[SubSpec] = &[
@@ -241,7 +367,10 @@ const CACHE_SUBS: &[SubSpec] = &[
     SubSpec {
         name: "reset",
         summary: "purge the derived cache, optionally after a verified backup",
-        opts: &[value("backup", "backup location: the cache files are copied there and verified (size + checksum) before a single source byte is removed")],
+        opts: &[value(
+            "backup",
+            "backup location: the cache files are copied there and verified (size + checksum) before a single source byte is removed",
+        )],
         positionals: "PATH",
         min_pos: 1,
         max_pos: 1,
@@ -251,33 +380,75 @@ const CACHE_SUBS: &[SubSpec] = &[
 const ENVELOPE_SUBS: &[SubSpec] = &[SubSpec {
     name: "merge",
     summary: "append-only merge of a local and an incoming envelope",
-    opts: &[value("out", "write the merged envelope here (inherits the local envelope's metadata)")],
+    opts: &[value(
+        "out",
+        "write the merged envelope here (inherits the local envelope's metadata)",
+    )],
     positionals: "LOCAL INCOMING",
     min_pos: 2,
     max_pos: 2,
 }];
 
-const DOCTOR_OPTS: &[OptSpec] = &[flag("no-probe", "skip the endpoint probe (every endpoint reports reachable: null)")];
+const DOCTOR_OPTS: &[OptSpec] = &[flag(
+    "no-probe",
+    "skip the endpoint probe (every endpoint reports reachable: null)",
+)];
 
 const INIT_OPTS: &[OptSpec] = &[
-    value("path", "the settings file to write (default: RHIZOMA_SETTINGS, legacy SMART_RETRIEVAL_SETTINGS, else ~/.pi/agent/rhizoma.json)"),
-    value("embed-url", "the embeddings endpoint (default: http://127.0.0.1:8082/v1)"),
-    value("rerank-url", "the rerank endpoint (default: http://127.0.0.1:8082/v1)"),
-    value("embed-model", "the embeddings model (default: Qwen3-Embedding-8B-4bit-DWQ)"),
-    value("rerank-model", "the rerank model (default: null -- init never invents one)"),
-    flag("local-only", "activate the local-only guarantee for the written configuration: refuse non-loopback embed/rerank endpoints and write the settings chain's localOnly key (and localStorePath) so the guarantee is durable for the file"),
+    value(
+        "path",
+        "the settings file to write (default: RHIZOMA_SETTINGS, legacy SMART_RETRIEVAL_SETTINGS, else ~/.pi/agent/rhizoma.json)",
+    ),
+    value(
+        "embed-url",
+        "the embeddings endpoint (default: http://127.0.0.1:8082/v1)",
+    ),
+    value(
+        "rerank-url",
+        "the rerank endpoint (default: http://127.0.0.1:8082/v1)",
+    ),
+    value(
+        "embed-model",
+        "the embeddings model (default: Qwen3-Embedding-8B-4bit-DWQ)",
+    ),
+    value(
+        "rerank-model",
+        "the rerank model (default: null -- init never invents one)",
+    ),
+    flag(
+        "local-only",
+        "activate the local-only guarantee for the written configuration: refuse non-loopback embed/rerank endpoints and write the settings chain's localOnly key (and localStorePath) so the guarantee is durable for the file",
+    ),
     flag("force", "overwrite an existing settings file"),
 ];
 
 const STUDIO_OPTS: &[OptSpec] = &[
-    value("port", "the port to bind (default: 8765; 0 lets the OS pick one)"),
-    value("host", "the host to bind (default: 127.0.0.1; only loopback hosts are accepted and a non-loopback host is refused before a socket exists)"),
-    value("db", "the canonical store to read (default: ~/.local/share/rhizoma/store.sqlite3)"),
-    flag("admin", "opt-in admin mode (never default): print a per-session random token to the local console (stderr) only -- never in the JSON document, never stored, never served"),
-    value("gaia-state-dir", "the gaia caretaker state directory (default: ~/.local/share/rhizoma/gaia)"),
+    value(
+        "port",
+        "the port to bind (default: 8765; 0 lets the OS pick one)",
+    ),
+    value(
+        "host",
+        "the host to bind (default: 127.0.0.1; only loopback hosts are accepted and a non-loopback host is refused before a socket exists)",
+    ),
+    value(
+        "db",
+        "the canonical store to read (default: ~/.local/share/rhizoma/store.sqlite3)",
+    ),
+    flag(
+        "admin",
+        "opt-in admin mode (never default): print a per-session random token to the local console (stderr) only -- never in the JSON document, never stored, never served",
+    ),
+    value(
+        "gaia-state-dir",
+        "the gaia caretaker state directory (default: ~/.local/share/rhizoma/gaia)",
+    ),
 ];
 
-const CAPABILITIES_OPTS: &[OptSpec] = &[value("workspace", "the workspace directory to resolve (default: RHIZOMA_WORKSPACE or the process cwd)")];
+const CAPABILITIES_OPTS: &[OptSpec] = &[value(
+    "workspace",
+    "the workspace directory to resolve (default: RHIZOMA_WORKSPACE or the process cwd)",
+)];
 
 /// The canonical store option shared by the multi-agent verbs.
 const MULTI_AGENT_STORE_OPT: OptSpec = value(
@@ -290,7 +461,10 @@ const AGENTS_SUBS: &[SubSpec] = &[
         name: "register",
         summary: "register a stable agent identity in the store (idempotent)",
         opts: &[
-            value("agent", "the agent id to register (non-blank, bounded, no control characters)"),
+            value(
+                "agent",
+                "the agent id to register (non-blank, bounded, no control characters)",
+            ),
             MULTI_AGENT_STORE_OPT,
         ],
         positionals: "",
@@ -364,7 +538,10 @@ const SHARES_SUBS: &[SubSpec] = &[
             value("by", "the acting agent that must hold the Share permission"),
             value("record", "the record id"),
             value("grantee", "the registered agent the grant is issued to"),
-            value("permission", "the closed permission: read, write, share or admin"),
+            value(
+                "permission",
+                "the closed permission: read, write, share or admin",
+            ),
             MULTI_AGENT_STORE_OPT,
         ],
         positionals: "",
@@ -378,7 +555,10 @@ const SHARES_SUBS: &[SubSpec] = &[
             value("by", "the acting agent that must hold the Share permission"),
             value("record", "the record id"),
             value("grantee", "the registered agent the grant was issued to"),
-            value("permission", "the closed permission: read, write, share or admin"),
+            value(
+                "permission",
+                "the closed permission: read, write, share or admin",
+            ),
             MULTI_AGENT_STORE_OPT,
         ],
         positionals: "",
@@ -403,7 +583,10 @@ const SHARES_SUBS: &[SubSpec] = &[
             value("by", "the acting agent that must hold the Share permission"),
             value("record", "the record id"),
             value("to", "the registered receiver agent id"),
-            value("workspace", "the target workspace to move the record to (optional)"),
+            value(
+                "workspace",
+                "the target workspace to move the record to (optional)",
+            ),
             MULTI_AGENT_STORE_OPT,
         ],
         positionals: "",
@@ -425,14 +608,29 @@ const GAIA_SUBS: &[SubSpec] = &[
         name: "provision",
         summary: "write the caretaker settings keys non-destructively (never a credential) and report the caretaker's availability",
         opts: &[
-            value("path", "the settings file to write (default: RHIZOMA_SETTINGS, legacy SMART_RETRIEVAL_SETTINGS, else ~/.pi/agent/rhizoma.json)"),
+            value(
+                "path",
+                "the settings file to write (default: RHIZOMA_SETTINGS, legacy SMART_RETRIEVAL_SETTINGS, else ~/.pi/agent/rhizoma.json)",
+            ),
             value("store-path", "the gaiaStorePath value to write"),
             value("state-dir", "the gaiaStateDir value to write"),
             value("agent-model", "the gaiaAgentModel value to write"),
-            value("agent-base-url", "the gaiaAgentBaseUrl value to write (http(s), no credential; refused under the local-only guard when not loopback)"),
-            value("batch-size", "the gaiaBatchSize value to write (positive integer)"),
-            value("max-state-bytes", "the gaiaMaxStateBytes value to write (positive integer)"),
-            value("schedule", "include a suggested cron line with this schedule in the report"),
+            value(
+                "agent-base-url",
+                "the gaiaAgentBaseUrl value to write (http(s), no credential; refused under the local-only guard when not loopback)",
+            ),
+            value(
+                "batch-size",
+                "the gaiaBatchSize value to write (positive integer)",
+            ),
+            value(
+                "max-state-bytes",
+                "the gaiaMaxStateBytes value to write (positive integer)",
+            ),
+            value(
+                "schedule",
+                "include a suggested cron line with this schedule in the report",
+            ),
             flag("dry-run", "print the intended changes without writing"),
         ],
         positionals: "",
@@ -446,11 +644,20 @@ const GAIA_SUBS: &[SubSpec] = &[
             value("store", "the canonical store path"),
             value("state-dir", "the caretaker state directory"),
             value("batch-size", "the bounded window size (positive integer)"),
-            value("max-actions-per-run", "the mutating-action cap per cycle (positive integer)"),
-            value("max-state-bytes", "the total state budget in bytes (positive integer)"),
+            value(
+                "max-actions-per-run",
+                "the mutating-action cap per cycle (positive integer)",
+            ),
+            value(
+                "max-state-bytes",
+                "the total state budget in bytes (positive integer)",
+            ),
             value("agent-model", "the optional agent model identity"),
             value("agent-base-url", "the optional agent endpoint"),
-            flag("json", "accepted for parity: the CLI always emits one JSON document"),
+            flag(
+                "json",
+                "accepted for parity: the CLI always emits one JSON document",
+            ),
             flag("once", "one bounded cycle -- the default"),
         ],
         positionals: "",
@@ -504,13 +711,25 @@ const GAIA_SUBS: &[SubSpec] = &[
             value("store", "the canonical store path"),
             value("state-dir", "the caretaker state directory"),
             value("batch-size", "the bounded window size (positive integer)"),
-            value("max-actions-per-run", "the mutating-action cap per cycle (positive integer)"),
-            value("max-state-bytes", "the total state budget in bytes (positive integer)"),
+            value(
+                "max-actions-per-run",
+                "the mutating-action cap per cycle (positive integer)",
+            ),
+            value(
+                "max-state-bytes",
+                "the total state budget in bytes (positive integer)",
+            ),
             value("agent-model", "the optional agent model identity"),
             value("agent-base-url", "the optional agent endpoint"),
-            flag("json", "accepted for parity: the CLI always emits one JSON document"),
+            flag(
+                "json",
+                "accepted for parity: the CLI always emits one JSON document",
+            ),
             repeated("key", "a quarantined key to restore (repeatable)"),
-            value("backup-path", "a backup file to restore through the store's restore surface"),
+            value(
+                "backup-path",
+                "a backup file to restore through the store's restore surface",
+            ),
         ],
         positionals: "",
         min_pos: 0,
@@ -531,12 +750,24 @@ const GAIA_SUBS: &[SubSpec] = &[
             value("store", "the canonical store path"),
             value("state-dir", "the caretaker state directory"),
             value("batch-size", "the bounded window size (positive integer)"),
-            value("max-actions-per-run", "the mutating-action cap per cycle (positive integer)"),
-            value("max-state-bytes", "the total state budget in bytes (positive integer)"),
+            value(
+                "max-actions-per-run",
+                "the mutating-action cap per cycle (positive integer)",
+            ),
+            value(
+                "max-state-bytes",
+                "the total state budget in bytes (positive integer)",
+            ),
             value("agent-model", "the optional agent model identity"),
             value("agent-base-url", "the optional agent endpoint"),
-            flag("json", "accepted for parity: the CLI always emits one JSON document"),
-            value("limit", "the number of recent entries to report (default: 20, 1..=200)"),
+            flag(
+                "json",
+                "accepted for parity: the CLI always emits one JSON document",
+            ),
+            value(
+                "limit",
+                "the number of recent entries to report (default: 20, 1..=200)",
+            ),
         ],
         positionals: "",
         min_pos: 0,
@@ -549,8 +780,42 @@ const GAIA_SUBS: &[SubSpec] = &[
             value("store", "the store the printed line names"),
             value("state-dir", "the state dir the printed line names"),
             value("schedule", "the crontab schedule (default: */30 * * * *)"),
-            flag("print", "accepted for parity: the line is always carried in the JSON document"),
+            flag(
+                "print",
+                "accepted for parity: the line is always carried in the JSON document",
+            ),
         ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+];
+
+/// The shared `usage` ledger options: the path is required and the ledger is
+/// opt-in — every operation refuses loudly until the caller approves the
+/// opt-in for this invocation (`--enabled`).
+const USAGE_LEDGER_OPT: OptSpec = value(
+    "ledger",
+    "the durable usage ledger JSON Lines path to read (required; a leading ~ is expanded)",
+);
+const USAGE_ENABLED_OPT: OptSpec = flag(
+    "enabled",
+    "approve the usage ledger opt-in for this invocation: the ledger ships disabled and every usage operation refuses loudly with the typed disabled error without it",
+);
+
+const USAGE_SUBS: &[SubSpec] = &[
+    SubSpec {
+        name: "report",
+        summary: "the per-epoch and per-version aggregates of the usage ledger (read-only)",
+        opts: &[USAGE_LEDGER_OPT, USAGE_ENABLED_OPT],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "epochs",
+        summary: "the recorded epochs with their run_id, version and record count (read-only)",
+        opts: &[USAGE_LEDGER_OPT, USAGE_ENABLED_OPT],
         positionals: "",
         min_pos: 0,
         max_pos: 0,
@@ -721,6 +986,15 @@ pub const VERB_SPECS: &[VerbSpec] = &[
         min_pos: 0,
         max_pos: 0,
     },
+    VerbSpec {
+        name: "usage",
+        summary: "the opt-in durable usage ledger readout: per-epoch and per-version aggregates (report) and the recorded epochs (epochs)",
+        opts: NO_OPTS,
+        subs: USAGE_SUBS,
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
 ];
 
 /// One parsed invocation: verb, optional operation, option values, flags, positionals.
@@ -763,10 +1037,7 @@ impl Invocation {
 
     /// Every value of a repeatable value option, in argument order.
     pub fn values(&self, name: &str) -> &[String] {
-        self.options
-            .get(name)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.options.get(name).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Whether a flag was given.
@@ -784,9 +1055,10 @@ impl Invocation {
         let Some(raw) = self.value(name) else {
             return Ok(None);
         };
-        raw.trim().parse::<i64>().map(Some).map_err(|_| {
-            CliError::usage(format!("--{name} must be an integer, got {raw:?}"))
-        })
+        raw.trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| CliError::usage(format!("--{name} must be an integer, got {raw:?}")))
     }
 
     /// A value option parsed as an integer inside `min..=max`: a bad or
@@ -838,7 +1110,11 @@ pub fn verb_help(spec: &VerbSpec) -> String {
         format!("rhiz {} [OPTIONS] {}", spec.name, spec.positionals)
     } else {
         let operations: Vec<&str> = spec.subs.iter().map(|sub| sub.name).collect();
-        format!("rhiz {} OPERATION [OPTIONS]  (OPERATION: {})", spec.name, operations.join(" | "))
+        format!(
+            "rhiz {} OPERATION [OPTIONS]  (OPERATION: {})",
+            spec.name,
+            operations.join(" | ")
+        )
     };
     out.push_str(&format!("rhiz {} -- {}\n\n", spec.name, spec.summary));
     out.push_str(&format!("USAGE\n  {}\n", usage.trim_end()));
@@ -873,7 +1149,7 @@ fn describe_opt(opt: &OptSpec) -> String {
 }
 
 /// The audited exit-code/credential epilog.
-const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n";
+const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger readout: report (the per-epoch and\n  per-version aggregates) and epochs (the recorded epochs with run_id, version and record\n  counts) over the JSON Lines ledger at --ledger PATH. Every operation is gated by the\n  explicit --enabled opt-in approval; a missing path, a missing or malformed ledger file and\n  the unapproved ledger each refuse loudly (exit 2 for usage, exit 1 for runtime) and never\n  panic.\n";
 
 /// Parses `argv` (without the program name) into a validated invocation or help.
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
@@ -897,7 +1173,14 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
         }
     }
     let (operation, opts, positionals_spec, min_pos, max_pos, tail) = if spec.subs.is_empty() {
-        (None, spec.opts, spec.positionals, spec.min_pos, spec.max_pos, rest)
+        (
+            None,
+            spec.opts,
+            spec.positionals,
+            spec.min_pos,
+            spec.max_pos,
+            rest,
+        )
     } else {
         let Some(second) = rest.first() else {
             return Err(CliError::usage(format!(
@@ -973,9 +1256,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
                 Some(value) => value,
                 None => {
                     let Some(next) = tail.get(index) else {
-                        return Err(CliError::usage(format!(
-                            "--{name} requires a value"
-                        )));
+                        return Err(CliError::usage(format!("--{name} requires a value")));
                     };
                     index += 1;
                     next.clone()
@@ -983,21 +1264,15 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             };
             let slot = options.entry(opt.name).or_default();
             if !slot.is_empty() && !opt.repeatable {
-                return Err(CliError::usage(format!(
-                    "--{name} may be given once"
-                )));
+                return Err(CliError::usage(format!("--{name} may be given once")));
             }
             slot.push(value);
         } else {
             if inline_value.is_some() {
-                return Err(CliError::usage(format!(
-                    "--{name} takes no value"
-                )));
+                return Err(CliError::usage(format!("--{name} takes no value")));
             }
             if !flags.insert(opt.name) && !opt.repeatable {
-                return Err(CliError::usage(format!(
-                    "--{name} may be given once"
-                )));
+                return Err(CliError::usage(format!("--{name} may be given once")));
             }
         }
     }

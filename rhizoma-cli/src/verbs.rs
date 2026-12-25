@@ -32,7 +32,13 @@
 //!   scheduler line (never the user's crontab), and every readout or mutation
 //!   runs the real `rhizoma-consolidation` caretaker through the server's Gaia
 //!   seam with the `gaiaEnabled` / `RHIZOMA_GAIA_ENABLED` opt-in gate for the
-//!   writing operations: nothing is simulated.
+//!   writing operations: nothing is simulated;
+//! * `usage`: the opt-in durable usage ledger readout over the T1 ledger file:
+//!   `report` (the per-epoch and per-version aggregates) and `epochs` (the
+//!   recorded epochs with run_id, version and record counts) are read-only
+//!   views over `read_ledger`, gated by the explicit `--enabled` opt-in
+//!   approval, with a clean non-zero exit for a missing path, a missing or
+//!   malformed ledger file and the unapproved ledger — never a panic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -42,12 +48,17 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rhizoma_domain::config::{LOCAL_ONLY_ENV_CHAIN, LOCAL_STORE_PATH_ENV, SETTINGS_OVERRIDE_ENV, SETTINGS_OVERRIDE_LEGACY_ENV};
+use rhizoma_domain::config::{
+    LOCAL_ONLY_ENV_CHAIN, LOCAL_STORE_PATH_ENV, SETTINGS_OVERRIDE_ENV, SETTINGS_OVERRIDE_LEGACY_ENV,
+};
 use rhizoma_domain::{
     AgentId, Clock, DiskFs, EntityKey, EpisodicBody, Fs, KindBody, MemoryId, MemoryKind,
-    MemoryRecord, MemoryStatus, MetamemoryBody, ProcessEnv, ProceduralBody, ProspectiveBody,
+    MemoryRecord, MemoryStatus, MetamemoryBody, ProceduralBody, ProcessEnv, ProspectiveBody,
     RelationKind, RelationalBody, RhizomaSettings, Scope, SemanticBody, SourceRef, SystemClock,
     TemporalBody, TemporalState, Timestamp, WorkingBody, resolve_settings,
+};
+use rhizoma_observability::{
+    EpochAggregate, LEDGER_DISCLOSURE, LedgerConfig, RecordKind, RecordOutcome, read_ledger,
 };
 use rhizoma_server::config::{
     DEFAULT_AGENT, GAIA_AGENT_BASE_URL_ENV, GAIA_AGENT_MODEL_ENV, GAIA_BATCH_SIZE_ENV,
@@ -192,6 +203,7 @@ pub fn execute(invocation: &Invocation) -> Result<Outcome, CliError> {
         "studio" => cmd_studio(invocation),
         "capabilities" => cmd_capabilities(invocation),
         "gaia" => cmd_gaia(invocation),
+        "usage" => cmd_usage(invocation),
         "agents" => cmd_agents(invocation),
         "workspaces" => cmd_workspaces(invocation),
         "shares" => cmd_shares(invocation),
@@ -503,7 +515,13 @@ fn run_length(chars: &[char], start: usize, allowed: &[char]) -> usize {
     length
 }
 
-fn has_prefixed_token(chars: &[char], prefix: &str, min_tail: usize, allowed: &[char], boundary_after: bool) -> bool {
+fn has_prefixed_token(
+    chars: &[char],
+    prefix: &str,
+    min_tail: usize,
+    allowed: &[char],
+    boundary_after: bool,
+) -> bool {
     let prefix_chars: Vec<char> = prefix.chars().collect();
     if prefix_chars.len() >= chars.len() {
         return false;
@@ -633,10 +651,7 @@ fn credential_url(chars: &[char]) -> bool {
 /// fragment (the CLI never prints a credential).
 pub fn secret_categories(text: &str) -> Vec<&'static str> {
     let chars: Vec<char> = text.chars().collect();
-    let alnum: Vec<char> = ('a'..='z')
-        .chain('A'..='Z')
-        .chain('0'..='9')
-        .collect();
+    let alnum: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
     let mut alnum_or_dash = alnum.clone();
     alnum_or_dash.extend(['_', '-']);
     let mut categories: Vec<&'static str> = Vec::new();
@@ -714,13 +729,14 @@ pub fn secret_categories(text: &str) -> Vec<&'static str> {
 }
 
 fn looks_like_jwt(chars: &[char]) -> bool {
-    let mut allowed: Vec<char> = ('a'..='z')
-        .chain('A'..='Z')
-        .chain('0'..='9')
-        .collect();
+    let mut allowed: Vec<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
     allowed.extend(['_', '-']);
     for start in 0..chars.len() {
-        if start + 3 > chars.len() || chars[start] != 'e' || chars[start + 1] != 'y' || chars[start + 2] != 'J' {
+        if start + 3 > chars.len()
+            || chars[start] != 'e'
+            || chars[start + 1] != 'y'
+            || chars[start + 2] != 'J'
+        {
             continue;
         }
         let first_start = start + 3;
@@ -818,9 +834,7 @@ fn cmd_search(invocation: &Invocation) -> Result<Outcome, CliError> {
     let query = invocation
         .value("query")
         .ok_or_else(|| {
-            CliError::usage(
-                "search requires --query (or --batch to read JSONL queries from stdin)",
-            )
+            CliError::usage("search requires --query (or --batch to read JSONL queries from stdin)")
         })?
         .to_string();
     if query.trim().is_empty() {
@@ -865,7 +879,13 @@ fn cmd_search_batch(invocation: &Invocation) -> Result<Outcome, CliError> {
         if line.trim().is_empty() {
             continue;
         }
-        lines.push(batch_line(&state, lineno, line, default_top_k, default_scope.as_ref()));
+        lines.push(batch_line(
+            &state,
+            lineno,
+            line,
+            default_top_k,
+            default_scope.as_ref(),
+        ));
     }
     Ok(Outcome::JsonLines(lines))
 }
@@ -879,7 +899,9 @@ fn batch_line(
 ) -> Value {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
-        Err(_) => return json!({"line": lineno, "error": "invalid JSON: line is not a JSON document"}),
+        Err(_) => {
+            return json!({"line": lineno, "error": "invalid JSON: line is not a JSON document"});
+        }
     };
     let Some(object) = request.as_object() else {
         return json!({"line": lineno, "error": "each line must be a JSON object"});
@@ -953,7 +975,8 @@ fn cmd_context(invocation: &Invocation) -> Result<Outcome, CliError> {
     }
     let max_tokens = invocation
         .bounded_int("max-tokens", 0, MAX_CONTEXT_TOKENS)?
-        .ok_or_else(|| CliError::usage("context requires --max-tokens"))? as usize;
+        .ok_or_else(|| CliError::usage("context requires --max-tokens"))?
+        as usize;
     let top_k = invocation
         .bounded_int("top-k", 1, MAX_TOP_K)?
         .unwrap_or(DEFAULT_TOP_K) as usize;
@@ -1032,7 +1055,13 @@ fn project_identity() -> Result<String, CliError> {
 fn sanitize_token(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
-        .map(|character| if character.is_control() { ' ' } else { character })
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
         .collect();
     let trimmed = cleaned.trim();
     let bounded: String = trimmed.chars().take(200).collect();
@@ -1051,7 +1080,13 @@ fn title_of(content: &str) -> String {
         .unwrap_or("");
     let title: String = first
         .chars()
-        .map(|character| if character.is_control() { ' ' } else { character })
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
         .take(120)
         .collect();
     let trimmed = title.trim();
@@ -1093,18 +1128,18 @@ fn build_body(
 ) -> Result<KindBody, CliError> {
     match kind {
         MemoryKind::Working => {
-            let ttl_ms = if level == "short_term" { 600_000 } else { 86_400_000 };
+            let ttl_ms = if level == "short_term" {
+                600_000
+            } else {
+                86_400_000
+            };
             Ok(KindBody::Working(
                 WorkingBody::new(sanitize_token(project), ttl_ms, 2000).map_err(runtime)?,
             ))
         }
         MemoryKind::Semantic => Ok(KindBody::Semantic(
-            SemanticBody::new(
-                title_of(content),
-                content,
-                Some("rhiz-cli".to_string()),
-            )
-            .map_err(runtime)?,
+            SemanticBody::new(title_of(content), content, Some("rhiz-cli".to_string()))
+                .map_err(runtime)?,
         )),
         MemoryKind::Episodic => Ok(KindBody::Episodic(
             EpisodicBody::new(
@@ -1126,8 +1161,8 @@ fn build_body(
                 .map_err(runtime)?,
         )),
         MemoryKind::Relational => {
-            let from = EntityKey::new(format!("project:{}", sanitize_token(project)))
-                .map_err(runtime)?;
+            let from =
+                EntityKey::new(format!("project:{}", sanitize_token(project))).map_err(runtime)?;
             let to = EntityKey::new(format!("record:{record_id}")).map_err(runtime)?;
             Ok(KindBody::Relational(
                 RelationalBody::new((from, to), RelationKind::Mentions).map_err(runtime)?,
@@ -1177,7 +1212,11 @@ fn read_journal_entries(path: &Path) -> Result<Vec<Value>, CliError> {
 
 fn append_journal_entry(path: &Path, entry: &Value) -> Result<u64, CliError> {
     let existing = fs::read_to_string(path).unwrap_or_default();
-    let seq = existing.lines().filter(|line| !line.trim().is_empty()).count() as u64 + 1;
+    let seq = existing
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count() as u64
+        + 1;
     let needs_newline = !existing.is_empty() && !existing.ends_with('\n');
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1265,12 +1304,12 @@ fn cmd_remember(invocation: &Invocation) -> Result<Outcome, CliError> {
         ));
     }
     let store = require_store(invocation, "remember")?;
-    let type_value = invocation
-        .value("type")
-        .ok_or_else(|| CliError::usage(format!(
+    let type_value = invocation.value("type").ok_or_else(|| {
+        CliError::usage(format!(
             "remember needs --type, one of: {}",
             MEMORY_TYPE_NAMES.join(", ")
-        )))?;
+        ))
+    })?;
     let (kind, level) = resolve_memory_type(type_value)?;
 
     let project = match project_identity() {
@@ -1329,8 +1368,12 @@ fn cmd_remember(invocation: &Invocation) -> Result<Outcome, CliError> {
     )
     .map_err(runtime)?;
     record.metadata.insert("level".to_string(), json!(level));
-    record.metadata.insert("provenance".to_string(), json!(provenance));
-    record.metadata.insert("project".to_string(), json!(project));
+    record
+        .metadata
+        .insert("provenance".to_string(), json!(provenance));
+    record
+        .metadata
+        .insert("project".to_string(), json!(project));
     record.validate().map_err(runtime)?;
 
     let state = app_state(&store.path)?;
@@ -1467,15 +1510,13 @@ fn remember_undo(invocation: &Invocation) -> Result<Outcome, CliError> {
                 record.status.as_str()
             )));
         }
-        let state = state
-            .as_ref()
-            .ok_or_else(|| {
-                CliError::runtime(format!(
-                    "remember --undo refused: the store {} no longer exists; the journal is \
+        let state = state.as_ref().ok_or_else(|| {
+            CliError::runtime(format!(
+                "remember --undo refused: the store {} no longer exists; the journal is \
                      unchanged",
-                    store.path.display()
-                ))
-            })?;
+                store.path.display()
+            ))
+        })?;
         state.write_record(record).map_err(runtime)?;
         ("write-back", None, Some(1))
     };
@@ -1514,7 +1555,12 @@ fn remember_undo(invocation: &Invocation) -> Result<Outcome, CliError> {
     })))
 }
 
-fn drift_reason(key: &str, before: &Value, after: &Value, current: &Option<Value>) -> Option<String> {
+fn drift_reason(
+    key: &str,
+    before: &Value,
+    after: &Value,
+    current: &Option<Value>,
+) -> Option<String> {
     if before.is_null() && current.is_none() {
         return None;
     }
@@ -1967,7 +2013,9 @@ fn run_restore_rehearsal(
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(CliError::usage("--rehearsal-store must be a non-empty path"));
+                return Err(CliError::usage(
+                    "--rehearsal-store must be a non-empty path",
+                ));
             }
             expand_tilde(trimmed)
         }
@@ -1977,7 +2025,9 @@ fn run_restore_rehearsal(
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
-            parent.join("rehearsals").join(format!("restore-{label}.sqlite3"))
+            parent
+                .join("rehearsals")
+                .join(format!("restore-{label}.sqlite3"))
         }
     };
     if fresh == backup_sqlite || fresh == store_path {
@@ -2102,12 +2152,7 @@ fn cmd_migrate_rust(invocation: &Invocation) -> Result<Outcome, CliError> {
             let mut extra = Map::new();
             extra.insert("store".to_string(), json!(store_str));
             extra.insert("sources".to_string(), json!([]));
-            let manifest = write_backup_manifest(
-                &bundle_dir,
-                "rhizoma-backup/1",
-                &label,
-                &extra,
-            )?;
+            let manifest = write_backup_manifest(&bundle_dir, "rhizoma-backup/1", &label, &extra)?;
             Ok(Outcome::Json(json!({
                 "command": "migrate-rust",
                 "stage": "backup",
@@ -2188,10 +2233,7 @@ fn cmd_migrate_rust(invocation: &Invocation) -> Result<Outcome, CliError> {
                 if backup_path.is_file() {
                     let mut extra = Map::new();
                     extra.insert("policy_version".to_string(), json!(report.policy_version));
-                    extra.insert(
-                        "rows_expected".to_string(),
-                        json!(plan.rows_expected),
-                    );
+                    extra.insert("rows_expected".to_string(), json!(plan.rows_expected));
                     extra.insert(
                         "sources".to_string(),
                         serde_json::to_value(&plan.sources).map_err(runtime)?,
@@ -2248,7 +2290,10 @@ fn cmd_migrate_rust(invocation: &Invocation) -> Result<Outcome, CliError> {
                 map.insert("command".to_string(), json!("migrate-rust"));
                 map.insert("stage".to_string(), json!(stage));
                 map.insert("store".to_string(), json!(store_str));
-                map.insert("plan".to_string(), serde_json::to_value(&plan).map_err(runtime)?);
+                map.insert(
+                    "plan".to_string(),
+                    serde_json::to_value(&plan).map_err(runtime)?,
+                );
                 map.insert(
                     "backup_bundle".to_string(),
                     bundle_dir
@@ -2322,10 +2367,18 @@ fn demo_edges() -> Value {
 }
 
 fn read_json_array(path: &Path, subject: &str) -> Result<Vec<Value>, CliError> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| runtime(format!("could not read {subject} {}: {error}", path.display())))?;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| runtime(format!("{subject} {} is not valid JSON: {error}", path.display())))?;
+    let text = fs::read_to_string(path).map_err(|error| {
+        runtime(format!(
+            "could not read {subject} {}: {error}",
+            path.display()
+        ))
+    })?;
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        runtime(format!(
+            "{subject} {} is not valid JSON: {error}",
+            path.display()
+        ))
+    })?;
     match value {
         Value::Array(items) => Ok(items),
         _ => Err(CliError::runtime(format!(
@@ -2594,7 +2647,11 @@ fn encode_bundle(created_at: &str, files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(BUNDLE_MAGIC.as_bytes());
     out.push(b'\n');
-    out.extend_from_slice(serde_json::to_string(&header).unwrap_or_default().as_bytes());
+    out.extend_from_slice(
+        serde_json::to_string(&header)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     out.push(b'\n');
     for (_, bytes) in files {
         out.extend_from_slice(bytes);
@@ -2603,8 +2660,12 @@ fn encode_bundle(created_at: &str, files: &[(String, Vec<u8>)]) -> Vec<u8> {
 }
 
 fn decode_bundle(path: &Path) -> Result<Bundle, CliError> {
-    let raw = fs::read(path)
-        .map_err(|error| runtime(format!("could not read the bundle {}: {error}", path.display())))?;
+    let raw = fs::read(path).map_err(|error| {
+        runtime(format!(
+            "could not read the bundle {}: {error}",
+            path.display()
+        ))
+    })?;
     let magic_end = raw.iter().position(|byte| *byte == b'\n').ok_or_else(|| {
         CliError::runtime(format!(
             "{} is not a {BUNDLE_FORMAT} bundle: no magic line",
@@ -2623,17 +2684,15 @@ fn decode_bundle(path: &Path) -> Result<Bundle, CliError> {
         .position(|byte| *byte == b'\n')
         .map(|offset| header_start + offset)
         .ok_or_else(|| {
+            CliError::runtime(format!("{} is truncated: no bundle header", path.display()))
+        })?;
+    let header: Value =
+        serde_json::from_slice(&raw[header_start..header_end]).map_err(|error| {
             CliError::runtime(format!(
-                "{} is truncated: no bundle header",
+                "{} carries a corrupt bundle header: {error}",
                 path.display()
             ))
         })?;
-    let header: Value = serde_json::from_slice(&raw[header_start..header_end]).map_err(|error| {
-        CliError::runtime(format!(
-            "{} carries a corrupt bundle header: {error}",
-            path.display()
-        ))
-    })?;
     if header.get("format").and_then(Value::as_str) != Some(BUNDLE_FORMAT) {
         return Err(CliError::runtime(format!(
             "{} declares an unsupported bundle format",
@@ -2656,18 +2715,20 @@ fn decode_bundle(path: &Path) -> Result<Bundle, CliError> {
         let member = entry
             .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| CliError::runtime(format!("{} has a member without a path", path.display())))?
+            .ok_or_else(|| {
+                CliError::runtime(format!("{} has a member without a path", path.display()))
+            })?
             .to_string();
         validate_member_path(&member)?;
-        let size = entry
-            .get("size")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| CliError::runtime(format!("{} has a member without a size", path.display())))?
-            as usize;
-        let expected = entry
-            .get("crc32")
-            .and_then(Value::as_str)
-            .ok_or_else(|| CliError::runtime(format!("{} has a member without a checksum", path.display())))?;
+        let size = entry.get("size").and_then(Value::as_u64).ok_or_else(|| {
+            CliError::runtime(format!("{} has a member without a size", path.display()))
+        })? as usize;
+        let expected = entry.get("crc32").and_then(Value::as_str).ok_or_else(|| {
+            CliError::runtime(format!(
+                "{} has a member without a checksum",
+                path.display()
+            ))
+        })?;
         let end = cursor
             .checked_add(size)
             .filter(|end| *end <= raw.len())
@@ -2742,7 +2803,9 @@ fn cmd_backup(invocation: &Invocation) -> Result<Outcome, CliError> {
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(CliError::usage("--created-at must be a non-empty ISO-8601 instant"));
+                return Err(CliError::usage(
+                    "--created-at must be a non-empty ISO-8601 instant",
+                ));
             }
             trimmed.to_string()
         }
@@ -3243,8 +3306,12 @@ fn copy_verified(source: &Path, dest: &Path) -> Result<(), CliError> {
         .map_err(|error| runtime(format!("could not read {}: {error}", source.display())))?;
     let digest = crc32(&bytes);
     atomic_write(dest, &bytes)?;
-    let copied = fs::read(dest)
-        .map_err(|error| runtime(format!("could not read the backup {}: {error}", dest.display())))?;
+    let copied = fs::read(dest).map_err(|error| {
+        runtime(format!(
+            "could not read the backup {}: {error}",
+            dest.display()
+        ))
+    })?;
     if copied.len() != bytes.len() || crc32(&copied) != digest {
         let _ = fs::remove_file(dest);
         return Err(CliError::runtime(format!(
@@ -3331,9 +3398,9 @@ fn cache_reset(path: &Path, backup: Option<&str>) -> Result<Value, CliError> {
 }
 
 fn cmd_cache(invocation: &Invocation) -> Result<Outcome, CliError> {
-    let operation = invocation
-        .operation()
-        .ok_or_else(|| CliError::usage("cache requires an operation: stats | verify | compact | reset"))?;
+    let operation = invocation.operation().ok_or_else(|| {
+        CliError::usage("cache requires an operation: stats | verify | compact | reset")
+    })?;
     let raw = invocation
         .positionals()
         .first()
@@ -3344,7 +3411,178 @@ fn cmd_cache(invocation: &Invocation) -> Result<Outcome, CliError> {
         "verify" => cache_verify(&path),
         "compact" => cache_compact(&path)?,
         "reset" => cache_reset(&path, invocation.value("backup"))?,
-        other => return Err(CliError::usage(format!("unknown cache operation {other:?}"))),
+        other => {
+            return Err(CliError::usage(format!(
+                "unknown cache operation {other:?}"
+            )));
+        }
+    };
+    Ok(Outcome::Json(report))
+}
+
+// --- usage (T2, S1/S2/S3) -------------------------------------------------------------------
+
+/// The resolved ledger path: `--ledger` is required and non-blank.
+fn usage_ledger_path(invocation: &Invocation, operation: &str) -> Result<PathBuf, CliError> {
+    let raw = invocation.require_value("ledger", &format!("usage {operation}"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage("--ledger must be a non-empty path"));
+    }
+    Ok(expand_tilde(trimmed))
+}
+
+/// The ledger config for this invocation: enabled only when the caller asked
+/// for it (`--enabled`), and refused loudly — with the T1 typed error — while
+/// it was not.
+fn usage_ledger_config(invocation: &Invocation, path: &Path) -> Result<(), CliError> {
+    let config = LedgerConfig::new(path.to_path_buf()).with_enabled(invocation.flag("enabled"));
+    config.require_enabled().map_err(runtime)?;
+    config.validate().map_err(runtime)?;
+    Ok(())
+}
+
+/// A ledger that was never created is a clean runtime refusal naming the
+/// path: the file appears on the first recorded write.
+fn require_ledger_file(path: &Path) -> Result<(), CliError> {
+    if !path.is_file() {
+        return Err(CliError::runtime(format!(
+            "usage ledger not found at {}: the ledger file is created on the first recorded write",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn kind_counts_json(counts: &BTreeMap<RecordKind, u64>) -> Value {
+    counts
+        .iter()
+        .map(|(kind, count)| (kind.as_str().to_string(), json!(count)))
+        .collect::<Map<String, Value>>()
+        .into()
+}
+
+fn outcome_counts_json(counts: &BTreeMap<RecordOutcome, u64>) -> Value {
+    counts
+        .iter()
+        .map(|(outcome, count)| (outcome.as_str().to_string(), json!(count)))
+        .collect::<Map<String, Value>>()
+        .into()
+}
+
+/// The per-version rollup across the epochs: one entry per version with its
+/// epoch count, record total and summed kind/outcome counts.
+fn usage_versions_json(aggregates: &[EpochAggregate]) -> Value {
+    #[derive(Default)]
+    struct Rollup {
+        epochs: u64,
+        records: u64,
+        kinds: BTreeMap<RecordKind, u64>,
+        outcomes: BTreeMap<RecordOutcome, u64>,
+    }
+    let mut rollups: BTreeMap<&str, Rollup> = BTreeMap::new();
+    for aggregate in aggregates {
+        let entry = rollups.entry(aggregate.version()).or_default();
+        entry.epochs += 1;
+        entry.records += aggregate.total();
+        for (kind, count) in aggregate.counts_by_kind() {
+            *entry.kinds.entry(*kind).or_insert(0) += *count;
+        }
+        for (outcome, count) in aggregate.counts_by_outcome() {
+            *entry.outcomes.entry(*outcome).or_insert(0) += *count;
+        }
+    }
+    rollups
+        .into_iter()
+        .map(|(version, rollup)| {
+            json!({
+                "version": version,
+                "epochs": rollup.epochs,
+                "records": rollup.records,
+                "counts_by_kind": kind_counts_json(&rollup.kinds),
+                "counts_by_outcome": outcome_counts_json(&rollup.outcomes),
+            })
+        })
+        .collect::<Vec<Value>>()
+        .into()
+}
+
+fn usage_report(path: &Path) -> Result<Value, CliError> {
+    require_ledger_file(path)?;
+    let snapshot = read_ledger(path).map_err(runtime)?;
+    let epochs: Vec<Value> = snapshot
+        .aggregates()
+        .iter()
+        .map(|aggregate| {
+            json!({
+                "epoch": aggregate.epoch(),
+                "run_id": aggregate.run_id(),
+                "version": aggregate.version(),
+                "started_at_ms": aggregate.started_at_ms(),
+                "total": aggregate.total(),
+                "counts_by_kind": kind_counts_json(aggregate.counts_by_kind()),
+                "counts_by_outcome": outcome_counts_json(aggregate.counts_by_outcome()),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "command": "usage",
+        "operation": "report",
+        "schema": snapshot.schema(),
+        "path": path.display().to_string(),
+        "ledger_present": true,
+        "epochs": epochs,
+        "versions": usage_versions_json(snapshot.aggregates()),
+        "disclosure": LEDGER_DISCLOSURE,
+    }))
+}
+
+fn usage_epochs(path: &Path) -> Result<Value, CliError> {
+    require_ledger_file(path)?;
+    let snapshot = read_ledger(path).map_err(runtime)?;
+    let epochs: Vec<Value> = snapshot
+        .epochs()
+        .iter()
+        .map(|meta| {
+            let records = snapshot
+                .records()
+                .iter()
+                .filter(|record| record.epoch() == meta.epoch())
+                .count();
+            json!({
+                "epoch": meta.epoch(),
+                "run_id": meta.run_id(),
+                "version": meta.version(),
+                "started_at_ms": meta.started_at_ms(),
+                "records": records,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "command": "usage",
+        "operation": "epochs",
+        "schema": snapshot.schema(),
+        "path": path.display().to_string(),
+        "ledger_present": true,
+        "epochs": epochs,
+        "disclosure": LEDGER_DISCLOSURE,
+    }))
+}
+
+fn cmd_usage(invocation: &Invocation) -> Result<Outcome, CliError> {
+    let operation = invocation
+        .operation()
+        .ok_or_else(|| CliError::usage("usage requires an operation: report | epochs"))?;
+    let path = usage_ledger_path(invocation, operation)?;
+    usage_ledger_config(invocation, &path)?;
+    let report = match operation {
+        "report" => usage_report(&path)?,
+        "epochs" => usage_epochs(&path)?,
+        other => {
+            return Err(CliError::usage(format!(
+                "unknown usage operation {other:?}"
+            )));
+        }
     };
     Ok(Outcome::Json(report))
 }
@@ -3367,7 +3605,9 @@ fn check_iso_instant(subject: &str, name: &str, value: &str) -> Result<(), CliEr
         && bytes[10] == b'T'
         && bytes[13] == b':'
         && bytes[16] == b':'
-        && value[..4].chars().all(|character| character.is_ascii_digit());
+        && value[..4]
+            .chars()
+            .all(|character| character.is_ascii_digit());
     if !shaped {
         return Err(CliError::runtime(format!(
             "{subject}: {name} must be an ISO-8601 instant, got {value:?}"
@@ -3409,7 +3649,13 @@ fn check_scope_document(subject: &str, scope: &Value) -> Result<(), CliError> {
     Ok(())
 }
 
-fn check_unit_range(subject: &str, name: &str, value: f64, low: f64, high: f64) -> Result<(), CliError> {
+fn check_unit_range(
+    subject: &str,
+    name: &str,
+    value: f64,
+    low: f64,
+    high: f64,
+) -> Result<(), CliError> {
     if !value.is_finite() || value < low || value > high {
         return Err(CliError::runtime(format!(
             "{subject}: {name} must be a finite number within [{low}, {high}], got {value}"
@@ -3510,7 +3756,9 @@ fn parse_envelope(value: &Value) -> Result<Envelope, CliError> {
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
         check_unit_range(&subject, "valence", valence, -1.0, 1.0)?;
-        normalized.entry("valence".to_string()).or_insert(json!(0.0));
+        normalized
+            .entry("valence".to_string())
+            .or_insert(json!(0.0));
         for key in ["valid_from", "invalid_at"] {
             if let Some(instant) = normalized.get(key).and_then(Value::as_str) {
                 check_iso_instant(&subject, key, instant)?;
@@ -3632,17 +3880,18 @@ fn cmd_envelope(invocation: &Invocation) -> Result<Outcome, CliError> {
             "unknown envelope operation {operation:?}: merge"
         )));
     }
-    let local = read_envelope(&expand_tilde(
-        invocation.positionals()[0].trim(),
-    ))?;
-    let incoming = read_envelope(&expand_tilde(
-        invocation.positionals()[1].trim(),
-    ))?;
+    let local = read_envelope(&expand_tilde(invocation.positionals()[0].trim()))?;
+    let incoming = read_envelope(&expand_tilde(invocation.positionals()[1].trim()))?;
 
     let local_records: BTreeMap<String, Value> = local
         .records
         .iter()
-        .map(|record| (record["id"].as_str().unwrap_or("").to_string(), record.clone()))
+        .map(|record| {
+            (
+                record["id"].as_str().unwrap_or("").to_string(),
+                record.clone(),
+            )
+        })
         .collect();
     let local_relations: BTreeMap<String, Value> = local
         .relations
@@ -3774,13 +4023,7 @@ fn probe_endpoint(url: &str) -> (Option<bool>, String) {
             "the endpoint URL carries user credentials; the probe refuses to send them".to_string(),
         );
     }
-    let port = port.unwrap_or_else(|| {
-        if url.starts_with("https://") {
-            443
-        } else {
-            80
-        }
-    });
+    let port = port.unwrap_or_else(|| if url.starts_with("https://") { 443 } else { 80 });
     let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() else {
         return (Some(false), format!("could not resolve {host}:{port}"));
     };
@@ -3868,7 +4111,9 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
                 "embed",
                 "embed_base_url",
                 &embed_url,
-                embed["origin"].as_str().unwrap_or("the unconfigured default"),
+                embed["origin"]
+                    .as_str()
+                    .unwrap_or("the unconfigured default"),
                 "RHIZOMA_EMBED_BASE_URL",
             ));
         }
@@ -3877,7 +4122,9 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
                 "rerank",
                 "rerank_base_url",
                 &rerank_url,
-                rerank["origin"].as_str().unwrap_or("the unconfigured default"),
+                rerank["origin"]
+                    .as_str()
+                    .unwrap_or("the unconfigured default"),
                 "RHIZOMA_RERANK_BASE_URL",
             ));
         }
@@ -3909,7 +4156,10 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
                 Ok(store) => match store.verify() {
                     Ok(report) if report.is_clean() => (
                         true,
-                        format!("the store is readable (schema version {})", store.schema_version()),
+                        format!(
+                            "the store is readable (schema version {})",
+                            store.schema_version()
+                        ),
                     ),
                     Ok(report) => (
                         false,
@@ -4131,7 +4381,11 @@ fn cmd_capabilities(invocation: &Invocation) -> Result<Outcome, CliError> {
         "mode": settings.mode,
         "model_placement": settings.model_placement,
     });
-    let fingerprint = crc32_hex(serde_json::to_string(&catalogue).unwrap_or_default().as_bytes());
+    let fingerprint = crc32_hex(
+        serde_json::to_string(&catalogue)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     Ok(Outcome::Json(json!({
         "command": "capabilities",
         "kind": "rhizoma-capabilities/1",
@@ -4168,16 +4422,15 @@ fn cmd_capabilities(invocation: &Invocation) -> Result<Outcome, CliError> {
 fn emit_stdout_line(value: &Value) -> Result<(), CliError> {
     let text = serde_json::to_string(value).map_err(runtime)?;
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{text}").map_err(|error| runtime(format!("could not write stdout: {error}")))?;
+    writeln!(stdout, "{text}")
+        .map_err(|error| runtime(format!("could not write stdout: {error}")))?;
     stdout
         .flush()
         .map_err(|error| runtime(format!("could not flush stdout: {error}")))
 }
 
 fn cmd_studio(invocation: &Invocation) -> Result<Outcome, CliError> {
-    let port = invocation
-        .bounded_int("port", 0, 65_535)?
-        .unwrap_or(8765) as u16;
+    let port = invocation.bounded_int("port", 0, 65_535)?.unwrap_or(8765) as u16;
     let host = invocation
         .value("host")
         .map(str::trim)
@@ -4276,13 +4529,7 @@ const GAIA_TRUTHY: [&str; 4] = ["1", "true", "yes", "on"];
 /// approval (audited `GAIA_GATE_OPS`): `status`, `trace` and `cron` never gate
 /// and `provision` is the act of approving itself.
 const GAIA_GATE_OPS: [&str; 7] = [
-    "review",
-    "cure",
-    "reorder",
-    "purge",
-    "restore",
-    "expire",
-    "run",
+    "review", "cure", "reorder", "purge", "restore", "expire", "run",
 ];
 
 fn gaia_truthy(raw: &str) -> bool {
@@ -4502,7 +4749,10 @@ fn gaia_document(report: Value, operation: &str, store: &Path, state_dir: &Path)
     document.insert("operation".to_string(), json!(operation));
     document.insert("available".to_string(), json!(true));
     document.insert("store".to_string(), json!(store.display().to_string()));
-    document.insert("state_dir".to_string(), json!(state_dir.display().to_string()));
+    document.insert(
+        "state_dir".to_string(),
+        json!(state_dir.display().to_string()),
+    );
     Value::Object(document)
 }
 
@@ -4583,8 +4833,8 @@ fn gaia_provision(invocation: &Invocation) -> Result<Outcome, CliError> {
         } else {
             schedule
         };
-        let cron = rhizoma_server::gaia::gaia_cron_for(&gaia, &store, Some(schedule))
-            .map_err(runtime)?;
+        let cron =
+            rhizoma_server::gaia::gaia_cron_for(&gaia, &store, Some(schedule)).map_err(runtime)?;
         report["schedule"] = json!(schedule);
         report["cron"] = cron.get("line").cloned().unwrap_or(Value::Null);
     }
@@ -4683,9 +4933,7 @@ fn gaia_operation(invocation: &Invocation, operation: &str) -> Result<Outcome, C
                 Some(raw) => {
                     let key = raw.trim();
                     if key.is_empty() {
-                        return Err(CliError::usage(
-                            "--key must be a non-empty quarantined key",
-                        ));
+                        return Err(CliError::usage("--key must be a non-empty quarantined key"));
                     }
                     Some(vec![key.to_string()])
                 }
@@ -4709,19 +4957,15 @@ fn gaia_operation(invocation: &Invocation, operation: &str) -> Result<Outcome, C
     }
     .map_err(runtime)?;
     Ok(Outcome::Json(gaia_document(
-        report,
-        operation,
-        &store,
-        &state_dir,
+        report, operation, &store, &state_dir,
     )))
 }
 
 // --- multi-agent surface (FASE 7 T3, ADR-011) --------------------------------------
 
 fn parse_agent_flag(raw: &str, option: &str) -> Result<AgentId, CliError> {
-    AgentId::new(raw).map_err(|error| {
-        CliError::usage(format!("--{option} must be a valid agent id: {error}"))
-    })
+    AgentId::new(raw)
+        .map_err(|error| CliError::usage(format!("--{option} must be a valid agent id: {error}")))
 }
 
 fn parse_permission_flag(raw: &str) -> Result<SharePermission, CliError> {
@@ -4850,18 +5094,14 @@ fn cmd_workspaces(invocation: &Invocation) -> Result<Outcome, CliError> {
             let agent = parse_agent_flag(&raw_agent, "agent")?;
             let state = multi_agent_state(invocation, "workspaces add-member", false)?;
             let service = state.multi_agent();
-            let added = service
-                .add_member(&workspace, &agent)
-                .map_err(runtime)?;
+            let added = service.add_member(&workspace, &agent).map_err(runtime)?;
             let row = service
                 .list_workspaces()
                 .map_err(runtime)?
                 .into_iter()
                 .find(|row| row.id == workspace)
                 .ok_or_else(|| runtime(format!("unknown workspace: {workspace}")))?;
-            let members = service
-                .workspace_members(&workspace)
-                .map_err(runtime)?;
+            let members = service.workspace_members(&workspace).map_err(runtime)?;
             Ok(Outcome::Json(json!({
                 "command": "workspaces",
                 "operation": "add-member",
@@ -4983,8 +5223,7 @@ fn cmd_shares(invocation: &Invocation) -> Result<Outcome, CliError> {
             })))
         }
         "transfer" => {
-            let by =
-                parse_agent_flag(&invocation.require_value("by", "shares transfer")?, "by")?;
+            let by = parse_agent_flag(&invocation.require_value("by", "shares transfer")?, "by")?;
             let record_id = invocation.require_value("record", "shares transfer")?;
             let receiver =
                 parse_agent_flag(&invocation.require_value("to", "shares transfer")?, "to")?;
