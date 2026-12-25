@@ -152,11 +152,11 @@ impl PairVerdict {
 
 /// Function words: never part of a subject or an object phrase.
 const STOPWORDS: &[&str] = &[
-    "a", "al", "algo", "and", "an", "are", "as", "at", "be", "by", "con", "de", "del", "el",
-    "en", "es", "esta", "este", "esto", "estos", "estas", "for", "from", "fue", "ha", "habia",
-    "han", "has", "he", "in", "is", "its", "la", "las", "lo", "los", "mi", "mis", "of",
-    "o", "on", "or", "para", "per", "por", "que", "se", "ser", "son", "su", "sus", "the",
-    "to", "un", "una", "unos", "unas", "was", "were", "with", "y", "ya",
+    "a", "al", "algo", "and", "an", "are", "as", "at", "be", "by", "con", "de", "del", "el", "en",
+    "es", "esta", "este", "esto", "estos", "estas", "for", "from", "fue", "ha", "habia", "han",
+    "has", "he", "in", "is", "its", "la", "las", "lo", "los", "mi", "mis", "of", "o", "on", "or",
+    "para", "per", "por", "que", "se", "ser", "son", "su", "sus", "the", "to", "un", "una", "unos",
+    "unas", "was", "were", "with", "y", "ya",
 ];
 
 /// C1's second half: one claim asserts and the other denies the same predicate.
@@ -345,8 +345,7 @@ pub fn normalize_tokens(text: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 fn is_endpoint_char(character: char) -> bool {
-    !(character.is_whitespace()
-        || matches!(character, ',' | ';' | '"' | '\'' | '`' | ')' | ']'))
+    !(character.is_whitespace() || matches!(character, ',' | ';' | '"' | '\'' | '`' | ')' | ']'))
 }
 
 fn find_endpoint(lowered: &str) -> Option<String> {
@@ -496,9 +495,7 @@ pub fn extract_claim_features(text: &str) -> Option<ClaimFeatures> {
         .collect();
     let obj = tokens[cue_index + 1..]
         .iter()
-        .filter(|token| {
-            !in_vocabulary(STOPWORDS, token) && !in_vocabulary(NEGATIONS, token)
-        })
+        .filter(|token| !in_vocabulary(STOPWORDS, token) && !in_vocabulary(NEGATIONS, token))
         .take(6)
         .cloned()
         .collect();
@@ -622,10 +619,7 @@ mod tests {
 
     #[test]
     fn tokens_keep_underscores_and_split_on_punctuation() {
-        assert_eq!(
-            normalize_tokens("a_b c/d, e"),
-            vec!["a_b", "c", "d", "e"]
-        );
+        assert_eq!(normalize_tokens("a_b c/d, e"), vec!["a_b", "c", "d", "e"]);
     }
 
     #[test]

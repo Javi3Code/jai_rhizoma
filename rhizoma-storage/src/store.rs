@@ -271,7 +271,9 @@ impl SharePermission {
 
     /// Parses a closed permission name; an unknown name is `None`.
     pub fn parse(raw: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|permission| permission.as_str() == raw)
+        Self::ALL
+            .into_iter()
+            .find(|permission| permission.as_str() == raw)
     }
 
     /// The rank of the permission in the cumulative lattice (`read` = 1 .. `admin` = 4).
@@ -560,7 +562,9 @@ impl Store {
 
         let report = verify_connection(&conn)?;
         if !report.is_clean() {
-            return Err(StorageError::Integrity(summarize_problems(&report.problems)));
+            return Err(StorageError::Integrity(summarize_problems(
+                &report.problems,
+            )));
         }
 
         let write_counter = Arc::new(AtomicU64::new(report.write_counter));
@@ -631,7 +635,11 @@ impl Store {
         self.readers.with_conn(move |conn| match as_of_ms {
             None => {
                 let row = conn
-                    .query_row(&select_current_sql(), params![record_id], RecordRow::from_row)
+                    .query_row(
+                        &select_current_sql(),
+                        params![record_id],
+                        RecordRow::from_row,
+                    )
                     .optional()?;
                 match row {
                     None => Ok(None),
@@ -858,7 +866,8 @@ impl Store {
         let dest = dest.as_ref().to_path_buf();
 
         let source_conn = open_read_only(&src, StoreConfig::default().busy_timeout_ms)?;
-        let version_raw: i64 = source_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version_raw: i64 =
+            source_conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let version = u32::try_from(version_raw).unwrap_or(0);
         if version_raw <= 0 || !schema::SUPPORTED_SCHEMA_VERSIONS.contains(&version) {
             return Err(StorageError::UnsupportedSchemaVersion(version));
@@ -866,7 +875,9 @@ impl Store {
         let report = verify_connection(&source_conn)?;
         drop(source_conn);
         if !report.is_clean() {
-            return Err(StorageError::Integrity(summarize_problems(&report.problems)));
+            return Err(StorageError::Integrity(summarize_problems(
+                &report.problems,
+            )));
         }
 
         if let Some(parent) = dest.parent() {
@@ -986,9 +997,8 @@ impl Store {
     pub fn oplog_len(&self) -> StorageResult<usize> {
         self.readers.with_conn(|conn| {
             let count: i64 = conn.query_row("SELECT COUNT(*) FROM oplog", [], |row| row.get(0))?;
-            usize::try_from(count).map_err(|_| {
-                StorageError::Integrity(format!("oplog row count {count} is invalid"))
-            })
+            usize::try_from(count)
+                .map_err(|_| StorageError::Integrity(format!("oplog row count {count} is invalid")))
         })
     }
 
@@ -1029,9 +1039,7 @@ impl Store {
         validate_sync_token(record_id, "conflicts.record_id")?;
         validate_sync_token(field, "conflicts.field")?;
         serde_json::from_str::<Vec<serde_json::Value>>(versions_json).map_err(|error| {
-            StorageError::InvalidInput(format!(
-                "conflicts.versions must be a JSON array: {error}"
-            ))
+            StorageError::InvalidInput(format!("conflicts.versions must be a JSON array: {error}"))
         })?;
         validate_timestamp(recorded_at_ms)?;
         let record_id = record_id.to_string();
@@ -1119,7 +1127,9 @@ impl Store {
         validate_sync_token(key, "meta.key")?;
         if matches!(
             key,
-            schema::META_SCHEMA_VERSION | schema::META_WRITE_COUNTER | schema::META_MIGRATION_JOURNAL
+            schema::META_SCHEMA_VERSION
+                | schema::META_WRITE_COUNTER
+                | schema::META_MIGRATION_JOURNAL
         ) {
             return Err(StorageError::InvalidInput(format!(
                 "meta key `{key}` is reserved for canonical store bookkeeping"
@@ -1157,8 +1167,8 @@ impl Store {
     /// Every registered agent, ordered by id.
     pub fn agents(&self) -> StorageResult<Vec<AgentRow>> {
         self.readers.with_conn(|conn| {
-            let mut statement = conn
-                .prepare("SELECT id, created_at_ms FROM agents ORDER BY id ASC")?;
+            let mut statement =
+                conn.prepare("SELECT id, created_at_ms FROM agents ORDER BY id ASC")?;
             statement
                 .query_map([], |row| {
                     Ok(AgentRow {
@@ -1210,8 +1220,8 @@ impl Store {
     /// Every workspace, ordered by id.
     pub fn workspaces(&self) -> StorageResult<Vec<WorkspaceRow>> {
         self.readers.with_conn(|conn| {
-            let mut statement = conn
-                .prepare("SELECT id, created_at_ms FROM workspaces ORDER BY id ASC")?;
+            let mut statement =
+                conn.prepare("SELECT id, created_at_ms FROM workspaces ORDER BY id ASC")?;
             statement
                 .query_map([], |row| {
                     Ok(WorkspaceRow {
@@ -1455,9 +1465,8 @@ impl Store {
         validate_sync_token(record_id, "records.id")?;
         let record_id = record_id.to_string();
         let agent = agent.clone();
-        self.readers.with_conn(move |conn| {
-            authorize_on_conn(conn, &agent, &record_id, action)
-        })
+        self.readers
+            .with_conn(move |conn| authorize_on_conn(conn, &agent, &record_id, action))
     }
 
     /// Reads a record only when the acting agent is authorized (visibility x
@@ -1557,12 +1566,15 @@ impl Store {
         action: ScopeAction,
     ) -> Result<(), AccessError> {
         record.validate().map_err(|error| {
-            AccessError::Storage(StorageError::InvalidInput(format!("invalid record: {error}")))
+            AccessError::Storage(StorageError::InvalidInput(format!(
+                "invalid record: {error}"
+            )))
         })?;
         let record = record.clone();
         let actor = agent.clone();
-        self.writer
-            .run(move |conn, counter| Ok(put_authorized_on(conn, counter, &actor, &record, action)))?
+        self.writer.run(move |conn, counter| {
+            Ok(put_authorized_on(conn, counter, &actor, &record, action))
+        })?
     }
 
     /// Authorized logical delete: the acting agent must hold the `Admin`
@@ -1577,7 +1589,13 @@ impl Store {
         let record_id = id.as_str().to_string();
         let actor = agent.clone();
         self.writer.run(move |conn, counter| {
-            Ok(delete_authorized_on(conn, counter, &actor, &record_id, at.millis()))
+            Ok(delete_authorized_on(
+                conn,
+                counter,
+                &actor,
+                &record_id,
+                at.millis(),
+            ))
         })?
     }
 
@@ -1751,7 +1769,6 @@ fn authorized_predicate(agent_placeholder: usize, alias: &str) -> String {
     )
 }
 
-
 fn grant_share_on(
     conn: &Connection,
     record_id: &str,
@@ -1782,7 +1799,13 @@ fn grant_share_on(
         "INSERT INTO shares (record_id, grantee, permission, granted_by, granted_at_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
          ON CONFLICT(record_id, grantee, permission) DO NOTHING",
-        params![record_id, grantee_raw, permission.as_str(), granted_by_raw, at_ms],
+        params![
+            record_id,
+            grantee_raw,
+            permission.as_str(),
+            granted_by_raw,
+            at_ms
+        ],
     )?;
     Ok(changes > 0)
 }
@@ -1918,11 +1941,9 @@ fn read_history_authorized(
         authorized_predicate(2, "r")
     );
     let visible: Option<i64> = conn
-        .query_row(
-            &visible_sql,
-            params![record_id, agent_raw],
-            |row| row.get(0),
-        )
+        .query_row(&visible_sql, params![record_id, agent_raw], |row| {
+            row.get(0)
+        })
         .optional()?;
     if visible.is_none() {
         return Ok(None);
@@ -1979,13 +2000,14 @@ fn authorize_on_conn(
          ORDER BY permission ASC",
     )?;
     let raw_permissions = statement
-        .query_map(params![record_id, agent.as_str()], |row| row.get::<_, String>(0))?
+        .query_map(params![record_id, agent.as_str()], |row| {
+            row.get::<_, String>(0)
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut allowed = false;
     for raw in raw_permissions {
-        let permission = SharePermission::parse(&raw).ok_or_else(|| {
-            StorageError::Integrity(format!("unknown share permission {raw:?}"))
-        })?;
+        let permission = SharePermission::parse(&raw)
+            .ok_or_else(|| StorageError::Integrity(format!("unknown share permission {raw:?}")))?;
         if permission.covers(action) {
             allowed = true;
             break;
@@ -2054,10 +2076,7 @@ fn put_record(
 
 /// The version-contract write inside a caller-owned transaction (shared by
 /// `put`, `put_batch` and the authorized write path).
-fn put_record_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    record: &MemoryRecord,
-) -> StorageResult<()> {
+fn put_record_in_tx(tx: &rusqlite::Transaction<'_>, record: &MemoryRecord) -> StorageResult<()> {
     record
         .validate()
         .map_err(|error| StorageError::InvalidInput(format!("invalid record: {error}")))?;
@@ -2066,7 +2085,8 @@ fn put_record_in_tx(
     let record_id = record.id.as_str();
     let recorded_at_ms = record.bi_temporal.record_time.millis();
 
-    let existing: Option<(i64, i64)> = tx.query_row(
+    let existing: Option<(i64, i64)> = tx
+        .query_row(
             "SELECT r.version, h.recorded_at_ms FROM records r \
              JOIN record_history h ON h.record_id = r.id AND h.version_no = r.version \
              WHERE r.id = ?1",
@@ -2292,7 +2312,8 @@ fn migrate(conn: &mut Connection) -> StorageResult<u32> {
     if raw < 0 {
         return Err(StorageError::UnsupportedSchemaVersion(0));
     }
-    let current = u32::try_from(raw).map_err(|_| StorageError::UnsupportedSchemaVersion(u32::MAX))?;
+    let current =
+        u32::try_from(raw).map_err(|_| StorageError::UnsupportedSchemaVersion(u32::MAX))?;
 
     if current == 0 {
         apply_migrations(conn, 0)?;
@@ -2340,7 +2361,10 @@ fn apply_migrations(conn: &mut Connection, from: u32) -> StorageResult<()> {
     tx.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![schema::META_SCHEMA_VERSION, schema::SCHEMA_VERSION.to_string()],
+        params![
+            schema::META_SCHEMA_VERSION,
+            schema::SCHEMA_VERSION.to_string()
+        ],
     )?;
     tx.execute_batch(&format!(
         "PRAGMA user_version = {};",
@@ -2352,8 +2376,13 @@ fn apply_migrations(conn: &mut Connection, from: u32) -> StorageResult<()> {
 
 fn select_current_sql() -> String {
     static SQL: OnceLock<String> = OnceLock::new();
-    SQL.get_or_init(|| format!("SELECT {} FROM records WHERE id = ?1", RECORD_COLUMNS.join(", ")))
-        .clone()
+    SQL.get_or_init(|| {
+        format!(
+            "SELECT {} FROM records WHERE id = ?1",
+            RECORD_COLUMNS.join(", ")
+        )
+    })
+    .clone()
 }
 
 fn upsert_sql() -> &'static str {

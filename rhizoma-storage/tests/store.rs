@@ -46,14 +46,22 @@ fn open_creates_the_database_directory_applies_schema_and_verifies_clean() {
     assert_eq!(store.schema_version(), SCHEMA_VERSION);
 
     let empty = store.verify().expect("verify on a fresh store");
-    assert!(empty.is_clean(), "fresh store must be clean: {:?}", empty.problems);
+    assert!(
+        empty.is_clean(),
+        "fresh store must be clean: {:?}",
+        empty.problems
+    );
     assert_eq!(empty.checked_records, 0);
     assert_eq!(empty.checked_history_rows, 0);
 
     store.put(&record("rec-1", "first", 1_000)).unwrap();
     store.put(&record("rec-2", "second", 1_001)).unwrap();
     let report = store.verify().expect("verify on a populated store");
-    assert!(report.is_clean(), "populated store must be clean: {:?}", report.problems);
+    assert!(
+        report.is_clean(),
+        "populated store must be clean: {:?}",
+        report.problems
+    );
     assert_eq!(report.checked_records, 2);
     assert_eq!(report.checked_history_rows, 2);
     assert_eq!(report.write_counter, 2);
@@ -82,7 +90,10 @@ fn roundtrip_preserves_every_field_for_all_eight_kinds() {
             .get(&original.id, None)
             .unwrap()
             .expect("record must be present");
-        assert_eq!(loaded, original, "round-trip mismatch for kind index {index}");
+        assert_eq!(
+            loaded, original,
+            "round-trip mismatch for kind index {index}"
+        );
     }
     let listed = store.list(&RecordQuery::default()).unwrap();
     assert_eq!(listed.len(), 8);
@@ -119,7 +130,11 @@ fn duplicate_id_and_version_is_refused_without_side_effects() {
     }
     match &error {
         StorageError::Conflict(message) => {
-            assert_eq!(error.to_string(), format!("conflict: {message}"), "the conflict message shape is the audited prefix plus the detail");
+            assert_eq!(
+                error.to_string(),
+                format!("conflict: {message}"),
+                "the conflict message shape is the audited prefix plus the detail"
+            );
         }
         _ => unreachable!(),
     }
@@ -220,7 +235,10 @@ fn as_of_reconstructs_each_of_three_changes() {
         store.get(&id("asof-1"), Some(3_000)).unwrap().as_ref(),
         Some(&third)
     );
-    assert_eq!(store.get(&id("asof-1"), None).unwrap().as_ref(), Some(&third));
+    assert_eq!(
+        store.get(&id("asof-1"), None).unwrap().as_ref(),
+        Some(&third)
+    );
     assert_eq!(store.verify().unwrap().checked_history_rows, 3);
 }
 
@@ -278,12 +296,20 @@ fn invalidate_and_delete_close_versions_without_erasing_history() {
         "invalidate must mark the record Superseded"
     );
     assert_eq!(
-        store.get(&id("inv-1"), Some(2_500)).unwrap().unwrap().content,
+        store
+            .get(&id("inv-1"), Some(2_500))
+            .unwrap()
+            .unwrap()
+            .content,
         "two",
         "as-of before the invalidation must still see the live version"
     );
     assert_eq!(
-        store.get(&id("inv-1"), Some(9_000)).unwrap().unwrap().status,
+        store
+            .get(&id("inv-1"), Some(9_000))
+            .unwrap()
+            .unwrap()
+            .status,
         rhizoma_domain::MemoryStatus::Superseded
     );
 
@@ -301,7 +327,11 @@ fn invalidate_and_delete_close_versions_without_erasing_history() {
     assert_eq!(purged.status, rhizoma_domain::MemoryStatus::Purged);
     assert_eq!(purged.bi_temporal.invalidated_at, Some(ts(2_000)));
     assert_eq!(
-        store.get(&id("del-1"), Some(1_500)).unwrap().unwrap().status,
+        store
+            .get(&id("del-1"), Some(1_500))
+            .unwrap()
+            .unwrap()
+            .status,
         rhizoma_domain::MemoryStatus::Active,
         "logical delete must keep the prior active version in history"
     );
@@ -471,8 +501,11 @@ fn missing_history_row_is_reported_as_missing_history() {
 
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute("DELETE FROM record_history WHERE record_id = 'tamper-3'", [])
-            .unwrap();
+        conn.execute(
+            "DELETE FROM record_history WHERE record_id = 'tamper-3'",
+            [],
+        )
+        .unwrap();
     }
 
     let error = error_of(Store::open(&path, StoreConfig::default()));
@@ -540,7 +573,11 @@ fn restore_is_visible_on_a_path_that_did_not_exist_before() {
     store.put(&record("restore-2", "two", 2_000)).unwrap();
     drop(store);
 
-    let dest = dir.path().join("nested").join("dest").join("rhizoma.sqlite3");
+    let dest = dir
+        .path()
+        .join("nested")
+        .join("dest")
+        .join("rhizoma.sqlite3");
     Store::restore(&source_path, &dest).expect("restore into a fresh path");
     assert!(dest.is_file());
     assert!(Path::new(&dest).exists());

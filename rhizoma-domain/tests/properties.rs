@@ -347,9 +347,8 @@ fn scope_and_owner() -> impl Strategy<Value = (Scope, AgentId)> {
 }
 
 fn source_ref() -> impl Strategy<Value = SourceRef> {
-    "[a-z0-9_.-]{1,20}".prop_map(|system| {
-        SourceRef::new(system, None, None).expect("generated source is valid")
-    })
+    "[a-z0-9_.-]{1,20}"
+        .prop_map(|system| SourceRef::new(system, None, None).expect("generated source is valid"))
 }
 
 fn retention_policy() -> impl Strategy<Value = RetentionPolicy> {
@@ -407,7 +406,9 @@ fn record() -> impl Strategy<Value = MemoryRecord> {
                 record.tags = tags.into_iter().collect();
                 record.entities = entities.into_iter().collect();
                 record.retention_policy = retention_policy;
-                record.validate().expect("generated record must satisfy every invariant");
+                record
+                    .validate()
+                    .expect("generated record must satisfy every invariant");
                 record
             },
         )

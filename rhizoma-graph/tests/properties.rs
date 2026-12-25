@@ -165,7 +165,9 @@ fn generated_corpus() -> impl Strategy<Value = Vec<GeneratedRecord>> {
                 let relations: Vec<(String, String, RelationKind, f64)> = relations
                     .into_iter()
                     .filter(|(from, to, kind, _)| {
-                        *from < count && *to < count && seen_kinds.insert((*from, *to, kind.as_str()))
+                        *from < count
+                            && *to < count
+                            && seen_kinds.insert((*from, *to, kind.as_str()))
                     })
                     .map(|(from, to, kind, weight)| {
                         (format!("rec-{from}"), format!("rec-{to}"), kind, weight)

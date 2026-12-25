@@ -8,7 +8,10 @@ fn json_value<T: serde::Serialize>(value: &T) -> serde_json::Value {
 }
 
 fn json_str<T: serde::Serialize>(value: &T) -> String {
-    json_value(value).as_str().expect("string value").to_string()
+    json_value(value)
+        .as_str()
+        .expect("string value")
+        .to_string()
 }
 
 #[test]
@@ -84,7 +87,8 @@ fn conflict_verdict_names_are_frozen() {
     for (verdict, name) in expected {
         assert_eq!(verdict.as_str(), name);
         assert_eq!(json_str(&verdict), name);
-        let back: ConflictVerdict = serde_json::from_str(&format!("\"{name}\"")).expect("deserialize");
+        let back: ConflictVerdict =
+            serde_json::from_str(&format!("\"{name}\"")).expect("deserialize");
         assert_eq!(back, verdict);
     }
 }
@@ -101,10 +105,19 @@ fn degraded_reason_names_are_the_audited_closed_vocabulary() {
         (DegradedReason::UnknownPairKind, "unknown_pair_kind"),
         (DegradedReason::LlmBudgetExhausted, "llm_budget_exhausted"),
         (DegradedReason::NoSemanticProvider, "no_semantic_provider"),
-        (DegradedReason::GraphProviderUnavailable, "graph_provider_unavailable"),
-        (DegradedReason::ProviderWithoutTokenVectors, "provider_without_token_vectors"),
+        (
+            DegradedReason::GraphProviderUnavailable,
+            "graph_provider_unavailable",
+        ),
+        (
+            DegradedReason::ProviderWithoutTokenVectors,
+            "provider_without_token_vectors",
+        ),
         (DegradedReason::EngramUnavailable, "engram_unavailable"),
-        (DegradedReason::EmptyCorpusEmbedding, "empty_corpus_embedding"),
+        (
+            DegradedReason::EmptyCorpusEmbedding,
+            "empty_corpus_embedding",
+        ),
         (DegradedReason::ProviderError, "provider_error"),
         (DegradedReason::NoCandidates, "no_candidates"),
         (DegradedReason::DegradedFusion, "degraded_fusion"),
@@ -114,7 +127,8 @@ fn degraded_reason_names_are_the_audited_closed_vocabulary() {
     for (reason, name) in expected {
         assert_eq!(reason.as_str(), name);
         assert_eq!(json_str(&reason), name);
-        let back: DegradedReason = serde_json::from_str(&format!("\"{name}\"")).expect("deserialize");
+        let back: DegradedReason =
+            serde_json::from_str(&format!("\"{name}\"")).expect("deserialize");
         assert_eq!(back, reason);
     }
     assert!(serde_json::from_str::<DegradedReason>("\"free_form_reason\"").is_err());

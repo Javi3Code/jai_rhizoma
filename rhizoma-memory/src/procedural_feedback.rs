@@ -55,9 +55,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use rhizoma_domain::{
-    KindBody, MemoryId, MemoryKind, MemoryRecord, Provenance, Timestamp,
-};
+use rhizoma_domain::{KindBody, MemoryId, MemoryKind, MemoryRecord, Provenance, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MemoryError, MemoryResult};
@@ -77,11 +75,11 @@ pub const DEFAULT_REVISION_MIN_SUCCESS_RATE: f64 = 0.5;
 /// The audited tokenisation convention: lowercase alphanumeric tokens (plus
 /// `_`) minus the small English/Spanish stopword list.
 const STOPWORDS: [&str; 59] = [
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "without", "how",
-    "what", "why", "when", "is", "are", "was", "were", "be", "been", "it", "its", "this",
-    "that", "these", "those", "from", "by", "as", "at", "de", "la", "el", "los", "las",
-    "un", "una", "unos", "unas", "y", "o", "que", "como", "para", "con", "sin", "por",
-    "en", "al", "del", "se", "su", "sus", "es", "son", "fue", "era",
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "without", "how", "what",
+    "why", "when", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that", "these",
+    "those", "from", "by", "as", "at", "de", "la", "el", "los", "las", "un", "una", "unos", "unas",
+    "y", "o", "que", "como", "para", "con", "sin", "por", "en", "al", "del", "se", "su", "sus",
+    "es", "son", "fue", "era",
 ];
 
 fn invalid(message: impl Into<String>) -> MemoryError {
@@ -408,13 +406,15 @@ pub fn record_outcome(
     let mut updated = procedures.to_vec();
     let target = &mut updated[position];
     if success {
-        target.successes = target.successes.checked_add(1).ok_or_else(|| {
-            invalid("record_outcome: procedure successes overflowed")
-        })?;
+        target.successes = target
+            .successes
+            .checked_add(1)
+            .ok_or_else(|| invalid("record_outcome: procedure successes overflowed"))?;
     } else {
-        target.failures = target.failures.checked_add(1).ok_or_else(|| {
-            invalid("record_outcome: procedure failures overflowed")
-        })?;
+        target.failures = target
+            .failures
+            .checked_add(1)
+            .ok_or_else(|| invalid("record_outcome: procedure failures overflowed"))?;
     }
     target.last_outcome_at = Some(now);
     Ok(updated)
@@ -592,11 +592,7 @@ impl ProcedureMemory {
     /// # Errors
     ///
     /// Returns [`MemoryError::Configuration`] when `query` is `Some` but blank.
-    pub fn rank(
-        &self,
-        query: Option<&str>,
-        limit: Option<usize>,
-    ) -> MemoryResult<Vec<Procedure>> {
+    pub fn rank(&self, query: Option<&str>, limit: Option<usize>) -> MemoryResult<Vec<Procedure>> {
         rank_procedures(&self.procedures, query, limit)
     }
 
@@ -792,10 +788,8 @@ pub fn propose_record_outcome(
         )));
     }
     let sign = if success { 1.0 } else { -1.0 };
-    let confidence_after =
-        (record.confidence + sign * config.confidence_step).clamp(0.0, 1.0);
-    let importance_after =
-        (record.importance + sign * config.importance_step).clamp(0.0, 1.0);
+    let confidence_after = (record.confidence + sign * config.confidence_step).clamp(0.0, 1.0);
+    let importance_after = (record.importance + sign * config.importance_step).clamp(0.0, 1.0);
     Ok(OutcomeProposal {
         record_id: record.id.clone(),
         success,

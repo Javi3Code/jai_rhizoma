@@ -33,9 +33,7 @@ use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rhizoma_domain::MemoryId;
-use rhizoma_vector::{
-    IvfConfig, IvfIndex, VectorEntry, exact_scan, quantize_int8,
-};
+use rhizoma_vector::{IvfConfig, IvfIndex, VectorEntry, exact_scan, quantize_int8};
 
 /// Dimension of every benchmark vector.
 const DIMENSION: usize = 64;
@@ -144,18 +142,27 @@ fn criterion_benches(c: &mut Criterion) {
         });
         group.bench_function(BenchmarkId::new("ivf_search_full_probe", size), |b| {
             let n_cells = ivf.n_cells();
-            b.iter(|| black_box(ivf.search(black_box(query), n_cells, TOP_K).expect("ivf search")));
-        });
-        group.bench_with_input(BenchmarkId::new("quantize_int8", size), &pool, |b, entries| {
             b.iter(|| {
-                let mut total = 0usize;
-                for entry in black_box(entries).iter() {
-                    let quantized = quantize_int8(black_box(&entry.vector)).expect("quantize");
-                    total = total.wrapping_add(quantized.dimension());
-                }
-                black_box(total)
+                black_box(
+                    ivf.search(black_box(query), n_cells, TOP_K)
+                        .expect("ivf search"),
+                )
             });
         });
+        group.bench_with_input(
+            BenchmarkId::new("quantize_int8", size),
+            &pool,
+            |b, entries| {
+                b.iter(|| {
+                    let mut total = 0usize;
+                    for entry in black_box(entries).iter() {
+                        let quantized = quantize_int8(black_box(&entry.vector)).expect("quantize");
+                        total = total.wrapping_add(quantized.dimension());
+                    }
+                    black_box(total)
+                });
+            },
+        );
         group.finish();
 
         // Keep the query sample exercised even when Criterion is not active.

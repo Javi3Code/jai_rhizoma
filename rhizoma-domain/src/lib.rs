@@ -21,9 +21,7 @@ pub mod scope;
 pub mod time;
 pub mod vocab;
 
-pub use config::{
-    ConfigError, DiskFs, Env, Fs, ProcessEnv, RhizomaSettings, resolve_settings,
-};
+pub use config::{ConfigError, DiskFs, Env, Fs, ProcessEnv, RhizomaSettings, resolve_settings};
 pub use error::{DomainError, DomainResult};
 pub use ids::{AgentId, EntityKey, MAX_ENTITY_KEY_LEN, MAX_ID_LEN, MemoryId};
 pub use ports::{Clock, IdGenerator, MemoryRepository, RecordQuery};

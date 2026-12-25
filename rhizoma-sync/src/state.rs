@@ -14,9 +14,7 @@ use serde_json::Value;
 
 use crate::error::{SyncError, SyncResult};
 use crate::oplog::{OpEntry, OpPayload};
-use crate::register::{
-    ConflictMap, ConflictRecord, FieldName, FieldRegister, RegisterVersion,
-};
+use crate::register::{ConflictMap, ConflictRecord, FieldName, FieldRegister, RegisterVersion};
 use crate::tags::{TagElementId, TagOrSet};
 use crate::version::VersionVector;
 
@@ -74,16 +72,17 @@ impl RecordState {
     /// Materialises the current deterministic winner into a canonical record.
     pub fn materialize(&self, _id: &MemoryId, conflicted: bool) -> SyncResult<MemoryRecord> {
         let winner = self.record.winner().ok_or_else(|| {
-            SyncError::InvalidPayload("cannot materialize a record without a creation payload".to_string())
+            SyncError::InvalidPayload(
+                "cannot materialize a record without a creation payload".to_string(),
+            )
         })?;
         let mut record: MemoryRecord = serde_json::from_value(winner.value.clone())
             .map_err(|error| SyncError::InvalidPayload(format!("record payload: {error}")))?;
         if let Some(register) = self.fields.get(&FieldName::Content) {
             if let Some(entry) = register.winner() {
-                let text = entry
-                    .value
-                    .as_str()
-                    .ok_or_else(|| SyncError::InvalidPayload("content must be a string".to_string()))?;
+                let text = entry.value.as_str().ok_or_else(|| {
+                    SyncError::InvalidPayload("content must be a string".to_string())
+                })?;
                 record.content = text.to_string();
             }
         }
@@ -174,16 +173,18 @@ impl ReplicaState {
         let record_state = self.records.entry(record_id.clone()).or_default();
         let touched: Option<ConflictRecord> = match &entry.payload {
             OpPayload::CreateRecord { record } => {
-                let value = serde_json::to_value(record.as_ref())
-                    .map_err(|error| SyncError::Serialization(format!("record payload: {error}")))?;
+                let value = serde_json::to_value(record.as_ref()).map_err(|error| {
+                    SyncError::Serialization(format!("record payload: {error}"))
+                })?;
                 let version = RegisterVersion {
                     stamp: entry.stamp.clone(),
                     seen: entry.seen.clone(),
                     value,
                 };
-                let conflict = record_state
-                    .record
-                    .merge_version(&record_id, FieldName::Record, version);
+                let conflict =
+                    record_state
+                        .record
+                        .merge_version(&record_id, FieldName::Record, version);
                 // Base tags carried by the creation payload enter the
                 // observed-remove OR-Set as deterministic add elements keyed
                 // by the create op's stamp, so a later remove can tombstone
@@ -262,7 +263,10 @@ impl ReplicaState {
 
     /// Non-mutating apply preview: the conflict records the touched record
     /// would carry after `entry` applies, or `None` for a duplicate stamp.
-    pub(crate) fn preview_conflicts(&self, entry: &OpEntry) -> SyncResult<Option<Vec<ConflictRecord>>> {
+    pub(crate) fn preview_conflicts(
+        &self,
+        entry: &OpEntry,
+    ) -> SyncResult<Option<Vec<ConflictRecord>>> {
         if self.seen_stamp(entry)?.is_some() {
             return Ok(None);
         }

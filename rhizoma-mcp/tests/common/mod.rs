@@ -66,7 +66,10 @@ impl MemoryFs {
 impl Fs for MemoryFs {
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         self.files.get(path).cloned().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("no file at {}", path.display()))
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no file at {}", path.display()),
+            )
         })
     }
 
@@ -109,8 +112,8 @@ impl Harness {
             fs = fs.file(dir.path().join(".rhizoma.json"), content);
         }
         let settings = resolve_settings(env, &fs, dir.path()).expect("settings resolve");
-        let server = McpServer::open(&ServerConfig::new(store_path), settings)
-            .expect("mcp server opens");
+        let server =
+            McpServer::open(&ServerConfig::new(store_path), settings).expect("mcp server opens");
         Self { dir, server }
     }
 
@@ -167,7 +170,9 @@ impl Harness {
     pub fn structured_error(&self, response: &Value) -> String {
         let payload = self.payload(response);
         assert_eq!(
-            payload.as_object().map(|map| map.keys().cloned().collect::<Vec<_>>()),
+            payload
+                .as_object()
+                .map(|map| map.keys().cloned().collect::<Vec<_>>()),
             Some(vec!["error".to_string()]),
             "a structured error carries exactly one `error` key: {payload}"
         );

@@ -161,7 +161,9 @@ fn concurrent_reads_never_observe_a_partial_write() {
                     .expect("concurrent list");
                 assert!(listed.len() >= 10);
                 for record_value in &listed {
-                    record_value.validate().expect("every observed row validates");
+                    record_value
+                        .validate()
+                        .expect("every observed row validates");
                 }
             }
         }));

@@ -16,13 +16,23 @@ fn private_scope_is_owner_only() {
     assert!(!scope.can_read(&other));
     assert!(!scope.can_write(&other));
 
-    let err = scope.authorize(&other, ScopeAction::Read).expect_err("denied");
+    let err = scope
+        .authorize(&other, ScopeAction::Read)
+        .expect_err("denied");
     assert!(
         matches!(err, DomainError::ScopeDenied { action: "read", .. }),
         "unexpected error: {err:?}"
     );
-    let err = scope.authorize(&other, ScopeAction::Write).expect_err("denied");
-    assert!(matches!(err, DomainError::ScopeDenied { action: "write", .. }));
+    let err = scope
+        .authorize(&other, ScopeAction::Write)
+        .expect_err("denied");
+    assert!(matches!(
+        err,
+        DomainError::ScopeDenied {
+            action: "write",
+            ..
+        }
+    ));
     assert!(scope.authorize(&owner, ScopeAction::Read).is_ok());
     assert!(scope.authorize(&owner, ScopeAction::Write).is_ok());
 }
@@ -56,7 +66,11 @@ fn global_scope_is_readable_and_writable_by_every_agent() {
     assert!(scope.owner().is_none());
     assert!(scope.can_read(&agent("anyone")));
     assert!(scope.can_write(&agent("anyone")));
-    assert!(scope.authorize(&agent("anyone"), ScopeAction::Write).is_ok());
+    assert!(
+        scope
+            .authorize(&agent("anyone"), ScopeAction::Write)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -81,11 +95,17 @@ fn share_and_admin_are_owner_only_on_private_and_shared_scopes() {
     assert!(private.authorize(&owner, ScopeAction::Admin).is_ok());
     assert!(matches!(
         private.authorize(&other, ScopeAction::Share),
-        Err(DomainError::ScopeDenied { action: "share", .. })
+        Err(DomainError::ScopeDenied {
+            action: "share",
+            ..
+        })
     ));
     assert!(matches!(
         private.authorize(&other, ScopeAction::Admin),
-        Err(DomainError::ScopeDenied { action: "admin", .. })
+        Err(DomainError::ScopeDenied {
+            action: "admin",
+            ..
+        })
     ));
 
     let member = agent("carol");
@@ -93,15 +113,27 @@ fn share_and_admin_are_owner_only_on_private_and_shared_scopes() {
     assert!(shared.can_share(&owner));
     assert!(shared.can_admin(&owner));
     assert!(shared.can_read(&member) && shared.can_write(&member));
-    assert!(!shared.can_share(&member), "a non-owner member may not re-share");
-    assert!(!shared.can_admin(&member), "a non-owner member may not administer");
+    assert!(
+        !shared.can_share(&member),
+        "a non-owner member may not re-share"
+    );
+    assert!(
+        !shared.can_admin(&member),
+        "a non-owner member may not administer"
+    );
     assert!(matches!(
         shared.authorize(&member, ScopeAction::Share),
-        Err(DomainError::ScopeDenied { action: "share", .. })
+        Err(DomainError::ScopeDenied {
+            action: "share",
+            ..
+        })
     ));
     assert!(matches!(
         shared.authorize(&member, ScopeAction::Admin),
-        Err(DomainError::ScopeDenied { action: "admin", .. })
+        Err(DomainError::ScopeDenied {
+            action: "admin",
+            ..
+        })
     ));
 
     let global = Scope::Global;
@@ -110,10 +142,17 @@ fn share_and_admin_are_owner_only_on_private_and_shared_scopes() {
         !global.can_admin(&agent("anyone")),
         "a global record has no agent owner; administration needs an operator or an admin grant"
     );
-    assert!(global.authorize(&agent("anyone"), ScopeAction::Share).is_ok());
+    assert!(
+        global
+            .authorize(&agent("anyone"), ScopeAction::Share)
+            .is_ok()
+    );
     assert!(matches!(
         global.authorize(&agent("anyone"), ScopeAction::Admin),
-        Err(DomainError::ScopeDenied { action: "admin", .. })
+        Err(DomainError::ScopeDenied {
+            action: "admin",
+            ..
+        })
     ));
 }
 

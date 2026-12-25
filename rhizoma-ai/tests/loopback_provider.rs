@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use common::{MockServer, Reply};
 use rhizoma_ai::{
-    CapabilityKind, EmbedRequest, Embedder, EmbedRole, LoopbackProvider, ProviderConfig,
-    ProviderError, Reranker, RerankRequest,
+    CapabilityKind, EmbedRequest, EmbedRole, Embedder, LoopbackProvider, ProviderConfig,
+    ProviderError, RerankRequest, Reranker,
 };
 use rhizoma_domain::DegradedReason;
 
@@ -172,7 +172,13 @@ fn malformed_embed_responses_are_refused_strictly() {
             ]))
             .expect_err("a malformed response must never be read as a vector");
         assert!(
-            matches!(error, ProviderError::MalformedResponse { capability: CapabilityKind::Embed, .. }),
+            matches!(
+                error,
+                ProviderError::MalformedResponse {
+                    capability: CapabilityKind::Embed,
+                    ..
+                }
+            ),
             "unexpected error for {body}: {error:?}"
         );
         assert!(
@@ -209,7 +215,13 @@ fn malformed_rerank_responses_are_refused_strictly() {
             ))
             .expect_err("a malformed rerank response must never be read as a score");
         assert!(
-            matches!(error, ProviderError::MalformedResponse { capability: CapabilityKind::Rerank, .. }),
+            matches!(
+                error,
+                ProviderError::MalformedResponse {
+                    capability: CapabilityKind::Rerank,
+                    ..
+                }
+            ),
             "unexpected error for {body}: {error:?}"
         );
         assert!(

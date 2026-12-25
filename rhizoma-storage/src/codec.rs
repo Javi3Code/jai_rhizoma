@@ -138,7 +138,9 @@ pub(crate) fn record_snapshot(record: &MemoryRecord) -> StorageResult<String> {
 pub(crate) fn record_from_snapshot(raw: &str) -> StorageResult<MemoryRecord> {
     let record: MemoryRecord = from_json(raw, "history snapshot")?;
     record.validate().map_err(|error| {
-        StorageError::Integrity(format!("history snapshot violates record invariants: {error}"))
+        StorageError::Integrity(format!(
+            "history snapshot violates record invariants: {error}"
+        ))
     })?;
     Ok(record)
 }
@@ -188,15 +190,15 @@ impl RecordRow {
         version: i64,
         content_fingerprint: i64,
     ) -> StorageResult<Self> {
-        let (event_start_ms, event_end_ms, event_granularity) =
-            match &record.bi_temporal.event_time {
-                Some(range) => (
-                    range.start.map(Timestamp::millis),
-                    range.end.map(Timestamp::millis),
-                    Some(granularity_name(range.granularity).to_string()),
-                ),
-                None => (None, None, None),
-            };
+        let (event_start_ms, event_end_ms, event_granularity) = match &record.bi_temporal.event_time
+        {
+            Some(range) => (
+                range.start.map(Timestamp::millis),
+                range.end.map(Timestamp::millis),
+                Some(granularity_name(range.granularity).to_string()),
+            ),
+            None => (None, None, None),
+        };
         Ok(Self {
             id: record.id.as_str().to_string(),
             content: record.content.clone(),
@@ -301,7 +303,11 @@ impl RecordRow {
 
     /// Rebuilds the canonical record from the row and re-validates it.
     pub(crate) fn to_record(&self) -> StorageResult<MemoryRecord> {
-        let event_time = match (&self.event_granularity, self.event_start_ms, self.event_end_ms) {
+        let event_time = match (
+            &self.event_granularity,
+            self.event_start_ms,
+            self.event_end_ms,
+        ) {
             (None, None, None) => None,
             (None, _, _) => {
                 return Err(StorageError::Integrity(
@@ -355,7 +361,10 @@ impl RecordRow {
             body: from_json::<KindBody>(&self.body, "body")?,
         };
         record.validate().map_err(|error| {
-            StorageError::Integrity(format!("record {} violates its invariants: {error}", self.id))
+            StorageError::Integrity(format!(
+                "record {} violates its invariants: {error}",
+                self.id
+            ))
         })?;
         Ok(record)
     }

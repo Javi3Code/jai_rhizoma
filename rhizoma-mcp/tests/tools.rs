@@ -383,10 +383,21 @@ fn find_related_returns_ranked_neighbourhood_rows_with_frozen_keys() {
         .iter()
         .map(|row| row["id"].as_str().expect("row id"))
         .collect();
-    assert_eq!(ids, vec!["2", "3"], "self is excluded and rows are ranked: {rows:?}");
+    assert_eq!(
+        ids,
+        vec!["2", "3"],
+        "self is excluded and rows are ranked: {rows:?}"
+    );
     for row in rows {
-        assert_eq!(sorted_keys(row), ["content", "id", "similarity", "title"], "row keys: {row}");
-        assert!(row["similarity"].as_f64().is_some_and(|score| score > 0.0), "{row}");
+        assert_eq!(
+            sorted_keys(row),
+            ["content", "id", "similarity", "title"],
+            "row keys: {row}"
+        );
+        assert!(
+            row["similarity"].as_f64().is_some_and(|score| score > 0.0),
+            "{row}"
+        );
     }
     let first = rows[0]["similarity"].as_f64().expect("similarity");
     let second = rows[1]["similarity"].as_f64().expect("similarity");
@@ -414,7 +425,10 @@ fn find_related_returns_ranked_neighbourhood_rows_with_frozen_keys() {
         .map(|row| row["id"].as_str().expect("id"))
         .collect();
     assert_eq!(explicit_ids, vec!["2", "3"]);
-    assert_eq!(explicit.as_array().expect("array")[0]["title"], "dataset row");
+    assert_eq!(
+        explicit.as_array().expect("array")[0]["title"],
+        "dataset row"
+    );
 }
 
 #[test]
@@ -707,8 +721,14 @@ fn prospective_due_validation_errors_come_back_as_structured_results() {
             json!({"intentions": [], "now": "2026-01-15T12:00:00"}),
             "now",
         ),
-        (json!({"intentions": "nope", "now": PROSPECTIVE_NOW}), "array"),
-        (json!({"intentions": [5], "now": PROSPECTIVE_NOW}), "position 0"),
+        (
+            json!({"intentions": "nope", "now": PROSPECTIVE_NOW}),
+            "array",
+        ),
+        (
+            json!({"intentions": [5], "now": PROSPECTIVE_NOW}),
+            "position 0",
+        ),
         (
             json!({"intentions": [{"id": "x", "content": "c", "trigger_kind": "banana"}],
                    "now": PROSPECTIVE_NOW}),
@@ -819,10 +839,7 @@ fn transactive_who_knows_honours_scope_kind_limit_and_empty_query() {
         "transactive_who_knows",
         json!({"records": transactive_seed(), "query": "   "}),
     );
-    assert_eq!(
-        harness.payload(&empty),
-        json!({"matches": [], "count": 0})
-    );
+    assert_eq!(harness.payload(&empty), json!({"matches": [], "count": 0}));
 }
 
 #[test]
@@ -934,7 +951,10 @@ fn schema_derive_honours_min_support_max_gist_tokens_and_is_deterministic() {
         json!({"episodes": reversed(&schema_seed())}),
     );
     let default_again = harness.call(5, "schema_derive", json!({"episodes": schema_seed()}));
-    assert_eq!(harness.payload(&reversed_order), harness.payload(&default_again));
+    assert_eq!(
+        harness.payload(&reversed_order),
+        harness.payload(&default_again)
+    );
 }
 
 #[test]
@@ -952,7 +972,10 @@ fn schema_derive_validation_errors_come_back_as_structured_results() {
             json!({"episodes": [{"id": "e1", "content": "x", "tags": []}]}),
             "title",
         ),
-        (json!({"episodes": schema_seed(), "min_support": -1}), "min_support"),
+        (
+            json!({"episodes": schema_seed(), "min_support": -1}),
+            "min_support",
+        ),
         (
             json!({"episodes": schema_seed(), "max_gist_tokens": 0}),
             "max_gist_tokens",

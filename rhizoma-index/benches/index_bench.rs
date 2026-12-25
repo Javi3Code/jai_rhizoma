@@ -31,9 +31,7 @@ use rhizoma_domain::{
     AgentId, KindBody, MemoryId, MemoryKind, MemoryRecord, Scope, SemanticBody, SourceRef,
     Timestamp,
 };
-use rhizoma_index::{
-    Bm25Params, InvertedIndex, ensure_fts5_schema, rebuild_from, search_bm25,
-};
+use rhizoma_index::{Bm25Params, InvertedIndex, ensure_fts5_schema, rebuild_from, search_bm25};
 use rusqlite::Connection;
 
 /// Fixed vocabulary for deterministic documents and queries.
@@ -159,13 +157,15 @@ fn criterion_benches(c: &mut Criterion) {
         group.sample_size(10);
         group.throughput(Throughput::Elements(size as u64));
 
-        group.bench_with_input(BenchmarkId::new("inverted_build", size), &records, |b, recs| {
-            b.iter(|| black_box(InvertedIndex::build(black_box(recs))));
-        });
+        group.bench_with_input(
+            BenchmarkId::new("inverted_build", size),
+            &records,
+            |b, recs| {
+                b.iter(|| black_box(InvertedIndex::build(black_box(recs))));
+            },
+        );
         group.bench_function(BenchmarkId::new("search_exact_keyword", size), |b| {
-            b.iter(|| {
-                black_box(index.search_exact_keyword(black_box(BENCH_QUERY), Some(10)))
-            });
+            b.iter(|| black_box(index.search_exact_keyword(black_box(BENCH_QUERY), Some(10))));
         });
         group.bench_function(BenchmarkId::new("search_bm25_inverted", size), |b| {
             b.iter(|| {

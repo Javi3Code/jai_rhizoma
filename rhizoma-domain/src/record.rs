@@ -399,7 +399,11 @@ pub struct TemporalState {
 
 impl TemporalState {
     /// Unchecked helper used by callers that validate the enclosing body.
-    pub fn new(value: impl Into<String>, valid_from: Option<Timestamp>, valid_until: Option<Timestamp>) -> Self {
+    pub fn new(
+        value: impl Into<String>,
+        valid_from: Option<Timestamp>,
+        valid_until: Option<Timestamp>,
+    ) -> Self {
         Self {
             value: value.into(),
             valid_from,
@@ -864,10 +868,7 @@ impl MemoryRecord {
             validate_token(key, "metadata", MAX_ID_LEN)?;
         }
         self.retention_policy.validate()?;
-        let closed_status = matches!(
-            self.status,
-            MemoryStatus::Superseded | MemoryStatus::Purged
-        );
+        let closed_status = matches!(self.status, MemoryStatus::Superseded | MemoryStatus::Purged);
         if closed_status && self.bi_temporal.invalidated_at.is_none() {
             return Err(DomainError::InvalidInvalidation(format!(
                 "status {} requires an invalidation instant",

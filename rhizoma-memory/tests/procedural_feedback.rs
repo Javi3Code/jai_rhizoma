@@ -9,8 +9,8 @@ use rhizoma_domain::{MemoryKind, Scope, Timestamp};
 use rhizoma_memory::{
     DEFAULT_CONFIDENCE_STEP, DEFAULT_IMPORTANCE_STEP, DEFAULT_REVISION_MIN_SUCCESS_RATE,
     DEFAULT_REVISION_MIN_TRIALS, MemoryError, MemoryResult, OutcomeConfig, Procedure,
-    ProcedureMemory, RevisionConfig, RevisionReason, Step, propose_record_outcome,
-    rank_procedures, record_outcome, suggest_revisions, success_rate,
+    ProcedureMemory, RevisionConfig, RevisionReason, Step, propose_record_outcome, rank_procedures,
+    record_outcome, success_rate, suggest_revisions,
 };
 
 fn stamp() -> Timestamp {
@@ -112,7 +112,11 @@ fn procedure_validation_is_loud() {
     );
     let procedure = make("p", "x");
     assert_eq!(
-        configuration_error(procedure.clone().with_tags(vec!["deploy".to_string(), "".to_string()])),
+        configuration_error(
+            procedure
+                .clone()
+                .with_tags(vec!["deploy".to_string(), "".to_string()])
+        ),
         "Procedure tags must be a tuple of non-empty strings, got [\"deploy\", \"\"]"
     );
     let tagged = procedure
@@ -164,8 +168,8 @@ fn record_outcome_success_bumps_exactly_one_and_stamps_now() {
 #[test]
 fn record_outcome_is_not_idempotent_every_call_is_one_trial() {
     let procedure = make("p", "the procedure");
-    let once = record_outcome(std::slice::from_ref(&procedure), "p", true, stamp())
-        .expect("first trial");
+    let once =
+        record_outcome(std::slice::from_ref(&procedure), "p", true, stamp()).expect("first trial");
     assert_eq!(once[0].successes(), 1);
     let twice = record_outcome(&once, "p", true, stamp()).expect("second trial");
     assert_eq!(twice[0].successes(), 2);
@@ -191,7 +195,12 @@ fn record_outcome_leaves_other_procedures_untouched() {
 fn record_outcome_unknown_and_duplicate_ids_are_refused() {
     let p = make("p", "the procedure");
     assert_eq!(
-        configuration_error(record_outcome(std::slice::from_ref(&p), "nope", true, stamp())),
+        configuration_error(record_outcome(
+            std::slice::from_ref(&p),
+            "nope",
+            true,
+            stamp()
+        )),
         "record_outcome: unknown procedure id \"nope\""
     );
     assert_eq!(
@@ -199,7 +208,12 @@ fn record_outcome_unknown_and_duplicate_ids_are_refused() {
         "record_outcome: procedure_id must be a non-empty string, got \"\""
     );
     assert_eq!(
-        configuration_error(record_outcome(std::slice::from_ref(&p), "   ", true, stamp())),
+        configuration_error(record_outcome(
+            std::slice::from_ref(&p),
+            "   ",
+            true,
+            stamp()
+        )),
         "record_outcome: procedure_id must be a non-empty string, got \"   \""
     );
     let duplicates = [make("x", "one"), make("x", "two")];
@@ -210,8 +224,8 @@ fn record_outcome_unknown_and_duplicate_ids_are_refused() {
 
     // A duplicate of another id does not block a unique target.
     let duplicated_other = [make("x", "one"), make("x", "two"), make("keep", "three")];
-    let result = record_outcome(&duplicated_other, "keep", true, stamp())
-        .expect("unique target resolves");
+    let result =
+        record_outcome(&duplicated_other, "keep", true, stamp()).expect("unique target resolves");
     assert_eq!(result[2].successes(), 1);
     assert_eq!(result[0], duplicated_other[0]);
     assert_eq!(result[1], duplicated_other[1]);
@@ -380,20 +394,27 @@ fn rank_procedures_is_total_regardless_of_insertion_order() {
     );
     let forward =
         rank_procedures(&[a.clone(), b.clone(), c.clone()], Some("deploy"), None).expect("rank");
-    let backward =
-        rank_procedures(&[c, b, a], Some("deploy"), None).expect("rank");
+    let backward = rank_procedures(&[c, b, a], Some("deploy"), None).expect("rank");
     assert_eq!(forward, backward);
     assert_eq!(ids_of(&forward), vec!["a-proc", "b-proc", "c-proc"]);
 }
 
 #[test]
 fn rank_procedures_matching_ignores_stopwords_and_case() {
-    let procedure = Procedure::new("p", "Roll Back The Deploy", vec![step(1, "The service is down.")])
-        .expect("valid procedure")
-        .with_tags(vec!["deploy".to_string()])
-        .expect("valid tags");
-    let ranked = rank_procedures(std::slice::from_ref(&procedure), Some("the ROLL BACK"), None)
-        .expect("ranking");
+    let procedure = Procedure::new(
+        "p",
+        "Roll Back The Deploy",
+        vec![step(1, "The service is down.")],
+    )
+    .expect("valid procedure")
+    .with_tags(vec!["deploy".to_string()])
+    .expect("valid tags");
+    let ranked = rank_procedures(
+        std::slice::from_ref(&procedure),
+        Some("the ROLL BACK"),
+        None,
+    )
+    .expect("ranking");
     assert_eq!(ids_of(&ranked), vec!["p"]);
     // A query whose tokens are all stopwords matches nothing but is still ranked.
     let ranked =
@@ -403,7 +424,11 @@ fn rank_procedures_matching_ignores_stopwords_and_case() {
 
 #[test]
 fn rank_procedures_empty_and_bad_inputs() {
-    assert!(rank_procedures(&[], None, None).expect("empty ranking").is_empty());
+    assert!(
+        rank_procedures(&[], None, None)
+            .expect("empty ranking")
+            .is_empty()
+    );
     assert!(
         rank_procedures(&[], Some("deploy"), Some(3))
             .expect("empty ranking")
@@ -476,7 +501,12 @@ fn procedure_memory_container_is_immutable_and_curates_explicitly() {
             .id(),
         "x"
     );
-    assert_eq!(ProcedureMemory::empty().best(Some("deploy")).expect("query"), None);
+    assert_eq!(
+        ProcedureMemory::empty()
+            .best(Some("deploy"))
+            .expect("query"),
+        None
+    );
 }
 
 // --- memory-engine record integration --------------------------------------------------
@@ -544,8 +574,8 @@ fn outcome_proposal_is_bounded_reversible_and_provenance_preserving() {
     kind_c.importance = 0.5;
     kind_c.validate().expect("valid record");
 
-    let proposal =
-        propose_record_outcome(&kind_c, true, stamp(), &OutcomeConfig::default()).expect("proposal");
+    let proposal = propose_record_outcome(&kind_c, true, stamp(), &OutcomeConfig::default())
+        .expect("proposal");
     assert_eq!(proposal.record_id, kind_c.id);
     assert!(proposal.success);
     assert_eq!(proposal.at, stamp());
@@ -611,8 +641,8 @@ fn outcome_proposal_clamps_at_bounds_and_refuses_non_procedural() {
     );
     high.confidence = 0.99;
     high.importance = 0.99;
-    let proposal = propose_record_outcome(&high, true, stamp(), &OutcomeConfig::default())
-        .expect("proposal");
+    let proposal =
+        propose_record_outcome(&high, true, stamp(), &OutcomeConfig::default()).expect("proposal");
     assert_eq!(proposal.confidence_after, 1.0);
     assert_eq!(proposal.importance_after, 1.0);
 
@@ -630,7 +660,9 @@ fn outcome_proposal_clamps_at_bounds_and_refuses_non_procedural() {
     assert_eq!(proposal.confidence_after, 0.0);
     assert_eq!(proposal.importance_after, 0.0);
     assert_eq!(
-        proposal.revert(&proposal.apply(&low).expect("apply")).expect("revert"),
+        proposal
+            .revert(&proposal.apply(&low).expect("apply"))
+            .expect("revert"),
         low
     );
 
@@ -664,9 +696,7 @@ fn outcome_proposal_clamps_at_bounds_and_refuses_non_procedural() {
         configuration_error(OutcomeConfig::new(0.05, 1.5)),
         "OutcomeConfig importance_step must be a finite number within [0.0, 1.0], got 1.5"
     );
-    assert!(
-        configuration_error(OutcomeConfig::new(0.05, f64::NAN)).contains("importance_step")
-    );
+    assert!(configuration_error(OutcomeConfig::new(0.05, f64::NAN)).contains("importance_step"));
 }
 
 #[test]

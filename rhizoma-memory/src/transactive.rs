@@ -63,11 +63,11 @@ pub const SCORE_CAP_POINTS: u32 = 4;
 /// The audited tokenisation convention: lowercase alphanumeric tokens (plus
 /// `_`) minus the small English/Spanish stopword list.
 const STOPWORDS: [&str; 59] = [
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "without", "how",
-    "what", "why", "when", "is", "are", "was", "were", "be", "been", "it", "its", "this",
-    "that", "these", "those", "from", "by", "as", "at", "de", "la", "el", "los", "las",
-    "un", "una", "unos", "unas", "y", "o", "que", "como", "para", "con", "sin", "por",
-    "en", "al", "del", "se", "su", "sus", "es", "son", "fue", "era",
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "without", "how", "what",
+    "why", "when", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that", "these",
+    "those", "from", "by", "as", "at", "de", "la", "el", "los", "las", "un", "una", "unos", "unas",
+    "y", "o", "que", "como", "para", "con", "sin", "por", "en", "al", "del", "se", "su", "sus",
+    "es", "son", "fue", "era",
 ];
 
 fn invalid(message: impl Into<String>) -> MemoryError {
@@ -539,11 +539,7 @@ pub fn who_knows(
             {
                 points += TOPIC_EXACT_POINTS;
             }
-            if record
-                .tags
-                .iter()
-                .any(|tag| slug(tag.trim()) == query_slug)
-            {
+            if record.tags.iter().any(|tag| slug(tag.trim()) == query_slug) {
                 points += TAG_EXACT_POINTS;
             }
         }

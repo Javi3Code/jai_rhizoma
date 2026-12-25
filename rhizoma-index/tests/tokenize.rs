@@ -7,7 +7,10 @@ fn tokenize_is_deterministic_and_preserves_order_with_duplicates() {
     let text = "The quick brown fox the QUICK";
     let first = tokenize(text);
     let second = tokenize(text);
-    assert_eq!(first, second, "the same input must always tokenize identically");
+    assert_eq!(
+        first, second,
+        "the same input must always tokenize identically"
+    );
     assert_eq!(first, vec!["the", "quick", "brown", "fox", "the", "quick"]);
 }
 
@@ -64,7 +67,10 @@ fn tokenize_splits_punctuation_keeps_digits_and_underscore_words() {
 
 #[test]
 fn normalize_tag_produces_canonical_facet_keys() {
-    assert_eq!(normalize_tag("  #Rust Lang "), Some("rust-lang".to_string()));
+    assert_eq!(
+        normalize_tag("  #Rust Lang "),
+        Some("rust-lang".to_string())
+    );
     assert_eq!(normalize_tag("#café"), Some("cafe".to_string()));
     assert_eq!(normalize_tag("Rust"), Some("rust".to_string()));
     assert_eq!(normalize_tag("rust"), Some("rust".to_string()));

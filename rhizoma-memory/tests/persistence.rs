@@ -36,7 +36,10 @@ fn roundtrip_all_eight_kinds_through_the_public_interface() {
     }
 
     assert_eq!(created.len(), 8);
-    let letters: Vec<char> = MemoryKind::ALL.iter().map(MemoryKind::type_letter).collect();
+    let letters: Vec<char> = MemoryKind::ALL
+        .iter()
+        .map(MemoryKind::type_letter)
+        .collect();
     assert_eq!(letters, vec!['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H']);
 
     for (index, kind) in MemoryKind::ALL.iter().enumerate() {
@@ -95,7 +98,10 @@ fn repository_port_refuses_a_duplicate_id_version() {
     }
 
     assert_eq!(
-        repository.get(&id("rec-dup")).expect("read").expect("present"),
+        repository
+            .get(&id("rec-dup"))
+            .expect("read")
+            .expect("present"),
         built
     );
 }
@@ -105,7 +111,13 @@ fn version_append_preserves_created_at_and_accumulates_provenance() {
     let fixture = Fixture::new();
     let ada = agent("agent:ada");
     let scope = Scope::Private(ada.clone());
-    let built = record(MemoryKind::Semantic, "rec-versioned", scope, &ada, ts(1_000));
+    let built = record(
+        MemoryKind::Semantic,
+        "rec-versioned",
+        scope,
+        &ada,
+        ts(1_000),
+    );
     let first = fixture.engine.write(&ada, built).expect("create");
     assert_eq!(first.provenance.contributions.len(), 1);
     assert_eq!(first.provenance.contributions[0].operation, OpKind::Create);
@@ -167,7 +179,10 @@ fn open_resolves_the_store_path_from_the_settings_chain() {
     let env = FakeEnv::with(&[("RHIZOMA_LOCAL_STORE_PATH", raw_path.as_str())]);
     let settings = rhizoma_domain::resolve_settings(&env, &NoFiles, dir.path())
         .expect("settings resolve from the chain");
-    assert_eq!(settings.local_store_path.as_deref(), Some(raw_path.as_str()));
+    assert_eq!(
+        settings.local_store_path.as_deref(),
+        Some(raw_path.as_str())
+    );
 
     let clock: Arc<dyn Clock> = Arc::new(StepClock::new(2_000));
     let engine = MemoryEngine::open(settings, clock).expect("engine opens the configured store");
@@ -184,7 +199,10 @@ fn open_resolves_the_store_path_from_the_settings_chain() {
             ),
         )
         .expect("write succeeds");
-    assert!(engine.store().path().exists(), "the configured store file exists");
+    assert!(
+        engine.store().path().exists(),
+        "the configured store file exists"
+    );
     assert!(engine.verify().expect("verify").is_clean());
     assert_eq!(
         engine

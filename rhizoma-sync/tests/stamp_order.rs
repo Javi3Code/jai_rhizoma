@@ -37,8 +37,15 @@ fn conflicting_payload_for_a_buffered_stamp_is_refused_before_any_state_change()
     let error = replica
         .apply_remote(&[create_entry("agent:b", 2, "aaa-poison")])
         .unwrap_err();
-    assert!(error.to_string().contains("different entry"), "got: {error}");
-    assert_eq!(replica.state(), &before, "rejected stamp must not touch state");
+    assert!(
+        error.to_string().contains("different entry"),
+        "got: {error}"
+    );
+    assert_eq!(
+        replica.state(),
+        &before,
+        "rejected stamp must not touch state"
+    );
     assert_eq!(replica.export_oplog_json().unwrap(), log_before);
     assert_eq!(replica.state().version.get(&agent("agent:b")), 0);
     assert_eq!(
@@ -118,11 +125,23 @@ fn conflicting_payload_for_a_covered_stamp_is_refused_and_reload_agrees() {
     let mut restamped = create_entry("agent:b", 1, "zzz-base");
     restamped.stamp.at = ts(9_999);
     for forged in [&poison, &restamped] {
-        let error = replica.apply_remote(std::slice::from_ref(forged)).unwrap_err();
-        assert!(error.to_string().contains("different entry"), "got: {error}");
-        assert_eq!(replica.state(), &before, "refused stamp must not touch state");
+        let error = replica
+            .apply_remote(std::slice::from_ref(forged))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("different entry"),
+            "got: {error}"
+        );
+        assert_eq!(
+            replica.state(),
+            &before,
+            "refused stamp must not touch state"
+        );
         assert_eq!(replica.export_oplog_json().unwrap(), log_before);
-        assert_eq!(replica.store().unwrap().oplog_entries().unwrap(), rows_before);
+        assert_eq!(
+            replica.store().unwrap().oplog_entries().unwrap(),
+            rows_before
+        );
     }
 
     // The single apply path refuses a covered conflicting stamp as well.
@@ -141,9 +160,16 @@ fn conflicting_payload_for_a_covered_stamp_is_refused_and_reload_agrees() {
         CanonicalStore::open(&path, StoreConfig::default()).unwrap(),
     )
     .unwrap();
-    assert_eq!(reopened.state(), &before, "reload replay matches live state");
+    assert_eq!(
+        reopened.state(),
+        &before,
+        "reload replay matches live state"
+    );
     assert_eq!(reopened.export_oplog_json().unwrap(), log_before);
-    assert_eq!(reopened.store().unwrap().oplog_entries().unwrap(), rows_before);
+    assert_eq!(
+        reopened.store().unwrap().oplog_entries().unwrap(),
+        rows_before
+    );
 }
 
 #[test]
@@ -164,7 +190,11 @@ fn persistence_failure_leaves_state_and_oplog_unchanged_for_redelivery() {
         .apply_remote(std::slice::from_ref(&entry))
         .unwrap_err();
     assert!(error.to_string().contains("oplog stamp"), "got: {error}");
-    assert_eq!(replica.state(), &before, "failed persistence must not advance state");
+    assert_eq!(
+        replica.state(),
+        &before,
+        "failed persistence must not advance state"
+    );
     assert_eq!(replica.state().version.get(&agent("agent:a")), 0);
     assert!(replica.oplog().is_empty());
     assert!(replica.materialize(&id("rec-1")).unwrap().is_none());

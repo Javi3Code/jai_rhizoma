@@ -3,7 +3,7 @@
 mod common;
 
 use common::record;
-use rhizoma_index::{Bm25Params, InvertedIndex, IndexError, ScoredHit};
+use rhizoma_index::{Bm25Params, IndexError, InvertedIndex, ScoredHit};
 
 fn reference_bm25(n: f64, df: f64, tf: f64, dl: f64, avgdl: f64, k1: f64, b: f64) -> f64 {
     let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
@@ -148,5 +148,10 @@ fn bm25_abstains_on_empty_and_zero_overlap_queries() {
     assert!(index.search_bm25("", params, None).unwrap().is_empty());
     assert!(index.search_bm25("!!!", params, None).unwrap().is_empty());
     assert!(index.search_bm25("omega", params, None).unwrap().is_empty());
-    assert!(index.search_bm25("rust", params, Some(0)).unwrap().is_empty());
+    assert!(
+        index
+            .search_bm25("rust", params, Some(0))
+            .unwrap()
+            .is_empty()
+    );
 }

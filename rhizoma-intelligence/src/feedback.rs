@@ -73,7 +73,8 @@ impl FeedbackConfig {
 
     /// Rejects a learning rate outside `(0, 1]` or a `max_delta` outside `[0, 1)`.
     pub fn validate(&self) -> IntelligenceResult<()> {
-        if !self.learning_rate.is_finite() || !(self.learning_rate > 0.0 && self.learning_rate <= 1.0)
+        if !self.learning_rate.is_finite()
+            || !(self.learning_rate > 0.0 && self.learning_rate <= 1.0)
         {
             return Err(IntelligenceError::InvalidValue {
                 name: "learning_rate",
@@ -473,17 +474,16 @@ impl FeedbackModel {
             let decay_factor = config.decay_of_old_events.powf(rank as f64);
             let weight_before = self.params.get(event.component);
 
-            let skip_reason = if event.component == RankSignal::Graph
-                && !config.allow_association_updates
-            {
-                Some("skipped: association updates disabled".to_string())
-            } else if !event.usefulness.is_finite() {
-                Some("skipped: non-finite usefulness".to_string())
-            } else if !event.score_before.is_finite() {
-                Some("skipped: non-finite score_before".to_string())
-            } else {
-                None
-            };
+            let skip_reason =
+                if event.component == RankSignal::Graph && !config.allow_association_updates {
+                    Some("skipped: association updates disabled".to_string())
+                } else if !event.usefulness.is_finite() {
+                    Some("skipped: non-finite usefulness".to_string())
+                } else if !event.score_before.is_finite() {
+                    Some("skipped: non-finite score_before".to_string())
+                } else {
+                    None
+                };
 
             if let Some(reason) = skip_reason {
                 explanations.push(LearningExplanation {

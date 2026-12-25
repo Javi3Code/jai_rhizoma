@@ -56,7 +56,10 @@ fn private_record_read_is_denied_for_another_agent() {
         .engine
         .list(&grace, &RecordQuery::default())
         .expect("list succeeds");
-    assert!(grace_list.is_empty(), "the private record is invisible to grace");
+    assert!(
+        grace_list.is_empty(),
+        "the private record is invisible to grace"
+    );
     let ada_list = fixture
         .engine
         .list(&ada, &RecordQuery::default())
@@ -96,7 +99,10 @@ fn private_record_write_is_denied_and_leaves_the_store_unchanged() {
     assert_scope_denied(denial, "agent:grace", "write");
 
     assert_eq!(fixture.engine.content_fingerprint(), fingerprint_before);
-    assert_eq!(fixture.engine.verify().expect("verify").write_counter, counter_before);
+    assert_eq!(
+        fixture.engine.verify().expect("verify").write_counter,
+        counter_before
+    );
     let current = fixture
         .engine
         .get(&ada, &id("rec-private"))
@@ -161,8 +167,18 @@ fn create_on_behalf_of_another_owner_is_denied() {
         .engine
         .write(&grace, on_behalf)
         .expect_err("grace may not create a record owned by ada");
-    assert_scope_denied(denial, "agent:grace", "create a record owned by another agent");
-    assert!(fixture.engine.list(&ada, &RecordQuery::default()).unwrap().is_empty());
+    assert_scope_denied(
+        denial,
+        "agent:grace",
+        "create a record owned by another agent",
+    );
+    assert!(
+        fixture
+            .engine
+            .list(&ada, &RecordQuery::default())
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -180,7 +196,13 @@ fn shared_scope_is_writable_by_members_only() {
         )
         .expect("member creates");
 
-    assert!(fixture.engine.get(&grace, &created.id).expect("member reads").is_some());
+    assert!(
+        fixture
+            .engine
+            .get(&grace, &created.id)
+            .expect("member reads")
+            .is_some()
+    );
     let mut updated = created.clone();
     updated.content = "member edit".to_string();
     fixture
@@ -204,11 +226,21 @@ fn global_scope_is_readable_by_every_agent() {
         .engine
         .write(
             &ada,
-            record(MemoryKind::Semantic, "rec-global", Scope::Global, &ada, ts(1_000)),
+            record(
+                MemoryKind::Semantic,
+                "rec-global",
+                Scope::Global,
+                &ada,
+                ts(1_000),
+            ),
         )
         .expect("global record created");
     assert_eq!(
-        fixture.engine.get(&grace, &created.id).expect("read").expect("present"),
+        fixture
+            .engine
+            .get(&grace, &created.id)
+            .expect("read")
+            .expect("present"),
         created
     );
 }
@@ -235,7 +267,13 @@ fn list_enforces_the_agent_scope_even_when_the_query_omits_it() {
         .engine
         .write(
             &ada,
-            record(MemoryKind::Semantic, "rec-global", Scope::Global, &ada, ts(1_001)),
+            record(
+                MemoryKind::Semantic,
+                "rec-global",
+                Scope::Global,
+                &ada,
+                ts(1_001),
+            ),
         )
         .expect("global");
     fixture

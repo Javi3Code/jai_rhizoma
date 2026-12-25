@@ -276,9 +276,7 @@ pub(crate) fn merge_register_versions(
         .enumerate()
         .filter(|(index, candidate)| {
             !deduped.iter().enumerate().any(|(other_index, other)| {
-                other_index != *index
-                    && dominates(other, candidate)
-                    && !dominates(candidate, other)
+                other_index != *index && dominates(other, candidate) && !dominates(candidate, other)
             })
         })
         .map(|(_, candidate)| candidate.clone())

@@ -67,10 +67,7 @@ impl ChangeClass {
 }
 
 fn event_time_overlaps(previous: &TemporalVersion, next: &TemporalVersion) -> bool {
-    match (
-        &previous.temporal.event_time,
-        &next.temporal.event_time,
-    ) {
+    match (&previous.temporal.event_time, &next.temporal.event_time) {
         (Some(a), Some(b)) => a.overlaps(b),
         // Unknown event time cannot prove disjointness.
         _ => true,

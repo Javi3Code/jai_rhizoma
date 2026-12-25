@@ -3,9 +3,9 @@
 //! driven through the public interface only.
 
 use rhizoma_memory::transactive::{
-    KnowsRecord, OVERLAP_POINT_PER_TOKEN, SCOPE_KINDS, SCORE_CAP_POINTS, ScopeKind, ScopeSummaryRow,
-    TAG_EXACT_POINTS, TOPIC_EXACT_POINTS, build_index, owners_for_scope_kind, scope_summary,
-    topic_holders, who_knows,
+    KnowsRecord, OVERLAP_POINT_PER_TOKEN, SCOPE_KINDS, SCORE_CAP_POINTS, ScopeKind,
+    ScopeSummaryRow, TAG_EXACT_POINTS, TOPIC_EXACT_POINTS, build_index, owners_for_scope_kind,
+    scope_summary, topic_holders, who_knows,
 };
 use rhizoma_memory::{MemoryError, MemoryResult};
 
@@ -18,8 +18,12 @@ fn exact_error<T: std::fmt::Debug>(result: MemoryResult<T>, expected: &str) {
 }
 
 fn rec(id: &str, owner: &str, scope_kind: &str) -> KnowsRecord {
-    KnowsRecord::new(id, owner, ScopeKind::parse(scope_kind).expect("valid scope kind"))
-        .expect("valid record")
+    KnowsRecord::new(
+        id,
+        owner,
+        ScopeKind::parse(scope_kind).expect("valid scope kind"),
+    )
+    .expect("valid record")
 }
 
 fn deployed(id: &str, owner: &str, topic: &str) -> KnowsRecord {
@@ -29,7 +33,9 @@ fn deployed(id: &str, owner: &str, topic: &str) -> KnowsRecord {
 }
 
 fn ranked(rows: &[(String, f64)]) -> Vec<(&str, f64)> {
-    rows.iter().map(|(owner, score)| (owner.as_str(), *score)).collect()
+    rows.iter()
+        .map(|(owner, score)| (owner.as_str(), *score))
+        .collect()
 }
 
 // --- KnowsRecord: construction and validation ------------------------------------
@@ -40,7 +46,10 @@ fn scope_kind_vocabulary_matches_the_repo_scopes() {
     assert_eq!(ScopeKind::Agent.as_str(), "agent");
     assert_eq!(ScopeKind::Project.as_str(), "project");
     assert_eq!(ScopeKind::User.as_str(), "user");
-    assert_eq!(ScopeKind::parse("project").expect("parses"), ScopeKind::Project);
+    assert_eq!(
+        ScopeKind::parse("project").expect("parses"),
+        ScopeKind::Project
+    );
     assert_eq!(ScopeKind::ALL.len(), 3);
 }
 
@@ -81,7 +90,9 @@ fn record_validation_messages_are_exact() {
     );
     let record = rec("r1", "atlas", "agent");
     exact_error(
-        record.clone().with_topics(vec!["deploy".to_string(), String::new()]),
+        record
+            .clone()
+            .with_topics(vec!["deploy".to_string(), String::new()]),
         "KnowsRecord topics must be a tuple of non-empty strings, got [\"deploy\", \"\"]",
     );
     exact_error(
@@ -174,7 +185,11 @@ fn the_index_of_no_records_is_the_empty_index() {
     assert!(index.records().is_empty());
     assert!(index.topic_owners().is_empty());
     assert!(index.tag_owners().is_empty());
-    assert!(who_knows(&index, "deploy", None, None).expect("valid").is_empty());
+    assert!(
+        who_knows(&index, "deploy", None, None)
+            .expect("valid")
+            .is_empty()
+    );
     assert!(topic_holders(&index, "deploy").is_empty());
     assert_eq!(
         scope_summary(&index),
@@ -222,17 +237,25 @@ fn who_knows_ranks_exact_matches_above_keyword_overlap() {
         rec("r2", "alpha", "agent")
             .with_tags(vec!["deploy".to_string()])
             .expect("valid"),
-        rec("r3", "mid", "agent")
-            .with_text("deploy guide", "deploy guide"),
+        rec("r3", "mid", "agent").with_text("deploy guide", "deploy guide"),
     ];
     let index = build_index(&records).expect("unique ids");
     let rows = who_knows(&index, "deploy", None, None).expect("valid");
     assert_eq!(
         ranked(&rows),
         vec![
-            ("zeta", f64::from(TOPIC_EXACT_POINTS) / f64::from(SCORE_CAP_POINTS)),
-            ("alpha", f64::from(TAG_EXACT_POINTS) / f64::from(SCORE_CAP_POINTS)),
-            ("mid", f64::from(OVERLAP_POINT_PER_TOKEN) / f64::from(SCORE_CAP_POINTS)),
+            (
+                "zeta",
+                f64::from(TOPIC_EXACT_POINTS) / f64::from(SCORE_CAP_POINTS)
+            ),
+            (
+                "alpha",
+                f64::from(TAG_EXACT_POINTS) / f64::from(SCORE_CAP_POINTS)
+            ),
+            (
+                "mid",
+                f64::from(OVERLAP_POINT_PER_TOKEN) / f64::from(SCORE_CAP_POINTS)
+            ),
         ]
     );
 }
@@ -256,8 +279,14 @@ fn who_knows_scores_are_exact_and_capped_at_one() {
     let index = build_index(&records).expect("unique ids");
     let rows = who_knows(&index, "deploy", None, None).expect("valid");
     let scores = ranked(&rows);
-    assert_eq!(scores.iter().find(|(o, _)| *o == "top").map(|(_, s)| *s), Some(1.0));
-    assert_eq!(scores.iter().find(|(o, _)| *o == "over").map(|(_, s)| *s), Some(1.0));
+    assert_eq!(
+        scores.iter().find(|(o, _)| *o == "top").map(|(_, s)| *s),
+        Some(1.0)
+    );
+    assert_eq!(
+        scores.iter().find(|(o, _)| *o == "over").map(|(_, s)| *s),
+        Some(1.0)
+    );
     for (_, score) in &scores {
         assert!((0.0..=1.0).contains(score), "score {score} within [0, 1]");
     }
@@ -326,7 +355,11 @@ fn who_knows_limit_cuts_the_ranked_order() {
 fn who_knows_empty_query_is_the_empty_result() {
     let index = build_index(&[deployed("r1", "atlas", "deploy")]).expect("unique ids");
     assert!(who_knows(&index, "", None, None).expect("valid").is_empty());
-    assert!(who_knows(&index, "   ", None, None).expect("valid").is_empty());
+    assert!(
+        who_knows(&index, "   ", None, None)
+            .expect("valid")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -424,7 +457,10 @@ fn owners_for_scope_kind_gives_the_sorted_owners() {
         rec("r3", "beacon", "agent"),
     ];
     let index = build_index(&records).expect("unique ids");
-    assert_eq!(owners_for_scope_kind(&index, ScopeKind::Project), ["atlas", "cobalt"]);
+    assert_eq!(
+        owners_for_scope_kind(&index, ScopeKind::Project),
+        ["atlas", "cobalt"]
+    );
     assert_eq!(owners_for_scope_kind(&index, ScopeKind::Agent), ["beacon"]);
     assert!(owners_for_scope_kind(&index, ScopeKind::User).is_empty());
     exact_error(

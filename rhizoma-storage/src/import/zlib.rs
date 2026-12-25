@@ -15,7 +15,10 @@ pub(crate) fn inflate_zlib(input: &[u8]) -> Result<Vec<u8>, String> {
     let cmf = input[0];
     let flg = input[1];
     if cmf & 0x0f != 8 {
-        return Err(format!("unsupported zlib compression method {}", cmf & 0x0f));
+        return Err(format!(
+            "unsupported zlib compression method {}",
+            cmf & 0x0f
+        ));
     }
     if ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 {
         return Err("invalid zlib header check bits".to_string());
@@ -51,12 +54,7 @@ pub(crate) fn inflate_zlib(input: &[u8]) -> Result<Vec<u8>, String> {
     if remaining.len() != 4 {
         return Err("zlib trailer is not exactly four bytes".to_string());
     }
-    let expected = u32::from_be_bytes([
-        remaining[0],
-        remaining[1],
-        remaining[2],
-        remaining[3],
-    ]);
+    let expected = u32::from_be_bytes([remaining[0], remaining[1], remaining[2], remaining[3]]);
     let actual = adler32(&output);
     if expected != actual {
         return Err(format!(
@@ -306,7 +304,8 @@ fn read_compressed_block(
             256 => return Ok(()),
             257..=285 => {
                 let index = (symbol - 257) as usize;
-                let length = u32::from(LENGTH_BASE[index]) + reader.read_bits(LENGTH_EXTRA[index])?;
+                let length =
+                    u32::from(LENGTH_BASE[index]) + reader.read_bits(LENGTH_EXTRA[index])?;
                 let distance_symbol = distance_table.decode(reader)? as usize;
                 if distance_symbol >= DIST_BASE.len() {
                     return Err(format!("invalid distance code {distance_symbol}"));
@@ -366,9 +365,15 @@ mod tests {
         let last = damaged.len() - 1;
         damaged[last] ^= 0xff;
         let error = inflate_zlib(&damaged).expect_err("checksum mismatch must fail");
-        assert!(error.contains("checksum mismatch"), "unexpected error: {error}");
+        assert!(
+            error.contains("checksum mismatch"),
+            "unexpected error: {error}"
+        );
 
         let error = inflate_zlib(&[1, 2]).expect_err("short stream must fail");
-        assert!(error.contains("shorter than its header"), "unexpected error: {error}");
+        assert!(
+            error.contains("shorter than its header"),
+            "unexpected error: {error}"
+        );
     }
 }

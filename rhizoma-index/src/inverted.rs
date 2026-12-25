@@ -272,10 +272,7 @@ impl InvertedIndex {
 
     /// The postings of `term`, sorted by `doc_id`; empty for an unknown term.
     pub fn postings(&self, term: &str) -> &[Posting] {
-        self.postings
-            .get(term)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.postings.get(term).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// Exact keyword search with the shipped overlap coefficient.

@@ -65,9 +65,7 @@ pub enum GraphError {
         key: String,
     },
     /// Registering or redefining a type would close a cycle.
-    #[error(
-        "ontology type registration: registering type {key:?} would create a cycle; refusing"
-    )]
+    #[error("ontology type registration: registering type {key:?} would create a cycle; refusing")]
     Cycle {
         /// The type whose registration was refused.
         key: String,

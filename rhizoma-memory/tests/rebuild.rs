@@ -90,7 +90,10 @@ fn rebuild_invokes_every_hook_after_verifying_the_store() {
         .expect("rebuild succeeds");
 
     assert!(report.integrity.is_clean());
-    assert_eq!(report.rebuilt, vec!["keyword".to_string(), "vector".to_string()]);
+    assert_eq!(
+        report.rebuilt,
+        vec!["keyword".to_string(), "vector".to_string()]
+    );
     assert_eq!(report.fingerprint, fixture.engine.content_fingerprint());
     let expected = Seen {
         fingerprint: fixture.engine.content_fingerprint(),
@@ -123,7 +126,10 @@ fn a_failing_hook_names_the_index_and_stops_the_run() {
     match error {
         MemoryError::IndexRebuild { index, reason } => {
             assert_eq!(index, "vector");
-            assert!(reason.contains("corrupt cache"), "unexpected reason: {reason}");
+            assert!(
+                reason.contains("corrupt cache"),
+                "unexpected reason: {reason}"
+            );
         }
         other => panic!("expected IndexRebuild, got {other:?}"),
     }

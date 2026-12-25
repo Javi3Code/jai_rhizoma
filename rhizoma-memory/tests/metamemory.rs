@@ -32,7 +32,13 @@ fn readback_reports_stored_known_unknown_confidence_and_ece() {
         .engine
         .write(
             &ada,
-            record(MemoryKind::Semantic, "rec-semantic", scope.clone(), &ada, ts(1_000)),
+            record(
+                MemoryKind::Semantic,
+                "rec-semantic",
+                scope.clone(),
+                &ada,
+                ts(1_000),
+            ),
         )
         .expect("semantic write");
 
@@ -49,7 +55,10 @@ fn readback_reports_stored_known_unknown_confidence_and_ece() {
         body.unknown = vec!["quantum gravity".to_string()];
         body.calibration_ece = Some(0.25);
     }
-    let meta_one = fixture.engine.write(&ada, meta_one).expect("first metamemory write");
+    let meta_one = fixture
+        .engine
+        .write(&ada, meta_one)
+        .expect("first metamemory write");
 
     let mut meta_two = record(MemoryKind::Metamemory, "rec-meta-2", scope, &ada, ts(1_000));
     meta_two.confidence = 0.9;
@@ -58,14 +67,20 @@ fn readback_reports_stored_known_unknown_confidence_and_ece() {
         body.unknown = vec!["sea turtles".to_string()];
         body.calibration_ece = Some(0.1);
     }
-    let meta_two = fixture.engine.write(&ada, meta_two).expect("second metamemory write");
+    let meta_two = fixture
+        .engine
+        .write(&ada, meta_two)
+        .expect("second metamemory write");
     assert!(meta_two.bi_temporal.record_time > meta_one.bi_temporal.record_time);
 
     let readback = fixture
         .engine
         .metamemory(&ada, &RecordQuery::default())
         .expect("readback succeeds");
-    assert_eq!(readback.known, vec!["cargo".to_string(), "rust".to_string()]);
+    assert_eq!(
+        readback.known,
+        vec!["cargo".to_string(), "rust".to_string()]
+    );
     assert_eq!(
         readback.unknown,
         vec!["quantum gravity".to_string(), "sea turtles".to_string()]
@@ -83,11 +98,7 @@ fn readback_reports_stored_known_unknown_confidence_and_ece() {
     assert_eq!(readback.records_considered, 3);
     assert_eq!(
         readback.provenance,
-        vec![
-            id("rec-meta-1"),
-            id("rec-meta-2"),
-            semantic.id.clone()
-        ]
+        vec![id("rec-meta-1"), id("rec-meta-2"), semantic.id.clone()]
     );
 }
 
@@ -129,7 +140,13 @@ fn readback_ignores_closed_versions() {
     let fixture = Fixture::new();
     let ada = agent("agent:ada");
     let scope = Scope::Private(ada.clone());
-    let mut meta = record(MemoryKind::Metamemory, "rec-closed-meta", scope, &ada, ts(1_000));
+    let mut meta = record(
+        MemoryKind::Metamemory,
+        "rec-closed-meta",
+        scope,
+        &ada,
+        ts(1_000),
+    );
     if let KindBody::Metamemory(body) = &mut meta.body {
         body.known = vec!["retired topic".to_string()];
         body.calibration_ece = Some(0.4);

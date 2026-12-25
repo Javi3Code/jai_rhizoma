@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{SyncError, SyncResult};
-use crate::register::{validate_field_value, FieldName};
-use crate::tags::{validate_tag, TagElementId};
+use crate::register::{FieldName, validate_field_value};
+use crate::tags::{TagElementId, validate_tag};
 use crate::version::{OpStamp, VersionVector};
 
 /// One operation payload: the sync delta applied idempotently by a replica.
@@ -161,11 +161,9 @@ impl OpLog {
         entry.validate()?;
         let entry_counter = entry.stamp.counter;
         let entry_actor = entry.stamp.actor.clone();
-        match self
-            .entries
-            .binary_search_by(|probe| {
-                (probe.stamp.counter, &probe.stamp.actor).cmp(&(entry_counter, &entry_actor))
-            }) {
+        match self.entries.binary_search_by(|probe| {
+            (probe.stamp.counter, &probe.stamp.actor).cmp(&(entry_counter, &entry_actor))
+        }) {
             Ok(index) => {
                 if self.entries[index] == entry {
                     Ok(false)

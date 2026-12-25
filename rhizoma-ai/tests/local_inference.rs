@@ -17,16 +17,16 @@ use std::time::{Duration, Instant};
 
 use common::{MockServer, Reply};
 use rhizoma_ai::local_inference::{
-    DEFAULT_LOCAL_EMBED_MODEL, DEFAULT_LOCAL_RERANK_MODEL, GPU_DETECTION_STATUS, GPU_OPT_IN_EMBED_MODEL,
-    GpuDetection, LOCAL_ARTIFACT_SIZE_UNKNOWN, LOCAL_INFERENCE_NAME, LOCAL_MODEL_SOURCE,
-    LocalInferenceConfig, LocalInferenceProvider, ModelPlacement, TierResolution,
-    known_local_models, local_model_spec, resolve_tier,
+    DEFAULT_LOCAL_EMBED_MODEL, DEFAULT_LOCAL_RERANK_MODEL, GPU_DETECTION_STATUS,
+    GPU_OPT_IN_EMBED_MODEL, GpuDetection, LOCAL_ARTIFACT_SIZE_UNKNOWN, LOCAL_INFERENCE_NAME,
+    LOCAL_MODEL_SOURCE, LocalInferenceConfig, LocalInferenceProvider, ModelPlacement,
+    TierResolution, known_local_models, local_model_spec, resolve_tier,
 };
 use rhizoma_ai::{
     AUTOMATIC_DOWNLOADS, Capabilities, CapabilityKind, ConsentRecord, ConsentRegistry,
     EmbedRequest, Embedder, LocalHashEmbedder, LoopbackProvider, MODEL_DIGEST_EMBED_CPU,
     MODEL_DIGEST_EMBED_GPU, MODEL_DIGEST_RERANK_CPU, PassthroughReranker, ProviderConfig,
-    ProviderError, ProviderKind, Reranker, RerankRequest,
+    ProviderError, ProviderKind, RerankRequest, Reranker,
 };
 use rhizoma_domain::DegradedReason;
 
@@ -70,7 +70,9 @@ fn local_provider(
 }
 
 fn embed_reply() -> Reply {
-    Reply::ok_json(r#"{"data":[{"index":0,"embedding":[0.5,0.5]},{"index":1,"embedding":[1.0,0.0]}]}"#)
+    Reply::ok_json(
+        r#"{"data":[{"index":0,"embedding":[0.5,0.5]},{"index":1,"embedding":[1.0,0.0]}]}"#,
+    )
 }
 
 fn rerank_reply() -> Reply {
@@ -99,7 +101,11 @@ fn assert_embedder_conforms(embedder: &dyn Embedder, texts: &[String]) {
     let embeddings = embedder
         .embed(&EmbedRequest::documents(texts))
         .expect("the tier answers the contract");
-    assert_eq!(embeddings.len(), texts.len(), "one vector per input, in order");
+    assert_eq!(
+        embeddings.len(),
+        texts.len(),
+        "one vector per input, in order"
+    );
     let dim = embeddings[0].dim();
     assert!(dim > 0, "an embedding is never empty");
     for embedding in &embeddings {
@@ -129,7 +135,11 @@ fn assert_reranker_conforms(reranker: &dyn Reranker, documents: &[String]) {
     let mut indices: Vec<usize> = scores.iter().map(|score| score.index).collect();
     indices.sort_unstable();
     indices.dedup();
-    assert_eq!(indices.len(), documents.len(), "indices are unique and in range");
+    assert_eq!(
+        indices.len(),
+        documents.len(),
+        "indices are unique and in range"
+    );
     assert!(
         scores.iter().all(|score| score.score.is_finite()),
         "every score is finite"
@@ -138,8 +148,12 @@ fn assert_reranker_conforms(reranker: &dyn Reranker, documents: &[String]) {
 
 #[test]
 fn the_deterministic_loopback_and_local_tiers_share_one_trait_contract() {
-    let texts: Vec<String> = ["servidor local", "receta de paella"].map(String::from).to_vec();
-    let documents: Vec<String> = ["un documento", "otro documento"].map(String::from).to_vec();
+    let texts: Vec<String> = ["servidor local", "receta de paella"]
+        .map(String::from)
+        .to_vec();
+    let documents: Vec<String> = ["un documento", "otro documento"]
+        .map(String::from)
+        .to_vec();
 
     // Tier Deterministic.
     assert_eq!(LocalHashEmbedder::new().kind(), ProviderKind::Deterministic);
@@ -242,7 +256,10 @@ fn nothing_is_downloaded_and_no_request_leaves_the_client_without_a_grant() {
         ConsentRegistry::new(),
     )
     .expect("the shipped config resolves; consent is a runtime gate");
-    assert!(!provider.is_available(), "an unconsented model is not usable");
+    assert!(
+        !provider.is_available(),
+        "an unconsented model is not usable"
+    );
 
     let error = provider
         .embed(&EmbedRequest::documents(&["uno".to_string()]))
@@ -259,7 +276,9 @@ fn nothing_is_downloaded_and_no_request_leaves_the_client_without_a_grant() {
         .rerank(&RerankRequest::new("q", vec!["uno".to_string()]))
         .expect_err("an unconsented reranker is never called");
     assert!(
-        rerank_error.to_string().contains("requires explicit consent"),
+        rerank_error
+            .to_string()
+            .contains("requires explicit consent"),
         "got: {rerank_error}"
     );
     assert_eq!(server.request_count(), 0);
@@ -307,7 +326,9 @@ fn a_grant_cannot_widen_the_recorded_manifest_table() {
         "the refused model is named: {error}"
     );
     assert!(
-        error.to_string().contains("nothing is downloaded implicitly"),
+        error
+            .to_string()
+            .contains("nothing is downloaded implicitly"),
         "the refusal states the no-download rule: {error}"
     );
     assert_eq!(server.request_count(), 0);
@@ -318,25 +339,40 @@ fn the_shipped_manifests_record_digests_and_a_cpu_first_placement() {
     let models = known_local_models();
     assert_eq!(models.len(), 3, "two CPU-first models and one GPU opt-in");
 
-    let embed = local_model_spec(DEFAULT_LOCAL_EMBED_MODEL, rhizoma_ai::ModelCapability::Embedding)
-        .expect("the CPU-first embedder is recorded");
+    let embed = local_model_spec(
+        DEFAULT_LOCAL_EMBED_MODEL,
+        rhizoma_ai::ModelCapability::Embedding,
+    )
+    .expect("the CPU-first embedder is recorded");
     assert_eq!(embed.placement, ModelPlacement::CpuFirst);
     assert_eq!(embed.manifest.digest, MODEL_DIGEST_EMBED_CPU);
     assert_eq!(embed.manifest.source, LOCAL_MODEL_SOURCE);
-    assert_eq!(embed.manifest.capability, rhizoma_ai::ModelCapability::Embedding);
+    assert_eq!(
+        embed.manifest.capability,
+        rhizoma_ai::ModelCapability::Embedding
+    );
 
-    let rerank = local_model_spec(DEFAULT_LOCAL_RERANK_MODEL, rhizoma_ai::ModelCapability::Rerank)
-        .expect("the CPU-first reranker is recorded");
+    let rerank = local_model_spec(
+        DEFAULT_LOCAL_RERANK_MODEL,
+        rhizoma_ai::ModelCapability::Rerank,
+    )
+    .expect("the CPU-first reranker is recorded");
     assert_eq!(rerank.placement, ModelPlacement::CpuFirst);
     assert_eq!(rerank.manifest.digest, MODEL_DIGEST_RERANK_CPU);
 
-    let gpu = local_model_spec(GPU_OPT_IN_EMBED_MODEL, rhizoma_ai::ModelCapability::Embedding)
-        .expect("the opt-in embedder is recorded");
+    let gpu = local_model_spec(
+        GPU_OPT_IN_EMBED_MODEL,
+        rhizoma_ai::ModelCapability::Embedding,
+    )
+    .expect("the opt-in embedder is recorded");
     assert_eq!(gpu.placement, ModelPlacement::GpuOptIn);
     assert_eq!(gpu.manifest.digest, MODEL_DIGEST_EMBED_GPU);
 
     for spec in models {
-        assert!(!spec.manifest.digest.is_empty(), "a digest is always recorded");
+        assert!(
+            !spec.manifest.digest.is_empty(),
+            "a digest is always recorded"
+        );
         assert!(spec.manifest.digest.starts_with("sha256:"));
         assert_eq!(
             spec.manifest.size_bytes, LOCAL_ARTIFACT_SIZE_UNKNOWN,
@@ -348,7 +384,11 @@ fn the_shipped_manifests_record_digests_and_a_cpu_first_placement() {
     assert_eq!(ModelPlacement::GpuOptIn.as_str(), "gpu_opt_in");
     assert!(local_model_spec("not-a-model", rhizoma_ai::ModelCapability::Embedding).is_none());
     assert!(
-        local_model_spec(DEFAULT_LOCAL_EMBED_MODEL, rhizoma_ai::ModelCapability::Rerank).is_none(),
+        local_model_spec(
+            DEFAULT_LOCAL_EMBED_MODEL,
+            rhizoma_ai::ModelCapability::Rerank
+        )
+        .is_none(),
         "a model serves only the capability it was recorded for"
     );
 }
@@ -419,7 +459,11 @@ fn a_stalled_local_proxy_times_out_within_the_budget_and_degrades() {
     let degradation = degradation.expect("a stalled call reports a closed reason");
     assert_eq!(degradation.reason, DegradedReason::ProviderError);
     assert_eq!(degradation.capability, CapabilityKind::Embed);
-    assert!(degradation.detail.contains("timed out"), "got: {}", degradation.detail);
+    assert!(
+        degradation.detail.contains("timed out"),
+        "got: {}",
+        degradation.detail
+    );
 
     // The deterministic floor answered instead: the exact hashing embeddings.
     let floor = LocalHashEmbedder::new()
@@ -445,7 +489,11 @@ fn a_batch_over_the_budget_is_refused_with_the_budget_reason_and_degrades() {
     assert_eq!(error.capability(), CapabilityKind::Embed);
     assert_eq!(error.degraded_reason(), DegradedReason::LlmBudgetExhausted);
     assert!(error.to_string().contains("budget"), "got: {error}");
-    assert_eq!(server.request_count(), 0, "an over-budget call makes no request");
+    assert_eq!(
+        server.request_count(),
+        0,
+        "an over-budget call makes no request"
+    );
 
     let (embeddings, degradation) = provider.embed_or_floor(&EmbedRequest::documents(&texts));
     let degradation = degradation.expect("the budget refusal is reported");
@@ -457,7 +505,10 @@ fn a_batch_over_the_budget_is_refused_with_the_budget_reason_and_degrades() {
         .rerank(&RerankRequest::new("q", documents))
         .expect_err("an over-budget document list is refused");
     assert_eq!(rerank_error.capability(), CapabilityKind::Rerank);
-    assert_eq!(rerank_error.degraded_reason(), DegradedReason::LlmBudgetExhausted);
+    assert_eq!(
+        rerank_error.degraded_reason(),
+        DegradedReason::LlmBudgetExhausted
+    );
     assert_eq!(server.request_count(), 0);
 }
 
@@ -476,7 +527,11 @@ fn a_failing_local_proxy_degrades_to_the_deterministic_floor() {
     let degradation = degradation.expect("a failing call reports a closed reason");
     assert_eq!(degradation.reason, DegradedReason::ProviderError);
     assert_eq!(degradation.capability, CapabilityKind::Embed);
-    assert!(degradation.detail.contains("500"), "got: {}", degradation.detail);
+    assert!(
+        degradation.detail.contains("500"),
+        "got: {}",
+        degradation.detail
+    );
     assert_eq!(
         embeddings,
         LocalHashEmbedder::new()
@@ -494,7 +549,8 @@ fn an_unconsented_local_model_degrades_to_the_deterministic_floor() {
     .expect("the shipped config resolves");
 
     let documents: Vec<String> = ["uno", "dos"].map(String::from).to_vec();
-    let (scores, degradation) = provider.rerank_or_floor(&RerankRequest::new("q", documents.clone()));
+    let (scores, degradation) =
+        provider.rerank_or_floor(&RerankRequest::new("q", documents.clone()));
     let degradation = degradation.expect("an unconsented model reports a closed reason");
     assert_eq!(degradation.reason, DegradedReason::ProviderError);
     assert_eq!(
@@ -557,7 +613,10 @@ fn resolve_tier_never_fails_hard_and_names_the_closed_reason() {
         granted_registry(),
     ) {
         TierResolution::Local(provider) => {
-            assert_eq!(Embedder::kind(provider.as_ref()), ProviderKind::LocalInProcess);
+            assert_eq!(
+                Embedder::kind(provider.as_ref()),
+                ProviderKind::LocalInProcess
+            );
             assert!(provider.is_available());
         }
         TierResolution::Deterministic(degradation) => {

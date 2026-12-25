@@ -2,9 +2,7 @@ mod common;
 
 use common::{agent, id, record, ts};
 use rhizoma_storage::{Store as CanonicalStore, StoreConfig};
-use rhizoma_sync::{
-    FieldName, OpLog, OpPayload, OpStamp, Replica, VersionVector,
-};
+use rhizoma_sync::{FieldName, OpLog, OpPayload, OpStamp, Replica, VersionVector};
 use tempfile::tempdir;
 
 fn entry(actor: &str, counter: u64, at_ms: i64, value: &str) -> rhizoma_sync::oplog::OpEntry {
@@ -89,7 +87,9 @@ fn malformed_op_log_encodings_are_typed_errors_never_panics() {
         let error = OpLog::import_json(raw).expect_err("malformed op log must be refused");
         let message = error.to_string();
         assert!(
-            message.contains("op log") || message.contains("payload") || message.contains("serialization"),
+            message.contains("op log")
+                || message.contains("payload")
+                || message.contains("serialization"),
             "error must name the defect, got {message}"
         );
     }
@@ -104,7 +104,9 @@ fn malformed_op_log_encodings_are_typed_errors_never_panics() {
 fn invalid_remote_payload_is_refused_before_any_state_mutation() {
     let mut replica = Replica::new(agent("agent:a"));
     let rec = id("rec-1");
-    replica.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
+    replica
+        .create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
     let state_before = replica.state().clone();
     let log_before = replica.export_oplog_json().unwrap();
 
@@ -119,11 +121,13 @@ fn invalid_remote_payload_is_refused_before_any_state_mutation() {
     let bad_tag = "[{\"stamp\":{\"actor\":\"agent:bad\",\"counter\":1,\"at\":1010},\"seen\":{},\"payload\":{\"op\":\"remove_tag\",\"record_id\":\"rec-1\",\"tag\":\"t0\",\"observed\":[]}}]";
     assert!(replica.import_oplog_json(bad_tag).is_err());
     assert_eq!(replica.state(), &state_before);
-    assert!(replica
-        .remove_tag(&rec, "ghost", ts(1_020))
-        .unwrap_err()
-        .to_string()
-        .contains("ghost"));
+    assert!(
+        replica
+            .remove_tag(&rec, "ghost", ts(1_020))
+            .unwrap_err()
+            .to_string()
+            .contains("ghost")
+    );
     assert_eq!(replica.state(), &state_before);
 }
 
@@ -151,7 +155,8 @@ fn delta_since_checkpoint_excludes_covered_entries() {
 fn compaction_at_version_vector_checkpoints_is_bounded_and_keeps_state() {
     let mut ra = Replica::new(agent("agent:a"));
     let rec = id("rec-1");
-    ra.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
+    ra.create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
     ra.add_tag(&rec, "t0", ts(1_001)).unwrap();
 
     for round in 0..10u64 {
@@ -168,7 +173,10 @@ fn compaction_at_version_vector_checkpoints_is_bounded_and_keeps_state() {
         let checkpoint = ra.state().version.clone();
         let before = ra.oplog().len();
         let report = ra.checkpoint();
-        assert_eq!(report.removed, before, "checkpoint covers every applied entry");
+        assert_eq!(
+            report.removed, before,
+            "checkpoint covers every applied entry"
+        );
         assert_eq!(report.retained, 0);
         assert_eq!(ra.oplog().len(), 0, "op log stays bounded after checkpoint");
         let _ = checkpoint;
@@ -180,7 +188,13 @@ fn compaction_at_version_vector_checkpoints_is_bounded_and_keeps_state() {
         materialized.tags.contains("t0"),
         "state survives complete op-log compaction"
     );
-    ra.set_field(&rec, FieldName::Content, serde_json::json!("after"), ts(9_000)).unwrap();
+    ra.set_field(
+        &rec,
+        FieldName::Content,
+        serde_json::json!("after"),
+        ts(9_000),
+    )
+    .unwrap();
     assert_eq!(ra.oplog().len(), 1, "only post-checkpoint ops are retained");
 }
 
@@ -212,18 +226,37 @@ fn persisted_oplog_compaction_prunes_rows_and_reload_keeps_merged_state() {
     .unwrap();
     let mut rb = Replica::new(agent("agent:b"));
     let rec = id("rec-1");
-    ra.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
-    rb.import_oplog_json(&ra.export_oplog_json().unwrap()).unwrap();
-    ra.set_field(&rec, FieldName::Content, serde_json::json!("A-edit"), ts(1_010)).unwrap();
-    rb.set_field(&rec, FieldName::Content, serde_json::json!("B-edit"), ts(1_011)).unwrap();
-    ra.import_oplog_json(&rb.export_oplog_json().unwrap()).unwrap();
+    ra.create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
+    rb.import_oplog_json(&ra.export_oplog_json().unwrap())
+        .unwrap();
+    ra.set_field(
+        &rec,
+        FieldName::Content,
+        serde_json::json!("A-edit"),
+        ts(1_010),
+    )
+    .unwrap();
+    rb.set_field(
+        &rec,
+        FieldName::Content,
+        serde_json::json!("B-edit"),
+        ts(1_011),
+    )
+    .unwrap();
+    ra.import_oplog_json(&rb.export_oplog_json().unwrap())
+        .unwrap();
     let store_len = ra.store().unwrap().oplog_len().unwrap();
     assert_eq!(store_len, ra.oplog().len(), "every applied op is persisted");
 
     let report = ra.compact_store().unwrap();
     assert_eq!(report.retained, 0);
     assert_eq!(ra.store().unwrap().oplog_len().unwrap(), 0, "rows pruned");
-    assert_eq!(ra.conflicts_for(&rec).len(), 1, "conflicts survive compaction");
+    assert_eq!(
+        ra.conflicts_for(&rec).len(),
+        1,
+        "conflicts survive compaction"
+    );
     assert_eq!(ra.state().records.len(), 1, "records survive compaction");
     let expected_state = ra.state().clone();
     let expected_conflicts = ra.conflicts();
@@ -235,7 +268,11 @@ fn persisted_oplog_compaction_prunes_rows_and_reload_keeps_merged_state() {
         CanonicalStore::open(&path, StoreConfig::default()).unwrap(),
     )
     .unwrap();
-    assert_eq!(reloaded.state(), &expected_state, "checkpoint snapshot restores state");
+    assert_eq!(
+        reloaded.state(),
+        &expected_state,
+        "checkpoint snapshot restores state"
+    );
     assert_eq!(reloaded.conflicts(), expected_conflicts);
     assert_eq!(reloaded.materialize(&rec).unwrap(), expected_record);
 }

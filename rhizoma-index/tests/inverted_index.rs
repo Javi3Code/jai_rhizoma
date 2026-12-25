@@ -60,7 +60,12 @@ fn snapshot(index: &InvertedIndex) -> Vec<(String, Vec<Posting>)> {
 #[test]
 fn build_indexes_terms_postings_with_frequencies_and_positions() {
     let records = vec![
-        record("doc-1", "the quick brown fox jumps over the quick", &["Rust"], 100),
+        record(
+            "doc-1",
+            "the quick brown fox jumps over the quick",
+            &["Rust"],
+            100,
+        ),
         record("doc-2", "quick study", &["Memory"], 200),
     ];
     let index = InvertedIndex::build(&records);
@@ -272,7 +277,10 @@ fn exact_keyword_parity_with_exhaustive_scan_for_every_top_k() {
         expected.sort();
         assert_eq!(full, expected, "query `{query}` full ranking drifted");
 
-        assert_eq!(index.search_exact_keyword(query, Some(0)), Vec::<ScoredHit>::new());
+        assert_eq!(
+            index.search_exact_keyword(query, Some(0)),
+            Vec::<ScoredHit>::new()
+        );
         for top_k in 1..=records.len() + 1 {
             let partial = index.search_exact_keyword(query, Some(top_k));
             let cut = top_k.min(full.len());
@@ -304,10 +312,16 @@ fn search_declines_substrings_and_zero_overlap_queries() {
     };
 
     assert_eq!(hit_ids("cat"), vec!["doc-cat"]);
-    assert!(hit_ids("cate").is_empty(), "a substring of `category` must not match");
+    assert!(
+        hit_ids("cate").is_empty(),
+        "a substring of `category` must not match"
+    );
     assert_eq!(hit_ids("category"), vec!["doc-category"]);
     assert_eq!(hit_ids("concatenate"), vec!["doc-concat"]);
-    assert!(hit_ids("rust").is_empty(), "a substring of the tag `rustic` must not match");
+    assert!(
+        hit_ids("rust").is_empty(),
+        "a substring of the tag `rustic` must not match"
+    );
     assert_eq!(hit_ids("rustic"), vec!["doc-tag"]);
     assert!(hit_ids("").is_empty());
     assert!(hit_ids("!!! ...").is_empty());

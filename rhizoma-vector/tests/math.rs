@@ -26,7 +26,10 @@ fn cosine_similarity_matches_known_values() {
     assert_eq!(cosine_similarity(&[1.0, 0.0], &[0.0, 5.0]).unwrap(), 0.0);
     assert_eq!(cosine_similarity(&[1.0, 0.0], &[-3.0, 0.0]).unwrap(), -1.0);
     let parallel = cosine_similarity(&[1.0, 2.0], &[2.0, 4.0]).unwrap();
-    assert!((parallel - 1.0).abs() < 1e-6, "parallel cosine was {parallel}");
+    assert!(
+        (parallel - 1.0).abs() < 1e-6,
+        "parallel cosine was {parallel}"
+    );
     let diagonal = cosine_similarity(&[1.0, 1.0], &[1.0, 0.0]).unwrap();
     assert!(
         (diagonal - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6,

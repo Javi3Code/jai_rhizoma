@@ -135,7 +135,9 @@ fn read_stored_version(conn: &Connection) -> IndexResult<Option<u32>> {
             |row| row.get(0),
         )
         .optional()?;
-    Ok(stored.as_deref().and_then(|value| value.parse::<u32>().ok()))
+    Ok(stored
+        .as_deref()
+        .and_then(|value| value.parse::<u32>().ok()))
 }
 
 /// Migrates a pre-v3 derived layout to the current tokenizer.
@@ -305,9 +307,8 @@ pub fn rebuild_from(conn: &Connection, records: &[MemoryRecord]) -> IndexResult<
         let mut select_rowid = conn.prepare(&format!(
             "SELECT fts_rowid FROM {FTS_ID_MAP_TABLE} WHERE record_id = ?1"
         ))?;
-        let mut delete_rowid = conn.prepare(&format!(
-            "DELETE FROM {FTS_TABLE} WHERE rowid = ?1"
-        ))?;
+        let mut delete_rowid =
+            conn.prepare(&format!("DELETE FROM {FTS_TABLE} WHERE rowid = ?1"))?;
         let mut insert_map = conn.prepare(&format!(
             "INSERT INTO {FTS_ID_MAP_TABLE} (record_id, fts_rowid) VALUES (?1, ?2)"
         ))?;
@@ -381,9 +382,8 @@ pub fn verify_index(conn: &Connection, records: &[MemoryRecord]) -> IndexResult<
     let mut rows: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut indexed = 0usize;
     {
-        let mut statement = conn.prepare(&format!(
-            "SELECT record_id, fingerprint FROM {FTS_TABLE}"
-        ))?;
+        let mut statement =
+            conn.prepare(&format!("SELECT record_id, fingerprint FROM {FTS_TABLE}"))?;
         let mapped = statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
@@ -451,9 +451,7 @@ fn write_projection(
                 |row| row.get(0),
             )?;
             conn.execute(
-                &format!(
-                    "INSERT INTO {FTS_ID_MAP_TABLE} (record_id, fts_rowid) VALUES (?1, ?2)"
-                ),
+                &format!("INSERT INTO {FTS_ID_MAP_TABLE} (record_id, fts_rowid) VALUES (?1, ?2)"),
                 params![record_id, next],
             )?;
             next

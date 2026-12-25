@@ -16,7 +16,7 @@
 use crate::error::{ProviderError, ProviderResult};
 use crate::provider::{
     Completer, Completion, CompletionRequest, EmbedRequest, Embedder, Entity, EntityExtractor,
-    ExtractionRequest, Reranker, RerankRequest,
+    ExtractionRequest, RerankRequest, Reranker,
 };
 use crate::types::{Embedding, ProviderKind, RerankScore};
 

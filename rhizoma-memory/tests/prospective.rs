@@ -70,11 +70,18 @@ fn vocabularies_are_closed_and_documented() {
     assert_eq!(IntentionStatus::Done.as_str(), "done");
     assert_eq!(IntentionStatus::Cancelled.as_str(), "cancelled");
     assert_eq!(TriggerKind::parse("at").expect("parses"), TriggerKind::At);
-    assert_eq!(TriggerKind::parse("event").expect("parses"), TriggerKind::Event);
+    assert_eq!(
+        TriggerKind::parse("event").expect("parses"),
+        TriggerKind::Event
+    );
     // The minimal valid intention of each kind and status.
     assert_eq!(at("a", NOW).trigger_kind(), TriggerKind::At);
     assert_eq!(on_event("e", "ev").trigger_kind(), TriggerKind::Event);
-    for status in [IntentionStatus::Pending, IntentionStatus::Done, IntentionStatus::Cancelled] {
+    for status in [
+        IntentionStatus::Pending,
+        IntentionStatus::Done,
+        IntentionStatus::Cancelled,
+    ] {
         let completed = matches!(status, IntentionStatus::Done).then_some(NOW);
         let built = with_status(at("i", NOW), status, completed);
         assert_eq!(built.status(), status);
@@ -284,12 +291,18 @@ fn now_must_be_a_timezone_aware_iso8601_instant() {
 #[test]
 fn z_suffix_instant_is_accepted_and_compares_as_utc() {
     let exact = at("z", "2026-07-15T00:00:00Z");
-    assert_eq!(ids(&due_intentions(&[exact], NOW).expect("valid now")), ["z"]);
+    assert_eq!(
+        ids(&due_intentions(&[exact], NOW).expect("valid now")),
+        ["z"]
+    );
     let late = at("l", "2026-07-15T00:00:01Z");
     assert!(due_intentions(&[late], NOW).expect("valid now").is_empty());
     // A mixed offset form is the same instant: 02:00+02:00 == 00:00Z.
     let offset = at("o", "2026-07-15T02:00:00+02:00");
-    assert_eq!(ids(&due_intentions(&[offset], NOW).expect("valid now")), ["o"]);
+    assert_eq!(
+        ids(&due_intentions(&[offset], NOW).expect("valid now")),
+        ["o"]
+    );
 }
 
 // --- due_intentions: the time surface -------------------------------------------
@@ -306,11 +319,7 @@ fn due_intentions_boundary_is_inclusive() {
 #[test]
 fn due_intentions_excludes_event_triggers_and_non_pending() {
     let event = on_event("ev", "e");
-    let done = with_status(
-        at("done", PAST),
-        IntentionStatus::Done,
-        Some(PAST),
-    );
+    let done = with_status(at("done", PAST), IntentionStatus::Done, Some(PAST));
     let cancelled = with_status(at("cancelled", PAST), IntentionStatus::Cancelled, None);
     assert!(
         due_intentions(&[event, done, cancelled], NOW)
@@ -347,9 +356,12 @@ fn trigger_event_matches_exactly_and_only_pending() {
         Some(PAST),
     );
     let at_kind = at("a", PAST);
-    let result =
-        trigger_event(&[matching, other, done_event, at_kind], "deploy-freeze", NOW)
-            .expect("valid now");
+    let result = trigger_event(
+        &[matching, other, done_event, at_kind],
+        "deploy-freeze",
+        NOW,
+    )
+    .expect("valid now");
     assert_eq!(ids(&result), ["m"]);
 }
 
@@ -468,8 +480,7 @@ fn cancel_intention_refuses_a_done_intention() {
 fn curation_keeps_the_position_of_the_curated_intention() {
     let first = at("a", PAST);
     let second = at("b", FUTURE);
-    let result =
-        complete_intention(&[first.clone(), second.clone()], "b", NOW).expect("completes");
+    let result = complete_intention(&[first.clone(), second.clone()], "b", NOW).expect("completes");
     assert_eq!(ids(&result), ["a", "b"]);
     assert_eq!(result[0], first);
     assert_eq!(result[1].status(), IntentionStatus::Done);
@@ -559,7 +570,10 @@ fn the_container_curates_explicitly_and_refuses_duplicate_ids() {
     assert_eq!(completed.intentions()[0].status(), IntentionStatus::Done);
     assert_eq!(mem.intentions()[0].status(), IntentionStatus::Pending);
     let cancelled = mem.cancel("b", NOW).expect("cancels");
-    assert_eq!(cancelled.intentions()[1].status(), IntentionStatus::Cancelled);
+    assert_eq!(
+        cancelled.intentions()[1].status(),
+        IntentionStatus::Cancelled
+    );
 
     // The query surface delegates to the pure functions.
     assert_eq!(
@@ -569,9 +583,7 @@ fn the_container_curates_explicitly_and_refuses_duplicate_ids() {
     assert!(mem.triggered("e", NOW).expect("valid now").is_empty());
     assert_eq!(
         mem.pending().expect("lists").len(),
-        pending_intentions(mem.intentions())
-            .expect("lists")
-            .len()
+        pending_intentions(mem.intentions()).expect("lists").len()
     );
     assert_eq!(ids(&mem.upcoming(NOW).expect("valid now")), ["b"]);
 }

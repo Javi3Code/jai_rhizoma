@@ -40,8 +40,10 @@ fn derived_dump(conn: &Connection) -> Vec<(String, String, String, i64, i64)> {
 }
 
 fn row_count(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COUNT(*) FROM derived_fts_records", [], |row| row.get(0))
-        .expect("count derived rows")
+    conn.query_row("SELECT COUNT(*) FROM derived_fts_records", [], |row| {
+        row.get(0)
+    })
+    .expect("count derived rows")
 }
 
 fn search_ids(conn: &Connection, query: &str) -> Vec<String> {
@@ -111,7 +113,10 @@ fn index_and_search_bm25_rank_by_bm25_then_recency_then_id() {
 
     let vector_hits = search_bm25(&conn, "vector", None).expect("query succeeds");
     assert_eq!(
-        vector_hits.iter().map(|hit| hit.doc_id.as_str()).collect::<Vec<_>>(),
+        vector_hits
+            .iter()
+            .map(|hit| hit.doc_id.as_str())
+            .collect::<Vec<_>>(),
         vec!["doc-c", "doc-b"]
     );
     assert!(vector_hits[0].score > vector_hits[1].score);
@@ -136,7 +141,10 @@ fn fts5_bm25_tie_break_is_deterministic() {
     ];
     let other_conn = conn();
     rebuild_from(&other_conn, &recent).expect("rebuild derived index");
-    assert_eq!(search_ids(&other_conn, "shared"), vec!["doc-new", "doc-old"]);
+    assert_eq!(
+        search_ids(&other_conn, "shared"),
+        vec!["doc-new", "doc-old"]
+    );
 }
 
 #[test]
@@ -159,7 +167,9 @@ fn fts5_search_uses_match_tokenizes_queries_and_declines_substrings() {
     // FTS5 syntax characters in user input are tokenized, never executed as operators.
     let hits = search_bm25(&conn, "\"category\" OR * NEAR(", None).expect("query must not fail");
     assert_eq!(
-        hits.iter().map(|hit| hit.doc_id.as_str()).collect::<Vec<_>>(),
+        hits.iter()
+            .map(|hit| hit.doc_id.as_str())
+            .collect::<Vec<_>>(),
         vec!["doc-long"]
     );
 }
@@ -189,7 +199,11 @@ fn index_record_replaces_existing_rows_and_tags_are_searchable() {
         vec!["doc-x"],
         "content token must match"
     );
-    assert_eq!(search_ids(&conn, "rust"), vec!["doc-x"], "tag token must match");
+    assert_eq!(
+        search_ids(&conn, "rust"),
+        vec!["doc-x"],
+        "tag token must match"
+    );
 
     let second = record("doc-x", "beta", &["Memory"], 200);
     index_record(&conn, &second).expect("re-index record");
@@ -266,8 +280,11 @@ fn verify_index_reports_clean_missing_extra_and_mismatched_records() {
     index_record(&conn, &beta_stale).expect("index stale beta");
     index_record(&conn, &ghost).expect("index ghost");
 
-    let report = verify_index(&conn, &[alpha.clone(), beta_canonical.clone(), gamma.clone()])
-        .expect("verify");
+    let report = verify_index(
+        &conn,
+        &[alpha.clone(), beta_canonical.clone(), gamma.clone()],
+    )
+    .expect("verify");
     assert_eq!(report.indexed, 3);
     assert_eq!(report.missing, vec!["doc-c".to_string()]);
     assert_eq!(report.extra, vec!["ghost".to_string()]);
@@ -310,7 +327,11 @@ fn verify_and_search_do_not_create_derived_tables() {
             mismatches: Vec::new(),
         }
     );
-    assert!(search_bm25(&conn, "alpha", None).expect("search without tables").is_empty());
+    assert!(
+        search_bm25(&conn, "alpha", None)
+            .expect("search without tables")
+            .is_empty()
+    );
 
     let tables: i64 = conn
         .query_row(
@@ -337,7 +358,11 @@ fn remove_and_rebuild_do_not_scan_per_row_on_large_corpus() {
         .collect();
     rebuild_from(&conn, &records).expect("initial rebuild");
     assert_eq!(row_count(&conn), 5_000);
-    assert!(verify_index(&conn, &records).expect("verify initial").is_clean());
+    assert!(
+        verify_index(&conn, &records)
+            .expect("verify initial")
+            .is_clean()
+    );
 
     let start = std::time::Instant::now();
     for rec in &records {
@@ -516,7 +541,12 @@ fn reference_rows(records: &[MemoryRecord]) -> (Vec<DerivedRow>, Vec<(String, i6
 fn fts5_underscore_identifier_does_not_match_split_terms() {
     let conn = conn();
     let records = vec![
-        record("doc-joined", "definida en NAN_API_KEY del proyecto", &[], 100),
+        record(
+            "doc-joined",
+            "definida en NAN_API_KEY del proyecto",
+            &[],
+            100,
+        ),
         record("doc-split", "nan api key son tres palabras", &[], 200),
     ];
     rebuild_from(&conn, &records).expect("rebuild derived index");
@@ -568,7 +598,11 @@ fn fts5_underscore_phrase_matches_in_memory_exact_index() {
             "query `{query}` diverged between FTS5 and the in-memory exact index"
         );
     }
-    assert!(verify_index(&fts_conn, &records).expect("verify").is_clean());
+    assert!(
+        verify_index(&fts_conn, &records)
+            .expect("verify")
+            .is_clean()
+    );
 
     let rebuilt = conn();
     ensure_fts5_schema(&rebuilt).expect("schema");
@@ -585,7 +619,12 @@ fn fts5_underscore_phrase_matches_in_memory_exact_index() {
 #[test]
 fn ensure_fts5_schema_migrates_a_v2_layout_to_the_underscore_tokenizer() {
     let records = vec![
-        record("doc-joined", "definida en NAN_API_KEY del proyecto", &[], 100),
+        record(
+            "doc-joined",
+            "definida en NAN_API_KEY del proyecto",
+            &[],
+            100,
+        ),
         record("doc-split", "nan api key son tres palabras", &[], 200),
     ];
     let (rows, mappings) = reference_rows(&records);
@@ -608,7 +647,11 @@ fn ensure_fts5_schema_migrates_a_v2_layout_to_the_underscore_tokenizer() {
         "migration must record that canonical projections may need a rebuild"
     );
     assert_eq!(read_id_map(&legacy), mappings, "id map must be preserved");
-    assert_eq!(read_derived_rows(&legacy), rows, "derived rows must be preserved");
+    assert_eq!(
+        read_derived_rows(&legacy),
+        rows,
+        "derived rows must be preserved"
+    );
     assert!(verify_index(&legacy, &records).expect("verify").is_clean());
     assert_eq!(search_ids(&legacy, "nan_api_key"), vec!["doc-joined"]);
 
@@ -632,15 +675,27 @@ fn ensure_fts5_schema_migrates_a_v2_layout_to_the_underscore_tokenizer() {
 
     // A full rebuild from canonical records clears the rebuild requirement.
     rebuild_from(&legacy, &records).expect("rebuild from canonical records");
-    assert_eq!(meta_value(&legacy, "rebuild_required").as_deref(), Some("false"));
-    assert!(verify_index(&legacy, &records).expect("verify after rebuild").is_clean());
+    assert_eq!(
+        meta_value(&legacy, "rebuild_required").as_deref(),
+        Some("false")
+    );
+    assert!(
+        verify_index(&legacy, &records)
+            .expect("verify after rebuild")
+            .is_clean()
+    );
     assert_eq!(search_ids(&legacy, "nan_api_key"), vec!["doc-joined"]);
 }
 
 #[test]
 fn ensure_fts5_schema_upgrades_a_legacy_v1_layout_and_backfills_the_id_map() {
     let records = vec![
-        record("doc-joined", "definida en NAN_API_KEY del proyecto", &[], 100),
+        record(
+            "doc-joined",
+            "definida en NAN_API_KEY del proyecto",
+            &[],
+            100,
+        ),
         record("doc-other", "configuracion general del servidor", &[], 200),
     ];
     let (rows, mappings) = reference_rows(&records);
@@ -652,7 +707,10 @@ fn ensure_fts5_schema_upgrades_a_legacy_v1_layout_and_backfills_the_id_map() {
     ensure_fts5_schema(&legacy).expect("upgrade v1 layout");
 
     assert_eq!(meta_value(&legacy, "index_version").as_deref(), Some("3"));
-    assert_eq!(meta_value(&legacy, "rebuild_required").as_deref(), Some("true"));
+    assert_eq!(
+        meta_value(&legacy, "rebuild_required").as_deref(),
+        Some("true")
+    );
     assert!(id_map_exists(&legacy));
     assert_eq!(
         read_id_map(&legacy),

@@ -82,7 +82,10 @@ fn the_cache_keeps_at_most_four_entries_and_evicts_oldest_first() {
     let stats = harness.server.cache_stats();
     assert_eq!(stats.entries, MAX_CACHE_ENTRIES);
     assert_eq!(stats.misses, 5);
-    assert_eq!(stats.evictions, 1, "the oldest entry was evicted: {stats:?}");
+    assert_eq!(
+        stats.evictions, 1,
+        "the oldest entry was evicted: {stats:?}"
+    );
 
     // The fifth query is still cached (a hit), the evicted first one is not.
     let _ = harness.call(6, "smart_search", json!({"query": "echo"}));

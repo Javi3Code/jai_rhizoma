@@ -10,8 +10,8 @@ use rhizoma_domain::{
     SourceRef, Timestamp,
 };
 use rhizoma_storage::import::{
-    import, plan_import, resume_import, stored_import_report, ImportConfig, ImportError,
-    ImportSource,
+    ImportConfig, ImportError, ImportSource, import, plan_import, resume_import,
+    stored_import_report,
 };
 use rhizoma_storage::{Store, StoreConfig};
 use serde_json::Value;
@@ -158,8 +158,11 @@ fn index_rebuild_metadata_is_recorded_and_batched_writes_are_transactional() {
     assert!(report.verify.clean);
 
     // Batched transactional write: one invalid record rolls the whole batch back.
-    let batch_store = Store::open(root.path().join("batch").join("store.sqlite3"), StoreConfig::default())
-        .expect("open batch store");
+    let batch_store = Store::open(
+        root.path().join("batch").join("store.sqlite3"),
+        StoreConfig::default(),
+    )
+    .expect("open batch store");
     let mut invalid = record("bad", "will become invalid");
     invalid.content = "   ".to_string();
     let error = batch_store
@@ -175,7 +178,10 @@ fn index_rebuild_metadata_is_recorded_and_batched_writes_are_transactional() {
     );
 
     let written = batch_store
-        .put_batch(&[record("ok-1", "first valid"), record("ok-2", "second valid")])
+        .put_batch(&[
+            record("ok-1", "first valid"),
+            record("ok-2", "second valid"),
+        ])
         .expect("valid batch");
     assert_eq!(written, 2);
     assert_eq!(all_records(&batch_store).len(), 2);
@@ -186,7 +192,11 @@ fn index_rebuild_metadata_is_recorded_and_batched_writes_are_transactional() {
 #[test]
 fn plan_import_is_a_dry_run_and_no_backup_is_an_explicit_override() {
     let root = TempDir::new().expect("tempdir");
-    let export = export_fixture(root.path(), "export.json", "[{\"id\":\"a\",\"content\":\"alpha\"}]");
+    let export = export_fixture(
+        root.path(),
+        "export.json",
+        "[{\"id\":\"a\",\"content\":\"alpha\"}]",
+    );
     let sources = vec![ImportSource::JsonArray { path: export }];
 
     let plan = plan_import(&sources, 1).expect("dry-run plan");
@@ -217,4 +227,3 @@ fn plan_import_is_a_dry_run_and_no_backup_is_an_explicit_override() {
     assert_eq!(report.imported, 1);
     assert_eq!(report.pending, 0);
 }
-

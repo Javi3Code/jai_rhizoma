@@ -91,12 +91,8 @@ fn record(index: usize, at_ms: i64) -> MemoryRecord {
         content(index),
         MemoryKind::Semantic,
         KindBody::Semantic(
-            SemanticBody::new(
-                "concept",
-                format!("definition of record {index}"),
-                None,
-            )
-            .expect("valid semantic body"),
+            SemanticBody::new("concept", format!("definition of record {index}"), None)
+                .expect("valid semantic body"),
         ),
         Scope::Global,
         AgentId::new("agent:bench").expect("valid agent id"),
@@ -238,9 +234,7 @@ fn measure_size(size: usize) {
         );
     }
     let as_of_sorted = sorted(as_of_samples);
-    println!(
-        "BENCH storage size={size} metric=as_of_samples value={as_of_count} unit=samples"
-    );
+    println!("BENCH storage size={size} metric=as_of_samples value={as_of_count} unit=samples");
     println!(
         "BENCH storage size={size} metric=as_of_p50_us value={:.2} unit=us",
         percentile_us(&as_of_sorted, 50.0)
@@ -258,8 +252,15 @@ fn measure_size(size: usize) {
     let verify_start = Instant::now();
     let report = store.verify().expect("verify store");
     let verify_elapsed = verify_start.elapsed();
-    assert!(report.is_clean(), "verify must be clean: {:?}", report.problems);
-    assert_eq!(report.checked_records, size, "every record must be verified");
+    assert!(
+        report.is_clean(),
+        "verify must be clean: {:?}",
+        report.problems
+    );
+    assert_eq!(
+        report.checked_records, size,
+        "every record must be verified"
+    );
     println!(
         "BENCH storage size={size} metric=verify_ms value={:.3} unit=ms",
         verify_elapsed.as_secs_f64() * 1_000.0

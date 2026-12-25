@@ -167,7 +167,8 @@ fn the_slots_are_read_by_fixed_precedence() {
         "an endpoint is read before a path and its trailing stop is trimmed"
     );
 
-    let path = extract_claim_features("El servicio corre en /srv/app/config.py.").expect("has a cue");
+    let path =
+        extract_claim_features("El servicio corre en /srv/app/config.py.").expect("has a cue");
     assert_eq!(path.slot, Some(FunctionalSlot::Path));
     assert_eq!(path.value, vec!["/srv/app/config.py".to_string()]);
 
@@ -210,8 +211,14 @@ fn the_verdict_mapping_is_a_closed_vocabulary() {
         (MEMORY_A, MEMORY_B),
         (MEMORY_B, MEMORY_A),
         ("El usuario usa Redis.", "El usuario no usa Redis."),
-        ("El usuario trabaja con Python.", "El usuario trabaja con Python."),
-        ("El proyecto Alpha usa la ruta /a/b.py.", "El proyecto Beta usa la ruta /c/d.py."),
+        (
+            "El usuario trabaja con Python.",
+            "El usuario trabaja con Python.",
+        ),
+        (
+            "El proyecto Alpha usa la ruta /a/b.py.",
+            "El proyecto Beta usa la ruta /c/d.py.",
+        ),
         ("Python", "TypeScript"),
     ];
     for (earlier, later) in pairs {
@@ -224,7 +231,11 @@ fn the_verdict_mapping_is_a_closed_vocabulary() {
             verdict.verdict,
             ConflictVerdict::Contradiction | ConflictVerdict::TemporalChange
         );
-        assert_eq!(verdict.is_binding(), binding, "only binding verdicts weigh 1");
+        assert_eq!(
+            verdict.is_binding(),
+            binding,
+            "only binding verdicts weigh 1"
+        );
         assert_eq!(
             verdict.weight,
             if binding { 1.0 } else { 0.0 },

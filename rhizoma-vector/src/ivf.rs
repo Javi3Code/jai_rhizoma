@@ -104,11 +104,7 @@ fn assign_cells(entries: &[VectorEntry], centroids: &[Vec<f32>]) -> Vec<usize> {
         .collect()
 }
 
-fn recompute_centroids(
-    entries: &[VectorEntry],
-    assignments: &[usize],
-    centroids: &mut [Vec<f32>],
-) {
+fn recompute_centroids(entries: &[VectorEntry], assignments: &[usize], centroids: &mut [Vec<f32>]) {
     let dimension = entries[0].vector.len();
     for (cell_index, centroid) in centroids.iter_mut().enumerate() {
         let mut sums = vec![0.0f64; dimension];
@@ -320,17 +316,14 @@ impl IvfIndex {
             return Err(corrupt("config.n_cells must be at least 1".to_string()));
         }
         if snapshot.dimension == 0 {
-            return Err(corrupt(
-                "dimension must be greater than zero".to_string(),
-            ));
+            return Err(corrupt("dimension must be greater than zero".to_string()));
         }
         if snapshot.n_cells == 0 {
             return Err(corrupt(
                 "snapshot must contain at least one cell".to_string(),
             ));
         }
-        if snapshot.centroids.len() != snapshot.n_cells
-            || snapshot.cells.len() != snapshot.n_cells
+        if snapshot.centroids.len() != snapshot.n_cells || snapshot.cells.len() != snapshot.n_cells
         {
             return Err(corrupt(format!(
                 "cell count {} does not match centroid count {} and cell block count {}",
@@ -393,4 +386,3 @@ impl IvfIndex {
         })
     }
 }
-

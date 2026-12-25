@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use rhizoma_domain::{MemoryId, MemoryStatus, RecordQuery};
 use rhizoma_storage::import::{
-    import, resume_import, ImportConfig, ImportError, ImportReport, ImportSource, SidecarKind,
-    SourceKind,
+    ImportConfig, ImportError, ImportReport, ImportSource, SidecarKind, SourceKind, import,
+    resume_import,
 };
 use rhizoma_storage::{Store, StoreConfig};
 use rusqlite::{Connection, params};
@@ -91,16 +91,7 @@ fn insert_local_row(
          salience, valence, metadata, vector, created_at, updated_at) \
          VALUES (?1, ?2, ?3, ?4, 'local', ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10)",
         params![
-            key,
-            id,
-            title,
-            content,
-            tags,
-            valid_from,
-            salience,
-            valence,
-            metadata,
-            created_at
+            key, id, title, content, tags, valid_from, salience, valence, metadata, created_at
         ],
     )
     .expect("insert local row");
@@ -118,9 +109,7 @@ fn record_of(store: &Store, id: &str) -> rhizoma_domain::MemoryRecord {
 }
 
 fn all_records(store: &Store) -> Vec<rhizoma_domain::MemoryRecord> {
-    store
-        .list(&RecordQuery::default())
-        .expect("list records")
+    store.list(&RecordQuery::default()).expect("list records")
 }
 
 fn local_store_v1_fixture(path: &Path) {
@@ -161,7 +150,9 @@ fn local_store_v1_imports_rows_and_preserves_ids_and_provenance() {
     local_store_v1_fixture(&source);
 
     let (store, _store_path) = store_fixture(root.path());
-    let sources = vec![ImportSource::LocalStore { path: source.clone() }];
+    let sources = vec![ImportSource::LocalStore {
+        path: source.clone(),
+    }];
     let report = import(&store, &sources, &ImportConfig::default()).expect("import local v1");
 
     assert_eq!(report.imported, 2);
@@ -169,7 +160,11 @@ fn local_store_v1_imports_rows_and_preserves_ids_and_provenance() {
     assert_eq!(report.rejected, 0);
     assert_eq!(report.pending, 0);
     assert_eq!(report.skipped, 0);
-    assert!(report.verify.clean, "verify must be clean: {:?}", report.verify.problems);
+    assert!(
+        report.verify.clean,
+        "verify must be clean: {:?}",
+        report.verify.problems
+    );
     assert_eq!(report.sources.len(), 1);
     assert_eq!(report.sources[0].kind, SourceKind::LocalStore);
     assert_eq!(report.sources[0].version, Some(1));
@@ -241,7 +236,10 @@ fn local_store_v2_decodes_compressed_content_markers() {
     let report = import(&store, &sources, &ImportConfig::default()).expect("import local v2");
 
     assert_eq!(report.sources[0].version, Some(2));
-    assert_eq!(report.transformed, 1, "the compressed row is a transformation");
+    assert_eq!(
+        report.transformed, 1,
+        "the compressed row is a transformation"
+    );
     assert_eq!(report.imported, 1, "the plain row is imported verbatim");
     assert_eq!(report.rejected, 0);
 
@@ -294,11 +292,17 @@ fn engram_shaped_database_imports_read_only() {
     let record = record_of(&store, "eng-1");
     assert_eq!(record.content, "Engram content one");
     assert_eq!(record.provenance.source.system, "engram");
-    assert_eq!(record.provenance.source.original_key.as_deref(), Some("eng-1"));
+    assert_eq!(
+        record.provenance.source.original_key.as_deref(),
+        Some("eng-1")
+    );
     assert!(record.tags.contains("engram"));
     assert!(record.tags.contains("ops"));
     assert_eq!(
-        record.metadata.get("project").and_then(|value| value.as_str()),
+        record
+            .metadata
+            .get("project")
+            .and_then(|value| value.as_str()),
         Some("rhizoma")
     );
 }
@@ -331,7 +335,9 @@ fn memory_graph_edges_become_deterministic_records() {
     }
 
     let (store, _) = store_fixture(root.path());
-    let sources = vec![ImportSource::MemoryGraph { path: source.clone() }];
+    let sources = vec![ImportSource::MemoryGraph {
+        path: source.clone(),
+    }];
     let report = import(&store, &sources, &ImportConfig::default()).expect("import graph");
 
     assert_eq!(report.sources[0].kind, SourceKind::MemoryGraph);
@@ -342,7 +348,10 @@ fn memory_graph_edges_become_deterministic_records() {
 
     let records = all_records(&store);
     assert_eq!(records.len(), 2);
-    let mut contents: Vec<&str> = records.iter().map(|record| record.content.as_str()).collect();
+    let mut contents: Vec<&str> = records
+        .iter()
+        .map(|record| record.content.as_str())
+        .collect();
     contents.sort_unstable();
     assert_eq!(
         contents,
@@ -353,11 +362,17 @@ fn memory_graph_edges_become_deterministic_records() {
         .find(|record| record.content == "rec-1 relates_to rec-2")
         .expect("first edge record");
     assert_eq!(
-        first.metadata.get("src_id").and_then(|value| value.as_str()),
+        first
+            .metadata
+            .get("src_id")
+            .and_then(|value| value.as_str()),
         Some("rec-1")
     );
     assert_eq!(
-        first.metadata.get("dst_id").and_then(|value| value.as_str()),
+        first
+            .metadata
+            .get("dst_id")
+            .and_then(|value| value.as_str()),
         Some("rec-2")
     );
     assert_eq!(
@@ -456,14 +471,19 @@ fn json_array_jsonl_and_markdown_exports_go_through_the_audited_adapter() {
     .expect("jsonl export");
 
     let markdown_path = dir.join("export.md");
-    std::fs::write(&markdown_path, "## First note\nalpha body\n\n## Empty heading\n")
-        .expect("markdown export");
+    std::fs::write(
+        &markdown_path,
+        "## First note\nalpha body\n\n## Empty heading\n",
+    )
+    .expect("markdown export");
 
     let (store, _) = store_fixture(root.path());
     let sources = vec![
         ImportSource::JsonArray { path: json_path },
         ImportSource::Jsonl { path: jsonl_path },
-        ImportSource::Markdown { path: markdown_path },
+        ImportSource::Markdown {
+            path: markdown_path,
+        },
     ];
     let report = import(&store, &sources, &ImportConfig::default()).expect("import exports");
 
@@ -522,7 +542,10 @@ fn json_array_jsonl_and_markdown_exports_go_through_the_audited_adapter() {
     // The audited adapter treats a single string as one tag.
     assert!(derived.tags.contains("ops-core"));
     assert_eq!(
-        derived.metadata.get("extra").and_then(|value| value.as_str()),
+        derived
+            .metadata
+            .get("extra")
+            .and_then(|value| value.as_str()),
         Some("x")
     );
 
@@ -589,7 +612,10 @@ fn sidecar_shapes_are_probed_and_skipped_as_cache_not_truth() {
     assert_eq!(report.rejected, 0);
     assert_eq!(report.pending, 0);
     assert_eq!(report.skipped, 4);
-    assert!(all_records(&store).is_empty(), "cache sidecars are never truth");
+    assert!(
+        all_records(&store).is_empty(),
+        "cache sidecars are never truth"
+    );
 }
 
 #[test]
@@ -628,7 +654,10 @@ fn unknown_schema_versions_and_unknown_formats_are_refused_loudly_before_any_wri
         "unexpected refusal: {error}"
     );
     assert!(all_records(&store).is_empty(), "nothing may be written");
-    assert!(!backup.exists(), "nothing may be backed up before a refusal");
+    assert!(
+        !backup.exists(),
+        "nothing may be backed up before a refusal"
+    );
     assert!(store.verify().expect("verify").is_clean());
 
     // memory_graph with an unsupported version.
@@ -756,8 +785,12 @@ fn sources_are_opened_read_only_and_file_hashes_are_unchanged() {
     let report = import(
         &store,
         &[
-            ImportSource::LocalStore { path: local.clone() },
-            ImportSource::Engram { path: engram.clone() },
+            ImportSource::LocalStore {
+                path: local.clone(),
+            },
+            ImportSource::Engram {
+                path: engram.clone(),
+            },
         ],
         &ImportConfig::default(),
     )
@@ -850,11 +883,17 @@ fn idempotent_rerun_does_not_duplicate_conflicts_or_change_counts() {
     let fingerprint_before = store.content_fingerprint();
     let records_before = all_records(&store);
     let backup = store_path.with_file_name("rhizoma.sqlite3.import-backup.sqlite3");
-    assert!(backup.is_file(), "backup is written to the deterministic sibling path");
+    assert!(
+        backup.is_file(),
+        "backup is written to the deterministic sibling path"
+    );
     assert_eq!(first.backup_path.as_deref(), Some(backup.as_path()));
 
     let second = import(&store, &sources, &ImportConfig::default()).expect("second import");
-    assert!(second.already_imported, "same source digest is a no-op re-run");
+    assert!(
+        second.already_imported,
+        "same source digest is a no-op re-run"
+    );
     assert_eq!(second.run_id, first.run_id);
     assert_eq!(second.imported, first.imported);
     assert_eq!(second.rejected, first.rejected);
@@ -947,7 +986,11 @@ fn report_buckets_reconcile_and_serialize_deterministically() {
     );
     for source in &report.sources {
         assert_eq!(
-            source.imported + source.transformed + source.rejected + source.pending + source.skipped,
+            source.imported
+                + source.transformed
+                + source.rejected
+                + source.pending
+                + source.skipped,
             source.rows_total,
             "per-source buckets must reconcile"
         );

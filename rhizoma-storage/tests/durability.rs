@@ -30,15 +30,24 @@ fn backup_restore_and_compact_round_trip() {
     let (dir, store, path) = open_fixture();
     for index in 0..3 {
         store
-            .put(&record(&format!("rec-{index}"), &format!("content {index}"), 1_000 + index as i64))
+            .put(&record(
+                &format!("rec-{index}"),
+                &format!("content {index}"),
+                1_000 + index as i64,
+            ))
             .unwrap();
     }
 
     let backup_path = dir.path().join("backups").join("backup-1.sqlite3");
     store.backup(&backup_path).expect("first backup");
-    assert!(backup_path.is_file(), "backup must create the destination file");
+    assert!(
+        backup_path.is_file(),
+        "backup must create the destination file"
+    );
     // A second backup over the same destination is an atomic replacement.
-    store.backup(&backup_path).expect("second backup over existing file");
+    store
+        .backup(&backup_path)
+        .expect("second backup over existing file");
 
     let backup_store = Store::open(&backup_path, StoreConfig::default()).unwrap();
     assert_eq!(backup_store.list(&RecordQuery::default()).unwrap().len(), 3);
@@ -53,7 +62,10 @@ fn backup_restore_and_compact_round_trip() {
 
     // Restore replaces the canonical file atomically from the version-gated backup.
     Store::restore(&backup_path, &path).expect("restore backup over the canonical path");
-    assert!(!sidecar(&path, "-wal").exists(), "restore must not leave a stale WAL beside the replaced file");
+    assert!(
+        !sidecar(&path, "-wal").exists(),
+        "restore must not leave a stale WAL beside the replaced file"
+    );
 
     let reopened = Store::open(&path, StoreConfig::default()).unwrap();
     assert_eq!(reopened.list(&RecordQuery::default()).unwrap().len(), 3);
@@ -77,11 +89,22 @@ fn backup_preserves_the_write_counter_and_open_after_backup_keeps_working() {
 
     let backup_path = dir.path().join("backup.sqlite3");
     store.backup(&backup_path).unwrap();
-    assert_eq!(store.content_fingerprint(), fp_before, "backup must not count as a write");
+    assert_eq!(
+        store.content_fingerprint(),
+        fp_before,
+        "backup must not count as a write"
+    );
 
     let backup_store = Store::open(&backup_path, StoreConfig::default()).unwrap();
     assert_eq!(backup_store.content_fingerprint(), fp_before);
-    assert_eq!(backup_store.get(&id("bp-1"), None).unwrap().unwrap().content, "one");
+    assert_eq!(
+        backup_store
+            .get(&id("bp-1"), None)
+            .unwrap()
+            .unwrap()
+            .content,
+        "one"
+    );
 }
 
 #[test]
@@ -94,8 +117,11 @@ fn restore_refuses_a_corrupt_source_without_touching_the_destination() {
     fs::copy(&path, &bad_source).unwrap();
     {
         let conn = rusqlite::Connection::open(&bad_source).unwrap();
-        conn.execute("UPDATE records SET body = '{broken' WHERE id = 'keep-1'", [])
-            .unwrap();
+        conn.execute(
+            "UPDATE records SET body = '{broken' WHERE id = 'keep-1'",
+            [],
+        )
+        .unwrap();
     }
 
     let dest = dir.path().join("dest.sqlite3");
@@ -104,7 +130,10 @@ fn restore_refuses_a_corrupt_source_without_touching_the_destination() {
         matches!(&error, StorageError::Integrity(_)),
         "restore must verify the source before replacing the destination: {error:?}"
     );
-    assert!(!dest.exists(), "a refused restore must not create the destination");
+    assert!(
+        !dest.exists(),
+        "a refused restore must not create the destination"
+    );
 }
 
 #[test]
@@ -112,7 +141,11 @@ fn wal_crash_image_replays_on_reopen() {
     let (dir, store, path) = open_fixture();
     for index in 0..20 {
         store
-            .put(&record(&format!("crash-{index}"), &format!("line {index}"), 5_000 + index as i64))
+            .put(&record(
+                &format!("crash-{index}"),
+                &format!("line {index}"),
+                5_000 + index as i64,
+            ))
             .unwrap();
     }
 
@@ -135,9 +168,14 @@ fn wal_crash_image_replays_on_reopen() {
         }
     }
 
-    let recovered = Store::open(&crash_path, StoreConfig::default()).expect("crash image must recover");
+    let recovered =
+        Store::open(&crash_path, StoreConfig::default()).expect("crash image must recover");
     let recovered_records = recovered.list(&RecordQuery::default()).unwrap();
-    assert_eq!(recovered_records.len(), 20, "every committed write must survive the crash image");
+    assert_eq!(
+        recovered_records.len(),
+        20,
+        "every committed write must survive the crash image"
+    );
     let report = recovered.verify().unwrap();
     assert!(report.is_clean(), "{:?}", report.problems);
     assert_eq!(report.checked_records, 20);
@@ -180,7 +218,9 @@ fn writer_actor_serializes_concurrent_writers_and_readers() {
         let store = Arc::clone(&store);
         handles.push(std::thread::spawn(move || {
             for _ in 0..60 {
-                let listed = store.list(&RecordQuery::default()).expect("concurrent list");
+                let listed = store
+                    .list(&RecordQuery::default())
+                    .expect("concurrent list");
                 assert!(listed.len() <= 100, "never more records than were written");
                 let _ = store.get(&id("w0-r0"), None).expect("concurrent get");
             }
@@ -191,7 +231,11 @@ fn writer_actor_serializes_concurrent_writers_and_readers() {
     }
 
     let all = store.list(&RecordQuery::default()).unwrap();
-    assert_eq!(all.len(), 100, "the writer actor must serialize every committed write");
+    assert_eq!(
+        all.len(),
+        100,
+        "the writer actor must serialize every committed write"
+    );
     let report = store.verify().unwrap();
     assert!(report.is_clean(), "{:?}", report.problems);
     assert_eq!(report.checked_records, 100);
@@ -211,7 +255,11 @@ fn concurrent_as_of_reads_never_fail_during_writes() {
         std::thread::spawn(move || {
             for index in 1..20i64 {
                 store
-                    .put(&record("shared-0", &format!("version {index}"), 1_000 + index * 100))
+                    .put(&record(
+                        "shared-0",
+                        &format!("version {index}"),
+                        1_000 + index * 100,
+                    ))
                     .expect("version write");
             }
         })
@@ -220,10 +268,21 @@ fn concurrent_as_of_reads_never_fail_during_writes() {
         let store = Arc::clone(&store);
         std::thread::spawn(move || {
             for _ in 0..100 {
-                let current = store.get(&id("shared-0"), None).expect("read current").unwrap();
-                assert!(current.content.starts_with("base") || current.content.starts_with("version"));
-                let at = store.get(&id("shared-0"), Some(1_050)).expect("read as-of").unwrap();
-                assert_eq!(at.content, "base", "as-of before any change stays the original version");
+                let current = store
+                    .get(&id("shared-0"), None)
+                    .expect("read current")
+                    .unwrap();
+                assert!(
+                    current.content.starts_with("base") || current.content.starts_with("version")
+                );
+                let at = store
+                    .get(&id("shared-0"), Some(1_050))
+                    .expect("read as-of")
+                    .unwrap();
+                assert_eq!(
+                    at.content, "base",
+                    "as-of before any change stays the original version"
+                );
             }
         })
     };

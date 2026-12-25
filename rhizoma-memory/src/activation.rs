@@ -263,9 +263,7 @@ impl ActivationParams {
                 self.hops
             )));
         }
-        if !self.decay_per_hop.is_finite()
-            || !(0.0..=1.0).contains(&self.decay_per_hop)
-        {
+        if !self.decay_per_hop.is_finite() || !(0.0..=1.0).contains(&self.decay_per_hop) {
             return Err(invalid(format!(
                 "spread_activation decay_per_hop must be a finite number within [0.0, 1.0], got {:?}",
                 self.decay_per_hop
@@ -431,8 +429,7 @@ pub fn spread_activation(
                 if seen.contains(&neighbour.other) {
                     continue;
                 }
-                let value =
-                    base * params.decay_per_hop * neighbour.weight * neighbour.time_factor;
+                let value = base * params.decay_per_hop * neighbour.weight * neighbour.time_factor;
                 let entry = candidates.entry(neighbour.other.clone()).or_insert(0.0);
                 if value > *entry {
                     *entry = value;

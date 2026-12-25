@@ -9,12 +9,7 @@ fn ts(millis: i64) -> Timestamp {
 }
 
 fn range(start: Option<i64>, end: Option<i64>, granularity: Granularity) -> TimeRange {
-    TimeRange::new(
-        start.map(ts),
-        end.map(ts),
-        granularity,
-    )
-    .expect("valid range")
+    TimeRange::new(start.map(ts), end.map(ts), granularity).expect("valid range")
 }
 
 fn version(
@@ -232,11 +227,7 @@ fn classification_table_covers_succession_contradiction_and_correction() {
     );
 
     // ConflictVerdict mapping is total for every class.
-    assert_eq!(
-        ChangeClass::ALL.len(),
-        3,
-        "closed change-class vocabulary"
-    );
+    assert_eq!(ChangeClass::ALL.len(), 3, "closed change-class vocabulary");
     for class in ChangeClass::ALL {
         let verdict = class.conflict_verdict();
         assert!(rhizoma_domain::ConflictVerdict::ALL.contains(&verdict));
@@ -275,13 +266,21 @@ fn decay_properties_are_bounded_monotonic_and_configurable() {
         decay_factor(100, half_life) > decay_factor(200, half_life),
         "factor strictly decreases with age"
     );
-    assert_eq!(decay_factor(-50, half_life), 1.0, "future is clamped to no decay");
+    assert_eq!(
+        decay_factor(-50, half_life),
+        1.0,
+        "future is clamped to no decay"
+    );
     assert_eq!(decay_factor(100, 0), 0.0, "non-positive half-life forgets");
     assert_eq!(decay_factor(0, 0), 1.0, "an unaged fact never decays");
 
     assert!((decay_by_age(0.8, 0, half_life) - 0.8).abs() < 1e-12);
     assert!((decay_by_age(0.8, half_life, half_life) - 0.4).abs() < 1e-12);
-    assert_eq!(decay_by_age(1.5, 0, half_life), 1.0, "importance clamped to 1");
+    assert_eq!(
+        decay_by_age(1.5, 0, half_life),
+        1.0,
+        "importance clamped to 1"
+    );
     assert_eq!(decay_by_age(-1.0, 0, half_life), 0.0);
     assert_eq!(decay_by_age(f64::NAN, 0, half_life), 0.0);
     assert_eq!(decay_by_age(f64::INFINITY, 0, half_life), 0.0);

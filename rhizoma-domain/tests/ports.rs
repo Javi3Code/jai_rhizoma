@@ -149,7 +149,13 @@ fn clock_and_id_generator_are_usable_as_trait_objects() {
 fn repository_contract_round_trips_records() {
     let repository: Box<dyn MemoryRepository> = Box::new(InMemoryRepository::default());
     let alice = agent("alice");
-    let first = record("mem-1", MemoryKind::Semantic, Scope::Private(alice.clone()), alice, 100);
+    let first = record(
+        "mem-1",
+        MemoryKind::Semantic,
+        Scope::Private(alice.clone()),
+        alice,
+        100,
+    );
 
     assert_eq!(repository.get(&first.id).expect("get"), None);
     repository.put(&first).expect("put");
@@ -181,7 +187,13 @@ fn repository_list_honours_kinds_status_agent_and_limit() {
     );
     let superseded_state = superseded.with_invalidation(ts(200)).expect("invalidate");
     superseded = superseded_state;
-    let global = record("mem-3", MemoryKind::Episodic, Scope::Global, bob.clone(), 120);
+    let global = record(
+        "mem-3",
+        MemoryKind::Episodic,
+        Scope::Global,
+        bob.clone(),
+        120,
+    );
 
     for item in [&semantic, &superseded, &global] {
         repository.put(item).expect("put");

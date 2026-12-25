@@ -123,7 +123,9 @@ fn three_replica_merges_converge_under_every_apply_order() {
     let c = agent("agent:c");
 
     let mut origin = Replica::new(a.clone());
-    origin.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
+    origin
+        .create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
     let base_export = origin.export_oplog_json().unwrap();
 
     let mut ra = Replica::new(a.clone());
@@ -180,12 +182,25 @@ fn three_replica_merges_converge_under_every_apply_order() {
         requested.push((merged.state().clone(), materialized, conflicts));
     }
     for candidate in &requested[1..] {
-        assert_eq!(candidate.0, requested[0].0, "merged state must not depend on order");
-        assert_eq!(candidate.1, requested[0].1, "materialized record must not depend on order");
-        assert_eq!(candidate.2, requested[0].2, "conflict records must not depend on order");
+        assert_eq!(
+            candidate.0, requested[0].0,
+            "merged state must not depend on order"
+        );
+        assert_eq!(
+            candidate.1, requested[0].1,
+            "materialized record must not depend on order"
+        );
+        assert_eq!(
+            candidate.2, requested[0].2,
+            "conflict records must not depend on order"
+        );
     }
     let conflict = &requested[0].2[0];
-    assert_eq!(conflict.versions.len(), 3, "every concurrent version must survive");
+    assert_eq!(
+        conflict.versions.len(),
+        3,
+        "every concurrent version must survive"
+    );
 }
 
 #[test]
@@ -195,7 +210,8 @@ fn merge_is_associative_over_two_exchange_sequences() {
     let c = agent("agent:c");
 
     let mut seed = Replica::new(a.clone());
-    seed.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
+    seed.create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
     seed.add_tag(&common::id("rec-1"), "t0", ts(1_001)).unwrap();
     let base = seed.export_oplog_json().unwrap();
 
@@ -254,7 +270,11 @@ fn merge_is_associative_over_two_exchange_sequences() {
     right.import_oplog_json(&export_a).unwrap();
     right.import_oplog_json(&bc_export).unwrap();
 
-    assert_eq!(left.state(), right.state(), "associative merge must converge");
+    assert_eq!(
+        left.state(),
+        right.state(),
+        "associative merge must converge"
+    );
     assert_eq!(left.conflicts(), right.conflicts());
     assert_eq!(
         left.materialize(&common::id("rec-1")).unwrap(),
@@ -265,7 +285,8 @@ fn merge_is_associative_over_two_exchange_sequences() {
 #[test]
 fn redelivered_delta_is_idempotent() {
     let mut ra = Replica::new(agent("agent:a"));
-    ra.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
+    ra.create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
     ra.set_field(
         &common::id("rec-1"),
         FieldName::Content,
@@ -283,8 +304,15 @@ fn redelivered_delta_is_idempotent() {
 
     let second = rb.import_oplog_json(&delta).unwrap();
     assert!(first.applied > 0);
-    assert_eq!(second.applied, 0, "redelivered delta must not apply new ops");
-    assert_eq!(rb.state(), &state_once, "redelivery must leave state unchanged");
+    assert_eq!(
+        second.applied, 0,
+        "redelivered delta must not apply new ops"
+    );
+    assert_eq!(
+        rb.state(),
+        &state_once,
+        "redelivery must leave state unchanged"
+    );
     assert_eq!(rb.conflicts(), conflicts_once);
     assert_eq!(rb.export_oplog_json().unwrap(), log_once);
 }
@@ -293,8 +321,10 @@ fn redelivered_delta_is_idempotent() {
 fn merge_is_non_lossy_for_records_and_concurrent_values() {
     let mut ra = Replica::new(agent("agent:a"));
     let mut rb = Replica::new(agent("agent:b"));
-    ra.create_record(record("rec-1", "base"), ts(1_000)).unwrap();
-    ra.create_record(record("rec-2", "base2"), ts(1_001)).unwrap();
+    ra.create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
+    ra.create_record(record("rec-2", "base2"), ts(1_001))
+        .unwrap();
     let base = ra.export_oplog_json().unwrap();
     rb.import_oplog_json(&base).unwrap();
 
@@ -312,7 +342,8 @@ fn merge_is_non_lossy_for_records_and_concurrent_values() {
         ts(1_011),
     )
     .unwrap();
-    rb.create_record(record("rec-3", "from-b"), ts(1_012)).unwrap();
+    rb.create_record(record("rec-3", "from-b"), ts(1_012))
+        .unwrap();
     rb.set_field(
         &common::id("rec-2"),
         FieldName::Confidence,

@@ -2,9 +2,7 @@
 //! closed `DegradedReason` value and a capability, never to a hard failure of a
 //! basic operation; the keyword floor answers with no provider at all.
 
-use rhizoma_ai::{
-    Capabilities, CapabilityKind, ProviderError, ProviderKind, degradation_of,
-};
+use rhizoma_ai::{Capabilities, CapabilityKind, ProviderError, ProviderKind, degradation_of};
 use rhizoma_domain::DegradedReason;
 
 fn every_error() -> Vec<(ProviderError, DegradedReason, CapabilityKind)> {
@@ -168,20 +166,24 @@ fn only_transient_http_statuses_are_retryable() {
         );
     }
     for status in [429, 500, 502, 503, 599] {
-        assert!(ProviderError::Status {
-            capability: CapabilityKind::Embed,
-            status,
-            detail: String::new(),
-        }
-        .is_retryable());
+        assert!(
+            ProviderError::Status {
+                capability: CapabilityKind::Embed,
+                status,
+                detail: String::new(),
+            }
+            .is_retryable()
+        );
     }
     for status in [200, 400, 404, 422] {
-        assert!(!ProviderError::Status {
-            capability: CapabilityKind::Embed,
-            status,
-            detail: String::new(),
-        }
-        .is_retryable());
+        assert!(
+            !ProviderError::Status {
+                capability: CapabilityKind::Embed,
+                status,
+                detail: String::new(),
+            }
+            .is_retryable()
+        );
     }
 }
 

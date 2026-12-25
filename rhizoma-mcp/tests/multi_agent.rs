@@ -34,9 +34,13 @@ fn listed_names(response: &Value) -> Vec<String> {
 /// Registers alice, bob and carol and seeds one private record owned by alice.
 fn seed_private(harness: &Harness) {
     let service = harness.server.state().multi_agent();
-    service.register_agent(&agent("agent:alice")).expect("alice");
+    service
+        .register_agent(&agent("agent:alice"))
+        .expect("alice");
     service.register_agent(&agent("agent:bob")).expect("bob");
-    service.register_agent(&agent("agent:carol")).expect("carol");
+    service
+        .register_agent(&agent("agent:carol"))
+        .expect("carol");
     let record = episodic("rec-alice", "alice private note");
     let private = rhizoma_domain::MemoryRecord {
         scope: Scope::Private(agent("agent:alice")),
@@ -63,7 +67,9 @@ fn tools_list_keeps_the_six_frozen_tools_first_and_appends_the_multi_agent_tools
     for tool in &tools[6..] {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert!(
-            tool["description"].as_str().is_some_and(|text| !text.is_empty()),
+            tool["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
             "every additive tool is described: {tool}"
         );
     }
@@ -73,7 +79,11 @@ fn tools_list_keeps_the_six_frozen_tools_first_and_appends_the_multi_agent_tools
 fn a_frozen_tool_still_behaves_exactly_as_before() {
     let harness = Harness::plain();
     harness.seed("rec-deploy", "deployment runbook for the pipeline");
-    let response = harness.call(1, "smart_search", json!({"query": "deployment runbook", "top_k": 1}));
+    let response = harness.call(
+        1,
+        "smart_search",
+        json!({"query": "deployment runbook", "top_k": 1}),
+    );
     let hits = harness.payload(&response);
     let hits = hits.as_array().expect("ranked array");
     assert_eq!(hits[0]["id"], "rec-deploy");
@@ -92,7 +102,10 @@ fn agent_memory_read_returns_the_record_for_its_agent_and_denies_another_agent()
     let payload = harness.payload(&own);
     assert_eq!(payload["id"], "rec-alice");
     assert_eq!(payload["content"], "alice private note");
-    assert_eq!(payload["provenance"]["contributions"][0]["actor"], "agent:alice");
+    assert_eq!(
+        payload["provenance"]["contributions"][0]["actor"],
+        "agent:alice"
+    );
 
     // Another agent gets an explicit denial response, never the content.
     let denied = harness.call(
@@ -101,7 +114,10 @@ fn agent_memory_read_returns_the_record_for_its_agent_and_denies_another_agent()
         json!({"agent": "agent:bob", "record_id": "rec-alice"}),
     );
     let payload = harness.payload(&denied);
-    assert_eq!(payload["error"], "scope denied: agent agent:bob may not read");
+    assert_eq!(
+        payload["error"],
+        "scope denied: agent agent:bob may not read"
+    );
     assert!(!denied.to_string().contains("alice private note"));
 
     // An absent record is refused loudly and distinctly.
@@ -114,7 +130,11 @@ fn agent_memory_read_returns_the_record_for_its_agent_and_denies_another_agent()
     assert_eq!(payload["error"], "unknown record: rec-missing");
 
     // An invalid agent id is a structured error too, never a crash.
-    let bad = harness.call(4, "agent_memory_read", json!({"agent": " ", "record_id": "rec-alice"}));
+    let bad = harness.call(
+        4,
+        "agent_memory_read",
+        json!({"agent": " ", "record_id": "rec-alice"}),
+    );
     let error = harness.structured_error(&bad);
     assert!(error.contains("agent"), "{error}");
 }
@@ -234,9 +254,12 @@ fn agent_share_grant_grants_explicitly_and_denies_strangers() {
 
     // The storage-level lattice agrees with the tool responses.
     let service = harness.server.state().multi_agent();
-    assert!(service
-        .list_shares(Some("rec-alice"))
-        .expect("shares")
-        .iter()
-        .any(|row| row.grantee == "agent:bob" && row.permission == SharePermission::Read.as_str()));
+    assert!(
+        service
+            .list_shares(Some("rec-alice"))
+            .expect("shares")
+            .iter()
+            .any(|row| row.grantee == "agent:bob"
+                && row.permission == SharePermission::Read.as_str())
+    );
 }

@@ -55,18 +55,20 @@ pub use config::{
     TIMEOUT_ENV_CHAIN, endpoint_host, is_loopback_endpoint, provider_kind_for_endpoint,
 };
 pub use deterministic::{
-    CHARS_PER_TOKEN, DEFAULT_COMPLETION_MAX_TOKENS, EXTRACTIVE_COMPLETER_NAME,
-    LOCAL_HASH_EMBEDDER_NAME, LOCAL_HASH_EMBEDDING_DIM, LocalHashEmbedder, PASSTHROUGH_RERANKER_NAME,
-    PassthroughReranker, RULE_ENTITY_EXTRACTOR_NAME, RuleEntityExtractor, ExtractiveCompleter,
+    CHARS_PER_TOKEN, DEFAULT_COMPLETION_MAX_TOKENS, EXTRACTIVE_COMPLETER_NAME, ExtractiveCompleter,
+    LOCAL_HASH_EMBEDDER_NAME, LOCAL_HASH_EMBEDDING_DIM, LocalHashEmbedder,
+    PASSTHROUGH_RERANKER_NAME, PassthroughReranker, RULE_ENTITY_EXTRACTOR_NAME,
+    RuleEntityExtractor,
 };
 pub use error::{ProviderError, ProviderResult, degradation_of};
 #[cfg(feature = "local-inference")]
 pub use local_inference::{
-    DEFAULT_LOCAL_EMBED_MODEL, DEFAULT_LOCAL_RERANK_MODEL, DEFAULT_MAX_BATCH, DEFAULT_MAX_DOCUMENTS,
-    GPU_DETECTION_STATUS, GPU_OPT_IN_EMBED_MODEL, GpuDetection, LOCAL_ARTIFACT_SIZE_UNKNOWN,
-    LOCAL_INFERENCE_NAME, LOCAL_MODEL_SOURCE, LocalInferenceConfig, LocalInferenceProvider,
-    LocalModelSpec, MODEL_DIGEST_EMBED_CPU, MODEL_DIGEST_EMBED_GPU, MODEL_DIGEST_RERANK_CPU,
-    ModelPlacement, TierResolution, known_local_models, local_model_spec, resolve_tier,
+    DEFAULT_LOCAL_EMBED_MODEL, DEFAULT_LOCAL_RERANK_MODEL, DEFAULT_MAX_BATCH,
+    DEFAULT_MAX_DOCUMENTS, GPU_DETECTION_STATUS, GPU_OPT_IN_EMBED_MODEL, GpuDetection,
+    LOCAL_ARTIFACT_SIZE_UNKNOWN, LOCAL_INFERENCE_NAME, LOCAL_MODEL_SOURCE, LocalInferenceConfig,
+    LocalInferenceProvider, LocalModelSpec, MODEL_DIGEST_EMBED_CPU, MODEL_DIGEST_EMBED_GPU,
+    MODEL_DIGEST_RERANK_CPU, ModelPlacement, TierResolution, known_local_models, local_model_spec,
+    resolve_tier,
 };
 pub use loopback::{LoopbackProvider, MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_STATUS_EXCERPT};
 pub use models::{
@@ -75,7 +77,7 @@ pub use models::{
 };
 pub use provider::{
     Completer, Completion, CompletionRequest, EmbedRequest, Embedder, Entity, EntityExtractor,
-    ExtractionRequest, Reranker, RerankRequest,
+    ExtractionRequest, RerankRequest, Reranker,
 };
 pub use types::{
     CapabilityKind, Degradation, EmbedRole, Embedding, ProviderKind, ProviderTier, RerankScore,

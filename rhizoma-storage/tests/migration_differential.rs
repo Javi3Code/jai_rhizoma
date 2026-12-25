@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use rhizoma_domain::{MemoryRecord, MemoryStatus};
-use rhizoma_storage::import::{import, ImportConfig, ImportSource, SourceKind};
+use rhizoma_storage::import::{ImportConfig, ImportSource, SourceKind, import};
 use rhizoma_storage::{Store, StoreConfig};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -61,8 +61,15 @@ fn rust_import_matches_the_recorded_python_expectations() {
     .expect("import fixture corpus");
 
     assert_eq!(report.sources[0].kind, SourceKind::JsonExport);
-    assert_eq!(report.pending, 0, "a completed import never leaves pending rows");
-    assert!(report.verify.clean, "verify clean: {:?}", report.verify.problems);
+    assert_eq!(
+        report.pending, 0,
+        "a completed import never leaves pending rows"
+    );
+    assert!(
+        report.verify.clean,
+        "verify clean: {:?}",
+        report.verify.problems
+    );
 
     let expected_rejected = expectations["rejected"].as_array().expect("rejected array");
     assert_eq!(
@@ -87,7 +94,9 @@ fn rust_import_matches_the_recorded_python_expectations() {
 
     let records = all_records(&store);
     let kept = expectations["kept"].as_array().expect("kept array");
-    let invalidated = expectations["invalidated"].as_array().expect("invalidated array");
+    let invalidated = expectations["invalidated"]
+        .as_array()
+        .expect("invalidated array");
     assert_eq!(
         records.len(),
         kept.len() + invalidated.len(),
@@ -100,8 +109,15 @@ fn rust_import_matches_the_recorded_python_expectations() {
             .iter()
             .find(|record| record.id.as_str() == id)
             .unwrap_or_else(|| panic!("kept record {id} missing"));
-        assert_eq!(record.status, MemoryStatus::Active, "kept record {id} is Active");
-        assert_eq!(record.content, expected["content"].as_str().expect("content"));
+        assert_eq!(
+            record.status,
+            MemoryStatus::Active,
+            "kept record {id} is Active"
+        );
+        assert_eq!(
+            record.content,
+            expected["content"].as_str().expect("content")
+        );
         let mut tags: Vec<String> = record.tags.iter().cloned().collect();
         tags.sort();
         let expected_tags: Vec<String> = expected["tags"]
@@ -148,8 +164,15 @@ fn rust_import_matches_the_recorded_python_expectations() {
             .iter()
             .find(|record| record.id.as_str() == id)
             .unwrap_or_else(|| panic!("invalidated record {id} missing (never deleted)"));
-        assert_eq!(record.status, MemoryStatus::Superseded, "{id} is superseded");
-        assert_eq!(record.content, expected["content"].as_str().expect("content"));
+        assert_eq!(
+            record.status,
+            MemoryStatus::Superseded,
+            "{id} is superseded"
+        );
+        assert_eq!(
+            record.content,
+            expected["content"].as_str().expect("content")
+        );
         assert_eq!(
             metadata_string(record, "superseded_by"),
             Some(expected["superseded_by"].as_str().expect("superseded_by")),

@@ -9,8 +9,8 @@ use rhizoma_domain::{
     ScopeAction, SemanticBody, SourceRef, Timestamp,
 };
 use rhizoma_storage::{
-    AccessDecision, AccessError, EnvelopeAuditRow, SharePermission, Store, StoreConfig,
-    StorageError,
+    AccessDecision, AccessError, EnvelopeAuditRow, SharePermission, StorageError, Store,
+    StoreConfig,
 };
 use rusqlite::Connection;
 use tempfile::tempdir;
@@ -140,7 +140,10 @@ fn additive_multi_agent_tables_keep_legacy_schema_v1_and_preserve_existing_rows(
     let dir = tempdir().unwrap();
     let path = dir.path().join("legacy.db");
     legacy_database(&path);
-    assert_eq!(table_names(&path), vec!["meta", "record_history", "records"]);
+    assert_eq!(
+        table_names(&path),
+        vec!["meta", "record_history", "records"]
+    );
     let legacy_sql: Vec<(String, String)> = ["meta", "records", "record_history"]
         .iter()
         .map(|table| (table.to_string(), normalize(&table_sql(&path, table))))
@@ -164,7 +167,10 @@ fn additive_multi_agent_tables_keep_legacy_schema_v1_and_preserve_existing_rows(
         "shares",
         "envelope_audit",
     ] {
-        assert!(tables.contains(&expected.to_string()), "missing table {expected}");
+        assert!(
+            tables.contains(&expected.to_string()),
+            "missing table {expected}"
+        );
     }
     for (table, before) in &legacy_sql {
         assert_eq!(
@@ -221,7 +227,10 @@ fn agents_and_workspaces_are_validated_idempotent_and_persisted() {
         agents.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
         vec!["agent:alice", "agent:bob"]
     );
-    assert_eq!(store.agent("agent:alice").unwrap().unwrap().created_at_ms, 1_000);
+    assert_eq!(
+        store.agent("agent:alice").unwrap().unwrap().created_at_ms,
+        1_000
+    );
     assert!(store.agent("agent:ghost").unwrap().is_none());
 
     assert!(store.create_workspace("ws-team", 1_010).unwrap());
@@ -238,15 +247,21 @@ fn agents_and_workspaces_are_validated_idempotent_and_persisted() {
     assert!(store.workspace("ws-team").unwrap().is_some());
     assert!(store.workspace("ws-unknown").unwrap().is_none());
 
-    assert!(store
-        .add_workspace_member("ws-team", &agent("agent:alice"), 1_020)
-        .unwrap());
-    assert!(!store
-        .add_workspace_member("ws-team", &agent("agent:alice"), 1_021)
-        .unwrap());
-    assert!(store
-        .add_workspace_member("ws-team", &agent("agent:bob"), 1_022)
-        .unwrap());
+    assert!(
+        store
+            .add_workspace_member("ws-team", &agent("agent:alice"), 1_020)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .add_workspace_member("ws-team", &agent("agent:alice"), 1_021)
+            .unwrap()
+    );
+    assert!(
+        store
+            .add_workspace_member("ws-team", &agent("agent:bob"), 1_022)
+            .unwrap()
+    );
     assert!(matches!(
         store.add_workspace_member("ws-missing", &agent("agent:alice"), 1_030),
         Err(StorageError::InvalidInput(_))
@@ -269,12 +284,16 @@ fn agents_and_workspaces_are_validated_idempotent_and_persisted() {
             2_000,
         ))
         .unwrap();
-    assert!(store
-        .assign_record_to_workspace("ws-team", "rec-shared", 2_010)
-        .unwrap());
-    assert!(!store
-        .assign_record_to_workspace("ws-team", "rec-shared", 2_011)
-        .unwrap());
+    assert!(
+        store
+            .assign_record_to_workspace("ws-team", "rec-shared", 2_010)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .assign_record_to_workspace("ws-team", "rec-shared", 2_011)
+            .unwrap()
+    );
     assert!(matches!(
         store.assign_record_to_workspace("ws-team", "rec-missing", 2_012),
         Err(StorageError::InvalidInput(_))
@@ -283,8 +302,17 @@ fn agents_and_workspaces_are_validated_idempotent_and_persisted() {
         store.assign_record_to_workspace("ws-missing", "rec-shared", 2_012),
         Err(StorageError::InvalidInput(_))
     ));
-    assert_eq!(store.workspace_records("ws-team").unwrap(), vec!["rec-shared"]);
-    assert!(store.workspaces().unwrap().iter().any(|row| row.id == "ws-team"));
+    assert_eq!(
+        store.workspace_records("ws-team").unwrap(),
+        vec!["rec-shared"]
+    );
+    assert!(
+        store
+            .workspaces()
+            .unwrap()
+            .iter()
+            .any(|row| row.id == "ws-team")
+    );
 }
 
 #[test]
@@ -294,7 +322,11 @@ fn share_grants_are_explicit_idempotent_and_authorized() {
     let alice = agent("agent:alice");
     let bob = agent("agent:bob");
     let carol = agent("agent:carol");
-    for (name, at) in [("agent:alice", 1_000), ("agent:bob", 1_001), ("agent:carol", 1_002)] {
+    for (name, at) in [
+        ("agent:alice", 1_000),
+        ("agent:bob", 1_001),
+        ("agent:carol", 1_002),
+    ] {
         store.register_agent(&agent(name), at).unwrap();
     }
     store
@@ -313,25 +345,45 @@ fn share_grants_are_explicit_idempotent_and_authorized() {
         Err(AccessError::Denied { .. }) | Err(AccessError::Storage(StorageError::InvalidInput(_)))
     ));
     assert!(matches!(
-        store.grant_share("rec-private", &agent("agent:ghost"), SharePermission::Read, &alice, 2_100),
+        store.grant_share(
+            "rec-private",
+            &agent("agent:ghost"),
+            SharePermission::Read,
+            &alice,
+            2_100
+        ),
         Err(AccessError::Storage(StorageError::InvalidInput(_)))
     ));
     assert!(matches!(
-        store.grant_share("rec-private", &bob, SharePermission::Read, &agent("agent:ghost"), 2_100),
+        store.grant_share(
+            "rec-private",
+            &bob,
+            SharePermission::Read,
+            &agent("agent:ghost"),
+            2_100
+        ),
         Err(AccessError::Storage(StorageError::InvalidInput(_)))
     ));
     let denied = store
         .grant_share("rec-private", &bob, SharePermission::Read, &carol, 2_101)
         .expect_err("a stranger may not share a private record");
     assert!(
-        matches!(denied, AccessError::Denied { action: "share", .. }),
+        matches!(
+            denied,
+            AccessError::Denied {
+                action: "share",
+                ..
+            }
+        ),
         "unexpected error: {denied:?}"
     );
     assert!(store.shares(None).unwrap().is_empty());
 
-    assert!(store
-        .grant_share("rec-private", &bob, SharePermission::Read, &alice, 2_110)
-        .unwrap());
+    assert!(
+        store
+            .grant_share("rec-private", &bob, SharePermission::Read, &alice, 2_110)
+            .unwrap()
+    );
     assert!(
         !store
             .grant_share("rec-private", &bob, SharePermission::Read, &alice, 2_111)
@@ -345,19 +397,32 @@ fn share_grants_are_explicit_idempotent_and_authorized() {
     assert_eq!(shares[0].granted_by, "agent:alice");
     assert_eq!(shares[0].granted_at_ms, 2_110);
     assert!(SharePermission::parse("owner").is_none());
-    assert_eq!(SharePermission::parse("admin"), Some(SharePermission::Admin));
+    assert_eq!(
+        SharePermission::parse("admin"),
+        Some(SharePermission::Admin)
+    );
 
     // A grantee without Share permission cannot revoke; the owner can.
     let denied = store
         .revoke_share("rec-private", &bob, SharePermission::Read, &bob)
         .expect_err("a read grantee may not revoke grants");
-    assert!(matches!(denied, AccessError::Denied { action: "share", .. }));
-    assert!(store
-        .revoke_share("rec-private", &bob, SharePermission::Read, &alice)
-        .unwrap());
-    assert!(!store
-        .revoke_share("rec-private", &bob, SharePermission::Read, &alice)
-        .unwrap());
+    assert!(matches!(
+        denied,
+        AccessError::Denied {
+            action: "share",
+            ..
+        }
+    ));
+    assert!(
+        store
+            .revoke_share("rec-private", &bob, SharePermission::Read, &alice)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .revoke_share("rec-private", &bob, SharePermission::Read, &alice)
+            .unwrap()
+    );
     assert!(store.shares(Some("rec-private")).unwrap().is_empty());
 }
 
@@ -370,7 +435,9 @@ fn two_agents_private_in_the_same_workspace_stay_isolated_until_an_explicit_shar
     store.register_agent(&alice, 1_000).unwrap();
     store.register_agent(&bob, 1_001).unwrap();
     store.create_workspace("ws-team", 1_010).unwrap();
-    store.add_workspace_member("ws-team", &alice, 1_011).unwrap();
+    store
+        .add_workspace_member("ws-team", &alice, 1_011)
+        .unwrap();
     store.add_workspace_member("ws-team", &bob, 1_012).unwrap();
 
     let alice_record = record(
@@ -421,10 +488,12 @@ fn two_agents_private_in_the_same_workspace_stay_isolated_until_an_explicit_shar
             .collect::<Vec<_>>(),
         vec!["rec-bob"]
     );
-    assert!(store
-        .get_authorized(&bob, &MemoryId::new("rec-alice").unwrap(), None)
-        .unwrap()
-        .is_none());
+    assert!(
+        store
+            .get_authorized(&bob, &MemoryId::new("rec-alice").unwrap(), None)
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
         store.put_authorized(
             &bob,
@@ -441,7 +510,10 @@ fn two_agents_private_in_the_same_workspace_stay_isolated_until_an_explicit_shar
     ));
     assert!(matches!(
         store.delete_authorized(&bob, &MemoryId::new("rec-alice").unwrap(), ts(2_200)),
-        Err(AccessError::Denied { action: "admin", .. })
+        Err(AccessError::Denied {
+            action: "admin",
+            ..
+        })
     ));
 
     // An explicit share is the only way across: grant read to bob.
@@ -473,7 +545,10 @@ fn two_agents_private_in_the_same_workspace_stay_isolated_until_an_explicit_shar
             ),
             ScopeAction::Write
         ),
-        Err(AccessError::Denied { action: "write", .. })
+        Err(AccessError::Denied {
+            action: "write",
+            ..
+        })
     ));
     // The stored record is untouched by every refused write.
     let stored = store
@@ -513,12 +588,15 @@ fn records_keep_every_contribution_attributable() {
     second.content = "attributed note v2".to_string();
     second.bi_temporal.record_time = ts(3_000);
     second.updated_at = ts(3_000);
-    second.provenance = second.provenance.clone().with_contribution(Contribution::new(
-        bob.clone(),
-        ts(3_000),
-        OpKind::Update,
-        Some(source()),
-    ));
+    second.provenance = second
+        .provenance
+        .clone()
+        .with_contribution(Contribution::new(
+            bob.clone(),
+            ts(3_000),
+            OpKind::Update,
+            Some(source()),
+        ));
     store
         .put_authorized(&bob, &second, ScopeAction::Write)
         .unwrap();
@@ -785,7 +863,9 @@ fn isolation_matrix_covers_every_visibility_permission_and_operation() {
                         } else {
                             assert!(result.is_none(), "{tag}: read must be denied");
                             assert_eq!(
-                                store.authorize_action(&actor, &record_id, ScopeAction::Read).unwrap(),
+                                store
+                                    .authorize_action(&actor, &record_id, ScopeAction::Read)
+                                    .unwrap(),
                                 Some(AccessDecision::Denied { action: "read" }),
                                 "{tag}"
                             );
@@ -797,8 +877,7 @@ fn isolation_matrix_covers_every_visibility_permission_and_operation() {
                         next.content = format!("updated for {tag}");
                         next.bi_temporal.record_time = ts(3_000);
                         next.updated_at = ts(3_000);
-                        let outcome =
-                            store.put_authorized(&actor, &next, ScopeAction::Write);
+                        let outcome = store.put_authorized(&actor, &next, ScopeAction::Write);
                         if expected_allowed {
                             outcome.unwrap_or_else(|error| {
                                 panic!("{tag}: update must be allowed: {error:?}")
@@ -811,7 +890,8 @@ fn isolation_matrix_covers_every_visibility_permission_and_operation() {
                             );
                             allowed_cells += 1;
                         } else {
-                            let error = outcome.expect_err(&format!("{tag}: update must be denied"));
+                            let error =
+                                outcome.expect_err(&format!("{tag}: update must be denied"));
                             assert!(
                                 matches!(
                                     error,
@@ -834,8 +914,8 @@ fn isolation_matrix_covers_every_visibility_permission_and_operation() {
                             assert_eq!(stored.status.as_str(), "purged");
                             allowed_cells += 1;
                         } else {
-                            let error = outcome
-                                .expect_err(&format!("{tag}: delete must be denied"));
+                            let error =
+                                outcome.expect_err(&format!("{tag}: delete must be denied"));
                             assert!(
                                 matches!(
                                     error,
@@ -867,8 +947,7 @@ fn isolation_matrix_covers_every_visibility_permission_and_operation() {
                             );
                             allowed_cells += 1;
                         } else {
-                            let error =
-                                outcome.expect_err(&format!("{tag}: share must be denied"));
+                            let error = outcome.expect_err(&format!("{tag}: share must be denied"));
                             assert!(
                                 matches!(
                                     error,

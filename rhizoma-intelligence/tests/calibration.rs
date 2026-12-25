@@ -137,11 +137,7 @@ fn bins_are_equal_width_and_cover_the_confidences() {
 
 #[test]
 fn calibrate_confidence_returns_the_bin_accuracy_or_the_raw_value() {
-    let observations = vec![
-        obs(0.85, true),
-        obs(0.82, true),
-        obs(0.85, false),
-    ];
+    let observations = vec![obs(0.85, true), obs(0.82, true), obs(0.85, false)];
     let calibrated = calibrate_confidence(0.84, &observations, 10).expect("valid calibration");
     assert!(
         close(calibrated, 2.0 / 3.0),

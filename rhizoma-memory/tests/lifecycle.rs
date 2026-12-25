@@ -9,7 +9,11 @@ use rhizoma_domain::{
 };
 use rhizoma_memory::MemoryError;
 
-fn fixture_with_record() -> (Fixture, rhizoma_domain::AgentId, rhizoma_domain::MemoryRecord) {
+fn fixture_with_record() -> (
+    Fixture,
+    rhizoma_domain::AgentId,
+    rhizoma_domain::MemoryRecord,
+) {
     let fixture = Fixture::new();
     let ada = agent("agent:ada");
     let built = record(
@@ -26,10 +30,12 @@ fn fixture_with_record() -> (Fixture, rhizoma_domain::AgentId, rhizoma_domain::M
 #[test]
 fn invalidation_preserves_history_on_the_record_time_axis() {
     let (fixture, ada, first) = fixture_with_record();
-    assert!(fixture
-        .engine
-        .invalidate(&ada, &id("rec-lifecycle"), ts(50_000))
-        .expect("invalidate"));
+    assert!(
+        fixture
+            .engine
+            .invalidate(&ada, &id("rec-lifecycle"), ts(50_000))
+            .expect("invalidate")
+    );
 
     let current = fixture
         .engine
@@ -68,10 +74,12 @@ fn invalidation_preserves_history_on_the_record_time_axis() {
 #[test]
 fn logical_delete_keeps_the_record_and_its_history() {
     let (fixture, ada, first) = fixture_with_record();
-    assert!(fixture
-        .engine
-        .delete(&ada, &id("rec-lifecycle"), ts(60_000))
-        .expect("delete"));
+    assert!(
+        fixture
+            .engine
+            .delete(&ada, &id("rec-lifecycle"), ts(60_000))
+            .expect("delete")
+    );
 
     let current = fixture
         .engine
@@ -102,23 +110,29 @@ fn logical_delete_keeps_the_record_and_its_history() {
 fn closing_an_absent_record_reports_false() {
     let fixture = Fixture::new();
     let ada = agent("agent:ada");
-    assert!(!fixture
-        .engine
-        .invalidate(&ada, &id("rec-missing"), ts(5_000))
-        .expect("invalidate"));
-    assert!(!fixture
-        .engine
-        .delete(&ada, &id("rec-missing"), ts(5_000))
-        .expect("delete"));
+    assert!(
+        !fixture
+            .engine
+            .invalidate(&ada, &id("rec-missing"), ts(5_000))
+            .expect("invalidate")
+    );
+    assert!(
+        !fixture
+            .engine
+            .delete(&ada, &id("rec-missing"), ts(5_000))
+            .expect("delete")
+    );
 }
 
 #[test]
 fn invalidating_twice_is_refused() {
     let (fixture, ada, _) = fixture_with_record();
-    assert!(fixture
-        .engine
-        .invalidate(&ada, &id("rec-lifecycle"), ts(50_000))
-        .expect("first invalidation"));
+    assert!(
+        fixture
+            .engine
+            .invalidate(&ada, &id("rec-lifecycle"), ts(50_000))
+            .expect("first invalidation")
+    );
     let fingerprint = fixture.engine.content_fingerprint();
     let error = fixture
         .engine
@@ -194,15 +208,20 @@ fn write_refuses_a_closed_status_and_points_at_invalidate() {
         .expect_err("closed records are not written through the open write path");
     match error {
         MemoryError::Conflict(message) => {
-            assert!(message.contains("invalidate"), "unexpected message: {message}");
+            assert!(
+                message.contains("invalidate"),
+                "unexpected message: {message}"
+            );
         }
         other => panic!("expected a conflict, got {other:?}"),
     }
-    assert!(fixture
-        .engine
-        .list(&ada, &RecordQuery::default())
-        .expect("list")
-        .is_empty());
+    assert!(
+        fixture
+            .engine
+            .list(&ada, &RecordQuery::default())
+            .expect("list")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -210,9 +229,11 @@ fn repository_invalidation_uses_with_invalidation_and_refuses_duplicates() {
     let (fixture, ada, first) = fixture_with_record();
     let repository = fixture.engine.repository();
 
-    assert!(repository
-        .invalidate(&id("rec-lifecycle"), ts(50_000))
-        .expect("invalidate through the port"));
+    assert!(
+        repository
+            .invalidate(&id("rec-lifecycle"), ts(50_000))
+            .expect("invalidate through the port")
+    );
 
     let current = repository
         .get(&id("rec-lifecycle"))
@@ -252,9 +273,11 @@ fn repository_invalidation_uses_with_invalidation_and_refuses_duplicates() {
             ),
         )
         .expect("second record created");
-    assert!(repository
-        .delete(&id("rec-port-delete"))
-        .expect("delete through the port"));
+    assert!(
+        repository
+            .delete(&id("rec-port-delete"))
+            .expect("delete through the port")
+    );
     let purged = fixture
         .engine
         .get(&ada, &id("rec-port-delete"))
@@ -267,8 +290,10 @@ fn repository_invalidation_uses_with_invalidation_and_refuses_duplicates() {
         .expect("as-of read")
         .expect("previous version present");
     assert_eq!(purged_history, fresh);
-    assert!(!repository
-        .delete(&id("absent"))
-        .expect("deleting an absent record"));
+    assert!(
+        !repository
+            .delete(&id("absent"))
+            .expect("deleting an absent record")
+    );
     assert!(fixture.engine.verify().expect("verify").is_clean());
 }

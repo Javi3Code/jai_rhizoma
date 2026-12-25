@@ -75,11 +75,7 @@ impl Fs for MemFs {
     }
 }
 
-fn resolve(
-    env: &MapEnv,
-    fs: &MemFs,
-    start_dir: &str,
-) -> Result<RhizomaSettings, ConfigError> {
+fn resolve(env: &MapEnv, fs: &MemFs, start_dir: &str) -> Result<RhizomaSettings, ConfigError> {
     resolve_settings(env, fs, Path::new(start_dir))
 }
 
@@ -200,10 +196,13 @@ fn shared_nan_base_url_is_the_last_endpoint_fallback() {
     let specific = MapEnv::new()
         .set("NAN_BASE_URL", "http://shared/v1")
         .set("NAN_EMBED_BASE_URL", "http://embed/v1");
-    let settings = resolve(&specific, &MemFs::new().with_home("/home/u"), "/repo")
-        .expect("resolves");
+    let settings =
+        resolve(&specific, &MemFs::new().with_home("/home/u"), "/repo").expect("resolves");
     assert_eq!(settings.embed_base_url.as_deref(), Some("http://embed/v1"));
-    assert_eq!(settings.rerank_base_url.as_deref(), Some("http://shared/v1"));
+    assert_eq!(
+        settings.rerank_base_url.as_deref(),
+        Some("http://shared/v1")
+    );
 }
 
 #[test]
@@ -279,7 +278,10 @@ fn global_chain_reads_the_first_existing_file() {
 fn settings_override_replaces_the_global_chain() {
     let fs = MemFs::new()
         .with_home("/home/u")
-        .file("/home/u/.pi/agent/rhizoma.json", r#"{"embedModel": "chain"}"#)
+        .file(
+            "/home/u/.pi/agent/rhizoma.json",
+            r#"{"embedModel": "chain"}"#,
+        )
         .file("/etc/rhizoma.json", r#"{"embedModel": "override"}"#)
         .file("/etc/legacy.json", r#"{"embedModel": "legacy-override"}"#);
 
@@ -287,7 +289,9 @@ fn settings_override_replaces_the_global_chain() {
     let settings = resolve(&env, &fs, "/repo").expect("resolves");
     assert_eq!(settings.embed_model.as_deref(), Some("override"));
 
-    let both = env.clone().set("SMART_RETRIEVAL_SETTINGS", "/etc/legacy.json");
+    let both = env
+        .clone()
+        .set("SMART_RETRIEVAL_SETTINGS", "/etc/legacy.json");
     let settings = resolve(&both, &fs, "/repo").expect("resolves");
     assert_eq!(settings.embed_model.as_deref(), Some("override"));
 
@@ -298,9 +302,10 @@ fn settings_override_replaces_the_global_chain() {
 
 #[test]
 fn missing_override_path_is_absence_and_not_a_chain_fallback() {
-    let fs = MemFs::new()
-        .with_home("/home/u")
-        .file("/home/u/.pi/agent/rhizoma.json", r#"{"embedModel": "chain"}"#);
+    let fs = MemFs::new().with_home("/home/u").file(
+        "/home/u/.pi/agent/rhizoma.json",
+        r#"{"embedModel": "chain"}"#,
+    );
     let env = MapEnv::new().set("RHIZOMA_SETTINGS", "/etc/does-not-exist.json");
     let settings = resolve(&env, &fs, "/repo").expect("absence is not an error");
     assert_eq!(settings.embed_model, None);
@@ -382,10 +387,9 @@ fn literal_one_knobs_refuse_any_other_non_empty_value() {
 #[test]
 fn local_only_comes_from_env_legacy_prefix_and_settings() {
     let env = MapEnv::new().set("JAI_CTX_LOCAL_ONLY", "1");
-    let fs = MemFs::new().with_home("/home/u").file(
-        "/repo/.rhizoma.json",
-        r#"{"localOnly": false}"#,
-    );
+    let fs = MemFs::new()
+        .with_home("/home/u")
+        .file("/repo/.rhizoma.json", r#"{"localOnly": false}"#);
     let settings = resolve(&env, &fs, "/repo").expect("resolves");
     assert!(settings.local_only);
 
@@ -440,15 +444,17 @@ fn legacy_settings_keys_resolve_with_the_generic_head_winning() {
     );
     let settings = resolve(&MapEnv::new(), &endpoints, "/repo").expect("resolves");
     assert_eq!(settings.embed_model.as_deref(), Some("generic"));
-    assert_eq!(settings.embed_base_url.as_deref(), Some("http://generic/v1"));
+    assert_eq!(
+        settings.embed_base_url.as_deref(),
+        Some("http://generic/v1")
+    );
 }
 
 #[test]
 fn mode_env_chain_precedes_settings_and_honours_the_legacy_prefix() {
-    let fs = MemFs::new().with_home("/home/u").file(
-        "/repo/.rhizoma.json",
-        r#"{"rhizomaMode": "full"}"#,
-    );
+    let fs = MemFs::new()
+        .with_home("/home/u")
+        .file("/repo/.rhizoma.json", r#"{"rhizomaMode": "full"}"#);
 
     let head = MapEnv::new()
         .set("RHIZOMA_MODE", "read")
@@ -561,7 +567,10 @@ fn tool_switches_resolve_from_env_then_workspace_then_global_then_default() {
 
     let fs = MemFs::new()
         .with_home("/home/u")
-        .file("/repo/.rhizoma.json", r#"{"enableSmartSearch": false, "enableFindRelated": false}"#)
+        .file(
+            "/repo/.rhizoma.json",
+            r#"{"enableSmartSearch": false, "enableFindRelated": false}"#,
+        )
         .file(
             "/home/u/.pi/agent/rhizoma.json",
             r#"{"enableBuildContext": false, "enableSchemaDerive": false}"#,
@@ -705,12 +714,18 @@ fn gaia_legacy_and_nan_env_chains_precede_settings_layers() {
         .set("JAI_CTX_GAIA_AGENT_MODEL", "legacy-model")
         .set("NAN_GAIA_AGENT_BASE_URL", "http://nan/v1");
     let settings = resolve(&legacy, &fs, "/repo").expect("resolves");
-    assert_eq!(settings.gaia_store_path.as_deref(), Some("/legacy/store.db"));
+    assert_eq!(
+        settings.gaia_store_path.as_deref(),
+        Some("/legacy/store.db")
+    );
     assert_eq!(settings.gaia_state_dir.as_deref(), Some("/nan/gaia"));
     assert_eq!(settings.gaia_batch_size, Some(8));
     assert_eq!(settings.gaia_max_state_bytes, Some(900));
     assert_eq!(settings.gaia_agent_model.as_deref(), Some("legacy-model"));
-    assert_eq!(settings.gaia_agent_base_url.as_deref(), Some("http://nan/v1"));
+    assert_eq!(
+        settings.gaia_agent_base_url.as_deref(),
+        Some("http://nan/v1")
+    );
 }
 
 #[test]
@@ -894,10 +909,8 @@ fn process_env_reads_the_process_environment() {
 
 #[test]
 fn disk_fs_reads_a_real_workspace_file_and_reports_the_home() {
-    let root = std::env::temp_dir().join(format!(
-        "rhizoma-domain-config-test-{}",
-        std::process::id()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("rhizoma-domain-config-test-{}", std::process::id()));
     let nested = root.join("nested");
     std::fs::create_dir_all(&nested).expect("temp dir");
     std::fs::write(

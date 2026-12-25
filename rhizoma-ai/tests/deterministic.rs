@@ -5,8 +5,8 @@
 
 use rhizoma_ai::{
     Completer, CompletionRequest, EmbedRequest, EmbedRole, Embedder, EntityExtractor,
-    ExtractionRequest, LOCAL_HASH_EMBEDDING_DIM, LocalHashEmbedder, PassthroughReranker,
-    ProviderKind, Reranker, RerankRequest, RuleEntityExtractor, ExtractiveCompleter,
+    ExtractionRequest, ExtractiveCompleter, LOCAL_HASH_EMBEDDING_DIM, LocalHashEmbedder,
+    PassthroughReranker, ProviderKind, RerankRequest, Reranker, RuleEntityExtractor,
 };
 
 fn cosine(left: &rhizoma_ai::Embedding, right: &rhizoma_ai::Embedding) -> f64 {
@@ -96,10 +96,16 @@ fn the_hash_embedder_returns_a_zero_vector_for_empty_text() {
 fn the_hash_embedder_ignores_the_role_and_survives_unicode() {
     let embedder = LocalHashEmbedder::new();
     let document = embedder
-        .embed(&EmbedRequest::new(&["memoria episódica ✓".to_string()], EmbedRole::Document))
+        .embed(&EmbedRequest::new(
+            &["memoria episódica ✓".to_string()],
+            EmbedRole::Document,
+        ))
         .expect("unicode text embeds");
     let query = embedder
-        .embed(&EmbedRequest::new(&["memoria episódica ✓".to_string()], EmbedRole::Query))
+        .embed(&EmbedRequest::new(
+            &["memoria episódica ✓".to_string()],
+            EmbedRole::Query,
+        ))
         .expect("unicode text embeds");
     assert_eq!(document, query);
     assert!((document[0].l2_norm() - 1.0).abs() < 1e-6);
@@ -108,7 +114,10 @@ fn the_hash_embedder_ignores_the_role_and_survives_unicode() {
 #[test]
 fn the_hash_embedder_refuses_a_zero_dimension() {
     let error = LocalHashEmbedder::with_dim(0).expect_err("a zero dimension is refused loudly");
-    assert_eq!(error.to_string(), "dim must be a positive dimension, got '0'");
+    assert_eq!(
+        error.to_string(),
+        "dim must be a positive dimension, got '0'"
+    );
     let embedder = LocalHashEmbedder::with_dim(16).expect("a positive dimension is accepted");
     assert_eq!(embedder.dim(), 16);
     let embedding = embedder
@@ -235,7 +244,10 @@ fn the_rule_entity_extractor_finds_quoted_spans_and_capitalised_names() {
         .extract(&ExtractionRequest::new("hoy Ana talks to Ana about Madrid"))
         .expect("the rule extractor never fails");
     assert_eq!(
-        repeated.iter().map(|entity| entity.key.as_str()).collect::<Vec<_>>(),
+        repeated
+            .iter()
+            .map(|entity| entity.key.as_str())
+            .collect::<Vec<_>>(),
         vec!["ana", "madrid"],
         "a repeated entity is emitted once, in first-seen order"
     );

@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::error::{SyncError, SyncResult};
 use crate::oplog::{CompactionReport, OpEntry, OpLog, OpPayload};
 use crate::register::{ConflictRecord, FieldName};
-use crate::state::{ApplyOutcome, ApplyStatus, ReplicaState, RecordState};
+use crate::state::{ApplyOutcome, ApplyStatus, RecordState, ReplicaState};
 use crate::version::{OpStamp, VersionVector};
 
 /// Additive meta key holding the compacted state snapshot at the last checkpoint.
@@ -364,11 +364,12 @@ impl Replica {
         for field in FieldName::ALL {
             match conflicts.iter().find(|conflict| conflict.field == field) {
                 Some(conflict) => {
-                    let versions_json = serde_json::to_string(&conflict.versions).map_err(|error| {
-                        SyncError::Serialization(format!(
-                            "cannot encode conflict versions: {error}"
-                        ))
-                    })?;
+                    let versions_json =
+                        serde_json::to_string(&conflict.versions).map_err(|error| {
+                            SyncError::Serialization(format!(
+                                "cannot encode conflict versions: {error}"
+                            ))
+                        })?;
                     store.upsert_conflict(
                         record_id.as_str(),
                         field.as_str(),

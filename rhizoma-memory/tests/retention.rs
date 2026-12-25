@@ -37,7 +37,10 @@ fn automation_is_off_by_default() {
         Some(10),
         None,
     );
-    assert_eq!(policy.evaluate(&expired, ts(1_000_000)), RetentionDecision::Keep);
+    assert_eq!(
+        policy.evaluate(&expired, ts(1_000_000)),
+        RetentionDecision::Keep
+    );
 }
 
 #[test]
@@ -55,16 +58,17 @@ fn canonical_records_are_never_automatically_deleted() {
         0.01,
     );
     assert_eq!(canonical.retention_policy.class, RetentionClass::Canonical);
-    assert_eq!(policy.evaluate(&canonical, ts(1_000_000)), RetentionDecision::Keep);
+    assert_eq!(
+        policy.evaluate(&canonical, ts(1_000_000)),
+        RetentionDecision::Keep
+    );
 
     // Even an explicit TTL on a canonical knowledge record is not applied automatically.
-    canonical = with_retention(
-        canonical,
-        RetentionClass::Canonical,
-        Some(10),
-        Some(5),
+    canonical = with_retention(canonical, RetentionClass::Canonical, Some(10), Some(5));
+    assert_eq!(
+        policy.evaluate(&canonical, ts(1_000_000)),
+        RetentionDecision::Keep
     );
-    assert_eq!(policy.evaluate(&canonical, ts(1_000_000)), RetentionDecision::Keep);
 }
 
 #[test]
@@ -118,9 +122,15 @@ fn expired_ephemeral_and_session_records_are_deleted() {
         None,
     );
     // Fresh: age 999 < ttl 1_000.
-    assert_eq!(policy.evaluate(&ephemeral, ts(1_999)), RetentionDecision::Keep);
+    assert_eq!(
+        policy.evaluate(&ephemeral, ts(1_999)),
+        RetentionDecision::Keep
+    );
     // Expired: age 1_000 == ttl.
-    assert_eq!(policy.evaluate(&ephemeral, ts(2_000)), RetentionDecision::Delete);
+    assert_eq!(
+        policy.evaluate(&ephemeral, ts(2_000)),
+        RetentionDecision::Delete
+    );
 
     let session = with_retention(
         with_importance(ephemeral.clone(), 0.1),
@@ -128,7 +138,10 @@ fn expired_ephemeral_and_session_records_are_deleted() {
         Some(1_000),
         None,
     );
-    assert_eq!(policy.evaluate(&session, ts(2_000)), RetentionDecision::Delete);
+    assert_eq!(
+        policy.evaluate(&session, ts(2_000)),
+        RetentionDecision::Delete
+    );
 }
 
 #[test]
@@ -157,7 +170,10 @@ fn max_age_deletes_records_below_the_floor() {
         None,
     );
     assert_eq!(policy.evaluate(&aged, ts(50_999)), RetentionDecision::Keep);
-    assert_eq!(policy.evaluate(&aged, ts(51_000)), RetentionDecision::Delete);
+    assert_eq!(
+        policy.evaluate(&aged, ts(51_000)),
+        RetentionDecision::Delete
+    );
 }
 
 #[test]
@@ -186,11 +202,20 @@ fn summarize_then_archive_ordering_is_stable() {
         Some(5_000),
     );
     // Before summarize_after: keep.
-    assert_eq!(policy.evaluate(&record_value, ts(1_999)), RetentionDecision::Keep);
+    assert_eq!(
+        policy.evaluate(&record_value, ts(1_999)),
+        RetentionDecision::Keep
+    );
     // summarize_after elapsed, compress_after not yet: summarize.
-    assert_eq!(policy.evaluate(&record_value, ts(2_000)), RetentionDecision::Summarize);
+    assert_eq!(
+        policy.evaluate(&record_value, ts(2_000)),
+        RetentionDecision::Summarize
+    );
     // compress_after elapsed: archive wins over summarize.
-    assert_eq!(policy.evaluate(&record_value, ts(6_000)), RetentionDecision::Archive);
+    assert_eq!(
+        policy.evaluate(&record_value, ts(6_000)),
+        RetentionDecision::Archive
+    );
 }
 
 #[test]
@@ -209,8 +234,14 @@ fn working_memory_ttl_is_an_explicit_expiry() {
         0.4,
     );
     let updated_at = working.updated_at.millis();
-    assert_eq!(policy.evaluate(&working, ts(updated_at + 59_999)), RetentionDecision::Keep);
-    assert_eq!(policy.evaluate(&working, ts(updated_at + 60_000)), RetentionDecision::Delete);
+    assert_eq!(
+        policy.evaluate(&working, ts(updated_at + 59_999)),
+        RetentionDecision::Keep
+    );
+    assert_eq!(
+        policy.evaluate(&working, ts(updated_at + 60_000)),
+        RetentionDecision::Delete
+    );
     // Automation off means the TTL never fires.
     assert_eq!(
         RetentionPolicyEngine::neutral().evaluate(&working, ts(updated_at + 10_000_000)),
@@ -270,7 +301,10 @@ fn apply_retention_is_inert_when_disabled() {
         .expect("write");
     fixture.clock.set(1_000_000);
 
-    let report = fixture.engine.apply_retention(&ada).expect("apply retention");
+    let report = fixture
+        .engine
+        .apply_retention(&ada)
+        .expect("apply retention");
     assert!(!report.enabled);
     assert_eq!(report.evaluated, 0);
     assert!(report.decisions.is_empty());
@@ -298,7 +332,13 @@ fn apply_retention_deletes_only_unimportant_expired_records_in_writable_scopes()
         .write(
             &ada,
             with_importance(
-                record(MemoryKind::Semantic, "rec-canonical", ada_scope.clone(), &ada, ts(1_000)),
+                record(
+                    MemoryKind::Semantic,
+                    "rec-canonical",
+                    ada_scope.clone(),
+                    &ada,
+                    ts(1_000),
+                ),
                 0.01,
             ),
         )
@@ -309,7 +349,13 @@ fn apply_retention_deletes_only_unimportant_expired_records_in_writable_scopes()
             &ada,
             with_retention(
                 with_importance(
-                    record(MemoryKind::Semantic, "rec-important", ada_scope.clone(), &ada, ts(1_000)),
+                    record(
+                        MemoryKind::Semantic,
+                        "rec-important",
+                        ada_scope.clone(),
+                        &ada,
+                        ts(1_000),
+                    ),
                     0.9,
                 ),
                 RetentionClass::Ephemeral,
@@ -324,7 +370,13 @@ fn apply_retention_deletes_only_unimportant_expired_records_in_writable_scopes()
             &ada,
             with_retention(
                 with_importance(
-                    record(MemoryKind::Semantic, "rec-expired", ada_scope.clone(), &ada, ts(1_000)),
+                    record(
+                        MemoryKind::Semantic,
+                        "rec-expired",
+                        ada_scope.clone(),
+                        &ada,
+                        ts(1_000),
+                    ),
                     0.1,
                 ),
                 RetentionClass::Ephemeral,
@@ -339,7 +391,13 @@ fn apply_retention_deletes_only_unimportant_expired_records_in_writable_scopes()
             &ada,
             with_retention(
                 with_importance(
-                    record(MemoryKind::Semantic, "rec-fresh", ada_scope.clone(), &ada, ts(1_000)),
+                    record(
+                        MemoryKind::Semantic,
+                        "rec-fresh",
+                        ada_scope.clone(),
+                        &ada,
+                        ts(1_000),
+                    ),
                     0.1,
                 ),
                 RetentionClass::Ephemeral,
@@ -371,10 +429,16 @@ fn apply_retention_deletes_only_unimportant_expired_records_in_writable_scopes()
         .expect("grace write");
 
     fixture.clock.set(1_000_000);
-    let report = fixture.engine.apply_retention(&ada).expect("apply retention");
+    let report = fixture
+        .engine
+        .apply_retention(&ada)
+        .expect("apply retention");
 
     assert!(report.enabled);
-    assert_eq!(report.evaluated, 4, "only ada's writable records are evaluated");
+    assert_eq!(
+        report.evaluated, 4,
+        "only ada's writable records are evaluated"
+    );
     assert_eq!(report.count(RetentionDecision::Keep), 3);
     assert_eq!(report.count(RetentionDecision::Delete), 1);
     assert_eq!(report.deleted, vec![id("rec-expired")]);
@@ -421,5 +485,8 @@ fn apply_retention_deletes_only_unimportant_expired_records_in_writable_scopes()
     );
     let report = fixture.engine.verify().expect("verify");
     assert!(report.is_clean(), "{:?}", report.problems);
-    let _ = fixture.engine.list(&ada, &RecordQuery::default()).expect("list");
+    let _ = fixture
+        .engine
+        .list(&ada, &RecordQuery::default())
+        .expect("list");
 }
