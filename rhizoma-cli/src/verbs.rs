@@ -33,12 +33,15 @@
 //!   runs the real `rhizoma-consolidation` caretaker through the server's Gaia
 //!   seam with the `gaiaEnabled` / `RHIZOMA_GAIA_ENABLED` opt-in gate for the
 //!   writing operations: nothing is simulated;
-//! * `usage`: the opt-in durable usage ledger readout over the T1 ledger file:
+//! * `usage`: the opt-in durable usage ledger surface over the T1 ledger file:
 //!   `report` (the per-epoch and per-version aggregates) and `epochs` (the
 //!   recorded epochs with run_id, version and record counts) are read-only
-//!   views over `read_ledger`, gated by the explicit `--enabled` opt-in
-//!   approval, with a clean non-zero exit for a missing path, a missing or
-//!   malformed ledger file and the unapproved ledger — never a panic.
+//!   views over `read_ledger`, and `prune` removes old raw payloads through
+//!   the T1 ledger API — the file is loaded on open and the state only
+//!   changes after the rewrite succeeds — all gated by the explicit `--enabled`
+//!   opt-in approval, with a clean non-zero exit for a missing path, a missing
+//!   or malformed ledger file, a storage failure and the unapproved ledger —
+//!   never a panic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -58,7 +61,8 @@ use rhizoma_domain::{
     TemporalBody, TemporalState, Timestamp, WorkingBody, resolve_settings,
 };
 use rhizoma_observability::{
-    EpochAggregate, LEDGER_DISCLOSURE, LedgerConfig, RecordKind, RecordOutcome, read_ledger,
+    EpochAggregate, LEDGER_DISCLOSURE, LedgerConfig, RecordKind, RecordOutcome, UsageLedger,
+    read_ledger,
 };
 use rhizoma_server::config::{
     DEFAULT_AGENT, GAIA_AGENT_BASE_URL_ENV, GAIA_AGENT_MODEL_ENV, GAIA_BATCH_SIZE_ENV,
@@ -3435,11 +3439,11 @@ fn usage_ledger_path(invocation: &Invocation, operation: &str) -> Result<PathBuf
 /// The ledger config for this invocation: enabled only when the caller asked
 /// for it (`--enabled`), and refused loudly — with the T1 typed error — while
 /// it was not.
-fn usage_ledger_config(invocation: &Invocation, path: &Path) -> Result<(), CliError> {
+fn usage_ledger_config(invocation: &Invocation, path: &Path) -> Result<LedgerConfig, CliError> {
     let config = LedgerConfig::new(path.to_path_buf()).with_enabled(invocation.flag("enabled"));
     config.require_enabled().map_err(runtime)?;
     config.validate().map_err(runtime)?;
-    Ok(())
+    Ok(config)
 }
 
 /// A ledger that was never created is a clean runtime refusal naming the
@@ -3569,15 +3573,44 @@ fn usage_epochs(path: &Path) -> Result<Value, CliError> {
     }))
 }
 
+/// The prune pass: open the ledger through the T1 API — which loads and
+/// validates the persisted file — prune the raw payloads below the explicit
+/// boundary and report what the T1 pass kept. The default boundary 0 prunes
+/// nothing: no record has `seq < 0`, so a prune without an explicit boundary
+/// never removes anything.
+fn usage_prune(
+    config: &LedgerConfig,
+    path: &Path,
+    invocation: &Invocation,
+) -> Result<Value, CliError> {
+    let before_seq = invocation
+        .bounded_int("before-seq", 0, i64::MAX)?
+        .unwrap_or(0) as u64;
+    require_ledger_file(path)?;
+    let ledger = UsageLedger::new(config.clone()).map_err(runtime)?;
+    let report = ledger.prune_raw_payloads(before_seq).map_err(runtime)?;
+    Ok(json!({
+        "command": "usage",
+        "operation": "prune",
+        "path": path.display().to_string(),
+        "before_seq": before_seq,
+        "pruned": report.pruned(),
+        "records": report.records(),
+        "epochs": report.epochs(),
+        "disclosure": LEDGER_DISCLOSURE,
+    }))
+}
+
 fn cmd_usage(invocation: &Invocation) -> Result<Outcome, CliError> {
     let operation = invocation
         .operation()
-        .ok_or_else(|| CliError::usage("usage requires an operation: report | epochs"))?;
+        .ok_or_else(|| CliError::usage("usage requires an operation: report | epochs | prune"))?;
     let path = usage_ledger_path(invocation, operation)?;
-    usage_ledger_config(invocation, &path)?;
+    let config = usage_ledger_config(invocation, &path)?;
     let report = match operation {
         "report" => usage_report(&path)?,
         "epochs" => usage_epochs(&path)?,
+        "prune" => usage_prune(&config, &path, invocation)?,
         other => {
             return Err(CliError::usage(format!(
                 "unknown usage operation {other:?}"

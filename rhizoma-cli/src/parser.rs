@@ -802,6 +802,10 @@ const USAGE_ENABLED_OPT: OptSpec = flag(
     "enabled",
     "approve the usage ledger opt-in for this invocation: the ledger ships disabled and every usage operation refuses loudly with the typed disabled error without it",
 );
+const USAGE_BEFORE_SEQ_OPT: OptSpec = value(
+    "before-seq",
+    "prune the raw payloads of the records with seq < N (non-negative integer; default 0, which prunes nothing — no record has seq < 0, so the boundary is always explicit; aggregates and epoch metadata always survive pruning)",
+);
 
 const USAGE_SUBS: &[SubSpec] = &[
     SubSpec {
@@ -816,6 +820,14 @@ const USAGE_SUBS: &[SubSpec] = &[
         name: "epochs",
         summary: "the recorded epochs with their run_id, version and record count (read-only)",
         opts: &[USAGE_LEDGER_OPT, USAGE_ENABLED_OPT],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "prune",
+        summary: "remove the raw payloads below an explicit seq boundary, keeping every aggregate and epoch metadata (write; opt-in gated)",
+        opts: &[USAGE_LEDGER_OPT, USAGE_ENABLED_OPT, USAGE_BEFORE_SEQ_OPT],
         positionals: "",
         min_pos: 0,
         max_pos: 0,
@@ -1149,7 +1161,7 @@ fn describe_opt(opt: &OptSpec) -> String {
 }
 
 /// The audited exit-code/credential epilog.
-const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger readout: report (the per-epoch and\n  per-version aggregates) and epochs (the recorded epochs with run_id, version and record\n  counts) over the JSON Lines ledger at --ledger PATH. Every operation is gated by the\n  explicit --enabled opt-in approval; a missing path, a missing or malformed ledger file and\n  the unapproved ledger each refuse loudly (exit 2 for usage, exit 1 for runtime) and never\n  panic.\n";
+const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger surface: report (the per-epoch and\n  per-version aggregates), epochs (the recorded epochs with run_id, version and record counts)\n  and prune (remove the raw payloads of the records with seq < --before-seq, default 0 which\n  prunes nothing; aggregates and epoch metadata always survive) over the JSON Lines ledger at\n  --ledger PATH. Every operation is gated by the explicit --enabled opt-in approval; a missing\n  path, a missing or malformed ledger file and the unapproved ledger each refuse loudly (exit\n  2 for usage, exit 1 for runtime) and never panic.\n";
 
 /// Parses `argv` (without the program name) into a validated invocation or help.
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
