@@ -2,13 +2,15 @@
 //!
 //! Zero internal dependencies (ADR-003): every crate may depend on it without
 //! creating a hub cycle. No telemetry exporter and no network path exists in this
-//! phase; content is redacted before it is stored or emitted.
+//! phase; content is redacted before it is stored or emitted. The durable usage
+//! ledger ([`ledger`]) is opt-in and ships disabled.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod doctor;
 pub mod event;
+pub mod ledger;
 pub mod metrics;
 pub mod redact;
 pub mod sinks;
@@ -20,6 +22,11 @@ pub use config::{
 };
 pub use doctor::{DOCTOR_DISCLOSURE, DOCTOR_SCHEMA_ID, DoctorCheck, ObservabilityDoctorReport};
 pub use event::{Event, EventSink, Level, Observer};
+pub use ledger::{
+    DEFAULT_MAX_RAW_PAYLOAD_BYTES, EpochAggregate, EpochMeta, LEDGER_DISCLOSURE, LEDGER_SCHEMA_ID,
+    LedgerConfig, LedgerError, LedgerRecord, LedgerResult, LedgerSnapshot, PruneReport, RecordKind,
+    RecordOutcome, UsageLedger, read_ledger,
+};
 pub use metrics::{
     DEFAULT_MAX_METRICS, METRICS_DISCLOSURE, METRICS_SCHEMA_ID, MetricsExport, MetricsRegistry,
     digest_hex,
