@@ -12,14 +12,14 @@ use rhizoma_intelligence::feedback::FeedbackModel;
 use rhizoma_intelligence::importance::{ImportanceInputs, ImportanceScorer};
 use rhizoma_memory::prospective::{Intention, IntentionDraft};
 use rhizoma_planning::bridge::{MemorySurface, OrderingEdge, build_problem};
-use rhizoma_planning::error::PlanningError;
-use rhizoma_planning::plan::{Plan, PlanOutcome, PlanStep};
+use rhizoma_planning::error::{PlanningError, PlanningResult};
+use rhizoma_planning::plan::{Plan, PlanId, PlanOutcome, PlanStep};
 use rhizoma_planning::solver::GreedyFloor;
 use rhizoma_planning::{
     InMemoryLedger, LedgerEntry, OUTCOME_ADJUSTMENT, PlanLedger, Solver, experience_signals,
 };
 
-/// Injected reference instant (data, never a clock): 2025-06-15T12:26:40Z.
+/// Injected reference instant (data, never a clock): 2025-06-15T13:26:40Z.
 const NOW_MILLIS: i64 = 1_749_994_000_000;
 
 fn timestamp(millis: i64) -> Timestamp {
@@ -123,7 +123,10 @@ fn record_outcome_then_get_outcome_returns_it() {
         ledger.get_outcome(&plan.plan_id).expect("read"),
         Some(recorded)
     );
-    assert_eq!(ledger.entries().len(), 1);
+    assert_eq!(
+        ledger.entries().expect("in-memory reads never fail").len(),
+        1
+    );
 }
 
 #[test]
@@ -142,6 +145,7 @@ fn entries_are_ordered_by_plan_id() {
 
     let ids: Vec<String> = ledger
         .entries()
+        .expect("in-memory reads never fail")
         .iter()
         .map(|entry| entry.plan_id.as_str().to_string())
         .collect();
@@ -196,7 +200,12 @@ fn outcome_for_unknown_plan_refuses_with_exact_error() {
 
     // A refusal changes no state: nothing was recorded, nothing was read
     // back as an outcome.
-    assert!(ledger.entries().is_empty());
+    assert!(
+        ledger
+            .entries()
+            .expect("in-memory reads never fail")
+            .is_empty()
+    );
     assert!(ledger.get_outcome(&plan.plan_id).expect("read").is_none());
 }
 
@@ -224,7 +233,10 @@ fn outcome_with_non_finite_cost_refuses_with_exact_error() {
 
     // A refusal changes no state: the plan stays recorded without an
     // outcome, and the entry count is unchanged.
-    assert_eq!(ledger.entries().len(), 1);
+    assert_eq!(
+        ledger.entries().expect("in-memory reads never fail").len(),
+        1
+    );
     assert!(ledger.get_outcome(&plan.plan_id).expect("read").is_none());
 }
 
@@ -244,7 +256,10 @@ fn outcome_with_negative_cost_refuses_with_exact_error() {
         }
     );
 
-    assert_eq!(ledger.entries().len(), 1);
+    assert_eq!(
+        ledger.entries().expect("in-memory reads never fail").len(),
+        1
+    );
     assert!(ledger.get_outcome(&plan.plan_id).expect("read").is_none());
 }
 
@@ -263,7 +278,12 @@ fn recording_an_invalid_plan_refuses_before_any_write() {
             step: "task-a".into()
         }
     );
-    assert!(ledger.entries().is_empty());
+    assert!(
+        ledger
+            .entries()
+            .expect("in-memory reads never fail")
+            .is_empty()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +324,7 @@ fn failed_outcome_lowers_the_next_problem_weights() {
 
     // The loop: derive the weight adjustments from the recorded history and
     // carry them into the next problem through the bridge's weight inputs.
-    let adjustments = experience_signals(&ledger);
+    let adjustments = experience_signals(&ledger).expect("in-memory reads never fail");
     assert_eq!(adjustments.get("task-a"), Some(&-OUTCOME_ADJUSTMENT));
     assert_eq!(adjustments.get("task-b"), Some(&-OUTCOME_ADJUSTMENT));
 
@@ -385,7 +405,7 @@ fn succeeded_outcome_raises_the_next_problem_weights() {
         .record_outcome(&outcome(&solved, true, 0.5))
         .expect("valid outcome records");
 
-    let adjustments = experience_signals(&ledger);
+    let adjustments = experience_signals(&ledger).expect("in-memory reads never fail");
     assert_eq!(adjustments.get("task-a"), Some(&OUTCOME_ADJUSTMENT));
 
     let signals: BTreeMap<String, ImportanceInputs> = adjustments
@@ -423,7 +443,9 @@ fn a_ledger_without_outcomes_yields_no_adjustments() {
     ledger.record_plan(&plan).expect("valid plan records");
 
     assert!(
-        experience_signals(&ledger).is_empty(),
+        experience_signals(&ledger)
+            .expect("in-memory reads never fail")
+            .is_empty(),
         "a recorded plan without an outcome carries no experience yet"
     );
 }
@@ -438,8 +460,145 @@ fn ledger_entries_expose_plan_and_outcome_together() {
         .record_outcome(&recorded)
         .expect("valid outcome records");
 
-    let entries: Vec<LedgerEntry> = ledger.entries();
+    let entries: Vec<LedgerEntry> = ledger.entries().expect("in-memory reads never fail");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].plan, plan);
     assert_eq!(entries[0].outcome, Some(recorded));
+}
+
+// ---------------------------------------------------------------------------
+// T5b: the fallible history read and the multi-plan experience loop.
+// ---------------------------------------------------------------------------
+
+/// A ledger adapter whose history read fails (T5b, R3-001): a real storage
+/// adapter can hit a transient failure, and the port must let it propagate
+/// instead of the loop silently omitting weight adjustments.
+struct FailingLedger;
+
+impl PlanLedger for FailingLedger {
+    fn record_plan(&self, _plan: &Plan) -> PlanningResult<()> {
+        Ok(())
+    }
+
+    fn record_outcome(&self, _outcome: &PlanOutcome) -> PlanningResult<()> {
+        Ok(())
+    }
+
+    fn get_plan(&self, _plan_id: &PlanId) -> PlanningResult<Option<Plan>> {
+        Ok(None)
+    }
+
+    fn get_outcome(&self, _plan_id: &PlanId) -> PlanningResult<Option<PlanOutcome>> {
+        Ok(None)
+    }
+
+    fn entries(&self) -> PlanningResult<Vec<LedgerEntry>> {
+        Err(PlanningError::StorageFailure {
+            reason: "storage unavailable".into(),
+        })
+    }
+}
+
+#[test]
+fn a_failing_history_read_propagates_instead_of_omitting_adjustments() {
+    // The port lets a storage failure surface: the loop never silently
+    // omits weight adjustments (T5b, R3-001).
+    let err = experience_signals(&FailingLedger).unwrap_err();
+    assert_eq!(
+        err,
+        PlanningError::StorageFailure {
+            reason: "storage unavailable".into()
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "ledger storage failed while reading recorded history: storage unavailable"
+    );
+
+    // The same failure surfaces through the direct history read.
+    assert!(matches!(
+        FailingLedger.entries(),
+        Err(PlanningError::StorageFailure { .. })
+    ));
+}
+
+#[test]
+fn the_latest_outcome_wins_for_a_plan() {
+    let ledger = InMemoryLedger::default();
+    let plan = plan();
+    ledger.record_plan(&plan).expect("valid plan records");
+    ledger
+        .record_outcome(&outcome(&plan, false, 3.0))
+        .expect("valid outcome records");
+
+    // A second, real outcome replaces the earlier one: the latest real
+    // result wins (T5b, R3-002).
+    let latest = outcome(&plan, true, 0.5);
+    ledger
+        .record_outcome(&latest)
+        .expect("valid outcome records");
+
+    assert_eq!(
+        ledger.get_outcome(&plan.plan_id).expect("read"),
+        Some(latest),
+        "the latest recorded outcome is the current one"
+    );
+
+    let adjustments = experience_signals(&ledger).expect("in-memory reads never fail");
+    assert_eq!(
+        adjustments.get("task-a"),
+        Some(&OUTCOME_ADJUSTMENT),
+        "the failed first outcome leaves no trace: the latest wins, not the sum"
+    );
+    assert_eq!(
+        adjustments.get("task-b"),
+        Some(&OUTCOME_ADJUSTMENT),
+        "the latest wins for every step the plan exercised"
+    );
+    assert_eq!(
+        adjustments.len(),
+        2,
+        "exactly one adjustment per step the plan exercised"
+    );
+}
+
+#[test]
+fn outcomes_accumulate_across_plans_sharing_a_step_id() {
+    let ledger = InMemoryLedger::default();
+    let first = plan(); // steps task-a and task-b
+    let second = Plan::new(
+        "2025-06-15T13:26:40Z",
+        2.0,
+        vec![step("task-a", 1), step("task-c", 2)],
+    )
+    .expect("valid plan");
+
+    ledger.record_plan(&first).expect("valid plan records");
+    ledger.record_plan(&second).expect("valid plan records");
+    ledger
+        .record_outcome(&outcome(&first, false, 3.0))
+        .expect("valid outcome records");
+    ledger
+        .record_outcome(&outcome(&second, false, 2.5))
+        .expect("valid outcome records");
+
+    // Two recorded plans share step id "task-a": its adjustment accumulates
+    // across both outcomes (T5b, R3-002).
+    let adjustments = experience_signals(&ledger).expect("in-memory reads never fail");
+    assert_eq!(
+        adjustments.get("task-a"),
+        Some(&(-2.0 * OUTCOME_ADJUSTMENT)),
+        "a step id exercised by two failed plans accumulates both adjustments"
+    );
+    assert_eq!(
+        adjustments.get("task-b"),
+        Some(&-OUTCOME_ADJUSTMENT),
+        "a step id exercised by one plan takes that plan's adjustment"
+    );
+    assert_eq!(adjustments.get("task-c"), Some(&-OUTCOME_ADJUSTMENT));
+    assert_eq!(
+        adjustments.len(),
+        3,
+        "one entry per distinct step id, not per plan"
+    );
 }

@@ -176,6 +176,15 @@ pub enum PlanningError {
         /// The invalid observed cost.
         observed_cost: f64,
     },
+
+    /// The ledger's storage failed while reading recorded history (T5b):
+    /// a host adapter over real storage propagates the failure through the
+    /// port instead of the experience loop silently omitting records.
+    #[error("ledger storage failed while reading recorded history: {reason}")]
+    StorageFailure {
+        /// The storage failure reported by the adapter.
+        reason: String,
+    },
 }
 
 /// Convenience result alias used across the crate.
