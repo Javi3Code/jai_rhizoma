@@ -144,6 +144,28 @@ pub enum PlanningError {
     /// The plan could not be serialized to canonical JSON.
     #[error("malformed plan: {0}")]
     MalformedPlan(String),
+
+    /// An outcome references a plan the ledger has never recorded: a plan
+    /// must be recorded before its outcome (T5 ledger refusals).
+    #[error(
+        "plan '{plan}' is not recorded in the ledger: record the plan before \
+         its outcome"
+    )]
+    UnknownPlanId {
+        /// The plan id the outcome references.
+        plan: String,
+    },
+
+    /// A plan outcome carries an invalid observed cost: observed costs must
+    /// be finite and not negative, mirroring the plan cost rules.
+    #[error(
+        "plan outcome carries invalid observed cost {observed_cost}: observed \
+         costs must be finite and not negative"
+    )]
+    InvalidOutcome {
+        /// The invalid observed cost.
+        observed_cost: f64,
+    },
 }
 
 /// Convenience result alias used across the crate.

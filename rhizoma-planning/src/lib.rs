@@ -43,6 +43,15 @@
 //! id, unknown ordering task, malformed window) and `now` injected as data.
 //! The solver trait (T4) and persistence through the memory boundary (T5) are
 //! later tasks.
+//!
+//! **Scope of T5.** The experience loop closes through the memory boundary:
+//! [`ledger::PlanLedger`] is the port where a host plugs storage for `Plan`
+//! and `PlanOutcome` records (the crate itself performs no I/O),
+//! [`ledger::InMemoryLedger`] is the deterministic in-memory adapter, and
+//! [`experience::experience_signals`] derives the weight adjustments a
+//! recorded outcome carries into the NEXT problem through the bridge's weight
+//! inputs (S9: the same memory surface yields different weights once an
+//! outcome is recorded).
 
 #![forbid(unsafe_code)]
 
@@ -50,6 +59,8 @@ pub mod bridge;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod experience;
+pub mod ledger;
 pub mod plan;
 pub mod solver;
 
@@ -57,5 +68,7 @@ pub use bridge::{MemorySurface, OrderingEdge, PlanningProblem, PlanningTask, bui
 pub use config::PlanningConfig;
 pub use engine::PlanningEngine;
 pub use error::{PlanningError, PlanningResult};
+pub use experience::{OUTCOME_ADJUSTMENT, experience_signals};
+pub use ledger::{InMemoryLedger, LedgerEntry, PlanLedger};
 pub use plan::{PLAN_VERSION, Plan, PlanId, PlanOutcome, PlanStep};
 pub use solver::{Degradation, GreedyFloor, Solver};
