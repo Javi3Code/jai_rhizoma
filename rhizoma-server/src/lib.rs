@@ -61,6 +61,7 @@ pub mod http;
 pub mod multi_agent;
 pub mod observability;
 pub mod params;
+pub mod providers;
 pub mod routes;
 pub mod service;
 pub mod state;
@@ -87,6 +88,10 @@ pub use gaia::{
 pub use http::Server;
 pub use multi_agent::{
     ConflictVersionView, MultiAgentService, ShareGrantReport, TransferReport, WriteOutcome,
+};
+pub use providers::{
+    LiveEmbeddingSource, LoopbackEmbedderAdapter, LoopbackRerankerAdapter,
+    compose_retrieval_providers,
 };
 pub use routes::Reply;
 pub use state::{AppParts, AppState, ContextAssembler, RetrievalProviders, StoreRecordProvider};

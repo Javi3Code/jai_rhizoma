@@ -488,7 +488,10 @@ pub struct AppState {
 
 impl AppState {
     /// Opens the canonical store named by `config` and composes every service
-    /// with the typed defaults (system clock, no-op event sink, keyword floor).
+    /// with the typed defaults (system clock, no-op event sink) and the
+    /// retrieval providers the resolved settings configure: a configured embed
+    /// endpoint engages the semantic providers (usage-telemetry F3), an
+    /// unconfigured one keeps the audited keyword floor.
     pub fn open(config: &ServerConfig) -> Result<Arc<Self>, ServerError> {
         let observer = ObserverHandle::from_sink(ObservabilityConfig::default(), NoopSink)
             .map_err(|error| ServerError::Configuration(error.to_string()))?;
@@ -510,7 +513,8 @@ impl AppState {
         if settings.local_store_path.is_none() {
             settings.local_store_path = Some(config.store_path.display().to_string());
         }
-        let providers = RetrievalProviders::keyword_only(Arc::clone(&store));
+        let providers =
+            crate::providers::compose_retrieval_providers(Arc::clone(&store), &settings);
         let backups_dir = config.resolved_backups_dir();
         let gaia = GaiaRuntime::compose(
             Arc::clone(&store),
