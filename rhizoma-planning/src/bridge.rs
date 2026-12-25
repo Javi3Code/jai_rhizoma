@@ -20,9 +20,16 @@
 //! status, scope) plus the weight its importance signal scored to and the
 //! dependencies its `Precedes` edges impose.
 //!
+//! **Historical edges are ignored.** A real memory graph carries ordering
+//! edges touching done or cancelled intentions and records the problem
+//! never saw; an edge whose endpoints are not both candidate tasks is
+//! ignored, not refused (S9: experience arrives as history, and history
+//! never blocks the next plan).
+//!
 //! **Refusals are typed and validated before the problem exists**: a
-//! duplicate task id ([`PlanningError::DuplicateTaskId`]), an ordering edge
-//! naming an unknown task ([`PlanningError::UnknownOrderingTask`]) and a
+//! duplicate task id ([`PlanningError::DuplicateTaskId`]), a self-edge among
+//! candidate tasks ([`PlanningError::OrderingSelfEdge`]) and a dependency
+//! cycle among them ([`PlanningError::OrderingDependencyCycle`]), plus a
 //! malformed/inverted time window ([`PlanningError::InvalidTimeWindow`]).
 //! A refusal changes no state: the function is pure and returns no problem.
 
@@ -39,8 +46,12 @@ use crate::error::{PlanningError, PlanningResult};
 /// One ordering constraint carried by a relation edge of the memory graph.
 ///
 /// The edge kind travels with the endpoints so the bridge can select the
-/// ordering kind (`RelationKind::Precedes`) without editing the vocabulary
-/// (S2); edges of any other kind are ignored, not refused.
+/// ordering kind without editing the vocabulary (S2). The contract is
+/// explicit: **only [`RelationKind::Precedes`] imposes a dependency** — see
+/// [`OrderingEdge::is_ordering`]. Edges of any other kind (`Mentions`,
+/// `Supersedes`, `Contradicts`, …) carry no planning ordering and are
+/// ignored, never refused; a maintainer must not let them reach the
+/// dependency graph.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderingEdge {
     /// The relation kind of the edge in the memory graph.
@@ -49,6 +60,21 @@ pub struct OrderingEdge {
     pub from: String,
     /// The record that comes second.
     pub to: String,
+}
+
+impl OrderingEdge {
+    /// Whether this edge kind carries a planning ordering constraint.
+    ///
+    /// Only [`RelationKind::Precedes`] expresses "this record comes before
+    /// that record" and therefore imposes a dependency; every other kind in
+    /// the closed vocabulary describes a different relation (a mention, a
+    /// version chain, a contradiction, a consolidation) and is ignored by
+    /// the bridge. This is the single filter both validation and
+    /// population consult, so the two can never drift apart.
+    #[must_use]
+    pub fn is_ordering(&self) -> bool {
+        self.kind == RelationKind::Precedes
+    }
 }
 
 /// The Rhizoma memory surfaces a planning problem is built from.
@@ -119,15 +145,21 @@ pub struct PlanningProblem {
 ///
 /// Pure and deterministic: no clock, no randomness, no I/O. Validation runs
 /// before the problem is returned, in this order: the time window must not be
-/// inverted, task ids must be unique, and every `Precedes` edge must name two
-/// candidate tasks. A refusal returns the typed error and changes no state.
+/// inverted, task ids must be unique, and the candidate-task ordering graph
+/// must be well-formed — a `Precedes` edge between a task and itself is
+/// refused, and the dependency graph must be acyclic. `Precedes` edges whose
+/// endpoints are not both candidate tasks (history: done/cancelled
+/// intentions, or records the problem never saw) are ignored, not refused.
+/// A refusal returns the typed error and changes no state.
 ///
 /// # Errors
 ///
 /// Returns [`PlanningError::InvalidTimeWindow`] for a window whose start is
-/// after its end, [`PlanningError::DuplicateTaskId`] for repeated task ids
-/// and [`PlanningError::UnknownOrderingTask`] for an ordering edge naming a
-/// task that is not part of the problem.
+/// after its end, [`PlanningError::DuplicateTaskId`] for repeated task ids,
+/// [`PlanningError::OrderingSelfEdge`] for a `Precedes` edge that makes a
+/// candidate task precede itself and
+/// [`PlanningError::OrderingDependencyCycle`] for a cycle among the
+/// candidate tasks' dependencies.
 #[must_use = "a built problem is the point of the bridge; do not drop it"]
 pub fn build_problem(surface: &MemorySurface<'_>) -> PlanningResult<PlanningProblem> {
     // 1. The window must be well-formed: a struct-literal range can carry an
@@ -172,31 +204,40 @@ pub fn build_problem(surface: &MemorySurface<'_>) -> PlanningResult<PlanningProb
         });
     }
 
-    // 3. Ordering constraints: only `Precedes` edges impose dependencies;
-    // every other kind is ignored. Both endpoints must be candidate tasks.
+    // 3. Ordering constraints, in one pass: only `Precedes` edges impose
+    // dependencies (`OrderingEdge::is_ordering`); an edge whose endpoints
+    // are not both candidate tasks is history and is ignored (S9); a
+    // candidate self-edge is refused; the surviving edges are collected as
+    // `(from, to)` pairs where `to` depends on `from`. Validation and
+    // population share this single filter, so they cannot drift apart.
     let task_ids: BTreeSet<&str> = tasks.iter().map(|task| task.id.as_str()).collect();
+    let mut dependencies: Vec<(String, String)> = Vec::new();
     for edge in surface.ordering {
-        if edge.kind != RelationKind::Precedes {
+        if !edge.is_ordering() {
             continue;
         }
-        if !task_ids.contains(edge.from.as_str()) {
-            return Err(PlanningError::UnknownOrderingTask {
+        if !task_ids.contains(edge.from.as_str()) || !task_ids.contains(edge.to.as_str()) {
+            continue;
+        }
+        if edge.from == edge.to {
+            return Err(PlanningError::OrderingSelfEdge {
                 task: edge.from.clone(),
             });
         }
-        if !task_ids.contains(edge.to.as_str()) {
-            return Err(PlanningError::UnknownOrderingTask {
-                task: edge.to.clone(),
-            });
-        }
+        dependencies.push((edge.from.clone(), edge.to.clone()));
     }
-    for edge in surface.ordering {
-        if edge.kind != RelationKind::Precedes {
-            continue;
-        }
-        // `from` precedes `to`: `to` depends on `from`.
-        if let Some(task) = tasks.iter_mut().find(|task| task.id == edge.to) {
-            task.depends_on.push(edge.from.clone());
+
+    // 4. The dependency graph must be acyclic: a task may not depend, in a
+    // chain, on itself.
+    if let Some(cycle) = find_dependency_cycle(&task_ids, &dependencies) {
+        return Err(PlanningError::OrderingDependencyCycle { cycle });
+    }
+
+    // 5. Population from the same collected edges: `from` precedes `to`, so
+    // `to` depends on `from`.
+    for (from, to) in &dependencies {
+        if let Some(task) = tasks.iter_mut().find(|task| task.id == *to) {
+            task.depends_on.push(from.clone());
         }
     }
     for task in &mut tasks {
@@ -210,4 +251,79 @@ pub fn build_problem(surface: &MemorySurface<'_>) -> PlanningResult<PlanningProb
         tasks,
         feedback: surface.feedback.params,
     })
+}
+
+/// Finds a dependency cycle among the candidate tasks, or `None` when the
+/// graph is acyclic.
+///
+/// `dependencies` carries `(from, to)` pairs where `to` depends on `from`;
+/// a cycle is reported following the precedence direction, formatted as
+/// `a -> b -> a`. The traversal is deterministic: start nodes are visited in
+/// sorted task-id order and each successor list is sorted and deduplicated,
+/// so the same input always reports the same cycle path (purity: no
+/// randomness, no iteration over an unordered collection).
+fn find_dependency_cycle(
+    task_ids: &BTreeSet<&str>,
+    dependencies: &[(String, String)],
+) -> Option<String> {
+    let mut successors: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (from, to) in dependencies {
+        successors
+            .entry(from.as_str())
+            .or_default()
+            .push(to.as_str());
+    }
+    for edges in successors.values_mut() {
+        edges.sort();
+        edges.dedup();
+    }
+
+    const WHITE: u8 = 0; // unvisited
+    const GRAY: u8 = 1; // on the current path
+    const BLACK: u8 = 2; // fully explored
+
+    let mut state: BTreeMap<&str, u8> = task_ids.iter().map(|id| (*id, WHITE)).collect();
+    let mut path: Vec<&str> = Vec::new();
+
+    fn visit<'a>(
+        node: &'a str,
+        successors: &BTreeMap<&'a str, Vec<&'a str>>,
+        state: &mut BTreeMap<&'a str, u8>,
+        path: &mut Vec<&'a str>,
+    ) -> Option<String> {
+        match state.get(node).copied() {
+            Some(BLACK) => return None,
+            Some(GRAY) => {
+                // The node is already on the path: the path from the first
+                // occurrence of the node, closed by the node itself, is the
+                // cycle.
+                let start = path.iter().position(|n| *n == node)?;
+                let mut cycle = path[start..].to_vec();
+                cycle.push(node);
+                return Some(cycle.join(" -> "));
+            }
+            _ => {}
+        }
+        state.insert(node, GRAY);
+        path.push(node);
+        if let Some(nexts) = successors.get(node) {
+            for next in nexts {
+                if let Some(cycle) = visit(next, successors, state, path) {
+                    return Some(cycle);
+                }
+            }
+        }
+        path.pop();
+        state.insert(node, BLACK);
+        None
+    }
+
+    for id in task_ids {
+        if state.get(id) == Some(&WHITE) {
+            if let Some(cycle) = visit(id, &successors, &mut state, &mut path) {
+                return Some(cycle);
+            }
+        }
+    }
+    None
 }
