@@ -416,6 +416,134 @@ fn a_malformed_ledger_key_is_a_loud_refusal() {
 }
 
 #[test]
+fn settings_document_tilde_ledger_path_resolves_against_the_home() {
+    let sandbox = Sandbox::new("usage-ledger-tilde-document");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    // The directory the issue names exists on the host; only the ledger file
+    // does not (the first write creates it).
+    sandbox.write("home/.local/share/rhizoma2/.keep", "");
+    let ledger = sandbox.path("home/.local/share/rhizoma2/usage-ledger.jsonl");
+    write_settings_document(
+        &sandbox,
+        &serde_json::json!({
+            "ledgerEnabled": true,
+            "ledgerPath": "~/.local/share/rhizoma2/usage-ledger.jsonl",
+        }),
+    );
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "zero dependency wheel",
+        ],
+    );
+    let document = run.expect_ok();
+    assert!(
+        !document["results"]
+            .as_array()
+            .is_some_and(|results| results.is_empty()),
+        "the request is served: {document}"
+    );
+    let lines = ledger_lines(&ledger);
+    let epochs = lines.iter().filter(|line| line["type"] == "epoch").count();
+    let records: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .collect();
+    assert_eq!(epochs, 1, "one epoch opened for the run");
+    assert_eq!(
+        records.len(),
+        1,
+        "the tilde document path lands its record in the home"
+    );
+    assert_eq!(records[0]["kind"], "query");
+}
+
+#[test]
+fn environment_tilde_ledger_path_still_resolves_against_the_home() {
+    let sandbox = Sandbox::new("usage-ledger-tilde-env");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    sandbox.write("home/.local/share/rhizoma2/.keep", "");
+    let ledger = sandbox.path("home/.local/share/rhizoma2/usage-ledger.jsonl");
+    let env: Vec<(&str, &str)> = vec![
+        ("RHIZOMA_LEDGER_ENABLED", "1"),
+        (
+            "RHIZOMA_LEDGER_PATH",
+            "~/.local/share/rhizoma2/usage-ledger.jsonl",
+        ),
+    ];
+    let run = run_env(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "zero dependency wheel",
+        ],
+        &env,
+    );
+    let document = run.expect_ok();
+    assert!(
+        !document["results"]
+            .as_array()
+            .is_some_and(|results| results.is_empty()),
+        "the request is served: {document}"
+    );
+    let lines = ledger_lines(&ledger);
+    let records: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "the environment tilde path still lands its record in the home"
+    );
+    assert_eq!(records[0]["kind"], "query");
+}
+
+#[test]
+fn a_blank_document_ledger_path_stays_the_existing_refusal() {
+    let sandbox = Sandbox::new("usage-ledger-blank-document");
+    seed(
+        &sandbox,
+        "mem-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    write_settings_document(
+        &sandbox,
+        &serde_json::json!({ "ledgerEnabled": true, "ledgerPath": "" }),
+    );
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "zero dependency wheel",
+        ],
+    );
+    let stderr = run.expect_error();
+    assert!(
+        stderr.contains("ledgerPath") && stderr.contains("RHIZOMA_LEDGER_PATH"),
+        "the refusal names both configured heads: {stderr}"
+    );
+}
+
+#[test]
 fn an_existing_ledger_file_survives_a_second_run() {
     let sandbox = Sandbox::new("usage-ledger-reuse");
     seed(
