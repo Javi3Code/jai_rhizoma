@@ -2,7 +2,9 @@
 //! token comparison and the closed write-route allowlist (audited
 //! `_loopback_client`, `hmac.compare_digest`, `ADMIN_MUTATION_ROUTES`).
 
-use crate::config::{ADMIN_MUTATION_ROUTES, API_WRITE_ROUTES, LOOPBACK_HOSTS};
+use crate::config::{
+    ADMIN_MUTATION_ROUTES, API_WRITE_ROUTES, LOOPBACK_HOSTS, MULTI_AGENT_WRITE_ROUTES,
+};
 
 /// True when the request names a loopback client: the `Host` header must name
 /// a loopback host and any `Origin` header must be an `http`/`https` loopback
@@ -109,9 +111,25 @@ pub fn is_api_write_route(path: &str) -> bool {
     API_WRITE_ROUTES.contains(&path)
 }
 
+/// Whether `path` is one of the multi-agent write routes served by the opt-in
+/// admin session (FASE 7 T3).
+pub fn is_multi_agent_write_route(path: &str) -> bool {
+    MULTI_AGENT_WRITE_ROUTES.contains(&path)
+}
+
 /// Whether `path` is allowed as a POST target in admin mode.
 pub fn is_admin_write_route(path: &str) -> bool {
-    is_admin_mutation_route(path) || is_api_write_route(path)
+    is_admin_mutation_route(path) || is_api_write_route(path) || is_multi_agent_write_route(path)
+}
+
+/// Every allowlisted admin write route, in disclosure order.
+pub fn admin_write_routes() -> Vec<&'static str> {
+    ADMIN_MUTATION_ROUTES
+        .iter()
+        .chain(API_WRITE_ROUTES.iter())
+        .chain(MULTI_AGENT_WRITE_ROUTES.iter())
+        .copied()
+        .collect()
 }
 
 #[cfg(test)]
@@ -148,6 +166,8 @@ mod tests {
         assert!(is_api_write_route("/api/records"));
         assert!(is_api_write_route("/api/context"));
         assert!(!is_api_write_route("/api/stats"));
+        assert!(is_multi_agent_write_route("/api/agents"));
+        assert!(is_admin_write_route("/api/shares"));
         assert!(!is_admin_write_route("/api/nope"));
     }
 }

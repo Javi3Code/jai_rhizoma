@@ -40,7 +40,7 @@ use rhizoma_context::schema_metrics::gist_coverage;
 use rhizoma_domain::config::{
     TOOL_ORDER as DOMAIN_TOOL_ORDER, TOOL_SETTINGS_KEYS, tool_switch_env,
 };
-use rhizoma_domain::{MemoryId, RhizomaSettings};
+use rhizoma_domain::{AgentId, MemoryId, RecordQuery, RhizomaSettings, ScopeAction};
 use rhizoma_memory::prospective::{
     Intention, IntentionDraft, due_intentions, pending_intentions, trigger_event,
     upcoming_intentions,
@@ -49,6 +49,7 @@ use rhizoma_memory::transactive::{KnowsRecord, ScopeKind, build_index, who_knows
 use rhizoma_observability::Level;
 use rhizoma_retrieval::{SearchHit, SearchResult};
 use rhizoma_server::config::DEFAULT_SEARCH_TOP_K;
+use rhizoma_storage::{AccessDecision, SharePermission};
 use rhizoma_server::service::{FindRelatedRequest, ScopeFilter, parse_candidate_rows};
 use serde_json::{Map, Value, json};
 
@@ -65,6 +66,37 @@ pub const DEFAULT_FIND_RELATED_TOP_K: usize = 5;
 /// The frozen descriptors of the six published tools, verbatim from the
 /// audited `TOOLS` table (declaration order).
 const FROZEN_TOOLS_JSON: &str = r##"[{"name":"smart_search","description":"Re-rank memory results by meaning (embeddings, rerank, calibrated fusion). Use it after mem_search on a broad or ambiguous topic, or when mem_search returned too many plausible hits and you need the best few. Its first stage is keyword LIKE over terms of 3+ chars, max 8 terms, no stemming or synonyms: pass 3-8 distinctive terms, not a sentence. Omit keyword_results to let it read Engram's candidate pool read-only, unless that is disabled in settings.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","default":10},"keyword_results":{"type":"array","items":{"type":"object"}},"scope":{"type":"object"}},"required":["query"]}},{"name":"find_related","description":"Find memories semantically related to one observation. With a semantic provider available, give it obs_id and it resolves the observation and its candidate pool from Engram itself; pass content or corpus to supply your own instead. It returns an empty list when it has nothing to compare against — no semantic provider, an unknown observation, no candidates, or a failed Engram read or provider call — so an empty result is not proof that nothing related exists.","inputSchema":{"type":"object","properties":{"obs_id":{"type":"integer"},"content":{"type":"string"},"corpus":{"type":"array","items":{"type":"object"}},"top_k":{"type":"integer","default":5},"scope":{"type":"object"}},"required":["obs_id"]}},{"name":"build_context","description":"Assemble the definitive token-budgeted context for one prompt from ranked memories. It runs the same retrieval as smart_search — embeddings, rerank, calibrated fusion, optional scope filter — and packs the results into a strict max_tokens budget, ordered by relevance, trust and recency, deduplicated by id and content. It returns the bundle text, the included items, the dropped ones and the token counts. Use it when a prompt needs one packed context instead of a ranked list.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"max_tokens":{"type":"integer"},"top_k":{"type":"integer"},"scope":{"type":"object"}},"required":["query","max_tokens"]}},{"name":"prospective_due","description":"Read-only query over prospective intentions, the memory-OS time and event surfaces. Pass intentions as JSON objects in the shipped Intention shape (id, content, trigger_kind 'at' or 'event', due_at for 'at' triggers, event for 'event' triggers, optional status, scope, created_at, completed_at) and now as a timezone-aware ISO-8601 instant: the clock is injected, never read from the system. It returns the ids due at now (inclusive boundary), the ids triggered by event when one is given, and the pending and upcoming sets, in the module's documented total order. Pure and deterministic: no writes, no network, no environment; a validation problem comes back as an error field, never a crash.","inputSchema":{"type":"object","properties":{"intentions":{"type":"array","items":{"type":"object"}},"now":{"type":"string"},"event":{"type":"string"}},"required":["intentions","now"]}},{"name":"transactive_who_knows","description":"Read-only who-knows-what query over memory records the caller already curated. Pass records in the shipped KnowsRecord shape (id, owner, scope_kind 'agent', 'project' or 'user', topics, tags, title, content, optional salience) and a query; it builds the transactive index and ranks owners by the documented evidence — topic exact match, tag exact match, overlapping keyword tokens — with an optional scope_kind narrow and limit. The index is a function of the data, never of the insertion order: pure, deterministic, stdlib-only. It never authorises anything across scopes — authorisation stays the caller's own scope filter.","inputSchema":{"type":"object","properties":{"records":{"type":"array","items":{"type":"object"}},"query":{"type":"string"},"scope_kind":{"type":"string","enum":["agent","project","user"]},"limit":{"type":"integer"}},"required":["records","query"]}},{"name":"schema_derive","description":"Deterministic episode-to-schema gist extraction from the memory-OS schema surface. Pass episodes as JSON objects with id, title, content and optional tags; episodes are grouped by tag slug, groups below min_support (default 2) are skipped, and each surviving group yields one gist record (id, topic, gist, source_ids, tags, token_count, gist_coverage). Pure curation over explicit structured fields — no model, no network, no writes — and the result order is a documented total order, so two runs cannot disagree.","inputSchema":{"type":"object","properties":{"episodes":{"type":"array","items":{"type":"object"}},"min_support":{"type":"integer"},"max_gist_tokens":{"type":"integer"}},"required":["episodes"]}}]"##;
+
+/// The additive isolated multi-agent tools (FASE 7 T3): explicit agent
+/// context, storage-layer isolation and structured denial responses. They are
+/// published after the six frozen tools and never reorder or rename them.
+pub const MULTI_AGENT_TOOL_ORDER: [&str; 3] = [
+    "agent_memory_list",
+    "agent_memory_read",
+    "agent_share_grant",
+];
+
+/// The additive multi-agent tool descriptors with their closed input schemas.
+const MULTI_AGENT_TOOLS_JSON: &str = r##"[{"name":"agent_memory_list","description":"List the memory records one agent may read under the storage-layer isolation (visibility x explicit share grants). Private records stay invisible to every other agent and to other agents sharing the same workspace until an explicit share grant exists. Read-only: no writes, no network. The agent is supplied by the host as data, never an identity proof.","inputSchema":{"type":"object","properties":{"agent":{"type":"string"},"limit":{"type":"integer"}},"required":["agent"]}},{"name":"agent_memory_read","description":"Read one memory record as an explicit agent under the storage-layer isolation. Returns the canonical record with its attributed provenance chain when the agent may read it, and a structured denial response (`scope denied: agent <id> may not read`) when the record exists but the agent holds no read access; an unknown record answers `unknown record: <id>`. Read-only: no writes, no network.","inputSchema":{"type":"object","properties":{"agent":{"type":"string"},"record_id":{"type":"string"}},"required":["agent","record_id"]}},{"name":"agent_share_grant","description":"Issue an explicit share grant (read, write, share or admin) on a record on behalf of an acting agent. The acting agent must hold the Share permission on the record (its scope owner, a share-permitted member, or the holder of a share/admin grant); otherwise the response is a structured denial (`scope denied: agent <id> may not share`). A granted share is attributed on the record provenance chain.","inputSchema":{"type":"object","properties":{"actor":{"type":"string"},"record_id":{"type":"string"},"grantee":{"type":"string"},"permission":{"type":"string","enum":["read","write","share","admin"]}},"required":["actor","record_id","grantee","permission"]}}]"##;
+
+static MULTI_AGENT_TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
+    serde_json::from_str(MULTI_AGENT_TOOLS_JSON).unwrap_or_else(|_| Vec::new())
+});
+
+/// The additive multi-agent tool descriptors, in declaration order.
+#[must_use]
+pub fn multi_agent_descriptors() -> &'static [Value] {
+    &MULTI_AGENT_TOOLS
+}
+
+/// The descriptors the server publishes: the enabled frozen tools first, then
+/// the additive multi-agent tools (always published).
+#[must_use]
+pub fn published_descriptors(settings: &RhizomaSettings) -> Vec<Value> {
+    let mut descriptors = enabled_descriptors(settings);
+    descriptors.extend(multi_agent_descriptors().iter().cloned());
+    descriptors
+}
 
 static FROZEN_TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     serde_json::from_str(FROZEN_TOOLS_JSON).unwrap_or_else(|_| Vec::new())
@@ -268,6 +300,9 @@ impl McpServer {
     /// (a validation problem of the three curation tools travels inside the
     /// payload as a structured `{"error": …}` result instead).
     pub fn handle_tool_call(&self, name: &str, arguments: &Map<String, Value>) -> McpResult<Value> {
+        if MULTI_AGENT_TOOL_ORDER.contains(&name) {
+            return Ok(self.tool_multi_agent(name, arguments));
+        }
         if !TOOL_ORDER.contains(&name) {
             return Err(McpError::ToolNotFound(format!("Tool '{name}' not found")));
         }
@@ -842,4 +877,134 @@ fn run_schema_derive(arguments: &Map<String, Value>) -> Result<Value, String> {
         }));
     }
     Ok(json!({"count": records.len(), "schemas": records}))
+}
+
+
+// --- additive isolated multi-agent tools (FASE 7 T3) ---------------------------------
+
+impl McpServer {
+    /// One additive multi-agent tool call: every validation problem and every
+    /// authorization denial travels as the structured `{"error": …}` result
+    /// payload, the same shape the audited curation tools use.
+    fn tool_multi_agent(&self, name: &str, arguments: &Map<String, Value>) -> Value {
+        let payload = match name {
+            "agent_memory_list" => self.run_agent_memory_list(arguments),
+            "agent_memory_read" => self.run_agent_memory_read(arguments),
+            "agent_share_grant" => self.run_agent_share_grant(arguments),
+            other => Err(format!("Tool '{other}' not found")),
+        };
+        match payload {
+            Ok(value) => value,
+            Err(message) => structured_error(message),
+        }
+    }
+
+    fn run_agent_memory_list(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+        let agent = agent_argument(arguments, "agent", "agent_memory_list")?;
+        let mut query = RecordQuery::default();
+        if let Some(value) = arguments.get("limit") {
+            match value.as_u64() {
+                Some(limit) if limit >= 1 => {
+                    query.limit = Some(usize::try_from(limit).map_err(|_| {
+                        "agent_memory_list: limit is out of range".to_string()
+                    })?);
+                }
+                _ => {
+                    return Err(format!(
+                        "agent_memory_list: limit must be a positive integer, got {}",
+                        py_repr(value)
+                    ));
+                }
+            }
+        }
+        let records = self
+            .state()
+            .multi_agent()
+            .list_records(&agent, &query)
+            .map_err(|error| error.to_string())?;
+        Ok(json!({
+            "agent": agent.as_str(),
+            "count": records.len(),
+            "records": records,
+        }))
+    }
+
+    fn run_agent_memory_read(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+        let agent = agent_argument(arguments, "agent", "agent_memory_read")?;
+        let record_id = string_argument(arguments, "record_id", "agent_memory_read")?;
+        let decision = self
+            .state()
+            .store()
+            .authorize_action(&agent, &record_id, ScopeAction::Read)
+            .map_err(|error| error.to_string())?;
+        match decision {
+            None => Err(format!("unknown record: {record_id}")),
+            Some(AccessDecision::Denied { action }) => {
+                Err(format!("scope denied: agent {agent} may not {action}"))
+            }
+            Some(AccessDecision::Allowed) => {
+                let record = self
+                    .state()
+                    .multi_agent()
+                    .read_record(&agent, &record_id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("unknown record: {record_id}"))?;
+                serde_json::to_value(&record)
+                    .map_err(|error| format!("cannot serialize the record: {error}"))
+            }
+        }
+    }
+
+    fn run_agent_share_grant(&self, arguments: &Map<String, Value>) -> Result<Value, String> {
+        let actor = agent_argument(arguments, "actor", "agent_share_grant")?;
+        let record_id = string_argument(arguments, "record_id", "agent_share_grant")?;
+        let grantee = agent_argument(arguments, "grantee", "agent_share_grant")?;
+        let raw_permission = string_argument(arguments, "permission", "agent_share_grant")?;
+        let permission = SharePermission::parse(&raw_permission).ok_or_else(|| {
+            format!(
+                "agent_share_grant: permission must be one of read, write, share, admin, got {raw_permission:?}"
+            )
+        })?;
+        let report = self
+            .state()
+            .multi_agent()
+            .grant_share(&actor, &record_id, &grantee, permission)
+            .map_err(|error| error.to_string())?;
+        Ok(json!({
+            "granted": report.granted,
+            "share": {
+                "record_id": report.share.record_id,
+                "grantee": report.share.grantee,
+                "permission": report.share.permission,
+                "granted_by": report.share.granted_by,
+                "granted_at_ms": report.share.granted_at_ms,
+            },
+            "record": report.record,
+        }))
+    }
+}
+
+/// A required non-empty string argument of one additive tool.
+fn string_argument(
+    arguments: &Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> Result<String, String> {
+    match arguments.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Ok(text.clone()),
+        other => Err(format!(
+            "{context}: {key} must be a non-empty string, got {}",
+            repr_of(other)
+        )),
+    }
+}
+
+/// A required agent id argument of one additive tool.
+fn agent_argument(
+    arguments: &Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> Result<AgentId, String> {
+    let raw = string_argument(arguments, key, context)?;
+    AgentId::new(raw).map_err(|error| format!("{context}: {key} must be a valid agent id: {error}"))
 }

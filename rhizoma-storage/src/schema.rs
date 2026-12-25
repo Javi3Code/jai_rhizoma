@@ -8,13 +8,17 @@
 
 /// Current canonical schema version.
 ///
-/// The FASE 7 T2 sync tables are **additive and version-neutral**: they are
-/// created with `CREATE TABLE IF NOT EXISTS` on every open through
-/// [`ADDITIVE_SYNC_DDL`] without bumping `PRAGMA user_version`, so no schema v
-/// breaking change is introduced and every schema v1 database keeps its exact
-/// `meta`, `records` and `record_history` definition and rows. Reverting the
-/// additive tables (`DROP TABLE oplog; DROP TABLE conflicts;`) loses only sync
-/// metadata and never touches canonical record data.
+/// The FASE 7 T2 sync tables and the FASE 7 T3 multi-agent tables are
+/// **additive and version-neutral**: they are created with
+/// `CREATE TABLE IF NOT EXISTS` on every open through [`ADDITIVE_SYNC_DDL`]
+/// and [`ADDITIVE_MULTI_AGENT_DDL`] without bumping `PRAGMA user_version`, so no
+/// schema v breaking change is introduced and every schema v1 database keeps
+/// its exact `meta`, `records` and `record_history` definition and rows.
+/// Reverting the additive tables (`DROP TABLE oplog; DROP TABLE conflicts;` or
+/// `DROP TABLE agents; DROP TABLE workspaces; DROP TABLE workspace_members;
+/// DROP TABLE workspace_records; DROP TABLE shares; DROP TABLE envelope_audit;`)
+/// loses only sync and multi-agent metadata and never touches canonical record
+/// data.
 pub const SCHEMA_VERSION: u32 = 1;
 
 /// Every schema version this build can open or restore.
@@ -110,6 +114,62 @@ CREATE TABLE IF NOT EXISTS conflicts (
     versions TEXT NOT NULL,
     recorded_at_ms INTEGER NOT NULL,
     PRIMARY KEY (record_id, field)
+);
+"#;
+
+/// Additive multi-agent tables (FASE 7 T3, ADR-011): `agents` registers the
+/// stable identities, `workspaces` plus `workspace_members` and
+/// `workspace_records` scope collaboration, `shares` holds the explicit share
+/// grants (record x grantee x permission), and `envelope_audit` persists every
+/// audited cross-agent envelope with its sender, receiver, action, payload and
+/// provenance. None of them is referenced by the schema v1 record tables and no
+/// foreign keys cross into them: referential checks are validated in the store,
+/// so `PRAGMA foreign_key_check` and the integrity report of a legacy database
+/// stay clean.
+pub(crate) const ADDITIVE_MULTI_AGENT_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS agents (
+    id TEXT PRIMARY KEY NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_members (
+    workspace_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    added_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS workspace_records (
+    workspace_id TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    assigned_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, record_id)
+);
+
+CREATE TABLE IF NOT EXISTS shares (
+    record_id TEXT NOT NULL,
+    grantee TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    granted_by TEXT NOT NULL,
+    granted_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (record_id, grantee, permission)
+);
+
+CREATE INDEX IF NOT EXISTS idx_shares_grantee ON shares (grantee);
+
+CREATE TABLE IF NOT EXISTS envelope_audit (
+    audit_id TEXT PRIMARY KEY NOT NULL,
+    sender TEXT NOT NULL,
+    receiver TEXT NOT NULL,
+    action TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    provenance TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
 );
 "#;
 

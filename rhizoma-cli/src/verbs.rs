@@ -57,7 +57,7 @@ use rhizoma_server::config::{
 use rhizoma_server::studio::{VIEW_SCHEMA_ID, iso8601_utc};
 use rhizoma_server::{AppState, Server, ServerConfig};
 use rhizoma_storage::import::{ImportConfig, ImportSource, SidecarKind, import, resume_import};
-use rhizoma_storage::{SCHEMA_VERSION, Store, StoreConfig};
+use rhizoma_storage::{SCHEMA_VERSION, SharePermission, Store, StoreConfig};
 use serde_json::{Map, Value, json};
 
 use crate::parser::{CliError, Invocation};
@@ -176,6 +176,9 @@ pub fn execute(invocation: &Invocation) -> Result<Outcome, CliError> {
         "studio" => cmd_studio(invocation),
         "capabilities" => cmd_capabilities(invocation),
         "gaia" => cmd_gaia(invocation),
+        "agents" => cmd_agents(invocation),
+        "workspaces" => cmd_workspaces(invocation),
+        "shares" => cmd_shares(invocation),
         other => Err(CliError::usage(format!("unknown command {other:?}"))),
     }
 }
@@ -4094,4 +4097,316 @@ fn gaia_operation(invocation: &Invocation, operation: &str) -> Result<Outcome, C
         &store,
         &state_dir,
     )))
+}
+
+// --- multi-agent surface (FASE 7 T3, ADR-011) --------------------------------------
+
+fn parse_agent_flag(raw: &str, option: &str) -> Result<AgentId, CliError> {
+    AgentId::new(raw).map_err(|error| {
+        CliError::usage(format!("--{option} must be a valid agent id: {error}"))
+    })
+}
+
+fn parse_permission_flag(raw: &str) -> Result<SharePermission, CliError> {
+    SharePermission::parse(raw.trim()).ok_or_else(|| {
+        CliError::usage(format!(
+            "--permission must be one of read, write, share, admin, got {raw:?}"
+        ))
+    })
+}
+
+fn multi_agent_state(
+    invocation: &Invocation,
+    command: &str,
+    create: bool,
+) -> Result<Arc<AppState>, CliError> {
+    let choice = require_store(invocation, command)?;
+    if create {
+        app_state(&choice.path)
+    } else {
+        require_existing_store(&choice.path)
+    }
+}
+
+fn share_value(row: &rhizoma_storage::ShareRow) -> Value {
+    json!({
+        "record_id": row.record_id,
+        "grantee": row.grantee,
+        "permission": row.permission,
+        "granted_by": row.granted_by,
+        "granted_at_ms": row.granted_at_ms,
+    })
+}
+
+fn workspace_value(
+    state: &AppState,
+    row: &rhizoma_storage::WorkspaceRow,
+) -> Result<Value, CliError> {
+    let service = state.multi_agent();
+    Ok(json!({
+        "id": row.id,
+        "created_at_ms": row.created_at_ms,
+        "members": service.workspace_members(&row.id).map_err(runtime)?,
+        "records": service.workspace_records(&row.id).map_err(runtime)?,
+    }))
+}
+
+fn envelope_audit_value(row: &rhizoma_storage::EnvelopeAuditRow) -> Value {
+    json!({
+        "audit_id": row.audit_id,
+        "sender": row.sender,
+        "receiver": row.receiver,
+        "action": row.action,
+        "payload": serde_json::from_str::<Value>(&row.payload_json).unwrap_or(Value::Null),
+        "provenance": serde_json::from_str::<Value>(&row.provenance_json).unwrap_or(Value::Null),
+        "created_at_ms": row.created_at_ms,
+    })
+}
+
+fn cmd_agents(invocation: &Invocation) -> Result<Outcome, CliError> {
+    let operation = invocation
+        .operation()
+        .ok_or_else(|| CliError::usage("agents requires an operation: register | list"))?;
+    match operation {
+        "register" => {
+            let raw = invocation.require_value("agent", "agents register")?;
+            let agent = parse_agent_flag(&raw, "agent")?;
+            let state = multi_agent_state(invocation, "agents register", true)?;
+            let (row, created) = state
+                .multi_agent()
+                .register_agent(&agent)
+                .map_err(runtime)?;
+            Ok(Outcome::Json(json!({
+                "command": "agents",
+                "operation": "register",
+                "store": state.store().path().display().to_string(),
+                "created": created,
+                "agent": { "id": row.id, "created_at_ms": row.created_at_ms },
+            })))
+        }
+        "list" => {
+            let state = multi_agent_state(invocation, "agents list", false)?;
+            let agents: Vec<Value> = state
+                .multi_agent()
+                .list_agents()
+                .map_err(runtime)?
+                .iter()
+                .map(|row| json!({ "id": row.id, "created_at_ms": row.created_at_ms }))
+                .collect();
+            Ok(Outcome::Json(json!({
+                "command": "agents",
+                "operation": "list",
+                "store": state.store().path().display().to_string(),
+                "count": agents.len(),
+                "agents": agents,
+            })))
+        }
+        other => Err(CliError::usage(format!(
+            "unknown agents operation {other:?}: register | list"
+        ))),
+    }
+}
+
+fn cmd_workspaces(invocation: &Invocation) -> Result<Outcome, CliError> {
+    let operation = invocation.operation().ok_or_else(|| {
+        CliError::usage("workspaces requires an operation: create | add-member | assign | list")
+    })?;
+    match operation {
+        "create" => {
+            let workspace = invocation.require_value("workspace", "workspaces create")?;
+            let state = multi_agent_state(invocation, "workspaces create", true)?;
+            let (row, created) = state
+                .multi_agent()
+                .create_workspace(&workspace)
+                .map_err(runtime)?;
+            Ok(Outcome::Json(json!({
+                "command": "workspaces",
+                "operation": "create",
+                "store": state.store().path().display().to_string(),
+                "created": created,
+                "workspace": workspace_value(&state, &row)?,
+            })))
+        }
+        "add-member" => {
+            let workspace = invocation.require_value("workspace", "workspaces add-member")?;
+            let raw_agent = invocation.require_value("agent", "workspaces add-member")?;
+            let agent = parse_agent_flag(&raw_agent, "agent")?;
+            let state = multi_agent_state(invocation, "workspaces add-member", false)?;
+            let service = state.multi_agent();
+            let added = service
+                .add_member(&workspace, &agent)
+                .map_err(runtime)?;
+            let row = service
+                .list_workspaces()
+                .map_err(runtime)?
+                .into_iter()
+                .find(|row| row.id == workspace)
+                .ok_or_else(|| runtime(format!("unknown workspace: {workspace}")))?;
+            let members = service
+                .workspace_members(&workspace)
+                .map_err(runtime)?;
+            Ok(Outcome::Json(json!({
+                "command": "workspaces",
+                "operation": "add-member",
+                "store": state.store().path().display().to_string(),
+                "added": added,
+                "workspace": workspace_value(&state, &row)?,
+                "members": members,
+            })))
+        }
+        "assign" => {
+            let workspace = invocation.require_value("workspace", "workspaces assign")?;
+            let record_id = invocation.require_value("record", "workspaces assign")?;
+            let state = multi_agent_state(invocation, "workspaces assign", false)?;
+            let service = state.multi_agent();
+            let assigned = service
+                .assign_to_workspace(&workspace, &record_id)
+                .map_err(runtime)?;
+            Ok(Outcome::Json(json!({
+                "command": "workspaces",
+                "operation": "assign",
+                "store": state.store().path().display().to_string(),
+                "assigned": assigned,
+                "workspace": workspace,
+                "record_id": record_id,
+                "records": service.workspace_records(&workspace).map_err(runtime)?,
+            })))
+        }
+        "list" => {
+            let state = multi_agent_state(invocation, "workspaces list", false)?;
+            let filter = invocation.value("workspace").map(str::to_string);
+            let service = state.multi_agent();
+            let mut rows = service.list_workspaces().map_err(runtime)?;
+            if let Some(filter) = filter {
+                rows.retain(|row| row.id == filter);
+            }
+            let workspaces = rows
+                .iter()
+                .map(|row| workspace_value(&state, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Outcome::Json(json!({
+                "command": "workspaces",
+                "operation": "list",
+                "store": state.store().path().display().to_string(),
+                "count": workspaces.len(),
+                "workspaces": workspaces,
+            })))
+        }
+        other => Err(CliError::usage(format!(
+            "unknown workspaces operation {other:?}: create | add-member | assign | list"
+        ))),
+    }
+}
+
+fn cmd_shares(invocation: &Invocation) -> Result<Outcome, CliError> {
+    let operation = invocation.operation().ok_or_else(|| {
+        CliError::usage("shares requires an operation: grant | revoke | list | transfer | audit")
+    })?;
+    match operation {
+        "grant" => {
+            let by = parse_agent_flag(&invocation.require_value("by", "shares grant")?, "by")?;
+            let record_id = invocation.require_value("record", "shares grant")?;
+            let grantee = parse_agent_flag(
+                &invocation.require_value("grantee", "shares grant")?,
+                "grantee",
+            )?;
+            let permission =
+                parse_permission_flag(&invocation.require_value("permission", "shares grant")?)?;
+            let state = multi_agent_state(invocation, "shares grant", false)?;
+            let report = state
+                .multi_agent()
+                .grant_share(&by, &record_id, &grantee, permission)
+                .map_err(runtime)?;
+            Ok(Outcome::Json(json!({
+                "command": "shares",
+                "operation": "grant",
+                "store": state.store().path().display().to_string(),
+                "granted": report.granted,
+                "share": share_value(&report.share),
+                "record": serde_json::to_value(&report.record).map_err(runtime)?,
+            })))
+        }
+        "revoke" => {
+            let by = parse_agent_flag(&invocation.require_value("by", "shares revoke")?, "by")?;
+            let record_id = invocation.require_value("record", "shares revoke")?;
+            let grantee = parse_agent_flag(
+                &invocation.require_value("grantee", "shares revoke")?,
+                "grantee",
+            )?;
+            let permission =
+                parse_permission_flag(&invocation.require_value("permission", "shares revoke")?)?;
+            let state = multi_agent_state(invocation, "shares revoke", false)?;
+            let revoked = state
+                .multi_agent()
+                .revoke_share(&by, &record_id, &grantee, permission)
+                .map_err(runtime)?;
+            Ok(Outcome::Json(json!({
+                "command": "shares",
+                "operation": "revoke",
+                "store": state.store().path().display().to_string(),
+                "revoked": revoked,
+            })))
+        }
+        "list" => {
+            let state = multi_agent_state(invocation, "shares list", false)?;
+            let filter = invocation.value("record").map(str::to_string);
+            let shares: Vec<Value> = state
+                .multi_agent()
+                .list_shares(filter.as_deref())
+                .map_err(runtime)?
+                .iter()
+                .map(share_value)
+                .collect();
+            Ok(Outcome::Json(json!({
+                "command": "shares",
+                "operation": "list",
+                "store": state.store().path().display().to_string(),
+                "count": shares.len(),
+                "shares": shares,
+            })))
+        }
+        "transfer" => {
+            let by =
+                parse_agent_flag(&invocation.require_value("by", "shares transfer")?, "by")?;
+            let record_id = invocation.require_value("record", "shares transfer")?;
+            let receiver =
+                parse_agent_flag(&invocation.require_value("to", "shares transfer")?, "to")?;
+            let workspace = invocation.value("workspace").map(str::to_string);
+            let state = multi_agent_state(invocation, "shares transfer", false)?;
+            let report = state
+                .multi_agent()
+                .transfer(&by, &record_id, &receiver, workspace.as_deref())
+                .map_err(runtime)?;
+            Ok(Outcome::Json(json!({
+                "command": "shares",
+                "operation": "transfer",
+                "store": state.store().path().display().to_string(),
+                "audit_inserted": report.audit_inserted,
+                "share_inserted": report.share_inserted,
+                "workspace_assigned": report.workspace_assigned,
+                "envelope": serde_json::to_value(&report.envelope).map_err(runtime)?,
+                "record": serde_json::to_value(&report.record).map_err(runtime)?,
+            })))
+        }
+        "audit" => {
+            let state = multi_agent_state(invocation, "shares audit", false)?;
+            let envelopes: Vec<Value> = state
+                .multi_agent()
+                .audit_log()
+                .map_err(runtime)?
+                .iter()
+                .map(envelope_audit_value)
+                .collect();
+            Ok(Outcome::Json(json!({
+                "command": "shares",
+                "operation": "audit",
+                "store": state.store().path().display().to_string(),
+                "count": envelopes.len(),
+                "envelopes": envelopes,
+            })))
+        }
+        other => Err(CliError::usage(format!(
+            "unknown shares operation {other:?}: grant | revoke | list | transfer | audit"
+        ))),
+    }
 }

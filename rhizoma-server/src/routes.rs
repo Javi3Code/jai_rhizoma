@@ -2,7 +2,8 @@
 //! call and one closed reply. The transport only parses the HTTP envelope,
 //! enforces the security gates and serializes the returned reply.
 
-use rhizoma_domain::MemoryRecord;
+use rhizoma_domain::{AgentId, MemoryRecord};
+use rhizoma_storage::{AgentRow, EnvelopeAuditRow, SharePermission, ShareRow, WorkspaceRow};
 use serde_json::{Map, Value, json};
 
 use crate::config::{
@@ -16,6 +17,7 @@ use crate::error::ServerError;
 use crate::params::{
     QueryParams, body_int, body_required_text, bounded_int, bounded_text, percent_decode,
 };
+use crate::multi_agent::MultiAgentService;
 use crate::state::AppState;
 use crate::studio::studio_html;
 use crate::studio_assets;
@@ -87,6 +89,58 @@ impl Reply {
 
 fn to_value<T: serde::Serialize>(value: T) -> Result<Value, ServerError> {
     serde_json::to_value(value).map_err(|error| ServerError::Internal(error.to_string()))
+}
+
+/// A validated agent id body or query value.
+fn agent_value(raw: &str) -> Result<AgentId, ServerError> {
+    AgentId::new(raw).map_err(|error| ServerError::BadRequest(format!("invalid agent id: {error}")))
+}
+
+/// A closed multi-agent permission name.
+fn permission_value(raw: &str) -> Result<SharePermission, ServerError> {
+    SharePermission::parse(raw).ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "permission must be one of read, write, share, admin, got {raw:?}"
+        ))
+    })
+}
+
+fn agent_json(row: &AgentRow) -> Value {
+    json!({ "id": row.id, "created_at_ms": row.created_at_ms })
+}
+
+fn workspace_json(
+    service: &MultiAgentService,
+    row: &WorkspaceRow,
+) -> Result<Value, ServerError> {
+    Ok(json!({
+        "id": row.id,
+        "created_at_ms": row.created_at_ms,
+        "members": service.workspace_members(&row.id)?,
+        "records": service.workspace_records(&row.id)?,
+    }))
+}
+
+fn share_json(row: &ShareRow) -> Value {
+    json!({
+        "record_id": row.record_id,
+        "grantee": row.grantee,
+        "permission": row.permission,
+        "granted_by": row.granted_by,
+        "granted_at_ms": row.granted_at_ms,
+    })
+}
+
+fn envelope_audit_json(row: &EnvelopeAuditRow) -> Value {
+    json!({
+        "audit_id": row.audit_id,
+        "sender": row.sender,
+        "receiver": row.receiver,
+        "action": row.action,
+        "payload": serde_json::from_str::<Value>(&row.payload_json).unwrap_or(Value::Null),
+        "provenance": serde_json::from_str::<Value>(&row.provenance_json).unwrap_or(Value::Null),
+        "created_at_ms": row.created_at_ms,
+    })
 }
 
 /// Adds the audited admin attribution to one applied operation report.
@@ -187,6 +241,14 @@ pub fn dispatch_get(
     }
     if let Some(id) = path.strip_prefix("/api/records/") {
         let id = percent_decode(id, false);
+        if let Some(raw_agent) = params.get("agent") {
+            let agent = agent_value(raw_agent)?;
+            let record = state
+                .multi_agent()
+                .read_record(&agent, &id)?
+                .ok_or_else(|| ServerError::NotFound(format!("unknown record: {id}")))?;
+            return Ok(Reply::json(to_value(record)?));
+        }
         return Ok(Reply::json(to_value(state.get_record(&id)?)?));
     }
     if let Some(rest) = path.strip_prefix("/api/episodes/") {
@@ -220,6 +282,46 @@ pub fn dispatch_get(
                 0,
             )?;
             Ok(Reply::json(state.context_preview(query, max_tokens)?))
+        }
+        "/api/agents" => {
+            let service = state.multi_agent();
+            let agents: Vec<Value> = service.list_agents()?.iter().map(agent_json).collect();
+            Ok(Reply::json(json!({
+                "count": agents.len(),
+                "agents": agents,
+            })))
+        }
+        "/api/workspaces" => {
+            let filter = bounded_text(params, "workspace", MAX_KEY_LENGTH)?;
+            let service = state.multi_agent();
+            let mut rows = service.list_workspaces()?;
+            if !filter.is_empty() {
+                rows.retain(|row| row.id == filter);
+            }
+            let workspaces = rows
+                .iter()
+                .map(|row| workspace_json(&service, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Reply::json(json!({
+                "count": workspaces.len(),
+                "workspaces": workspaces,
+            })))
+        }
+        "/api/shares" => {
+            let record_filter = bounded_text(params, "record_id", MAX_KEY_LENGTH)?;
+            let filter = (!record_filter.is_empty()).then_some(record_filter.as_str());
+            let service = state.multi_agent();
+            let shares: Vec<Value> = service.list_shares(filter)?.iter().map(share_json).collect();
+            let envelopes: Vec<Value> = service
+                .audit_log()?
+                .iter()
+                .map(envelope_audit_json)
+                .collect();
+            Ok(Reply::json(json!({
+                "count": shares.len(),
+                "shares": shares,
+                "envelopes": envelopes,
+            })))
         }
         "/api/config" => Ok(Reply::json(state.config_report(facts))),
         "/api/stats" => Ok(Reply::json(state.stats()?)),
@@ -314,6 +416,122 @@ pub fn dispatch_post(
             } else {
                 Reply::json(stored)
             })
+        }
+        "/api/agents" => {
+            let agent = agent_value(&body_required_text(body, "agent")?)?;
+            let (row, created) = state.multi_agent().register_agent(&agent)?;
+            let payload = json!({ "agent": agent_json(&row), "created": created });
+            Ok(if created {
+                Reply::created(payload)
+            } else {
+                Reply::json(payload)
+            })
+        }
+        "/api/workspaces" => {
+            let action = match body.get("action") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return Err(ServerError::BadRequest(
+                        "action must be a string".to_string(),
+                    ));
+                }
+            };
+            match action.as_deref() {
+                None | Some("create") => {
+                    let workspace = body_required_text(body, "workspace")?;
+                    let service = state.multi_agent();
+                    let (row, created) = service.create_workspace(&workspace)?;
+                    let payload = json!({
+                        "workspace": workspace_json(&service, &row)?,
+                        "created": created,
+                    });
+                    Ok(if created {
+                        Reply::created(payload)
+                    } else {
+                        Reply::json(payload)
+                    })
+                }
+                Some("add_member") => {
+                    let workspace = body_required_text(body, "workspace")?;
+                    let agent = agent_value(&body_required_text(body, "agent")?)?;
+                    let service = state.multi_agent();
+                    let added = service.add_member(&workspace, &agent)?;
+                    let row = service
+                        .list_workspaces()?
+                        .into_iter()
+                        .find(|row| row.id == workspace)
+                        .ok_or_else(|| {
+                            ServerError::NotFound(format!("unknown workspace: {workspace}"))
+                        })?;
+                    Ok(Reply::json(json!({
+                        "workspace": workspace_json(&service, &row)?,
+                        "added": added,
+                    })))
+                }
+                Some(other) => Err(ServerError::BadRequest(format!(
+                    "unknown workspaces action {other:?}; expected create or add_member"
+                ))),
+            }
+        }
+        "/api/shares" => {
+            let action = body_required_text(body, "action")?;
+            let service = state.multi_agent();
+            match action.as_str() {
+                "grant" => {
+                    let actor = agent_value(&body_required_text(body, "by")?)?;
+                    let record_id = body_required_text(body, "record_id")?;
+                    let grantee = agent_value(&body_required_text(body, "grantee")?)?;
+                    let permission = permission_value(&body_required_text(body, "permission")?)?;
+                    let report = service.grant_share(&actor, &record_id, &grantee, permission)?;
+                    let payload = json!({
+                        "granted": report.granted,
+                        "share": share_json(&report.share),
+                        "record": to_value(report.record)?,
+                    });
+                    Ok(if report.granted {
+                        Reply::created(payload)
+                    } else {
+                        Reply::json(payload)
+                    })
+                }
+                "revoke" => {
+                    let actor = agent_value(&body_required_text(body, "by")?)?;
+                    let record_id = body_required_text(body, "record_id")?;
+                    let grantee = agent_value(&body_required_text(body, "grantee")?)?;
+                    let permission = permission_value(&body_required_text(body, "permission")?)?;
+                    let revoked = service.revoke_share(&actor, &record_id, &grantee, permission)?;
+                    Ok(Reply::json(json!({ "revoked": revoked })))
+                }
+                "transfer" => {
+                    let actor = agent_value(&body_required_text(body, "by")?)?;
+                    let record_id = body_required_text(body, "record_id")?;
+                    let receiver = agent_value(&body_required_text(body, "to")?)?;
+                    let workspace = match body.get("workspace") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(text)) if text.trim().is_empty() => None,
+                        Some(Value::String(text)) => Some(text.trim().to_string()),
+                        Some(_) => {
+                            return Err(ServerError::BadRequest(
+                                "workspace must be a string".to_string(),
+                            ));
+                        }
+                    };
+                    let report =
+                        service.transfer(&actor, &record_id, &receiver, workspace.as_deref())?;
+                    let payload = json!({
+                        "envelope": to_value(&report.envelope)?,
+                        "audit_inserted": report.audit_inserted,
+                        "share_inserted": report.share_inserted,
+                        "workspace_assigned": report.workspace_assigned,
+                        "record": to_value(&report.record)?,
+                    });
+                    Ok(Reply::created(payload))
+                }
+                other => Err(ServerError::BadRequest(format!(
+                    "unknown shares action {other:?}; expected grant, revoke or transfer"
+                ))),
+            }
         }
         "/api/context" => {
             let query = body_required_text(body, "query")?;

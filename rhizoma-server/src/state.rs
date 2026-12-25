@@ -35,6 +35,7 @@ use rhizoma_storage::{Store, StoreConfig};
 use crate::config::ServerConfig;
 use crate::error::ServerError;
 use crate::gaia::GaiaRuntime;
+use crate::multi_agent::MultiAgentService;
 
 /// The in-memory record provider: builds the deterministic [`RecordSet`] from
 /// the canonical store on each request and delegates the candidate selection
@@ -537,6 +538,14 @@ impl AppState {
     /// The memory engine.
     pub fn engine(&self) -> &MemoryEngine {
         &self.engine
+    }
+
+    /// The multi-agent service over the canonical store and the injected
+    /// clock (FASE 7 T3): every read, write, grant and transfer funnels through
+    /// the storage query layer's own authorization.
+    #[must_use]
+    pub fn multi_agent(&self) -> MultiAgentService {
+        MultiAgentService::new(Arc::clone(&self.store), Arc::clone(&self.clock))
     }
 
     /// The resolved settings snapshot.

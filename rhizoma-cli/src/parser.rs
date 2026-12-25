@@ -267,6 +267,147 @@ const STUDIO_OPTS: &[OptSpec] = &[
 
 const CAPABILITIES_OPTS: &[OptSpec] = &[value("workspace", "the workspace directory to resolve (default: RHIZOMA_WORKSPACE or the process cwd)")];
 
+/// The canonical store option shared by the multi-agent verbs.
+const MULTI_AGENT_STORE_OPT: OptSpec = value(
+    "store",
+    "the canonical store path (default: the configured localStorePath)",
+);
+
+const AGENTS_SUBS: &[SubSpec] = &[
+    SubSpec {
+        name: "register",
+        summary: "register a stable agent identity in the store (idempotent)",
+        opts: &[
+            value("agent", "the agent id to register (non-blank, bounded, no control characters)"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "list",
+        summary: "list the registered agent identities (read-only)",
+        opts: &[MULTI_AGENT_STORE_OPT],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+];
+
+const WORKSPACES_SUBS: &[SubSpec] = &[
+    SubSpec {
+        name: "create",
+        summary: "create a workspace (idempotent)",
+        opts: &[
+            value("workspace", "the workspace id to create"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "add-member",
+        summary: "add a registered agent to an existing workspace (idempotent)",
+        opts: &[
+            value("workspace", "the workspace id"),
+            value("agent", "the registered agent id to add"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "assign",
+        summary: "assign an existing record to an existing workspace (idempotent)",
+        opts: &[
+            value("workspace", "the workspace id"),
+            value("record", "the record id to assign"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "list",
+        summary: "list workspaces with their members and records (read-only)",
+        opts: &[
+            value("workspace", "filter to one workspace id (read-only)"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+];
+
+const SHARES_SUBS: &[SubSpec] = &[
+    SubSpec {
+        name: "grant",
+        summary: "issue an explicit share grant (read, write, share or admin) on a record",
+        opts: &[
+            value("by", "the acting agent that must hold the Share permission"),
+            value("record", "the record id"),
+            value("grantee", "the registered agent the grant is issued to"),
+            value("permission", "the closed permission: read, write, share or admin"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "revoke",
+        summary: "revoke one explicit share grant",
+        opts: &[
+            value("by", "the acting agent that must hold the Share permission"),
+            value("record", "the record id"),
+            value("grantee", "the registered agent the grant was issued to"),
+            value("permission", "the closed permission: read, write, share or admin"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "list",
+        summary: "list the explicit share grants, optionally for one record (read-only)",
+        opts: &[
+            value("record", "filter to one record id"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "transfer",
+        summary: "move/share a record with another agent through the audited A2A-equivalent envelope (no network)",
+        opts: &[
+            value("by", "the acting agent that must hold the Share permission"),
+            value("record", "the record id"),
+            value("to", "the registered receiver agent id"),
+            value("workspace", "the target workspace to move the record to (optional)"),
+            MULTI_AGENT_STORE_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "audit",
+        summary: "list the persisted audited envelopes (read-only)",
+        opts: &[MULTI_AGENT_STORE_OPT],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+];
+
 const GAIA_SUBS: &[SubSpec] = &[
     SubSpec {
         name: "provision",
@@ -524,6 +665,33 @@ pub const VERB_SPECS: &[VerbSpec] = &[
         max_pos: 0,
     },
     VerbSpec {
+        name: "agents",
+        summary: "the local multi-agent surface: register and list stable agent identities (FASE 7 T3)",
+        opts: NO_OPTS,
+        subs: AGENTS_SUBS,
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    VerbSpec {
+        name: "workspaces",
+        summary: "the local multi-agent surface: create, populate, assign and list workspaces",
+        opts: NO_OPTS,
+        subs: WORKSPACES_SUBS,
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    VerbSpec {
+        name: "shares",
+        summary: "the local multi-agent surface: explicit share grants, revocation, listing, audited transfer envelopes and their audit log",
+        opts: NO_OPTS,
+        subs: SHARES_SUBS,
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    VerbSpec {
         name: "gaia",
         summary: "the opt-in memory caretaker surface (provision, run, review, cure, reorder, purge, restore, expire, status, trace, cron)",
         opts: NO_OPTS,
@@ -676,7 +844,7 @@ fn describe_opt(opt: &OptSpec) -> String {
 }
 
 /// The audited exit-code/credential epilog.
-const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n";
+const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n";
 
 /// Parses `argv` (without the program name) into a validated invocation or help.
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {

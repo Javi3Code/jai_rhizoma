@@ -258,6 +258,9 @@ fn row_allowed(
             match action {
                 ScopeAction::Read => guard.authorize_read(scope, &candidate.id).is_ok(),
                 ScopeAction::Write => guard.authorize_write(scope, &candidate.id).is_ok(),
+                ScopeAction::Share | ScopeAction::Admin => {
+                    guard.authorize(scope, action, &candidate.id).is_ok()
+                }
             }
         }
     }

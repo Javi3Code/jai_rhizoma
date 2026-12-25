@@ -1,13 +1,14 @@
 //! Contract tests of the `rhiz` surface itself: verb/help parity for the
-//! fourteen audited verbs, exit codes 0/1/2, one JSON document on stdout and the
-//! rule that no credential is ever printed.
+//! fourteen audited verbs plus the three additive multi-agent verbs (FASE 7
+//! T3), exit codes 0/1/2, one JSON document on stdout and the rule that no
+//! credential is ever printed.
 
 mod common;
 
 use common::{Sandbox, run as rhiz_run, run_env, run_stdin_env};
 
-/// The fourteen audited verbs.
-const VERBS: [&str; 14] = [
+/// The fourteen audited verbs plus the three additive multi-agent verbs.
+const VERBS: [&str; 17] = [
     "search",
     "context",
     "remember",
@@ -22,6 +23,9 @@ const VERBS: [&str; 14] = [
     "studio",
     "capabilities",
     "gaia",
+    "agents",
+    "workspaces",
+    "shares",
 ];
 
 #[test]

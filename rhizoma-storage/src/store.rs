@@ -13,9 +13,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use rhizoma_domain::{MemoryId, MemoryRecord, MemoryStatus, RecordQuery, Timestamp};
+use rhizoma_domain::{
+    AgentId, MemoryId, MemoryRecord, MemoryStatus, RecordQuery, Scope, ScopeAction, Timestamp,
+};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::codec::{self, RECORD_COLUMNS, RecordRow};
 use crate::error::{StorageError, StorageResult};
@@ -135,6 +139,158 @@ pub struct ConflictRow {
     pub versions_json: String,
     /// When the conflict row was last written, in Unix milliseconds.
     pub recorded_at_ms: i64,
+}
+
+/// One registered agent identity, as stored in the additive `agents` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentRow {
+    /// Stable agent identifier (an [`AgentId`] token).
+    pub id: String,
+    /// When the agent was registered, in Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// One workspace, as stored in the additive `workspaces` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceRow {
+    /// Workspace identifier token.
+    pub id: String,
+    /// When the workspace was created, in Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// One explicit share grant, as stored in the additive `shares` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShareRow {
+    /// Record the grant applies to.
+    pub record_id: String,
+    /// Agent the grant is issued to.
+    pub grantee: String,
+    /// Closed permission name (`read`, `write`, `share`, `admin`).
+    pub permission: String,
+    /// Agent that issued the grant.
+    pub granted_by: String,
+    /// When the grant was issued, in Unix milliseconds.
+    pub granted_at_ms: i64,
+}
+
+/// One audited cross-agent envelope, as stored in the additive `envelope_audit` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EnvelopeAuditRow {
+    /// Stable audit identifier of the envelope.
+    pub audit_id: String,
+    /// Sending agent id.
+    pub sender: String,
+    /// Receiving agent id.
+    pub receiver: String,
+    /// Closed envelope action (e.g. `share`, `transfer`).
+    pub action: String,
+    /// JSON payload of the envelope.
+    pub payload_json: String,
+    /// JSON provenance chain of the envelope.
+    pub provenance_json: String,
+    /// When the envelope was created, in Unix milliseconds.
+    pub created_at_ms: i64,
+}
+
+/// The closed multi-agent permission vocabulary (ADR-011 `Permission`).
+///
+/// A grant is cumulative: `Admin` covers every action, `Share` covers `Share`
+/// and everything below it, `Write` covers write and read, and `Read` covers
+/// only reading. The ranking is the documented permission lattice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharePermission {
+    /// Read access.
+    Read,
+    /// Read and write access.
+    Write,
+    /// Read, write and share-grant management.
+    Share,
+    /// Every action, including destructive administration.
+    Admin,
+}
+
+impl SharePermission {
+    /// Every permission, in ascending privilege order.
+    pub const ALL: [Self; 4] = [Self::Read, Self::Write, Self::Share, Self::Admin];
+
+    /// Closed serialized name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Share => "share",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Parses a closed permission name; an unknown name is `None`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|permission| permission.as_str() == raw)
+    }
+
+    /// The rank of the permission in the cumulative lattice (`read` = 1 .. `admin` = 4).
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Read => 1,
+            Self::Write => 2,
+            Self::Share => 3,
+            Self::Admin => 4,
+        }
+    }
+
+    /// The minimum permission a [`ScopeAction`] requires.
+    pub fn required_for(action: ScopeAction) -> Self {
+        match action {
+            ScopeAction::Read => Self::Read,
+            ScopeAction::Write => Self::Write,
+            ScopeAction::Share => Self::Share,
+            ScopeAction::Admin => Self::Admin,
+        }
+    }
+
+    /// Whether this grant covers `action` under the cumulative lattice.
+    pub fn covers(self, action: ScopeAction) -> bool {
+        self.rank() >= Self::required_for(action).rank()
+    }
+}
+
+/// One storage-layer authorization decision for a record and an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessDecision {
+    /// The agent may perform the action.
+    Allowed,
+    /// The agent may not perform the action; the closed action name is carried.
+    Denied {
+        /// Closed action name (`read`, `write`, `share`, `admin`).
+        action: &'static str,
+    },
+}
+
+/// Typed error of the storage-layer authorization path.
+///
+/// The denial message matches [`rhizoma_domain::DomainError::ScopeDenied`]
+/// head for head, so every surface reports the same closed vocabulary.
+#[derive(Debug, Error)]
+pub enum AccessError {
+    /// The acting agent is not permitted to perform the requested action.
+    #[error("scope denied: agent {agent} may not {action}")]
+    Denied {
+        /// The agent that was denied.
+        agent: String,
+        /// The denied action.
+        action: &'static str,
+    },
+    /// Any store failure of the authorized path.
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
+
+impl From<rusqlite::Error> for AccessError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Storage(StorageError::from(error))
+    }
 }
 
 /// Report returned by [`Store::verify`].
@@ -399,95 +555,9 @@ impl Store {
     /// A new version closes the previous open history row at the new record time
     /// in the same transaction, so `records` and `record_history` never disagree.
     pub fn put(&self, record: &MemoryRecord) -> StorageResult<()> {
-        record
-            .validate()
-            .map_err(|error| StorageError::InvalidInput(format!("invalid record: {error}")))?;
         let record = record.clone();
-
-        self.writer.run(move |conn, counter| {
-            let fingerprint = codec::record_fingerprint(&record)?;
-            let snapshot = codec::record_snapshot(&record)?;
-            let record_id = record.id.as_str();
-            let recorded_at_ms = record.bi_temporal.record_time.millis();
-
-            let tx = conn.transaction()?;
-            let existing: Option<(i64, i64)> = tx
-                .query_row(
-                    "SELECT r.version, h.recorded_at_ms FROM records r \
-                     JOIN record_history h ON h.record_id = r.id AND h.version_no = r.version \
-                     WHERE r.id = ?1",
-                    params![record_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-
-            let (version_no, change_kind, previous_version) = match existing {
-                None => (1_i64, ChangeKind::Create, None),
-                Some((current_version, current_recorded_at)) => {
-                    if recorded_at_ms == current_recorded_at {
-                        return Err(StorageError::Conflict(format!(
-                            "duplicate record id/version: {record_id} at record time {recorded_at_ms} ms"
-                        )));
-                    }
-                    if recorded_at_ms < current_recorded_at {
-                        return Err(StorageError::Conflict(format!(
-                            "record time {recorded_at_ms} ms precedes the current version of \
-                             {record_id} recorded at {current_recorded_at} ms"
-                        )));
-                    }
-                    (
-                        current_version + 1,
-                        ChangeKind::Update,
-                        Some(current_version),
-                    )
-                }
-            };
-
-            let duplicate: Option<i64> = tx
-                .query_row(
-                    "SELECT version_no FROM record_history \
-                     WHERE record_id = ?1 AND recorded_at_ms = ?2",
-                    params![record_id, recorded_at_ms],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(duplicate_version) = duplicate {
-                return Err(StorageError::Conflict(format!(
-                    "duplicate record id/version: {record_id} version {duplicate_version} \
-                     at record time {recorded_at_ms} ms"
-                )));
-            }
-
-            if let Some(previous_version) = previous_version {
-                tx.execute(
-                    "UPDATE record_history SET superseded_at_ms = ?1 \
-                     WHERE record_id = ?2 AND version_no = ?3 AND superseded_at_ms IS NULL",
-                    params![recorded_at_ms, record_id, previous_version],
-                )?;
-            }
-
-            let row = RecordRow::from_record(&record, version_no, fingerprint)?;
-            upsert_record(&tx, &row)?;
-            tx.execute(
-                "INSERT INTO record_history \
-                 (record_id, version_no, recorded_at_ms, superseded_at_ms, change_kind, \
-                  content_fingerprint, snapshot) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    record_id,
-                    version_no,
-                    recorded_at_ms,
-                    record.bi_temporal.invalidated_at.map(Timestamp::millis),
-                    change_kind.as_str(),
-                    fingerprint,
-                    snapshot
-                ],
-            )?;
-            bump_write_counter(&tx)?;
-            tx.commit()?;
-            counter.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
+        self.writer
+            .run(move |conn, counter| put_record(conn, counter, &record))
     }
 
     /// Loads a record: the current row when `as_of_ms` is `None`, or the version
@@ -593,66 +663,7 @@ impl Store {
     ) -> StorageResult<bool> {
         let record_id = id.as_str().to_string();
         self.writer.run(move |conn, counter| {
-            let at_ms = at.millis();
-            let tx = conn.transaction()?;
-            let current: Option<(String, i64, Option<i64>)> = tx
-                .query_row(
-                    "SELECT h.snapshot, h.version_no, h.superseded_at_ms FROM record_history h \
-                     JOIN records r ON r.id = h.record_id AND r.version = h.version_no \
-                     WHERE r.id = ?1",
-                    params![record_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            let Some((snapshot, version_no, superseded_at)) = current else {
-                return Ok(false);
-            };
-            if superseded_at.is_some() {
-                return Err(StorageError::Conflict(format!(
-                    "record {record_id} is already closed at {} ms",
-                    superseded_at.unwrap_or_default()
-                )));
-            }
-
-            let current_record = codec::record_from_snapshot(&snapshot)?;
-            let mut next = current_record.with_invalidation(at).map_err(|error| {
-                StorageError::Conflict(format!("cannot close record {record_id}: {error}"))
-            })?;
-            next.status = status;
-            next.validate().map_err(|error| {
-                StorageError::Conflict(format!("cannot close record {record_id}: {error}"))
-            })?;
-
-            let next_version = version_no + 1;
-            let fingerprint = codec::record_fingerprint(&next)?;
-            let next_snapshot = codec::record_snapshot(&next)?;
-
-            tx.execute(
-                "UPDATE record_history SET superseded_at_ms = ?1 \
-                 WHERE record_id = ?2 AND version_no = ?3",
-                params![at_ms, record_id, version_no],
-            )?;
-            let row = RecordRow::from_record(&next, next_version, fingerprint)?;
-            upsert_record(&tx, &row)?;
-            tx.execute(
-                "INSERT INTO record_history \
-                 (record_id, version_no, recorded_at_ms, superseded_at_ms, change_kind, \
-                  content_fingerprint, snapshot) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    record_id,
-                    next_version,
-                    at_ms,
-                    at_ms,
-                    kind.as_str(),
-                    fingerprint,
-                    next_snapshot
-                ],
-            )?;
-            bump_write_counter(&tx)?;
-            tx.commit()?;
-            counter.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
+            close_version_on(conn, counter, &record_id, at.millis(), status, kind)
         })
     }
 
@@ -968,6 +979,583 @@ impl Store {
         })
     }
 
+    // ---- Additive multi-agent persistence (FASE 7 T3, ADR-011) ----
+
+    /// Registers an agent identity in the additive `agents` table. Returns
+    /// `false` when the agent was already registered (idempotent).
+    pub fn register_agent(&self, agent: &AgentId, at_ms: i64) -> StorageResult<bool> {
+        let id = agent.as_str().to_string();
+        validate_sync_token(&id, "agents.id")?;
+        validate_timestamp(at_ms)?;
+        self.writer.run(move |conn, _| {
+            let changes = conn.execute(
+                "INSERT INTO agents (id, created_at_ms) VALUES (?1, ?2) \
+                 ON CONFLICT(id) DO NOTHING",
+                params![id, at_ms],
+            )?;
+            Ok(changes > 0)
+        })
+    }
+
+    /// Every registered agent, ordered by id.
+    pub fn agents(&self) -> StorageResult<Vec<AgentRow>> {
+        self.readers.with_conn(|conn| {
+            let mut statement = conn
+                .prepare("SELECT id, created_at_ms FROM agents ORDER BY id ASC")?;
+            statement
+                .query_map([], |row| {
+                    Ok(AgentRow {
+                        id: row.get(0)?,
+                        created_at_ms: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StorageError::from)
+        })
+    }
+
+    /// One registered agent by id, or `None` when unknown.
+    pub fn agent(&self, id: &str) -> StorageResult<Option<AgentRow>> {
+        validate_sync_token(id, "agents.id")?;
+        let id = id.to_string();
+        self.readers.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, created_at_ms FROM agents WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(AgentRow {
+                        id: row.get(0)?,
+                        created_at_ms: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Creates a workspace in the additive `workspaces` table. Returns `false`
+    /// when the workspace already existed (idempotent).
+    pub fn create_workspace(&self, workspace_id: &str, at_ms: i64) -> StorageResult<bool> {
+        validate_sync_token(workspace_id, "workspaces.id")?;
+        validate_timestamp(at_ms)?;
+        let workspace_id = workspace_id.to_string();
+        self.writer.run(move |conn, _| {
+            let changes = conn.execute(
+                "INSERT INTO workspaces (id, created_at_ms) VALUES (?1, ?2) \
+                 ON CONFLICT(id) DO NOTHING",
+                params![workspace_id, at_ms],
+            )?;
+            Ok(changes > 0)
+        })
+    }
+
+    /// Every workspace, ordered by id.
+    pub fn workspaces(&self) -> StorageResult<Vec<WorkspaceRow>> {
+        self.readers.with_conn(|conn| {
+            let mut statement = conn
+                .prepare("SELECT id, created_at_ms FROM workspaces ORDER BY id ASC")?;
+            statement
+                .query_map([], |row| {
+                    Ok(WorkspaceRow {
+                        id: row.get(0)?,
+                        created_at_ms: row.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StorageError::from)
+        })
+    }
+
+    /// One workspace by id, or `None` when unknown.
+    pub fn workspace(&self, id: &str) -> StorageResult<Option<WorkspaceRow>> {
+        validate_sync_token(id, "workspaces.id")?;
+        let id = id.to_string();
+        self.readers.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT id, created_at_ms FROM workspaces WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(WorkspaceRow {
+                        id: row.get(0)?,
+                        created_at_ms: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Adds a registered agent to an existing workspace (idempotent).
+    pub fn add_workspace_member(
+        &self,
+        workspace_id: &str,
+        agent: &AgentId,
+        at_ms: i64,
+    ) -> StorageResult<bool> {
+        validate_sync_token(workspace_id, "workspaces.id")?;
+        validate_sync_token(agent.as_str(), "agents.id")?;
+        validate_timestamp(at_ms)?;
+        let workspace_id = workspace_id.to_string();
+        let agent_id = agent.as_str().to_string();
+        self.writer.run(move |conn, _| {
+            require_row(conn, "workspaces", "id", &workspace_id, "workspace")?;
+            require_row(conn, "agents", "id", &agent_id, "agent")?;
+            let changes = conn.execute(
+                "INSERT INTO workspace_members (workspace_id, agent_id, added_at_ms) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT(workspace_id, agent_id) DO NOTHING",
+                params![workspace_id, agent_id, at_ms],
+            )?;
+            Ok(changes > 0)
+        })
+    }
+
+    /// Member agent ids of one workspace, ordered by id.
+    pub fn workspace_members(&self, workspace_id: &str) -> StorageResult<Vec<String>> {
+        validate_sync_token(workspace_id, "workspaces.id")?;
+        let workspace_id = workspace_id.to_string();
+        self.readers.with_conn(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT agent_id FROM workspace_members WHERE workspace_id = ?1 \
+                 ORDER BY agent_id ASC",
+            )?;
+            statement
+                .query_map(params![workspace_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StorageError::from)
+        })
+    }
+
+    /// Assigns an existing record to an existing workspace (idempotent).
+    pub fn assign_record_to_workspace(
+        &self,
+        workspace_id: &str,
+        record_id: &str,
+        at_ms: i64,
+    ) -> StorageResult<bool> {
+        validate_sync_token(workspace_id, "workspaces.id")?;
+        validate_sync_token(record_id, "workspace_records.record_id")?;
+        validate_timestamp(at_ms)?;
+        let workspace_id = workspace_id.to_string();
+        let record_id = record_id.to_string();
+        self.writer.run(move |conn, _| {
+            require_row(conn, "workspaces", "id", &workspace_id, "workspace")?;
+            require_row(conn, "records", "id", &record_id, "record")?;
+            let changes = conn.execute(
+                "INSERT INTO workspace_records (workspace_id, record_id, assigned_at_ms) \
+                 VALUES (?1, ?2, ?3) ON CONFLICT(workspace_id, record_id) DO NOTHING",
+                params![workspace_id, record_id, at_ms],
+            )?;
+            Ok(changes > 0)
+        })
+    }
+
+    /// Record ids assigned to one workspace, ordered by id.
+    pub fn workspace_records(&self, workspace_id: &str) -> StorageResult<Vec<String>> {
+        validate_sync_token(workspace_id, "workspaces.id")?;
+        let workspace_id = workspace_id.to_string();
+        self.readers.with_conn(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT record_id FROM workspace_records WHERE workspace_id = ?1 \
+                 ORDER BY record_id ASC",
+            )?;
+            statement
+                .query_map(params![workspace_id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StorageError::from)
+        })
+    }
+
+    /// Removes one record assignment from a workspace (used when a transfer
+    /// moves a record to another workspace). Returns whether a row was removed.
+    pub fn remove_record_from_workspace(
+        &self,
+        workspace_id: &str,
+        record_id: &str,
+    ) -> StorageResult<bool> {
+        validate_sync_token(workspace_id, "workspaces.id")?;
+        validate_sync_token(record_id, "workspace_records.record_id")?;
+        let workspace_id = workspace_id.to_string();
+        let record_id = record_id.to_string();
+        self.writer.run(move |conn, _| {
+            let changes = conn.execute(
+                "DELETE FROM workspace_records WHERE workspace_id = ?1 AND record_id = ?2",
+                params![workspace_id, record_id],
+            )?;
+            Ok(changes > 0)
+        })
+    }
+
+    /// Issues an explicit share grant on an existing record to a registered
+    /// agent. The granting agent must hold the `Share` permission on the record
+    /// (baseline scope predicate or an existing `share`/`admin` grant).
+    ///
+    /// Returns `true` when the grant row was inserted and `false` when the
+    /// identical grant already existed (idempotent).
+    pub fn grant_share(
+        &self,
+        record_id: &str,
+        grantee: &AgentId,
+        permission: SharePermission,
+        granted_by: &AgentId,
+        at_ms: i64,
+    ) -> Result<bool, AccessError> {
+        validate_sync_token(record_id, "shares.record_id").map_err(AccessError::Storage)?;
+        validate_timestamp(at_ms).map_err(AccessError::Storage)?;
+        let record_id = record_id.to_string();
+        let grantee_raw = grantee.as_str().to_string();
+        let granted_by_raw = granted_by.as_str().to_string();
+        let actor = granted_by.clone();
+        self.writer.run(move |conn, _| {
+            Ok(grant_share_on(
+                conn,
+                &record_id,
+                &grantee_raw,
+                permission,
+                &granted_by_raw,
+                &actor,
+                at_ms,
+            ))
+        })?
+    }
+
+    /// Revokes one explicit share grant. The revoking agent must hold the
+    /// `Share` permission on the record. Returns whether a grant row was removed.
+    pub fn revoke_share(
+        &self,
+        record_id: &str,
+        grantee: &AgentId,
+        permission: SharePermission,
+        revoked_by: &AgentId,
+    ) -> Result<bool, AccessError> {
+        validate_sync_token(record_id, "shares.record_id").map_err(AccessError::Storage)?;
+        let record_id = record_id.to_string();
+        let grantee_raw = grantee.as_str().to_string();
+        let actor = revoked_by.clone();
+        self.writer.run(move |conn, _| {
+            Ok(revoke_share_on(
+                conn,
+                &record_id,
+                &grantee_raw,
+                permission,
+                &actor,
+            ))
+        })?
+    }
+
+    /// Explicit share grants, ordered by `(record_id, grantee, permission)`,
+    /// optionally filtered by `record_id`.
+    pub fn shares(&self, record_id: Option<&str>) -> StorageResult<Vec<ShareRow>> {
+        if let Some(raw) = record_id {
+            validate_sync_token(raw, "shares.record_id")?;
+        }
+        let filter = record_id.map(str::to_string);
+        self.readers.with_conn(move |conn| {
+            let mapper = |row: &rusqlite::Row<'_>| {
+                Ok(ShareRow {
+                    record_id: row.get(0)?,
+                    grantee: row.get(1)?,
+                    permission: row.get(2)?,
+                    granted_by: row.get(3)?,
+                    granted_at_ms: row.get(4)?,
+                })
+            };
+            match filter {
+                Some(record_id) => {
+                    let mut statement = conn.prepare(
+                        "SELECT record_id, grantee, permission, granted_by, granted_at_ms \
+                         FROM shares WHERE record_id = ?1 \
+                         ORDER BY record_id ASC, grantee ASC, permission ASC",
+                    )?;
+                    statement
+                        .query_map(params![record_id], mapper)?
+                        .collect::<Result<Vec<_>, _>>()
+                }
+                None => {
+                    let mut statement = conn.prepare(
+                        "SELECT record_id, grantee, permission, granted_by, granted_at_ms \
+                         FROM shares ORDER BY record_id ASC, grantee ASC, permission ASC",
+                    )?;
+                    statement
+                        .query_map([], mapper)?
+                        .collect::<Result<Vec<_>, _>>()
+                }
+            }
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// The storage-layer authorization decision for one record and one action:
+    /// the baseline scope predicate widened only by explicit share grants.
+    /// Returns `None` when the record does not exist.
+    pub fn authorize_action(
+        &self,
+        agent: &AgentId,
+        record_id: &str,
+        action: ScopeAction,
+    ) -> StorageResult<Option<AccessDecision>> {
+        validate_sync_token(record_id, "records.id")?;
+        let record_id = record_id.to_string();
+        let agent = agent.clone();
+        self.readers.with_conn(move |conn| {
+            authorize_on_conn(conn, &agent, &record_id, action)
+        })
+    }
+
+    /// Reads a record only when the acting agent is authorized (visibility x
+    /// explicit share grants) — the predicate runs in the SQL query itself, so
+    /// an unauthorized record is indistinguishable from a missing one.
+    pub fn get_authorized(
+        &self,
+        agent: &AgentId,
+        id: &MemoryId,
+        as_of_ms: Option<i64>,
+    ) -> StorageResult<Option<MemoryRecord>> {
+        let record_id = id.as_str().to_string();
+        let agent_raw = agent.as_str().to_string();
+        self.readers.with_conn(move |conn| match as_of_ms {
+            None => {
+                let row = conn
+                    .query_row(
+                        &select_authorized_current_sql(),
+                        params![record_id, agent_raw],
+                        RecordRow::from_row,
+                    )
+                    .optional()?;
+                match row {
+                    None => Ok(None),
+                    Some(row) => Ok(Some(row.to_record()?)),
+                }
+            }
+            Some(at_ms) => read_history_authorized(conn, &record_id, &agent_raw, at_ms),
+        })
+    }
+
+    /// Lists records matching the query whose visibility (or explicit share
+    /// grant) authorizes the acting agent; the visibility x permission filter
+    /// runs in the SQL query itself. Order is `(created_at_ms, id)` and the
+    /// limit is applied after filtering.
+    pub fn list_authorized(
+        &self,
+        agent: &AgentId,
+        query: &RecordQuery,
+    ) -> StorageResult<Vec<MemoryRecord>> {
+        let query = query.clone();
+        let agent_raw = agent.as_str().to_string();
+        self.readers.with_conn(move |conn| {
+            let prefixed: Vec<String> = RECORD_COLUMNS
+                .iter()
+                .map(|column| format!("r.{column}"))
+                .collect();
+            let mut sql = format!("SELECT {} FROM records r", prefixed.join(", "));
+            let mut clauses: Vec<String> = Vec::new();
+            let mut bindings: Vec<Value> = Vec::new();
+
+            if !query.kinds.is_empty() {
+                let placeholders = (0..query.kinds.len())
+                    .map(|offset| format!("?{}", bindings.len() + offset + 1))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clauses.push(format!("r.kind IN ({placeholders})"));
+                for kind in &query.kinds {
+                    bindings.push(Value::Text(kind.as_str().to_string()));
+                }
+            }
+            if let Some(status) = query.status {
+                clauses.push(format!("r.status = ?{}", bindings.len() + 1));
+                bindings.push(Value::Text(status.as_str().to_string()));
+            }
+            let agent_placeholder = bindings.len() + 1;
+            clauses.push(authorized_predicate(agent_placeholder, "r"));
+            bindings.push(Value::Text(agent_raw));
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+            sql.push_str(" ORDER BY r.created_at_ms ASC, r.id ASC");
+
+            let mut statement = conn.prepare(&sql)?;
+            let rows = statement
+                .query_map(params_from_iter(bindings), RecordRow::from_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut records = Vec::with_capacity(rows.len());
+            for row in rows {
+                records.push(row.to_record()?);
+            }
+            if let Some(limit) = query.limit {
+                records.truncate(limit);
+            }
+            Ok(records)
+        })
+    }
+
+    /// Authorized record write: the acting agent must be permitted to perform
+    /// `action` on the existing record (baseline scope or an explicit share
+    /// grant), or — for a brand-new record — to write the record's own scope and
+    /// own the record. Authorization and the version append run on the single
+    /// writer connection, so no other write can interleave.
+    pub fn put_authorized(
+        &self,
+        agent: &AgentId,
+        record: &MemoryRecord,
+        action: ScopeAction,
+    ) -> Result<(), AccessError> {
+        record.validate().map_err(|error| {
+            AccessError::Storage(StorageError::InvalidInput(format!("invalid record: {error}")))
+        })?;
+        let record = record.clone();
+        let actor = agent.clone();
+        self.writer
+            .run(move |conn, counter| Ok(put_authorized_on(conn, counter, &actor, &record, action)))?
+    }
+
+    /// Authorized logical delete: the acting agent must hold the `Admin`
+    /// permission on the record (baseline scope or an explicit share grant).
+    /// Returns `false` when the record does not exist.
+    pub fn delete_authorized(
+        &self,
+        agent: &AgentId,
+        id: &MemoryId,
+        at: Timestamp,
+    ) -> Result<bool, AccessError> {
+        let record_id = id.as_str().to_string();
+        let actor = agent.clone();
+        self.writer.run(move |conn, counter| {
+            Ok(delete_authorized_on(conn, counter, &actor, &record_id, at.millis()))
+        })?
+    }
+
+    /// The current persisted version number of a record, or `None` when absent.
+    pub fn record_version(&self, id: &MemoryId) -> StorageResult<Option<i64>> {
+        let record_id = id.as_str().to_string();
+        self.readers.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT version FROM records WHERE id = ?1",
+                params![record_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Persists one audited cross-agent envelope row. Returns `false` when the
+    /// identical row already existed (idempotent) and refuses a conflicting row
+    /// for the same `audit_id` with [`StorageError::Conflict`].
+    pub fn record_envelope_audit(&self, row: &EnvelopeAuditRow) -> StorageResult<bool> {
+        validate_sync_token(&row.audit_id, "envelope_audit.audit_id")?;
+        validate_sync_token(&row.sender, "envelope_audit.sender")?;
+        validate_sync_token(&row.receiver, "envelope_audit.receiver")?;
+        validate_sync_token(&row.action, "envelope_audit.action")?;
+        validate_json_text(&row.payload_json, "envelope_audit.payload")?;
+        validate_json_text(&row.provenance_json, "envelope_audit.provenance")?;
+        validate_timestamp(row.created_at_ms)?;
+        let row = row.clone();
+        self.writer.run(move |conn, _| {
+            let existing: Option<(String, String, String, String, String, i64)> = conn
+                .query_row(
+                    "SELECT sender, receiver, action, payload, provenance, created_at_ms \
+                     FROM envelope_audit WHERE audit_id = ?1",
+                    params![row.audit_id],
+                    |result| {
+                        Ok((
+                            result.get(0)?,
+                            result.get(1)?,
+                            result.get(2)?,
+                            result.get(3)?,
+                            result.get(4)?,
+                            result.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            match existing {
+                Some((sender, receiver, action, payload, provenance, created_at_ms)) => {
+                    if sender == row.sender
+                        && receiver == row.receiver
+                        && action == row.action
+                        && payload == row.payload_json
+                        && provenance == row.provenance_json
+                        && created_at_ms == row.created_at_ms
+                    {
+                        Ok(false)
+                    } else {
+                        Err(StorageError::Conflict(format!(
+                            "envelope audit {} already exists with different content",
+                            row.audit_id
+                        )))
+                    }
+                }
+                None => {
+                    conn.execute(
+                        "INSERT INTO envelope_audit \
+                         (audit_id, sender, receiver, action, payload, provenance, created_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            row.audit_id,
+                            row.sender,
+                            row.receiver,
+                            row.action,
+                            row.payload_json,
+                            row.provenance_json,
+                            row.created_at_ms
+                        ],
+                    )?;
+                    Ok(true)
+                }
+            }
+        })
+    }
+
+    /// Every audited envelope row, ordered by `audit_id`.
+    pub fn envelope_audits(&self) -> StorageResult<Vec<EnvelopeAuditRow>> {
+        self.readers.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT audit_id, sender, receiver, action, payload, provenance, created_at_ms \
+                 FROM envelope_audit ORDER BY audit_id ASC",
+            )?;
+            statement
+                .query_map([], |row| {
+                    Ok(EnvelopeAuditRow {
+                        audit_id: row.get(0)?,
+                        sender: row.get(1)?,
+                        receiver: row.get(2)?,
+                        action: row.get(3)?,
+                        payload_json: row.get(4)?,
+                        provenance_json: row.get(5)?,
+                        created_at_ms: row.get(6)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StorageError::from)
+        })
+    }
+
+    /// One audited envelope row by audit id, or `None` when unknown.
+    pub fn envelope_audit(&self, audit_id: &str) -> StorageResult<Option<EnvelopeAuditRow>> {
+        validate_sync_token(audit_id, "envelope_audit.audit_id")?;
+        let audit_id = audit_id.to_string();
+        self.readers.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT audit_id, sender, receiver, action, payload, provenance, created_at_ms \
+                 FROM envelope_audit WHERE audit_id = ?1",
+                params![audit_id],
+                |row| {
+                    Ok(EnvelopeAuditRow {
+                        audit_id: row.get(0)?,
+                        sender: row.get(1)?,
+                        receiver: row.get(2)?,
+                        action: row.get(3)?,
+                        payload_json: row.get(4)?,
+                        provenance_json: row.get(5)?,
+                        created_at_ms: row.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
     /// Compacts the database file (`VACUUM`) and truncates the WAL.
     pub fn compact(&self) -> StorageResult<()> {
         self.writer.run(|conn, _| {
@@ -978,11 +1566,466 @@ impl Store {
     }
 }
 
-/// Creates the additive, version-neutral sync tables on every open; existing
-/// schema v1 tables and rows are never touched (no `PRAGMA user_version` bump).
+/// Creates the additive, version-neutral sync and multi-agent tables on every
+/// open; existing schema v1 tables and rows are never touched (no
+/// `PRAGMA user_version` bump).
 fn ensure_additive_tables(conn: &Connection) -> StorageResult<()> {
     conn.execute_batch(schema::ADDITIVE_SYNC_DDL)?;
+    conn.execute_batch(schema::ADDITIVE_MULTI_AGENT_DDL)?;
     Ok(())
+}
+
+/// SQL predicate enforcing visibility x explicit share grants for one acting
+/// agent bound at `?{agent_placeholder}`: a private scope names the agent, a
+/// global scope is open, a shared scope lists the agent, or the `shares` table
+/// carries an explicit grant for the record and the agent. The predicate runs
+/// inside the query so no caller can read around it.
+fn authorized_predicate(agent_placeholder: usize, alias: &str) -> String {
+    format!(
+        "((json_type({alias}.scope) = 'object' \
+          AND json_extract({alias}.scope, '$.private') = ?{agent_placeholder}) \
+         OR {alias}.scope = '\"global\"' \
+         OR (json_type({alias}.scope) = 'object' \
+             AND EXISTS (SELECT 1 FROM json_each(json_extract({alias}.scope, '$.shared')) AS j \
+                         WHERE j.value = ?{agent_placeholder})) \
+         OR EXISTS (SELECT 1 FROM shares s \
+                    WHERE s.record_id = {alias}.id AND s.grantee = ?{agent_placeholder}))"
+    )
+}
+
+
+fn grant_share_on(
+    conn: &Connection,
+    record_id: &str,
+    grantee_raw: &str,
+    permission: SharePermission,
+    granted_by_raw: &str,
+    actor: &AgentId,
+    at_ms: i64,
+) -> Result<bool, AccessError> {
+    require_row(conn, "records", "id", record_id, "record")?;
+    require_row(conn, "agents", "id", grantee_raw, "agent")?;
+    require_row(conn, "agents", "id", granted_by_raw, "agent")?;
+    match authorize_on_conn(conn, actor, record_id, ScopeAction::Share)? {
+        Some(AccessDecision::Allowed) => {}
+        Some(AccessDecision::Denied { action }) => {
+            return Err(AccessError::Denied {
+                agent: actor.as_str().to_string(),
+                action,
+            });
+        }
+        None => {
+            return Err(AccessError::Storage(StorageError::InvalidInput(format!(
+                "unknown record: {record_id}"
+            ))));
+        }
+    }
+    let changes = conn.execute(
+        "INSERT INTO shares (record_id, grantee, permission, granted_by, granted_at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(record_id, grantee, permission) DO NOTHING",
+        params![record_id, grantee_raw, permission.as_str(), granted_by_raw, at_ms],
+    )?;
+    Ok(changes > 0)
+}
+
+fn revoke_share_on(
+    conn: &Connection,
+    record_id: &str,
+    grantee_raw: &str,
+    permission: SharePermission,
+    actor: &AgentId,
+) -> Result<bool, AccessError> {
+    match authorize_on_conn(conn, actor, record_id, ScopeAction::Share)? {
+        Some(AccessDecision::Allowed) => {}
+        Some(AccessDecision::Denied { action }) => {
+            return Err(AccessError::Denied {
+                agent: actor.as_str().to_string(),
+                action,
+            });
+        }
+        None => {
+            return Err(AccessError::Storage(StorageError::InvalidInput(format!(
+                "unknown record: {record_id}"
+            ))));
+        }
+    }
+    let changes = conn.execute(
+        "DELETE FROM shares WHERE record_id = ?1 AND grantee = ?2 AND permission = ?3",
+        params![record_id, grantee_raw, permission.as_str()],
+    )?;
+    Ok(changes > 0)
+}
+
+fn put_authorized_on(
+    conn: &mut Connection,
+    counter: &AtomicU64,
+    actor: &AgentId,
+    record: &MemoryRecord,
+    action: ScopeAction,
+) -> Result<(), AccessError> {
+    let record_id = record.id.as_str().to_string();
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT owner FROM records WHERE id = ?1",
+            params![record_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match existing {
+        Some(owner) => {
+            match authorize_on_conn(conn, actor, &record_id, action)? {
+                Some(AccessDecision::Allowed) => {}
+                Some(AccessDecision::Denied { action }) => {
+                    return Err(AccessError::Denied {
+                        agent: actor.as_str().to_string(),
+                        action,
+                    });
+                }
+                None => {
+                    return Err(AccessError::Storage(StorageError::InvalidInput(format!(
+                        "unknown record: {record_id}"
+                    ))));
+                }
+            }
+            if owner != record.owner.as_str() {
+                return Err(AccessError::Storage(StorageError::Conflict(format!(
+                    "record {record_id} owner may not change on a version append"
+                ))));
+            }
+        }
+        None => {
+            if record.owner != *actor {
+                return Err(AccessError::Denied {
+                    agent: actor.as_str().to_string(),
+                    action: "create a record owned by another agent",
+                });
+            }
+            if record.scope.authorize(actor, ScopeAction::Write).is_err() {
+                return Err(AccessError::Denied {
+                    agent: actor.as_str().to_string(),
+                    action: "write",
+                });
+            }
+        }
+    }
+    put_record(conn, counter, record)?;
+    Ok(())
+}
+
+fn delete_authorized_on(
+    conn: &mut Connection,
+    counter: &AtomicU64,
+    actor: &AgentId,
+    record_id: &str,
+    at_ms: i64,
+) -> Result<bool, AccessError> {
+    match authorize_on_conn(conn, actor, record_id, ScopeAction::Admin)? {
+        Some(AccessDecision::Allowed) => {}
+        Some(AccessDecision::Denied { action }) => {
+            return Err(AccessError::Denied {
+                agent: actor.as_str().to_string(),
+                action,
+            });
+        }
+        None => return Ok(false),
+    }
+    close_version_on(
+        conn,
+        counter,
+        record_id,
+        at_ms,
+        MemoryStatus::Purged,
+        ChangeKind::Purge,
+    )
+    .map_err(AccessError::Storage)
+}
+
+fn select_authorized_current_sql() -> String {
+    let columns = RECORD_COLUMNS.join(", ");
+    format!(
+        "SELECT {columns} FROM records r WHERE r.id = ?1 AND {}",
+        authorized_predicate(2, "r")
+    )
+}
+
+fn read_history_authorized(
+    conn: &Connection,
+    record_id: &str,
+    agent_raw: &str,
+    at_ms: i64,
+) -> StorageResult<Option<MemoryRecord>> {
+    let visible_sql = format!(
+        "SELECT 1 FROM records r WHERE r.id = ?1 AND {}",
+        authorized_predicate(2, "r")
+    );
+    let visible: Option<i64> = conn
+        .query_row(
+            &visible_sql,
+            params![record_id, agent_raw],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if visible.is_none() {
+        return Ok(None);
+    }
+    let snapshot: Option<String> = conn
+        .query_row(
+            "SELECT snapshot FROM record_history \
+             WHERE record_id = ?1 AND recorded_at_ms <= ?2 \
+             ORDER BY (CASE WHEN superseded_at_ms IS NULL OR superseded_at_ms > ?2 \
+                            THEN 0 ELSE 1 END), version_no DESC \
+             LIMIT 1",
+            params![record_id, at_ms],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match snapshot {
+        None => Ok(None),
+        Some(snapshot) => Ok(Some(codec::record_from_snapshot(&snapshot)?)),
+    }
+}
+
+/// Storage-layer authorization: baseline scope predicate, widened only by an
+/// explicit share grant whose permission covers the action. `None` when the
+/// record does not exist.
+fn authorize_on_conn(
+    conn: &Connection,
+    agent: &AgentId,
+    record_id: &str,
+    action: ScopeAction,
+) -> StorageResult<Option<AccessDecision>> {
+    let scope_json: Option<String> = conn
+        .query_row(
+            "SELECT scope FROM records WHERE id = ?1",
+            params![record_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(scope_json) = scope_json else {
+        return Ok(None);
+    };
+    let scope: Scope = serde_json::from_str(&scope_json)
+        .map_err(|error| StorageError::Integrity(format!("corrupt scope column: {error}")))?;
+    let baseline = match action {
+        ScopeAction::Read => scope.can_read(agent),
+        ScopeAction::Write => scope.can_write(agent),
+        ScopeAction::Share => scope.can_share(agent),
+        ScopeAction::Admin => scope.can_admin(agent),
+    };
+    if baseline {
+        return Ok(Some(AccessDecision::Allowed));
+    }
+    let mut statement = conn.prepare(
+        "SELECT permission FROM shares WHERE record_id = ?1 AND grantee = ?2 \
+         ORDER BY permission ASC",
+    )?;
+    let raw_permissions = statement
+        .query_map(params![record_id, agent.as_str()], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut allowed = false;
+    for raw in raw_permissions {
+        let permission = SharePermission::parse(&raw).ok_or_else(|| {
+            StorageError::Integrity(format!("unknown share permission {raw:?}"))
+        })?;
+        if permission.covers(action) {
+            allowed = true;
+            break;
+        }
+    }
+    Ok(Some(if allowed {
+        AccessDecision::Allowed
+    } else {
+        AccessDecision::Denied {
+            action: action.as_str(),
+        }
+    }))
+}
+
+fn require_row(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    value: &str,
+    kind: &str,
+) -> StorageResult<()> {
+    let sql = format!("SELECT 1 FROM {table} WHERE {column} = ?1");
+    let found: Option<i64> = conn
+        .query_row(&sql, params![value], |row| row.get(0))
+        .optional()?;
+    if found.is_none() {
+        return Err(StorageError::InvalidInput(format!(
+            "unknown {kind}: {value}"
+        )));
+    }
+    Ok(())
+}
+
+/// The canonical append-only record write, shared by `put` and the authorized
+/// write path so both enforce exactly the same version contract.
+fn put_record(
+    conn: &mut Connection,
+    counter: &AtomicU64,
+    record: &MemoryRecord,
+) -> StorageResult<()> {
+    record
+        .validate()
+        .map_err(|error| StorageError::InvalidInput(format!("invalid record: {error}")))?;
+    let fingerprint = codec::record_fingerprint(record)?;
+    let snapshot = codec::record_snapshot(record)?;
+    let record_id = record.id.as_str();
+    let recorded_at_ms = record.bi_temporal.record_time.millis();
+
+    let tx = conn.transaction()?;
+    let existing: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT r.version, h.recorded_at_ms FROM records r \
+             JOIN record_history h ON h.record_id = r.id AND h.version_no = r.version \
+             WHERE r.id = ?1",
+            params![record_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    let (version_no, change_kind, previous_version) = match existing {
+        None => (1_i64, ChangeKind::Create, None),
+        Some((current_version, current_recorded_at)) => {
+            if recorded_at_ms == current_recorded_at {
+                return Err(StorageError::Conflict(format!(
+                    "duplicate record id/version: {record_id} at record time {recorded_at_ms} ms"
+                )));
+            }
+            if recorded_at_ms < current_recorded_at {
+                return Err(StorageError::Conflict(format!(
+                    "record time {recorded_at_ms} ms precedes the current version of \
+                     {record_id} recorded at {current_recorded_at} ms"
+                )));
+            }
+            (
+                current_version + 1,
+                ChangeKind::Update,
+                Some(current_version),
+            )
+        }
+    };
+
+    let duplicate: Option<i64> = tx
+        .query_row(
+            "SELECT version_no FROM record_history \
+             WHERE record_id = ?1 AND recorded_at_ms = ?2",
+            params![record_id, recorded_at_ms],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(duplicate_version) = duplicate {
+        return Err(StorageError::Conflict(format!(
+            "duplicate record id/version: {record_id} version {duplicate_version} \
+             at record time {recorded_at_ms} ms"
+        )));
+    }
+
+    if let Some(previous_version) = previous_version {
+        tx.execute(
+            "UPDATE record_history SET superseded_at_ms = ?1 \
+             WHERE record_id = ?2 AND version_no = ?3 AND superseded_at_ms IS NULL",
+            params![recorded_at_ms, record_id, previous_version],
+        )?;
+    }
+
+    let row = RecordRow::from_record(record, version_no, fingerprint)?;
+    upsert_record(&tx, &row)?;
+    tx.execute(
+        "INSERT INTO record_history \
+         (record_id, version_no, recorded_at_ms, superseded_at_ms, change_kind, \
+          content_fingerprint, snapshot) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            record_id,
+            version_no,
+            recorded_at_ms,
+            record.bi_temporal.invalidated_at.map(Timestamp::millis),
+            change_kind.as_str(),
+            fingerprint,
+            snapshot
+        ],
+    )?;
+    bump_write_counter(&tx)?;
+    tx.commit()?;
+    counter.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The canonical version-closing write, shared by `invalidate`, `delete` and
+/// the authorized delete path.
+fn close_version_on(
+    conn: &mut Connection,
+    counter: &AtomicU64,
+    record_id: &str,
+    at_ms: i64,
+    status: MemoryStatus,
+    kind: ChangeKind,
+) -> StorageResult<bool> {
+    let at = Timestamp::from_millis(at_ms)
+        .map_err(|error| StorageError::InvalidInput(format!("invalid timestamp: {error}")))?;
+    let tx = conn.transaction()?;
+    let current: Option<(String, i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT h.snapshot, h.version_no, h.superseded_at_ms FROM record_history h \
+             JOIN records r ON r.id = h.record_id AND r.version = h.version_no \
+             WHERE r.id = ?1",
+            params![record_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((snapshot, version_no, superseded_at)) = current else {
+        return Ok(false);
+    };
+    if superseded_at.is_some() {
+        return Err(StorageError::Conflict(format!(
+            "record {record_id} is already closed at {} ms",
+            superseded_at.unwrap_or_default()
+        )));
+    }
+
+    let current_record = codec::record_from_snapshot(&snapshot)?;
+    let mut next = current_record.with_invalidation(at).map_err(|error| {
+        StorageError::Conflict(format!("cannot close record {record_id}: {error}"))
+    })?;
+    next.status = status;
+    next.validate().map_err(|error| {
+        StorageError::Conflict(format!("cannot close record {record_id}: {error}"))
+    })?;
+
+    let next_version = version_no + 1;
+    let fingerprint = codec::record_fingerprint(&next)?;
+    let next_snapshot = codec::record_snapshot(&next)?;
+
+    tx.execute(
+        "UPDATE record_history SET superseded_at_ms = ?1 \
+         WHERE record_id = ?2 AND version_no = ?3",
+        params![at_ms, record_id, version_no],
+    )?;
+    let row = RecordRow::from_record(&next, next_version, fingerprint)?;
+    upsert_record(&tx, &row)?;
+    tx.execute(
+        "INSERT INTO record_history \
+         (record_id, version_no, recorded_at_ms, superseded_at_ms, change_kind, \
+          content_fingerprint, snapshot) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            record_id,
+            next_version,
+            at_ms,
+            at_ms,
+            kind.as_str(),
+            fingerprint,
+            next_snapshot
+        ],
+    )?;
+    bump_write_counter(&tx)?;
+    tx.commit()?;
+    counter.fetch_add(1, Ordering::SeqCst);
+    Ok(true)
 }
 
 fn validate_sync_token(raw: &str, field: &str) -> StorageResult<()> {

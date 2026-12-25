@@ -51,10 +51,12 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod envelope;
 pub mod error;
 pub mod gaia;
 pub mod guard;
 pub mod http;
+pub mod multi_agent;
 pub mod params;
 pub mod routes;
 pub mod service;
@@ -65,16 +67,23 @@ pub mod studio_assets;
 pub use config::{
     ADMIN_APPLY_OPS, ADMIN_MUTATION_ROUTES, ADMIN_TOKEN_HEADER, ADMIN_TOKEN_REQUIRED_ERROR,
     API_WRITE_ROUTES, AdminReport, DEFAULT_HOST, DEFAULT_PORT, GAIA_AGENT_BASE_URL_ENV,
+    MULTI_AGENT_WRITE_ROUTES,
     GAIA_AGENT_MODEL_ENV, GAIA_BATCH_SIZE_ENV, GAIA_ENABLED_ENV, GAIA_MAX_STATE_BYTES_ENV,
     GAIA_STATE_DIR_ENV, GAIA_STATE_MISSING_REASON, GAIA_STORE_PATH_ENV,
     GAIA_UNAVAILABLE_ADMIN_ERROR, GAIA_UNAVAILABLE_REASON, GaiaSettings,
     LOOPBACK_CLIENT_ERROR, LOOPBACK_HOSTS, MAX_ADMIN_BODY_BYTES, READ_ONLY_REFUSAL_MESSAGE,
     ServerConfig, ServerFacts, new_admin_token, validate_agent_endpoint, validate_host,
 };
+pub use envelope::{
+    AgentEnvelope, ENVELOPE_VERSION, EnvelopeAction, EnvelopeError, EnvelopePayload,
+};
 pub use error::{ServerError, ServerResult};
 pub use gaia::{
     GaiaRuntime, gaia_config_from_settings, gaia_cron_for, gaia_provision_for, map_gaia_error,
 };
 pub use http::Server;
+pub use multi_agent::{
+    ConflictVersionView, MultiAgentService, ShareGrantReport, TransferReport, WriteOutcome,
+};
 pub use routes::Reply;
 pub use state::{AppParts, AppState, ContextAssembler, RetrievalProviders, StoreRecordProvider};

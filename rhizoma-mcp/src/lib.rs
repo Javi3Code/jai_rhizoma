@@ -59,6 +59,7 @@ pub use protocol::{
 };
 pub use server::McpServer;
 pub use tools::{
-    DEFAULT_FIND_RELATED_TOP_K, TOOL_ORDER, disabled_tool_message, enabled_descriptors,
-    enabled_tool_names, tool_descriptors, tool_enabled,
+    DEFAULT_FIND_RELATED_TOP_K, MULTI_AGENT_TOOL_ORDER, TOOL_ORDER, disabled_tool_message,
+    enabled_descriptors, enabled_tool_names, multi_agent_descriptors, published_descriptors,
+    tool_descriptors, tool_enabled,
 };

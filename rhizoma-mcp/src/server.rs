@@ -29,7 +29,7 @@ use crate::protocol::{
     LineOutcome, MAX_LINE_BYTES, error_response, initialize_result, ok_response,
     read_bounded_line, serialize,
 };
-use crate::tools::enabled_descriptors;
+use crate::tools::published_descriptors;
 
 /// The parity value reported for a `tools/call` whose `params` carry no `name`:
 /// the audited server answers `Tool 'None' not found`.
@@ -222,7 +222,7 @@ impl McpServer {
                 Ok(initialize_result(requested))
             }
             "tools/list" => Ok(serde_json::json!({
-                "tools": enabled_descriptors(&self.settings),
+                "tools": published_descriptors(&self.settings),
             })),
             "tools/call" => self.dispatch_tool_call(params),
             other => Err(McpError::MethodNotFound {

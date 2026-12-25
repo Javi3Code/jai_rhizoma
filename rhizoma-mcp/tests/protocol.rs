@@ -80,25 +80,36 @@ fn the_initialized_notification_produces_no_response() {
 // --- tools/list: the six frozen names and exact schemas ------------------------
 
 #[test]
-fn tools_list_publishes_exactly_the_six_frozen_tools() {
+fn tools_list_publishes_the_six_frozen_tools_first_and_the_additive_multi_agent_tools_after() {
     let harness = Harness::plain();
     harness.initialize();
     let response = harness
         .request(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
         .expect("tools/list answers");
+    let names = listed_names(&response);
     assert_eq!(
-        listed_names(&response),
-        [
+        &names[..6],
+        &[
             "smart_search",
             "find_related",
             "build_context",
             "prospective_due",
             "transactive_who_knows",
             "schema_derive",
-        ]
+        ],
+        "the six frozen tools stay exactly first, in order"
     );
     assert_eq!(TOOL_ORDER.len(), 6);
-    assert_eq!(listed_names(&response), TOOL_ORDER);
+    assert_eq!(&names[..6], &TOOL_ORDER, "the six frozen tools stay first");
+    assert_eq!(
+        &names[6..],
+        &[
+            "agent_memory_list",
+            "agent_memory_read",
+            "agent_share_grant"
+        ],
+        "the additive multi-agent tools follow the frozen six"
+    );
 }
 
 #[test]
@@ -107,10 +118,20 @@ fn the_published_descriptors_match_the_frozen_schemas_exactly() {
     let response = harness
         .request(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
         .expect("tools/list answers");
-    assert_eq!(response["result"]["tools"], frozen_tools());
+    let published = response["result"]["tools"].as_array().expect("array");
+    assert_eq!(
+        &published[..6],
+        frozen_tools().as_array().expect("frozen array").as_slice(),
+        "the six frozen descriptors stay byte-identical and first"
+    );
+    assert_eq!(
+        &published[6..],
+        rhizoma_mcp::multi_agent_descriptors(),
+        "the additive multi-agent descriptors are appended verbatim"
+    );
     // The freeze covers the required lists too, spelled out here so a schema
     // drift cannot hide behind an identical table.
-    let tools = response["result"]["tools"].as_array().expect("array");
+    let tools = &published[..6];
     let required: Vec<&str> = tools
         .iter()
         .map(|tool| {
@@ -146,7 +167,10 @@ fn a_disabled_tool_is_neither_listed_nor_callable() {
             "find_related",
             "build_context",
             "transactive_who_knows",
-            "schema_derive"
+            "schema_derive",
+            "agent_memory_list",
+            "agent_memory_read",
+            "agent_share_grant"
         ]
     );
 
@@ -187,7 +211,13 @@ fn the_rhizoma_switch_is_the_head_and_the_legacy_spelling_still_works() {
     let response = harness
         .request(json!({"jsonrpc": "2.0", "id": 8, "method": "tools/list"}))
         .expect("tools/list answers");
-    assert_eq!(listed_names(&response), TOOL_ORDER);
+    assert_eq!(
+        listed_names(&response),
+        TOOL_ORDER
+            .into_iter()
+            .chain(["agent_memory_list", "agent_memory_read", "agent_share_grant"])
+            .collect::<Vec<_>>()
+    );
     let called = harness.call(9, "smart_search", json!({"query": "deploy", "top_k": 1}));
     assert!(called.get("result").is_some(), "smart_search is callable: {called}");
 
@@ -234,7 +264,11 @@ fn a_settings_snapshot_without_a_tool_key_publishes_the_tool() {
             .expect("answers"),
     )
     .expect("JSON");
-    assert_eq!(response["result"]["tools"].as_array().map(Vec::len), Some(6));
+    assert_eq!(
+        response["result"]["tools"].as_array().map(Vec::len),
+        Some(9),
+        "six frozen tools plus the three additive multi-agent tools"
+    );
 }
 
 // --- JSON-RPC error codes -------------------------------------------------------

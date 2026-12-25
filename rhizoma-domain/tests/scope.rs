@@ -69,6 +69,74 @@ fn scope_validate_rejects_an_empty_shared_list() {
 }
 
 #[test]
+fn share_and_admin_are_owner_only_on_private_and_shared_scopes() {
+    let owner = agent("alice");
+    let other = agent("bob");
+    let private = Scope::Private(owner.clone());
+    assert!(private.can_share(&owner));
+    assert!(private.can_admin(&owner));
+    assert!(!private.can_share(&other));
+    assert!(!private.can_admin(&other));
+    assert!(private.authorize(&owner, ScopeAction::Share).is_ok());
+    assert!(private.authorize(&owner, ScopeAction::Admin).is_ok());
+    assert!(matches!(
+        private.authorize(&other, ScopeAction::Share),
+        Err(DomainError::ScopeDenied { action: "share", .. })
+    ));
+    assert!(matches!(
+        private.authorize(&other, ScopeAction::Admin),
+        Err(DomainError::ScopeDenied { action: "admin", .. })
+    ));
+
+    let member = agent("carol");
+    let shared = Scope::shared(vec![owner.clone(), member.clone()]).expect("valid shared scope");
+    assert!(shared.can_share(&owner));
+    assert!(shared.can_admin(&owner));
+    assert!(shared.can_read(&member) && shared.can_write(&member));
+    assert!(!shared.can_share(&member), "a non-owner member may not re-share");
+    assert!(!shared.can_admin(&member), "a non-owner member may not administer");
+    assert!(matches!(
+        shared.authorize(&member, ScopeAction::Share),
+        Err(DomainError::ScopeDenied { action: "share", .. })
+    ));
+    assert!(matches!(
+        shared.authorize(&member, ScopeAction::Admin),
+        Err(DomainError::ScopeDenied { action: "admin", .. })
+    ));
+
+    let global = Scope::Global;
+    assert!(global.can_share(&agent("anyone")));
+    assert!(
+        !global.can_admin(&agent("anyone")),
+        "a global record has no agent owner; administration needs an operator or an admin grant"
+    );
+    assert!(global.authorize(&agent("anyone"), ScopeAction::Share).is_ok());
+    assert!(matches!(
+        global.authorize(&agent("anyone"), ScopeAction::Admin),
+        Err(DomainError::ScopeDenied { action: "admin", .. })
+    ));
+}
+
+#[test]
+fn share_and_admin_actions_carry_the_closed_names_and_serde_spelling() {
+    assert_eq!(ScopeAction::Read.as_str(), "read");
+    assert_eq!(ScopeAction::Write.as_str(), "write");
+    assert_eq!(ScopeAction::Share.as_str(), "share");
+    assert_eq!(ScopeAction::Admin.as_str(), "admin");
+    for (action, spelling) in [
+        (ScopeAction::Read, "\"read\""),
+        (ScopeAction::Write, "\"write\""),
+        (ScopeAction::Share, "\"share\""),
+        (ScopeAction::Admin, "\"admin\""),
+    ] {
+        let json = serde_json::to_string(&action).expect("serialize action");
+        assert_eq!(json, spelling);
+        let back: ScopeAction = serde_json::from_str(&json).expect("deserialize action");
+        assert_eq!(back, action);
+    }
+}
+
+#[test]
 fn scope_serde_roundtrip() {
     let scopes = vec![
         Scope::Private(agent("a")),

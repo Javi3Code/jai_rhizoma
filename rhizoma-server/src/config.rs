@@ -31,6 +31,11 @@ pub const ADMIN_MUTATION_ROUTES: [&str; 2] = ["/api/admin/gaia/apply", "/api/adm
 /// The REST API write routes served by the same opt-in admin session.
 pub const API_WRITE_ROUTES: [&str; 2] = ["/api/records", "/api/context"];
 
+/// The multi-agent write routes served by the same opt-in admin session
+/// (FASE 7 T3): registering agents, managing workspaces and issuing/revoking/
+/// transferring shares. Additive to the audited REST allowlist.
+pub const MULTI_AGENT_WRITE_ROUTES: [&str; 3] = ["/api/agents", "/api/workspaces", "/api/shares"];
+
 /// The closed set of admin apply operations (audited `ADMIN_APPLY_OPS`).
 pub const ADMIN_APPLY_OPS: [&str; 3] = ["cure", "reorder", "purge"];
 
@@ -143,6 +148,8 @@ pub struct AdminReport {
     pub apply_ops: Vec<&'static str>,
     /// The REST API write routes served by the same opt-in session.
     pub api_write_routes: Vec<&'static str>,
+    /// The multi-agent write routes served by the same opt-in session (additive).
+    pub multi_agent_routes: Vec<&'static str>,
     /// Plain-language disclosure of the admin session limits.
     pub note: &'static str,
 }
@@ -156,6 +163,7 @@ impl AdminReport {
             mutation_routes: ADMIN_MUTATION_ROUTES.to_vec(),
             apply_ops: ADMIN_APPLY_OPS.to_vec(),
             api_write_routes: API_WRITE_ROUTES.to_vec(),
+            multi_agent_routes: MULTI_AGENT_WRITE_ROUTES.to_vec(),
             note: "admin mode is opt-in per session: the per-session token is printed only to \
 the local console, never stored, never logged and never served by any GET endpoint; only \
 the allowlisted Gaia admin mutations and the REST API write routes accept it, and every \

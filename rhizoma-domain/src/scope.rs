@@ -6,6 +6,13 @@
 //! (the first member is the canonical owner) and `Global` is readable and writable
 //! by every agent. Raising visibility beyond the scope is enforced by the memory
 //! service, never by relaxing these predicates.
+//!
+//! The permission vocabulary is the ADR-011 one: [`ScopeAction::Read`] and
+//! [`ScopeAction::Write`] keep their original meaning byte-identically, and
+//! [`ScopeAction::Share`] and [`ScopeAction::Admin`] are the sharing and
+//! administration actions. A grant of `Share` or `Admin` from the additive
+//! `shares` table can widen an agent beyond its baseline scope predicate, but only
+//! through the storage query layer; these predicates are the baseline.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +27,10 @@ pub enum ScopeAction {
     Read,
     /// Write access.
     Write,
+    /// Share grant management: grant, revoke or change visibility (ADR-011).
+    Share,
+    /// Administration: destructive operations such as deleting/invalidating a record.
+    Admin,
 }
 
 impl ScopeAction {
@@ -28,6 +39,8 @@ impl ScopeAction {
         match self {
             Self::Read => "read",
             Self::Write => "write",
+            Self::Share => "share",
+            Self::Admin => "admin",
         }
     }
 }
@@ -105,11 +118,39 @@ impl Scope {
         }
     }
 
+    /// Whether `agent` may manage share grants and visibility of a record in
+    /// this scope (ADR-011 `Share`): the private owner, the canonical owner of a
+    /// shared scope (its first member), or any agent for an already global
+    /// record (publishing a global record is the `Share`-permitted path the ADR
+    /// names).
+    pub fn can_share(&self, agent: &AgentId) -> bool {
+        match self {
+            Self::Private(owner) => owner == agent,
+            Self::Shared(members) => members.first() == Some(agent),
+            Self::Global => true,
+        }
+    }
+
+    /// Whether `agent` may administer a record in this scope (ADR-011 `Admin`,
+    /// destructive operations): the private owner or the canonical owner of a
+    /// shared scope. A global record has no agent owner, so no agent holds the
+    /// baseline administration predicate over it; an explicit `admin` share
+    /// grant or an operator is required.
+    pub fn can_admin(&self, agent: &AgentId) -> bool {
+        match self {
+            Self::Private(owner) => owner == agent,
+            Self::Shared(members) => members.first() == Some(agent),
+            Self::Global => false,
+        }
+    }
+
     /// Checks an action against this scope and returns a typed [`DomainError::ScopeDenied`].
     pub fn authorize(&self, agent: &AgentId, action: ScopeAction) -> DomainResult<()> {
         let permitted = match action {
             ScopeAction::Read => self.can_read(agent),
             ScopeAction::Write => self.can_write(agent),
+            ScopeAction::Share => self.can_share(agent),
+            ScopeAction::Admin => self.can_admin(agent),
         };
         if permitted {
             Ok(())

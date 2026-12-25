@@ -19,7 +19,7 @@ use rhizoma_observability::Level;
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    ADMIN_MUTATION_ROUTES, ADMIN_TOKEN_HEADER, ADMIN_TOKEN_REQUIRED_ERROR, AdminReport,
+    ADMIN_TOKEN_HEADER, ADMIN_TOKEN_REQUIRED_ERROR, AdminReport,
     LOOPBACK_CLIENT_ERROR, MAX_ADMIN_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES,
     MAX_HEADER_COUNT, MAX_REQUEST_LINE_BYTES, READ_ONLY_REFUSAL_MESSAGE, ServerConfig, ServerFacts,
     new_admin_token, validate_host,
@@ -422,7 +422,7 @@ fn handle_post(
     if !guard::is_admin_write_route(raw_path) {
         return Err(ServerError::Forbidden(format!(
             "{raw_path} is not an allowlisted admin mutation; allowed: {}",
-            ADMIN_MUTATION_ROUTES.join(", ")
+            guard::admin_write_routes().join(", ")
         )));
     }
     let body = read_admin_body(stream, head, leftover)?;
