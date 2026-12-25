@@ -9,6 +9,14 @@ use std::path::{Component, Path, PathBuf};
 const HEAVY_CRATES: &[&str] = &["wasmtime", "candle", "onnxruntime", "tantivy"];
 const ZERO_INTERNAL_DEPENDENCY_CRATES: &[&str] = &["rhizoma-domain", "rhizoma-observability"];
 
+/// Designated heavy-crate sites (FASE 6 T2 amendment of the FASE 1 invariant).
+///
+/// A heavy crate may appear as a direct dependency only at these sites, only as
+/// `optional = true`, and only behind a feature that no `default` feature enables.
+/// The FASE 1 default-path invariant stays strict: nothing in `HEAVY_CRATES` is ever
+/// compiled by a default build anywhere in the workspace.
+const HEAVY_CRATE_SITES: &[(&str, &str)] = &[("rhizoma-extensions", "wasmtime")];
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -371,6 +379,8 @@ fn parse_inline_table(raw: &str, label: &str, key: &str) -> BTreeMap<String, Str
 struct Dependency {
     name: String,
     path: Option<String>,
+    /// Whether the inline table declares `optional = true`.
+    optional: bool,
 }
 
 #[derive(Debug)]
@@ -378,6 +388,8 @@ struct Member {
     dir: String,
     package_name: String,
     deps: Vec<Dependency>,
+    /// Parsed `[features]` table: feature name -> enabled features/crate references.
+    features: BTreeMap<String, Vec<String>>,
     root_path: PathBuf,
 }
 
@@ -444,18 +456,30 @@ fn parse_dependencies(manifest: &Manifest, label: &str) -> Vec<Dependency> {
         };
         for (name, raw) in table {
             let value = raw.trim();
-            let path = if value.starts_with('{') {
+            let (path, optional) = if value.starts_with('{') {
                 let fields = parse_inline_table(value, label, name);
-                fields
+                let path = fields
                     .get("path")
-                    .map(|raw_path| parse_string(raw_path, label, &format!("{name}.path")))
+                    .map(|raw_path| parse_string(raw_path, label, &format!("{name}.path")));
+                let optional = match fields.get("optional") {
+                    Some(raw_flag) => match raw_flag.trim() {
+                        "true" => true,
+                        "false" => false,
+                        other => panic!(
+                            "{label}: unsupported `optional` value `{other}` for `{name}` (expected `true` or `false`)"
+                        ),
+                    },
+                    None => false,
+                };
+                (path, optional)
             } else {
                 let _version = parse_string(value, label, name);
-                None
+                (None, false)
             };
             deps.push(Dependency {
                 name: name.clone(),
                 path,
+                optional,
             });
         }
     }
@@ -473,14 +497,106 @@ fn load_members(workspace: &WorkspacePolicy) -> Vec<Member> {
         let manifest = Manifest::parse(&source, &label);
         let package_name = manifest.require_string("package", "name", &label);
         let deps = parse_dependencies(&manifest, &label);
+        let features = parse_features(&manifest, &label);
         members.push(Member {
             dir: dir.clone(),
             package_name,
             deps,
+            features,
             root_path: member_root,
         });
     }
     members
+}
+
+/// Parses the `[features]` table of a member manifest. Every entry must be a
+/// double-quoted string array (`sandbox = ["dep:wasmtime"]`, `default = []`).
+fn parse_features(manifest: &Manifest, label: &str) -> BTreeMap<String, Vec<String>> {
+    let mut features = BTreeMap::new();
+    if let Some(table) = manifest.tables.get("features") {
+        for (name, raw) in table {
+            features.insert(
+                name.clone(),
+                parse_string_array(raw, label, &format!("features.{name}")),
+            );
+        }
+    }
+    features
+}
+
+/// Whether one feature entry (an array element of a feature) switches `dep` on.
+fn feature_entry_references_dependency(entry: &str, dep: &str) -> bool {
+    entry == dep
+        || entry == format!("dep:{dep}")
+        || entry.starts_with(&format!("{dep}/"))
+        || entry.starts_with(&format!("{dep}?/"))
+}
+
+/// Whether any feature reachable from `default` (transitively) switches `dep` on.
+fn default_features_enable(features: &BTreeMap<String, Vec<String>>, dep: &str) -> bool {
+    let mut stack: Vec<String> = features.get("default").cloned().unwrap_or_default();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    while let Some(entry) = stack.pop() {
+        if feature_entry_references_dependency(&entry, dep) {
+            return true;
+        }
+        if !seen.insert(entry.clone()) {
+            continue;
+        }
+        if let Some(enabled) = features.get(&entry) {
+            stack.extend(enabled.iter().cloned());
+        }
+    }
+    false
+}
+
+/// FASE 6 heavy-crate policy (ADR-003, ADR-010, §2.14).
+///
+/// A heavy crate is refused everywhere except a designated site, and at a
+/// designated site it must be `optional = true`, must be enabled by at least one
+/// feature, and must not be reachable from any `default` feature.
+fn heavy_dependency_violation(
+    crate_dir: &str,
+    dep: &Dependency,
+    features: &BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    let designated = HEAVY_CRATE_SITES
+        .iter()
+        .any(|(site, name)| *site == crate_dir && *name == dep.name);
+    if !designated {
+        return Err(format!(
+            "{crate_dir}: direct dependency on heavy crate `{}` is forbidden in FASE 1 (designated sites: {HEAVY_CRATE_SITES:?})",
+            dep.name
+        ));
+    }
+    if !dep.optional {
+        return Err(format!(
+            "{crate_dir}: heavy crate `{}` must be declared `optional = true` behind a non-default feature",
+            dep.name
+        ));
+    }
+    let enabled_by: Vec<&String> = features
+        .iter()
+        .filter(|(_, entries)| {
+            entries
+                .iter()
+                .any(|entry| feature_entry_references_dependency(entry, &dep.name))
+        })
+        .map(|(name, _)| name)
+        .collect();
+    if enabled_by.is_empty() {
+        return Err(format!(
+            "{crate_dir}: heavy crate `{}` is optional but no feature enables it (`dep:{}`)",
+            dep.name, dep.name
+        ));
+    }
+    if default_features_enable(features, &dep.name) {
+        return Err(format!(
+            "{crate_dir}: heavy crate `{}` must not be enabled by a default feature",
+            dep.name
+        ));
+    }
+    Ok(())
 }
 
 /// Explicit DFS cycle detection. Returns the closed walk of the first cycle found.
@@ -608,12 +724,12 @@ fn workspace_dependency_graph_is_acyclic_and_respects_adr003_boundaries() {
 
     for member in &members {
         for dependency in &member.deps {
-            for heavy in HEAVY_CRATES {
-                assert!(
-                    dependency.name != *heavy,
-                    "{}: direct dependency on heavy crate `{heavy}` is forbidden in FASE 1",
-                    member.dir
-                );
+            if HEAVY_CRATES.contains(&dependency.name.as_str()) {
+                if let Err(reason) =
+                    heavy_dependency_violation(&member.dir, dependency, &member.features)
+                {
+                    panic!("{reason}");
+                }
             }
             if ZERO_INTERNAL_DEPENDENCY_CRATES.contains(&member.dir.as_str()) {
                 assert!(
@@ -652,6 +768,101 @@ fn workspace_dependency_graph_is_acyclic_and_respects_adr003_boundaries() {
             cycle.join(" -> ")
         );
     }
+}
+
+fn synthetic_heavy_dep(optional: bool) -> Dependency {
+    Dependency {
+        name: "wasmtime".to_string(),
+        path: None,
+        optional,
+    }
+}
+
+fn synthetic_features(default: &[&str], non_default: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+    let mut features = BTreeMap::new();
+    features.insert(
+        "default".to_string(),
+        default.iter().map(|entry| entry.to_string()).collect(),
+    );
+    for (name, entries) in non_default {
+        features.insert(
+            name.to_string(),
+            entries.iter().map(|entry| entry.to_string()).collect(),
+        );
+    }
+    features
+}
+
+#[test]
+fn optional_heavy_dependency_behind_a_non_default_feature_is_allowed() {
+    let features = synthetic_features(&[], &[("sandbox", &["dep:wasmtime"])]);
+    assert_eq!(
+        heavy_dependency_violation("rhizoma-extensions", &synthetic_heavy_dep(true), &features),
+        Ok(()),
+        "`wasmtime` at its designated site, optional and behind a non-default feature, must be allowed"
+    );
+}
+
+#[test]
+fn default_enabled_heavy_dependency_is_refused() {
+    let not_optional = synthetic_features(&[], &[("sandbox", &["dep:wasmtime"])]);
+    let reason = heavy_dependency_violation(
+        "rhizoma-extensions",
+        &synthetic_heavy_dep(false),
+        &not_optional,
+    )
+    .expect_err("a non-optional heavy dependency must be refused");
+    assert!(
+        reason.contains("optional = true"),
+        "the refusal must name the `optional = true` rule, got `{reason}`"
+    );
+
+    let direct_default = synthetic_features(&["dep:wasmtime"], &[]);
+    let reason = heavy_dependency_violation(
+        "rhizoma-extensions",
+        &synthetic_heavy_dep(true),
+        &direct_default,
+    )
+    .expect_err("a default feature enabling the heavy crate must be refused");
+    assert!(
+        reason.contains("default feature"),
+        "the refusal must name the default-feature rule, got `{reason}`"
+    );
+
+    let transitive_default = synthetic_features(&["everything"], &[("everything", &["sandbox"]), ("sandbox", &["dep:wasmtime"])]);
+    let reason = heavy_dependency_violation(
+        "rhizoma-extensions",
+        &synthetic_heavy_dep(true),
+        &transitive_default,
+    )
+    .expect_err("a default feature transitively enabling the heavy crate must be refused");
+    assert!(
+        reason.contains("default feature"),
+        "the refusal must name the default-feature rule, got `{reason}`"
+    );
+
+    let no_feature = synthetic_features(&[], &[]);
+    let reason = heavy_dependency_violation(
+        "rhizoma-extensions",
+        &synthetic_heavy_dep(true),
+        &no_feature,
+    )
+    .expect_err("an optional heavy dependency with no enabling feature must be refused");
+    assert!(
+        reason.contains("no feature enables"),
+        "the refusal must name the missing enabling feature, got `{reason}`"
+    );
+}
+
+#[test]
+fn heavy_dependency_outside_a_designated_site_is_refused() {
+    let features = synthetic_features(&[], &[("sandbox", &["dep:wasmtime"])]);
+    let reason = heavy_dependency_violation("rhizoma-ai", &synthetic_heavy_dep(true), &features)
+        .expect_err("a heavy crate outside its designated site must be refused even when optional");
+    assert!(
+        reason.contains("rhizoma-ai"),
+        "the refusal must name the offending crate, got `{reason}`"
+    );
 }
 
 #[test]

@@ -10,11 +10,27 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 rhizoma-storage = { path = "../rhizoma-storage" }
+rhizoma-domain = { path = "../rhizoma-domain" }
+rhizoma-extensions = { path = "../rhizoma-extensions", features = ["sandbox"] }
 tempfile = "3.27"
 
 [[bin]]
 name = "import_json"
 path = "fuzz_targets/import_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "extension_manifest"
+path = "fuzz_targets/extension_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "extension_wasm_payload"
+path = "fuzz_targets/extension_wasm_payload.rs"
 test = false
 doc = false
 bench = false
