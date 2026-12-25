@@ -36,6 +36,10 @@
 //!   refusal and footprint reporting, the optional injected model hook with a
 //!   deterministic fallback and `localOnly`, the audit action timeline and the
 //!   six audit metrics plus the 30-day validation instrument.
+//! - **Product-health metrics (T5, S6)** — [`health`]: a pure, deterministic
+//!   [`health::HealthPanel`] composed from caller-hand-in sources (the usage
+//!   ledger snapshot, the memory-health counts, the Gaia caretaker state and
+//!   the doctor report); absent sources are reported absent, never as zero.
 //!
 //! **Allowed dependencies (ADR-003).** `rhizoma-domain`,
 //! `rhizoma-observability`, `rhizoma-memory`, `rhizoma-retrieval`,
@@ -59,6 +63,7 @@ pub mod contradiction;
 pub mod engine;
 pub mod error;
 pub mod gaia;
+pub mod health;
 pub mod journal;
 pub mod merge;
 pub mod patterns;
@@ -83,36 +88,38 @@ pub use error::{
     REASON_RECORD_EXISTS, REASON_SELF_SUPERSEDE,
 };
 pub use gaia::{
-    AgentSummary, BackupReport, BackupRestoreReport, CapsReport, ContradictionRow, CronReport,
-    CureActionRow, CureCounts, CureReport, DuplicateRow, ExpireCounts, ExpireReport,
+    ARCHIVED_TAG, AgentSummary, BackupReport, BackupRestoreReport, CapsReport, ContradictionRow,
+    CronReport, CureActionRow, CureCounts, CureReport, DuplicateRow, ExpireCounts, ExpireReport,
     FALLBACK_INVALID_PLAN, FALLBACK_LOCAL_ONLY, FALLBACK_PROVIDER_ERROR,
     FALLBACK_UNPARSEABLE_OUTPUT, Footprint, GAIA_DEFAULT_SCHEDULE, GaiaAction, GaiaAuditCounters,
     GaiaConfig, GaiaCounters, GaiaCursor, GaiaError, GaiaLayout, GaiaMetricsReport, GaiaOp,
     GaiaReport, GaiaResult, GaiaService, GaiaState, GaiaValidationMetrics, InvalidationEntry,
-    LockPayload, LockStatus, LowRetentionRow, MetadataGapRow, PlacementAction, PlacementEntry,
-    PlacementPlan, ProvisionReport, PurgeCounts, PurgeReport, PurgeRow, QuarantineEntry,
-    QuarantineStatus, QuarantinedRow, RUN_OPS, RankingRow, ReorderEntry, ReorderReport,
-    RestoreReport, ReviewCounts, ReviewReport, RunOps, RunReport, STATE_SCHEMA_VERSION,
-    ARCHIVED_TAG, PROMOTED_TAG, SUPERSEDED_TAG,
-    ScoreRow, StatusReport, StoredQuarantine, TimelineReport, TraceBytes, TraceReport,
-    UndoEntry, UndoKind, UndoReport, UndoRevertedRow, WindowReport,
+    LockPayload, LockStatus, LowRetentionRow, MetadataGapRow, PROMOTED_TAG, PlacementAction,
+    PlacementEntry, PlacementPlan, ProvisionReport, PurgeCounts, PurgeReport, PurgeRow,
+    QuarantineEntry, QuarantineStatus, QuarantinedRow, RUN_OPS, RankingRow, ReorderEntry,
+    ReorderReport, RestoreReport, ReviewCounts, ReviewReport, RunOps, RunReport,
+    STATE_SCHEMA_VERSION, SUPERSEDED_TAG, ScoreRow, StatusReport, StoredQuarantine, TimelineReport,
+    TraceBytes, TraceReport, UndoEntry, UndoKind, UndoReport, UndoRevertedRow, WindowReport,
+};
+pub use health::{
+    GaiaHealth, GaiaHealthInput, HEALTH_DISCLOSURE, HEALTH_SCHEMA_ID, HealthInputs, HealthPanel,
+    HealthSource, MemoryHealth, MemoryHealthCounts, ProductCheck, ProductChecks, RetrievalQuality,
 };
 pub use journal::{AppliedPlan, JournalAction, PlanJournal, SupersededSnapshot};
 pub use merge::{
-    CONSOLIDATED_TAG, DERIVES_FROM_KEY, MergeEvidence, MergeProposal, fuse_records,
-    propose_merges,
+    CONSOLIDATED_TAG, DERIVES_FROM_KEY, MergeEvidence, MergeProposal, fuse_records, propose_merges,
 };
 pub use patterns::{PatternEvidence, PatternKind, PatternProposal, extract_patterns};
 pub use plan::{ConsolidationPlan, PLAN_VERSION, PlanId, Proposal, SupersedeProposal};
 pub use policy::{
-    ContradictionPolicy, ConsolidationPolicy, DEFAULT_CONFIDENCE_FLOOR,
-    DEFAULT_MAX_GIST_TOKENS, DEFAULT_MAX_PAIRS_PER_QUERY, DEFAULT_MAX_WRITES_PER_RUN,
-    DEFAULT_MIN_CLUSTER, DEFAULT_MIN_PATTERN_SUPPORT, DEFAULT_SHINGLE_SIZE,
-    DEFAULT_SIMILARITY_THRESHOLD, DEFAULT_TEMPORAL_PROXIMITY_MS,
+    ConsolidationPolicy, ContradictionPolicy, DEFAULT_CONFIDENCE_FLOOR, DEFAULT_MAX_GIST_TOKENS,
+    DEFAULT_MAX_PAIRS_PER_QUERY, DEFAULT_MAX_WRITES_PER_RUN, DEFAULT_MIN_CLUSTER,
+    DEFAULT_MIN_PATTERN_SUPPORT, DEFAULT_SHINGLE_SIZE, DEFAULT_SIMILARITY_THRESHOLD,
+    DEFAULT_TEMPORAL_PROXIMITY_MS,
 };
 pub use promotion::{
-    CONSOLIDATED_DOMAIN, CONSOLIDATION_SOURCE, PromotionEvidence, PromotionProposal,
-    SCHEMA_PREFIX, derive_gists, derive_gists_with, slug, tokenize,
+    CONSOLIDATED_DOMAIN, CONSOLIDATION_SOURCE, PromotionEvidence, PromotionProposal, SCHEMA_PREFIX,
+    derive_gists, derive_gists_with, slug, tokenize,
 };
 pub use relation::{
     PairEvidence, RelatedCluster, RelatedSignalKind, cluster_related, lexical_similarity,
