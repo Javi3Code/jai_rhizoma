@@ -59,10 +59,10 @@ use rhizoma_domain::config::{
     RERANK_BASE_URL_ENV_CHAIN, SETTINGS_OVERRIDE_ENV, SETTINGS_OVERRIDE_LEGACY_ENV,
 };
 use rhizoma_domain::{
-    AgentId, Clock, DiskFs, EntityKey, EpisodicBody, Fs, KindBody, MemoryId, MemoryKind,
-    MemoryRecord, MemoryStatus, MetamemoryBody, ProceduralBody, ProcessEnv, ProspectiveBody,
-    RelationKind, RelationalBody, RhizomaSettings, Scope, SemanticBody, SourceRef, SystemClock,
-    TemporalBody, TemporalState, Timestamp, WorkingBody, resolve_settings,
+    AgentId, Clock, DiskFs, EntityKey, EpisodicBody, KindBody, MemoryId, MemoryKind, MemoryRecord,
+    MemoryStatus, MetamemoryBody, ProceduralBody, ProcessEnv, ProspectiveBody, RelationKind,
+    RelationalBody, RhizomaSettings, Scope, SemanticBody, SourceRef, SystemClock, TemporalBody,
+    TemporalState, Timestamp, WorkingBody, resolve_settings,
 };
 use rhizoma_observability::{
     BenchComparison, BenchTarget, EpochAggregate, EpochBenchmark, LEDGER_DISCLOSURE,
@@ -233,16 +233,13 @@ fn now() -> Timestamp {
     SystemClock.now()
 }
 
-fn home_dir() -> Option<PathBuf> {
-    DiskFs.home_dir()
-}
-
 /// Expands a leading `~` against the caller's home; anything else is returned
 /// unchanged — the shared home-expansion helper of the server config module
-/// (usage-telemetry F1), so the CLI path heads and the settings-document
-/// heads resolve `~` the same way.
+/// (usage-telemetry F1), over the one host home source, so the CLI path heads
+/// and the settings-document heads resolve `~` the same way and the
+/// advertised equivalence cannot drift (F1 R2-001).
 pub fn expand_tilde(raw: &str) -> PathBuf {
-    rhizoma_server::config::expand_tilde(raw, home_dir().as_deref())
+    rhizoma_server::config::expand_tilde_host(raw)
 }
 
 /// A non-blank environment value, or `None` (blank is absent).

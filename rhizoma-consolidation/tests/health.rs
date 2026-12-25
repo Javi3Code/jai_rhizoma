@@ -82,8 +82,9 @@ fn empty_ledger_reports_absent_rates_not_zero_over_zero() {
     assert_eq!(retrieval.abstain_rate, None);
     assert_eq!(retrieval.degraded_rate, None);
 
-    let missing = read_ledger(std::path::Path::new("/nonexistent/rhizoma-ledger.jsonl"))
-        .expect("missing ledger reads as empty");
+    let missing_dir = TempDir::new().expect("temp dir");
+    let missing_path = missing_dir.path().join("never-written-ledger.jsonl");
+    let missing = read_ledger(&missing_path).expect("missing ledger reads as empty");
     let panel = HealthPanel::compose(HealthInputs {
         ledger: Some(&missing),
         memory: None,
@@ -225,6 +226,8 @@ fn gaia_section_composes_audit_actions_expired_and_pending() {
     };
 
     // No run summary yet: actions fall back to the lifetime cure-action count.
+    // The expired/pending numbers come from the live quarantine readout
+    // (2/5), never from the persisted counters (6/5) — T5 R2-002 precedence.
     let panel = HealthPanel::compose(HealthInputs {
         ledger: None,
         memory: None,
@@ -290,6 +293,26 @@ fn doctor_failure_surfaces_as_a_failing_product_check() {
     let checks = panel.product_checks.expect("product checks section");
     assert!(checks.all_ok);
     assert!(checks.checks.iter().all(|check| check.ok));
+}
+
+#[test]
+fn health_source_serializes_from_its_single_name_source() {
+    // The serialized names have one source (`HealthSource::as_str`); the
+    // serde output must agree with it variant for variant (T5 R2-001).
+    for source in [
+        HealthSource::UsageLedger,
+        HealthSource::MemoryHealth,
+        HealthSource::GaiaCaretaker,
+        HealthSource::DoctorReport,
+    ] {
+        let serialized = serde_json::to_value(source).expect("source serializes");
+        assert_eq!(
+            serialized,
+            serde_json::json!(source.as_str()),
+            "{} serializes as its as_str name",
+            source.as_str()
+        );
+    }
 }
 
 #[test]

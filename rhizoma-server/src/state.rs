@@ -491,7 +491,11 @@ impl AppState {
     /// with the typed defaults (system clock, no-op event sink) and the
     /// retrieval providers the resolved settings configure: a configured embed
     /// endpoint engages the semantic providers (usage-telemetry F3), an
-    /// unconfigured one keeps the audited keyword floor.
+    /// unconfigured one keeps the audited keyword floor — and so does a
+    /// configured-but-refused endpoint (the construction-boundary local-only
+    /// guard or a malformed numeric knob): the composition degrades to the
+    /// keyword floor, the plan records `no_semantic_provider`, and the doctor
+    /// surface is where the refusal is reported loudly.
     pub fn open(config: &ServerConfig) -> Result<Arc<Self>, ServerError> {
         let observer = ObserverHandle::from_sink(ObservabilityConfig::default(), NoopSink)
             .map_err(|error| ServerError::Configuration(error.to_string()))?;

@@ -25,7 +25,8 @@ use rhizoma_retrieval::{
 };
 use rhizoma_server::state::StoreRecordProvider;
 use rhizoma_server::{
-    AppParts, AppState, RetrievalProviders, ServerConfig, compose_retrieval_providers,
+    AppParts, AppState, LiveEmbeddingSource, RetrievalProviders, ServerConfig,
+    compose_retrieval_providers,
 };
 use rhizoma_storage::{Store, StoreConfig};
 use rhizoma_vector::VectorEntry;
@@ -107,7 +108,6 @@ impl Embedder for UnreachableEmbedder {
 /// A vector source stub standing for "the store holds vectors": one vector per
 /// requested id that has a row here, absent otherwise.
 struct TableVectors(Vec<(MemoryId, Vec<f32>)>);
-
 impl VectorSource for TableVectors {
     fn vectors(&self, ids: &[MemoryId]) -> RetrievalResult<Vec<VectorEntry>> {
         let mut entries = Vec::new();
@@ -117,6 +117,39 @@ impl VectorSource for TableVectors {
             }
         }
         Ok(entries)
+    }
+}
+
+/// An embedder stub that answers one vector short of the request: a short
+/// provider response must refuse loudly, never silently drop the trailing
+/// vectors (usage-telemetry F3 R2-002/R3-001).
+struct ShortEmbedder;
+
+impl Embedder for ShortEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        Ok(texts
+            .iter()
+            .skip(1)
+            .map(|_| vec![1.0_f32, 0.0, 0.0])
+            .collect())
+    }
+
+    fn name(&self) -> String {
+        "short-embedder".to_string()
+    }
+}
+
+/// An embedder stub that answers exactly one vector per requested text: the
+/// aligned path of the read-path source.
+struct MatchedEmbedder;
+
+impl Embedder for MatchedEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|_| vec![1.0_f32, 0.0, 0.0]).collect())
+    }
+
+    fn name(&self) -> String {
+        "matched-embedder".to_string()
     }
 }
 
@@ -266,6 +299,41 @@ fn open_keeps_the_keyword_floor_by_default() {
 }
 
 // --- the engine behaviour through the service layer ----------------------------
+
+#[test]
+fn a_short_embedding_response_refuses_loudly_instead_of_dropping_vectors() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = seeded_store(&dir);
+    let source = LiveEmbeddingSource::new(Arc::clone(&store), Arc::new(ShortEmbedder));
+    let ids = [mem_id("r1"), mem_id("r2")];
+    let error = source
+        .vectors(&ids)
+        .expect_err("a short response must refuse, never drop trailing vectors silently");
+    match &error {
+        RetrievalError::EmbedderFailed(message) => assert!(
+            message.contains("cardinality"),
+            "the refusal names the cardinality mismatch: {message}"
+        ),
+        other => panic!("the refusal is the typed embed failure, got {other}"),
+    }
+}
+
+#[test]
+fn the_read_path_source_embeds_one_vector_per_candidate_row() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = seeded_store(&dir);
+    let source = LiveEmbeddingSource::new(Arc::clone(&store), Arc::new(MatchedEmbedder));
+    let entries = source
+        .vectors(&[mem_id("r1"), mem_id("r2")])
+        .expect("the aligned path answers");
+    assert_eq!(
+        entries.len(),
+        2,
+        "one entry per candidate row with content, in request order"
+    );
+    let empty = source.vectors(&[]).expect("an empty request answers empty");
+    assert!(empty.is_empty(), "no rows, no vectors, no embed call");
+}
 
 #[test]
 fn the_semantic_provider_is_used_when_reachable_and_the_store_holds_vectors() {
