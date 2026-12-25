@@ -18,7 +18,7 @@ use rhizoma_observability::{
     EventSink, InMemorySink, LedgerConfig, ObservabilityConfig, ObserverHandle, RecordKind,
     RecordOutcome, UsageLedger, read_ledger,
 };
-use rhizoma_server::config::UsageLedgerSettings;
+use rhizoma_server::config::{UsageLedgerSettings, expand_tilde};
 use rhizoma_server::{AppState, ContextAssembler, ServerConfig};
 use rhizoma_server::{LEDGER_ENABLED_ENV, LEDGER_PATH_ENV};
 
@@ -242,6 +242,39 @@ fn document(pairs: &[(&str, serde_json::Value)]) -> serde_json::Map<String, serd
         .iter()
         .map(|(key, value)| (key.to_string(), value.clone()))
         .collect()
+}
+
+#[test]
+fn tilde_expansion_covers_the_home_heads_and_leaves_everything_else_untouched() {
+    let home = Path::new("/sandbox/home");
+    // The issue's document value resolves against the home.
+    assert_eq!(
+        expand_tilde("~/.local/share/rhizoma2/usage-ledger.jsonl", Some(home)),
+        home.join(".local/share/rhizoma2/usage-ledger.jsonl")
+    );
+    // A bare `~` is the home itself.
+    assert_eq!(expand_tilde("~", Some(home)), home.to_path_buf());
+    // Without a known home the `~` stays verbatim (the CLI precedent).
+    assert_eq!(
+        expand_tilde("~/ledger.jsonl", None),
+        PathBuf::from("~/ledger.jsonl")
+    );
+    assert_eq!(expand_tilde("~", None), PathBuf::from("~"));
+    // An absolute path is untouched.
+    assert_eq!(
+        expand_tilde("/absolute/ledger.jsonl", Some(home)),
+        PathBuf::from("/absolute/ledger.jsonl")
+    );
+    // A `~` that is not the leading home marker is untouched.
+    assert_eq!(
+        expand_tilde("~otheruser/ledger.jsonl", Some(home)),
+        PathBuf::from("~otheruser/ledger.jsonl")
+    );
+    assert_eq!(
+        expand_tilde("relative/ledger.jsonl", Some(home)),
+        PathBuf::from("relative/ledger.jsonl")
+    );
+    assert_eq!(expand_tilde("a/~/b", Some(home)), PathBuf::from("a/~/b"));
 }
 
 #[test]

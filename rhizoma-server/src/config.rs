@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rhizoma_domain::{AgentId, Clock, RhizomaSettings};
+use rhizoma_domain::{AgentId, Clock, Fs, RhizomaSettings};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -132,6 +132,26 @@ pub const LEDGER_PATH_ENV: &str = "RHIZOMA_LEDGER_PATH";
 /// The spellings that turn an environment opt-in on (the audited truthy set).
 const LEDGER_TRUTHY: [&str; 4] = ["1", "true", "yes", "on"];
 
+/// Expands a leading `~` (and a bare `~`) against the caller's home; anything
+/// else is returned unchanged. The one home-expansion helper of the host:
+/// the CLI path heads and the settings-document heads share it, so a `~` in
+/// any host configuration resolves the same way (usage-telemetry F1). A
+/// `home` of `None` keeps `~` verbatim.
+#[must_use]
+pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if raw == "~" {
+        return home
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(raw));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = home {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
 /// The host-level usage ledger settings (usage-telemetry T3b, spec S3): the
 /// explicit opt-in approval plus the JSON Lines ledger path, read from the
 /// existing host configuration surface — the settings document keys
@@ -165,7 +185,9 @@ impl UsageLedgerSettings {
     /// Reads the `ledger*` keys of one settings document with their
     /// documented shapes: a bool and a non-empty string. A wrong shape is a
     /// loud refusal naming the key, never a silent fall back to the default;
-    /// an absent, `null` or blank key means "not stated here".
+    /// an absent, `null` or blank key means "not stated here". A leading `~`
+    /// in `ledgerPath` expands against the caller's home, exactly like the
+    /// environment head does (usage-telemetry F1).
     pub fn from_document(document: &Map<String, Value>) -> Result<Self, ServerError> {
         let mut settings = Self::default();
         if let Some(value) = document.get("ledgerEnabled") {
@@ -186,7 +208,10 @@ impl UsageLedgerSettings {
                 Value::String(text) => {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        settings.path = Some(PathBuf::from(trimmed));
+                        settings.path = Some(expand_tilde(
+                            trimmed,
+                            rhizoma_domain::DiskFs.home_dir().as_deref(),
+                        ));
                     }
                 }
                 other => {
@@ -206,7 +231,8 @@ impl UsageLedgerSettings {
     /// other non-blank value is an explicit off; a non-blank
     /// `RHIZOMA_LEDGER_PATH` names the path. The lookup receives the variable
     /// name and returns its non-blank value, so the host keeps its own env
-    /// seam (and may expand it, e.g. `~/`).
+    /// seam (and may expand it, e.g. `~/`). The document head expands a
+    /// leading `~` itself, against the caller's home.
     pub fn resolve(
         document: &Map<String, Value>,
         env: impl Fn(&str) -> Option<String>,

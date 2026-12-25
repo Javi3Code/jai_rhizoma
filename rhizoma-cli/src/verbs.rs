@@ -237,17 +237,11 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// Expands a leading `~` against the caller's home; anything else is returned
-/// unchanged.
+/// unchanged — the shared home-expansion helper of the server config module
+/// (usage-telemetry F1), so the CLI path heads and the settings-document
+/// heads resolve `~` the same way.
 pub fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~" {
-        return home_dir().unwrap_or_else(|| PathBuf::from(raw));
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(raw)
+    rhizoma_server::config::expand_tilde(raw, home_dir().as_deref())
 }
 
 /// A non-blank environment value, or `None` (blank is absent).
