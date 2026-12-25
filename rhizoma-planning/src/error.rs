@@ -69,6 +69,16 @@ pub enum PlanningError {
         budget: f64,
     },
 
+    /// The budget is negative: every plan would overrun it, so it is
+    /// refused at construction (the solver floor validates its budget in
+    /// [`crate::solver::GreedyFloor::new`]) instead of reaching the plan
+    /// validation as a refusal.
+    #[error("plan budget {budget} is negative: budgets must not be negative")]
+    NegativeBudget {
+        /// The negative budget observed.
+        budget: f64,
+    },
+
     /// The total step cost exceeds the plan budget.
     #[error("plan cost {total_cost} exceeds budget {budget}")]
     BudgetExceeded {
