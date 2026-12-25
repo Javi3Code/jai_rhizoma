@@ -294,7 +294,9 @@ fn failed_outcome_lowers_the_next_problem_weights() {
 
     // Solve, record the plan and its real (failed) outcome.
     let ledger = InMemoryLedger::default();
-    let (solved, _degradation) = GreedyFloor::new(2.0).solve(&before, "seed-1");
+    let (solved, _degradation) = GreedyFloor::new(2.0)
+        .expect("valid budget")
+        .solve(&before, "seed-1");
     ledger.record_plan(&solved).expect("valid plan records");
     ledger
         .record_outcome(&outcome(&solved, false, 3.0))
@@ -375,7 +377,9 @@ fn succeeded_outcome_raises_the_next_problem_weights() {
     let before = build_problem(&surface).expect("valid problem");
 
     let ledger = InMemoryLedger::default();
-    let (solved, _degradation) = GreedyFloor::new(1.0).solve(&before, "seed-1");
+    let (solved, _degradation) = GreedyFloor::new(1.0)
+        .expect("valid budget")
+        .solve(&before, "seed-1");
     ledger.record_plan(&solved).expect("valid plan records");
     ledger
         .record_outcome(&outcome(&solved, true, 0.5))

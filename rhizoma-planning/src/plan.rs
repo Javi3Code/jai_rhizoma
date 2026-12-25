@@ -67,6 +67,20 @@ impl PlanId {
     }
 }
 
+/// The fixed placeholder id of the floor's total fallback plan (T4b,
+/// R3-002). It satisfies every [`PlanId`] rule (non-blank, at most 256
+/// characters, no control characters), so it can never be refused and the
+/// fallback constructor below stays total.
+const FALLBACK_PLAN_ID: &str = "plan-0000000000000000";
+
+impl PlanId {
+    /// The fixed fallback id, constructed directly: the literal satisfies
+    /// every [`PlanId::new`] rule, so this is total and never panics.
+    fn fallback() -> Self {
+        Self(FALLBACK_PLAN_ID.to_string())
+    }
+}
+
 /// Deserialization enforces the same invariants as [`PlanId::new`]: a
 /// serialized plan or outcome can never smuggle a blank, control-character or
 /// overlong id past the constructor. The refusal is the typed
@@ -189,6 +203,29 @@ impl Plan {
     #[must_use]
     pub fn total_cost(&self) -> f64 {
         self.steps.iter().map(|step| step.cost).sum()
+    }
+
+    /// The floor's total fallback plan (T4b, R3-002): the empty plan over a
+    /// budget the caller has validated finite and non-negative.
+    ///
+    /// Total and never panicking: an empty step list passes every content
+    /// check, and the content digest of empty content is a fixed, always
+    /// valid [`PlanId`], so this constructor cannot be refused and cannot
+    /// panic. It exists so the solver floor can answer totaly even if its
+    /// own construction is ever refused; for a problem the bridge validated
+    /// it is not a reachable state. The plan verifies against its own content
+    /// whenever the content digest is computable (always, in practice).
+    pub(crate) fn fallback_empty(created_at: &str, budget: f64) -> Self {
+        let steps: Vec<PlanStep> = Vec::new();
+        let plan_id = content_id(PLAN_VERSION, created_at, budget, &steps)
+            .unwrap_or_else(|_| PlanId::fallback());
+        Self {
+            version: PLAN_VERSION,
+            plan_id,
+            created_at: created_at.to_string(),
+            budget,
+            steps,
+        }
     }
 }
 

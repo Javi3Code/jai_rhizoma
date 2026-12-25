@@ -71,4 +71,6 @@ pub use error::{PlanningError, PlanningResult};
 pub use experience::{OUTCOME_ADJUSTMENT, experience_signals};
 pub use ledger::{InMemoryLedger, LedgerEntry, PlanLedger};
 pub use plan::{PLAN_VERSION, Plan, PlanId, PlanOutcome, PlanStep};
-pub use solver::{Degradation, GreedyFloor, Solver};
+pub use solver::{
+    Degradation, DegradationReason, GreedyFloor, STEP_COST, Solver, WEIGHT_TO_PRIORITY_SCALE,
+};
