@@ -35,9 +35,9 @@ use std::time::Duration;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rhizoma_domain::{Clock, MemoryKind, Timestamp};
 use rhizoma_retrieval::{
-    FusionMode, Capabilities, DedupCandidate, DedupConfig, PlanSelector, Query, RecordSet,
-    Retriever, RulePlanSelector, SearchRequest, Strategy, WeightedFusion, analyze,
-    find_duplicates, fuse,
+    Capabilities, DedupCandidate, DedupConfig, FusionMode, PlanSelector, Query, RecordSet,
+    Retriever, RulePlanSelector, SearchRequest, Strategy, WeightedFusion, analyze, find_duplicates,
+    fuse,
 };
 
 /// Fixed vocabulary for deterministic documents and queries.
@@ -254,13 +254,17 @@ fn criterion_benches(c: &mut Criterion) {
         group.measurement_time(Duration::from_secs(1));
         group.sample_size(10);
         group.throughput(Throughput::Elements(dedup.len() as u64));
-        group.bench_function(BenchmarkId::new("dedup_find_duplicates", dedup.len()), |b| {
-            b.iter(|| {
-                black_box(
-                    find_duplicates(black_box(&dedup), &dedup_config).expect("valid dedup config"),
-                )
-            });
-        });
+        group.bench_function(
+            BenchmarkId::new("dedup_find_duplicates", dedup.len()),
+            |b| {
+                b.iter(|| {
+                    black_box(
+                        find_duplicates(black_box(&dedup), &dedup_config)
+                            .expect("valid dedup config"),
+                    )
+                });
+            },
+        );
         group.finish();
     }
 

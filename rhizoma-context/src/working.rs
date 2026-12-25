@@ -18,7 +18,9 @@
 //!    importance is the score, confidence the trust and `updated_at` the
 //!    recency — against the view budget.
 
-use rhizoma_domain::{AgentId, KindBody, MemoryKind, MemoryId, MemoryRecord, MemoryStatus, Timestamp};
+use rhizoma_domain::{
+    AgentId, KindBody, MemoryId, MemoryKind, MemoryRecord, MemoryStatus, Timestamp,
+};
 
 use crate::error::ContextResult;
 use crate::item::ContextItem;
@@ -42,7 +44,12 @@ pub struct WorkingViewRequest<'a> {
 impl<'a> WorkingViewRequest<'a> {
     /// Builds a view request.
     #[must_use]
-    pub fn new(session_id: &'a str, agent: &'a AgentId, now: Timestamp, budget: TokenBudget) -> Self {
+    pub fn new(
+        session_id: &'a str,
+        agent: &'a AgentId,
+        now: Timestamp,
+        budget: TokenBudget,
+    ) -> Self {
         Self {
             session_id,
             agent,
@@ -86,7 +93,12 @@ pub fn build_working_view(
     records: &[MemoryRecord],
     request: &WorkingViewRequest<'_>,
 ) -> ContextResult<WorkingView> {
-    build_working_view_with(records, request, &HeuristicTokenCounter, &PackConfig::default())
+    build_working_view_with(
+        records,
+        request,
+        &HeuristicTokenCounter,
+        &PackConfig::default(),
+    )
 }
 
 /// Builds a working-memory view with an injected token counter and options.

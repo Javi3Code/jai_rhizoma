@@ -10,8 +10,8 @@ use std::sync::Mutex;
 
 use rhizoma_domain::{Clock, MemoryId, MemoryKind, Timestamp};
 use rhizoma_retrieval::{
-    Candidate, EmbedRole, Embedder, GraphProvider, GraphRelation, GraphRequest, RetrievalError,
-    RetrievalResult, Reranker, VectorEntry, VectorSource,
+    Candidate, EmbedRole, Embedder, GraphProvider, GraphRelation, GraphRequest, Reranker,
+    RetrievalError, RetrievalResult, VectorEntry, VectorSource,
 };
 
 pub fn id(raw: &str) -> MemoryId {
@@ -224,10 +224,7 @@ impl TableGraph {
 
 impl GraphProvider for TableGraph {
     fn related(&self, request: &GraphRequest) -> RetrievalResult<Vec<GraphRelation>> {
-        self.calls
-            .lock()
-            .expect("graph lock")
-            .push(request.clone());
+        self.calls.lock().expect("graph lock").push(request.clone());
         if self.fail {
             return Err(RetrievalError::GraphFailed("boom".to_string()));
         }

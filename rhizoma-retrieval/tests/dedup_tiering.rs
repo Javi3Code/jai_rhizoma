@@ -24,7 +24,14 @@ fn tokenization_and_shingles_match_the_audited_examples() {
     // Audited normalize_tokens('Configuración del servidor: reinicia la caché!')
     assert_eq!(
         normalize_tokens("Configuración del servidor: reinicia la caché!"),
-        vec!["configuracion", "del", "servidor", "reinicia", "la", "cache"]
+        vec![
+            "configuracion",
+            "del",
+            "servidor",
+            "reinicia",
+            "la",
+            "cache"
+        ]
     );
     // Audited sorted(shingles(normalize_tokens('el servidor reinicia la cache')))
     let tokens = normalize_tokens("el servidor reinicia la cache");
@@ -54,16 +61,8 @@ fn tokenization_and_shingles_match_the_audited_examples() {
 #[test]
 fn dedup_matches_the_audited_group_and_keep_indices() {
     let candidates = vec![
-        dedup_candidate(
-            "1",
-            "el servidor reinicia la cache automaticamente",
-            0.9,
-        ),
-        dedup_candidate(
-            "2",
-            "el servidor reinicia la cache automaticamente",
-            0.5,
-        ),
+        dedup_candidate("1", "el servidor reinicia la cache automaticamente", 0.9),
+        dedup_candidate("2", "el servidor reinicia la cache automaticamente", 0.5),
         dedup_candidate("3", "otra memoria distinta sobre grafos", 0.4),
     ];
     let config = DedupConfig::default();
@@ -100,9 +99,21 @@ fn dedup_ties_go_to_the_earlier_candidate_and_chains_collapse_once() {
     // A ~ B and B ~ C close one group even when A ~ C alone is below the cut
     // (audited example: ab = bc = 0.778, ac = 0.6, threshold 0.7).
     let chain = vec![
-        dedup_candidate("a", "alfa uno dos tres cuatro cinco seis siete ocho nueve", 0.9),
-        dedup_candidate("b", "uno dos tres cuatro cinco seis siete ocho nueve diez", 0.8),
-        dedup_candidate("c", "dos tres cuatro cinco seis siete ocho nueve diez once", 0.7),
+        dedup_candidate(
+            "a",
+            "alfa uno dos tres cuatro cinco seis siete ocho nueve",
+            0.9,
+        ),
+        dedup_candidate(
+            "b",
+            "uno dos tres cuatro cinco seis siete ocho nueve diez",
+            0.8,
+        ),
+        dedup_candidate(
+            "c",
+            "dos tres cuatro cinco seis siete ocho nueve diez once",
+            0.7,
+        ),
     ];
     let chain_config = DedupConfig::new(0.7, 3).expect("valid config");
     let groups = find_duplicates(&chain, &chain_config).expect("valid config");
@@ -110,7 +121,10 @@ fn dedup_ties_go_to_the_earlier_candidate_and_chains_collapse_once() {
     assert_eq!(groups[0].winner_index, 0);
     assert_eq!(groups[0].suppressed_indices, vec![1, 2]);
     assert!((groups[0].similarity - 0.7777777777777778).abs() < 1e-12);
-    assert_eq!(keep_indices(&chain, &chain_config).expect("valid config"), vec![0]);
+    assert_eq!(
+        keep_indices(&chain, &chain_config).expect("valid config"),
+        vec![0]
+    );
 }
 
 #[test]
@@ -145,19 +159,31 @@ fn tiering_matches_the_audited_examples() {
     let label = |tier: Tier| tier.as_str();
 
     assert_eq!(
-        tiers(&[0.9, 0.5, 0.4, 0.3], 1).iter().map(|t| label(*t)).collect::<Vec<_>>(),
+        tiers(&[0.9, 0.5, 0.4, 0.3], 1)
+            .iter()
+            .map(|t| label(*t))
+            .collect::<Vec<_>>(),
         vec!["smart", "weak", "weak", "weak"]
     );
     assert_eq!(
-        tiers(&[0.5, 0.5, 0.5], 1).iter().map(|t| label(*t)).collect::<Vec<_>>(),
+        tiers(&[0.5, 0.5, 0.5], 1)
+            .iter()
+            .map(|t| label(*t))
+            .collect::<Vec<_>>(),
         vec!["weak", "weak", "weak"]
     );
     assert_eq!(
-        tiers(&[0.2, 0.1], 1).iter().map(|t| label(*t)).collect::<Vec<_>>(),
+        tiers(&[0.2, 0.1], 1)
+            .iter()
+            .map(|t| label(*t))
+            .collect::<Vec<_>>(),
         vec!["smart", "weak"]
     );
     assert_eq!(
-        tiers(&[1.0], 1).iter().map(|t| label(*t)).collect::<Vec<_>>(),
+        tiers(&[1.0], 1)
+            .iter()
+            .map(|t| label(*t))
+            .collect::<Vec<_>>(),
         vec!["weak"]
     );
     assert!(tiers(&[], 1).is_empty());
@@ -169,7 +195,10 @@ fn tiering_matches_the_audited_examples() {
         vec!["smart", "soft", "soft", "weak", "weak"]
     );
     assert_eq!(
-        tiers(&[0.9, 0.2], 1).iter().map(|t| label(*t)).collect::<Vec<_>>(),
+        tiers(&[0.9, 0.2], 1)
+            .iter()
+            .map(|t| label(*t))
+            .collect::<Vec<_>>(),
         vec!["smart", "weak"]
     );
 }

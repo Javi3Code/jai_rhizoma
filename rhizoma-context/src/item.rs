@@ -209,13 +209,21 @@ impl ContextItem {
     /// `0.0`, exactly like a missing score in the audited builder.
     #[must_use]
     pub fn relevance(&self) -> f64 {
-        if self.score.is_finite() { self.score } else { 0.0 }
+        if self.score.is_finite() {
+            self.score
+        } else {
+            0.0
+        }
     }
 
     /// The trust signal as a finite number: non-finite sorts as `0.0`.
     #[must_use]
     pub fn trust_signal(&self) -> f64 {
-        if self.trust.is_finite() { self.trust } else { 0.0 }
+        if self.trust.is_finite() {
+            self.trust
+        } else {
+            0.0
+        }
     }
 
     /// The recency signal in Unix milliseconds; absent sorts as oldest (`0`).

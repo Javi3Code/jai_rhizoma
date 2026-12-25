@@ -37,12 +37,7 @@ pub struct StageTrace {
 
 impl StageTrace {
     /// Builds a stage that ran.
-    pub fn ran(
-        stage: &str,
-        duration_ms: f64,
-        candidates_in: usize,
-        candidates_out: usize,
-    ) -> Self {
+    pub fn ran(stage: &str, duration_ms: f64, candidates_in: usize, candidates_out: usize) -> Self {
         Self {
             stage: stage.to_string(),
             duration_ms,

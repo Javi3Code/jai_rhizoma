@@ -30,10 +30,7 @@ fn relation(from: &str, to: &str, kind: RelationKind) -> EnvelopeRelation {
 
 #[test]
 fn export_orders_records_and_relations_by_id() {
-    let records = vec![
-        record("rec-2", "T2", "two"),
-        record("rec-1", "T1", "one"),
-    ];
+    let records = vec![record("rec-2", "T2", "two"), record("rec-1", "T1", "one")];
     let relations = vec![relation("rec-1", "rec-2", RelationKind::Mentions)];
     let envelope = export_envelope(records, relations, header("agent:ada")).expect("exports");
     assert_eq!(envelope.envelope_version, ENVELOPE_VERSION);
@@ -61,14 +58,16 @@ fn export_fills_record_defaults_and_keeps_extra_keys() {
 
 #[test]
 fn parse_round_trips_an_exported_envelope() {
-    let records = vec![record("rec-1", "T1", "one")
-        .with_source("knowledge")
-        .with_tags(vec!["ops".to_string()])
-        .with_salience(0.5)
-        .with_valence(-0.25)
-        .with_scope(Scope::Global)
-        .with_provenance(provenance())
-        .with_validity(Some(ts(1_000)), None)];
+    let records = vec![
+        record("rec-1", "T1", "one")
+            .with_source("knowledge")
+            .with_tags(vec!["ops".to_string()])
+            .with_salience(0.5)
+            .with_valence(-0.25)
+            .with_scope(Scope::Global)
+            .with_provenance(provenance())
+            .with_validity(Some(ts(1_000)), None),
+    ];
     let relations = vec![relation("rec-1", "rec-1b", RelationKind::Mentions)];
     let records = {
         let mut all = records;
@@ -99,10 +98,7 @@ fn parse_accepts_iso_instants_for_the_header_and_validity() {
     let envelope = parse_envelope(&document).expect("parses");
     assert_eq!(envelope.created_at, ts(1_767_323_045_000));
     assert_eq!(envelope.records[0].valid_from, Some(ts(1_767_323_045_000)));
-    assert_eq!(
-        envelope.records[0].invalid_at,
-        Some(ts(1_767_398_400_000))
-    );
+    assert_eq!(envelope.records[0].invalid_at, Some(ts(1_767_398_400_000)));
 }
 
 #[test]
@@ -248,7 +244,8 @@ fn numeric_ranges_and_provenance_shapes_are_validated() {
     )
     .expect("exports");
     envelope.records[0].salience = 1.5;
-    let error = parse_envelope(&serde_json::to_value(&envelope).expect("json")).expect_err("refuses");
+    let error =
+        parse_envelope(&serde_json::to_value(&envelope).expect("json")).expect_err("refuses");
     assert!(error.to_string().contains("salience"));
     assert!(error.to_string().contains("out of range"));
 
@@ -271,10 +268,7 @@ fn numeric_ranges_and_provenance_shapes_are_validated() {
 #[test]
 fn merge_adds_new_records_and_keeps_already_present_ones() {
     let local = export_envelope(
-        vec![
-            record("rec-1", "T1", "one"),
-            record("rec-2", "T2", "two"),
-        ],
+        vec![record("rec-1", "T1", "one"), record("rec-2", "T2", "two")],
         vec![relation("rec-1", "rec-2", RelationKind::Mentions)],
         header("agent:ada"),
     )
@@ -367,10 +361,7 @@ fn a_relation_conflict_keeps_the_local_edge() {
 #[test]
 fn merging_an_envelope_with_itself_is_idempotent() {
     let envelope = export_envelope(
-        vec![
-            record("rec-1", "T1", "one"),
-            record("rec-2", "T2", "two"),
-        ],
+        vec![record("rec-1", "T1", "one"), record("rec-2", "T2", "two")],
         vec![relation("rec-1", "rec-2", RelationKind::Mentions)],
         header("agent:ada"),
     )
@@ -394,10 +385,7 @@ fn a_dangling_relation_endpoint_refuses_the_merge() {
     )
     .expect("exports");
     let mut incoming = export_envelope(
-        vec![
-            record("rec-1", "T1", "one"),
-            record("rec-2", "T2", "two"),
-        ],
+        vec![record("rec-1", "T1", "one"), record("rec-2", "T2", "two")],
         vec![relation("rec-1", "rec-2", RelationKind::Mentions)],
         header("agent:ada"),
     )
@@ -470,7 +458,8 @@ fn a_private_envelope_header_from_another_agent_is_a_scope_crossing() {
     let header = EnvelopeHeader::new(agent("agent:bob"), ts(1_000_000)).with_scope(shared);
     let shared_record = record("rec-1", "T1", "one")
         .with_scope(Scope::shared(vec![agent("agent:ada"), agent("agent:bob")]).expect("shared"));
-    let incoming_shared = export_envelope(vec![shared_record], Vec::new(), header).expect("exports");
+    let incoming_shared =
+        export_envelope(vec![shared_record], Vec::new(), header).expect("exports");
     let report = merge_envelopes(&local, &incoming_shared, &ada).expect("merges");
     assert_eq!(report.added_records, 1);
 }
@@ -478,7 +467,11 @@ fn a_private_envelope_header_from_another_agent_is_a_scope_crossing() {
 #[test]
 fn envelope_json_is_deterministic_and_newline_terminated() {
     let envelope = export_envelope(
-        vec![record("rec-1", "T1", "one").with_extra("zeta", 1).with_extra("alpha", 2)],
+        vec![
+            record("rec-1", "T1", "one")
+                .with_extra("zeta", 1)
+                .with_extra("alpha", 2),
+        ],
         Vec::new(),
         header("agent:ada"),
     )

@@ -69,7 +69,9 @@ pub enum CandidateStoreError {
         id: String,
     },
     /// `delete` is refused outright: ids carry no scope to verify ownership.
-    #[error("scope violation: delete refused on a guarded candidate store: ids carry no scope, so ownership cannot be verified at the boundary")]
+    #[error(
+        "scope violation: delete refused on a guarded candidate store: ids carry no scope, so ownership cannot be verified at the boundary"
+    )]
     DeleteRefused,
     /// A read-only backing store refused a write; passed through unchanged.
     #[error("candidate store {name} is read-only; {operation} refused")]
@@ -403,7 +405,12 @@ impl<S: CandidateSource> GuardedCandidateSource<S> {
         candidates: &[Candidate],
     ) -> Result<(), CandidateStoreError> {
         for candidate in candidates {
-            if !row_allowed(candidate, &self.guard, self.allow_unscoped, ScopeAction::Write) {
+            if !row_allowed(
+                candidate,
+                &self.guard,
+                self.allow_unscoped,
+                ScopeAction::Write,
+            ) {
                 self.last_error = Some(format!("scope_violation: {operation} refused"));
                 let id = if candidate.id.is_empty() {
                     "<unknown>".to_string()

@@ -3,11 +3,11 @@
 //! (`docs/architecture-evolution/ADAPTIVE_RETRIEVAL.md` §3) are pinned verbatim.
 
 use rhizoma_domain::DegradedReason;
-use rhizoma_retrieval::{
-    Capabilities, DEFAULT_RERANK_DEPTH, DEFAULT_TOP_K, FusionMode, Query, RuleId,
-    RulePlanSelector, RULE_TABLE, Strategy, analyze, explicit_plan,
-};
 use rhizoma_retrieval::PlanSelector;
+use rhizoma_retrieval::{
+    Capabilities, DEFAULT_RERANK_DEPTH, DEFAULT_TOP_K, FusionMode, Query, RULE_TABLE, RuleId,
+    RulePlanSelector, Strategy, analyze, explicit_plan,
+};
 
 fn plan_for(query: &str, top_k: usize, caps: &Capabilities) -> rhizoma_retrieval::RetrievalPlan {
     let selector = RulePlanSelector::new();
@@ -319,7 +319,10 @@ fn the_documented_rule_table_matches_the_decisions() {
         ("¿Dónde está definida NAN_API_KEY?", 10),
         ("¿Qué cambió en la configuración desde octubre?", 10),
         ("¿Qué proyectos utilizan el mismo proveedor?", 10),
-        ("Encuentra todos los recuerdos relacionados con este proyecto.", 10),
+        (
+            "Encuentra todos los recuerdos relacionados con este proyecto.",
+            10,
+        ),
         ("¿Qué significa configurar la API key?", 10),
         ("", 10),
         ("xyzzy", 25),
@@ -332,7 +335,8 @@ fn the_documented_rule_table_matches_the_decisions() {
     let mut seen = std::collections::BTreeSet::new();
     for (query, top_k) in cases {
         let features = analyze(query);
-        let (rule, reason, strategy) = RulePlanSelector::rule_for(&Query::new(query, top_k), &features, &caps);
+        let (rule, reason, strategy) =
+            RulePlanSelector::rule_for(&Query::new(query, top_k), &features, &caps);
         let doc = RULE_TABLE
             .iter()
             .find(|doc| doc.rule == rule)
@@ -366,10 +370,14 @@ fn the_explicit_override_always_wins_and_degrades_loudly() {
         &Capabilities::keyword_only(),
     );
     assert_eq!(degraded.strategies, vec![Strategy::LexicalOnly]);
-    assert!(degraded.pruned.contains(&rhizoma_retrieval::PrunedStrategy {
-        strategy: Strategy::Semantic,
-        reason: DegradedReason::NoSemanticProvider,
-    }));
+    assert!(
+        degraded
+            .pruned
+            .contains(&rhizoma_retrieval::PrunedStrategy {
+                strategy: Strategy::Semantic,
+                reason: DegradedReason::NoSemanticProvider,
+            })
+    );
 
     // Bm25 is reachable only through the explicit override; it is lexical, so it
     // needs no embedder and keeps its own strategy and the keyword-only combiner.
@@ -383,7 +391,12 @@ fn the_explicit_override_always_wins_and_degrades_loudly() {
         &Capabilities::keyword_only(),
     );
     assert_eq!(lexical_bm25.strategies, vec![Strategy::Bm25]);
-    assert!(lexical_bm25.pruned.iter().all(|entry| entry.strategy != Strategy::Bm25));
+    assert!(
+        lexical_bm25
+            .pruned
+            .iter()
+            .all(|entry| entry.strategy != Strategy::Bm25)
+    );
 
     let graph = explicit_plan(
         Strategy::GraphExpand,
@@ -430,7 +443,11 @@ fn capability_pruning_records_every_absent_capability_the_query_asked_for() {
     assert!(reasons.contains(&DegradedReason::NoTemporalFields));
 
     // A purely literal query asks for nothing else: only the missing embedder.
-    let literal = plan_for("¿Dónde está definida NAN_API_KEY?", 10, &Capabilities::keyword_only());
+    let literal = plan_for(
+        "¿Dónde está definida NAN_API_KEY?",
+        10,
+        &Capabilities::keyword_only(),
+    );
     let reasons: Vec<DegradedReason> = literal.pruned.iter().map(|entry| entry.reason).collect();
     assert_eq!(reasons, vec![DegradedReason::NoSemanticProvider]);
 }

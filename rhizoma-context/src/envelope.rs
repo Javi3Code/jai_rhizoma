@@ -34,9 +34,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use rhizoma_domain::{
-    AgentId, MemoryId, Provenance, RelationKind, Scope, ScopeAction, Timestamp,
-};
+use rhizoma_domain::{AgentId, MemoryId, Provenance, RelationKind, Scope, ScopeAction, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -80,7 +78,13 @@ const RECORD_KEYS: [&str; 11] = [
 ];
 
 const RELATION_KEYS: [&str; 7] = [
-    "id", "from", "to", "kind", "weight", "valid_from", "invalid_at",
+    "id",
+    "from",
+    "to",
+    "kind",
+    "weight",
+    "valid_from",
+    "invalid_at",
 ];
 
 /// The envelope header scope metadata payload: the audited closed `kind` and
@@ -941,11 +945,16 @@ fn assemble(
     envelope
         .records
         .sort_by(|left, right| left.id.cmp(&right.id));
-    envelope.relations.sort_by(|left, right| left.id.cmp(&right.id));
+    envelope
+        .relations
+        .sort_by(|left, right| left.id.cmp(&right.id));
     Ok(envelope)
 }
 
-fn validate_relation(relation: &EnvelopeRelation, record_ids: &BTreeSet<MemoryId>) -> ContextResult<()> {
+fn validate_relation(
+    relation: &EnvelopeRelation,
+    record_ids: &BTreeSet<MemoryId>,
+) -> ContextResult<()> {
     let subject = format!("relation {}", relation.id);
     if !record_ids.contains(&relation.from) {
         return Err(ContextError::InvalidEnvelope(format!(
@@ -1149,9 +1158,7 @@ fn parse_relation_kind(value: Option<&Value>, subject: &str) -> ContextResult<Re
             .ok_or_else(|| {
                 ContextError::InvalidEnvelope(format!(
                     "unknown relation kind {text:?}; expected one of {}",
-                    list_vocabulary(
-                        &RelationKind::ALL.map(|kind| kind.as_str())
-                    )
+                    list_vocabulary(&RelationKind::ALL.map(|kind| kind.as_str()))
                 ))
             }),
         Some(other) => Err(ContextError::InvalidEnvelope(format!(
@@ -1252,11 +1259,13 @@ fn parse_record(object: &Map<String, Value>) -> ContextResult<EnvelopeRecord> {
     let provenance = match object.get("provenance") {
         None | Some(Value::Null) => None,
         Some(Value::Object(_)) => Some(
-            serde_json::from_value::<Provenance>(object["provenance"].clone()).map_err(|error| {
-                ContextError::InvalidEnvelope(format!(
-                    "{subject}: provenance is not a valid provenance document: {error}"
-                ))
-            })?,
+            serde_json::from_value::<Provenance>(object["provenance"].clone()).map_err(
+                |error| {
+                    ContextError::InvalidEnvelope(format!(
+                        "{subject}: provenance is not a valid provenance document: {error}"
+                    ))
+                },
+            )?,
         ),
         Some(other) => {
             return Err(ContextError::InvalidEnvelope(format!(
@@ -1303,7 +1312,13 @@ fn scope_field_text(value: &Value) -> Option<String> {
     }
 }
 
-fn parse_score(subject: &str, name: &str, value: &Value, low: f64, high: f64) -> ContextResult<f64> {
+fn parse_score(
+    subject: &str,
+    name: &str,
+    value: &Value,
+    low: f64,
+    high: f64,
+) -> ContextResult<f64> {
     let Some(score) = value.as_f64() else {
         return Err(ContextError::InvalidEnvelope(format!(
             "{subject}: {name} must be a finite number, got {}",
@@ -1366,8 +1381,9 @@ fn collect_extra(object: &Map<String, Value>, known: &[&str]) -> Map<String, Val
 }
 
 fn record_value(record: &EnvelopeRecord) -> ContextResult<Value> {
-    serde_json::to_value(record)
-        .map_err(|error| ContextError::InvalidEnvelope(format!("record serialization failed: {error}")))
+    serde_json::to_value(record).map_err(|error| {
+        ContextError::InvalidEnvelope(format!("record serialization failed: {error}"))
+    })
 }
 
 fn relation_value(relation: &EnvelopeRelation) -> ContextResult<Value> {

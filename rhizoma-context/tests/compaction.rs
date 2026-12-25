@@ -67,8 +67,8 @@ fn deterministic_mode_is_byte_identical_to_plain_packing() {
     let items = episode_pair();
     let budget = TokenBudget::new(28);
     let plain = build_context(&items, budget);
-    let compacted = compact_context(&items, budget, &config(CompactionMode::Deterministic))
-        .expect("compacts");
+    let compacted =
+        compact_context(&items, budget, &config(CompactionMode::Deterministic)).expect("compacts");
     assert_eq!(compacted.mode, CompactionMode::Deterministic);
     assert_eq!(compacted.bundle, plain);
     assert_eq!(compacted.compaction, CompactionRecord::empty(0));
@@ -81,8 +81,8 @@ fn deterministic_mode_is_byte_identical_to_plain_packing() {
 fn deterministic_mode_never_runs_the_ladder() {
     let items = episode_pair();
     let budget = TokenBudget::new(unbounded_usage(&items));
-    let compacted = compact_context(&items, budget, &config(CompactionMode::Deterministic))
-        .expect("compacts");
+    let compacted =
+        compact_context(&items, budget, &config(CompactionMode::Deterministic)).expect("compacts");
     assert_eq!(compacted.compaction.level, 0);
     assert!(compacted.compaction.summarised.is_empty());
     assert_eq!(compacted.bundle.items.len(), 2);
@@ -229,11 +229,13 @@ fn a_durable_provenance_source_is_canonical() {
         compacted.compaction.summarised[0].source_ids,
         vec![id("ep-1"), id("ep-2")]
     );
-    assert!(compacted
-        .bundle
-        .items
-        .iter()
-        .any(|item| item.id == Some(id("fact-1")) && item.content == "curated fact"));
+    assert!(
+        compacted
+            .bundle
+            .items
+            .iter()
+            .any(|item| item.id == Some(id("fact-1")) && item.content == "curated fact")
+    );
 }
 
 #[test]
@@ -412,11 +414,13 @@ fn a_zero_budget_reports_everything_dropped_with_reason_budget() {
     assert!(compacted.compaction.summarised.is_empty());
     assert!(compacted.compaction.pruned.is_empty());
     assert_eq!(compacted.bundle.dropped.len(), 2);
-    assert!(compacted
-        .bundle
-        .dropped
-        .iter()
-        .all(|dropped| dropped.reason == DropReason::Budget));
+    assert!(
+        compacted
+            .bundle
+            .dropped
+            .iter()
+            .all(|dropped| dropped.reason == DropReason::Budget)
+    );
     assert_eq!(compacted.bundle.tokens_used, 0);
     assert_eq!(compacted.bundle.text, "");
     assert!(compacted.bundle.truncated);

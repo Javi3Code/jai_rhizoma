@@ -137,7 +137,12 @@ impl WeightedFusion {
 
     /// `w_keyword * k + w_semantic * s + w_rerank * r` per candidate, zipped
     /// to the shortest input like the audited implementation.
-    pub fn fuse(&self, keyword_scores: &[f64], semantic_scores: &[f64], rerank_scores: &[f64]) -> Vec<f64> {
+    pub fn fuse(
+        &self,
+        keyword_scores: &[f64],
+        semantic_scores: &[f64],
+        rerank_scores: &[f64],
+    ) -> Vec<f64> {
         keyword_scores
             .iter()
             .zip(semantic_scores)
@@ -177,7 +182,12 @@ impl RRFFusion {
     /// any candidate; a signal list shorter than the keyword list carries no
     /// rank for the missing tail (the audited code assumes equal lengths, so
     /// this is the total extension of the same rule).
-    pub fn fuse(&self, keyword_scores: &[f64], semantic_scores: &[f64], rerank_scores: &[f64]) -> Vec<f64> {
+    pub fn fuse(
+        &self,
+        keyword_scores: &[f64],
+        semantic_scores: &[f64],
+        rerank_scores: &[f64],
+    ) -> Vec<f64> {
         let count = keyword_scores.len();
         if count == 0 {
             return Vec::new();
@@ -365,11 +375,9 @@ pub fn fuse(
 ) -> RetrievalResult<Vec<f64>> {
     match mode {
         FusionMode::Weighted => Ok(weights.fuse(keyword_scores, semantic_scores, rerank_scores)),
-        FusionMode::ReciprocalRank => Ok(RRFFusion::default().fuse(
-            keyword_scores,
-            semantic_scores,
-            rerank_scores,
-        )),
+        FusionMode::ReciprocalRank => {
+            Ok(RRFFusion::default().fuse(keyword_scores, semantic_scores, rerank_scores))
+        }
         FusionMode::KeywordOnly => Ok(keyword_scores.to_vec()),
         FusionMode::Gated => fuse_gated(
             FusionMode::ReciprocalRank,
@@ -384,7 +392,9 @@ pub fn fuse(
             semantic_scores,
             rerank_scores,
         )),
-        FusionMode::LogOdds => fuse_logodds(weights, keyword_scores, semantic_scores, rerank_scores),
+        FusionMode::LogOdds => {
+            fuse_logodds(weights, keyword_scores, semantic_scores, rerank_scores)
+        }
     }
 }
 

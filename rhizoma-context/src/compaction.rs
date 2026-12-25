@@ -235,7 +235,9 @@ enum Class {
     Protected,
 }
 
-fn validate_config(config: &CompactionConfig) -> ContextResult<(BTreeSet<String>, BTreeSet<String>)> {
+fn validate_config(
+    config: &CompactionConfig,
+) -> ContextResult<(BTreeSet<String>, BTreeSet<String>)> {
     for kind in &config.compactable_kinds {
         if kind.trim().is_empty() {
             return Err(ContextError::InvalidConfiguration(format!(
@@ -465,8 +467,12 @@ pub fn compact_context_with(
         let packed_must = pack_with(&must_keep, budget, counter, &pack_config, &pinned_pred);
         let dropped: Vec<DroppedItem> = packed_must.dropped.clone();
         let remaining = max_tokens.saturating_sub(packed_must.tokens_used);
-        let packed_optional =
-            build_context_with(&optional, TokenBudget::new(remaining), counter, &pack_config);
+        let packed_optional = build_context_with(
+            &optional,
+            TokenBudget::new(remaining),
+            counter,
+            &pack_config,
+        );
         for entry in &packed_optional.dropped {
             pruned.push(PrunedEntry {
                 id: entry.item.id.clone(),
@@ -560,7 +566,10 @@ fn retracted_records(pool: &[ContextItem]) -> Vec<RetractedEntry> {
 
 /// `created_at` orders the pair whenever both memories carry one; on a tie,
 /// and when either lacks a date, the reference memory stays earlier.
-fn order_pair<'a>(reference: &'a ContextItem, candidate: &'a ContextItem) -> (&'a ContextItem, &'a ContextItem) {
+fn order_pair<'a>(
+    reference: &'a ContextItem,
+    candidate: &'a ContextItem,
+) -> (&'a ContextItem, &'a ContextItem) {
     match (reference.timestamp_ms, candidate.timestamp_ms) {
         (Some(reference_at), Some(candidate_at)) if candidate_at < reference_at => {
             (candidate, reference)
@@ -583,23 +592,21 @@ fn decide_pair(earlier: &ContextItem, later: &ContextItem) -> Option<RetractedEn
         return None;
     };
     let pair = classify_pair(&earlier_features, &later_features);
-    let (verdict, relation, weight) =
-        if pair.verdict == ConflictVerdict::Unknown
-            && windowed_succession(
-                &earlier_features,
-                &later_features,
-                earlier.timestamp_ms,
-                later.timestamp_ms,
-            )
-        {
-            (
-                ConflictVerdict::TemporalChange,
-                Some(RelationKind::Supersedes),
-                1.0,
-            )
-        } else {
-            (pair.verdict, pair.relation, pair.weight)
-        };
+    let (verdict, relation, weight) = if pair.verdict == ConflictVerdict::Unknown
+        && windowed_succession(
+            &earlier_features,
+            &later_features,
+            earlier.timestamp_ms,
+            later.timestamp_ms,
+        ) {
+        (
+            ConflictVerdict::TemporalChange,
+            Some(RelationKind::Supersedes),
+            1.0,
+        )
+    } else {
+        (pair.verdict, pair.relation, pair.weight)
+    };
     if !matches!(
         verdict,
         ConflictVerdict::Contradiction | ConflictVerdict::TemporalChange

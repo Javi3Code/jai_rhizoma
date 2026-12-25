@@ -43,11 +43,11 @@ pub const DEFAULT_MAX_GIST_TOKENS: usize = 6;
 /// The audited tokenization convention: lowercase alphanumeric tokens (plus
 /// `_`) minus the small English/Spanish stopword list.
 const STOPWORDS: [&str; 59] = [
-    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "without", "how",
-    "what", "why", "when", "is", "are", "was", "were", "be", "been", "it", "its", "this",
-    "that", "these", "those", "from", "by", "as", "at", "de", "la", "el", "los", "las",
-    "un", "una", "unos", "unas", "y", "o", "que", "como", "para", "con", "sin", "por",
-    "en", "al", "del", "se", "su", "sus", "es", "son", "fue", "era",
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "without", "how", "what",
+    "why", "when", "is", "are", "was", "were", "be", "been", "it", "its", "this", "that", "these",
+    "those", "from", "by", "as", "at", "de", "la", "el", "los", "las", "un", "una", "unos", "unas",
+    "y", "o", "que", "como", "para", "con", "sin", "por", "en", "al", "del", "se", "su", "sus",
+    "es", "son", "fue", "era",
 ];
 
 /// One episode input of the derivation: the explicit curated fields
@@ -234,7 +234,9 @@ pub fn derive_schemas_with(
         for (member_position, row) in members.iter().enumerate() {
             for (token_position, token) in tokenize(&row.content).into_iter().enumerate() {
                 *frequencies.entry(token.clone()).or_insert(0) += 1;
-                first_seen.entry(token).or_insert((member_position, token_position));
+                first_seen
+                    .entry(token)
+                    .or_insert((member_position, token_position));
             }
         }
         if frequencies.is_empty() {

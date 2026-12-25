@@ -157,7 +157,10 @@ pub fn jaccard(left: &[String], right: &[String]) -> f64 {
     if left.is_empty() || right.is_empty() {
         return 0.0;
     }
-    let intersection = left.iter().filter(|item| right.binary_search(item).is_ok()).count();
+    let intersection = left
+        .iter()
+        .filter(|item| right.binary_search(item).is_ok())
+        .count();
     let union = left.len() + right.len() - intersection;
     if union == 0 {
         return 0.0;
@@ -255,7 +258,10 @@ pub fn find_duplicates(
 }
 
 /// Indices of `candidates` to keep, in arrival order.
-pub fn keep_indices(candidates: &[DedupCandidate], config: &DedupConfig) -> RetrievalResult<Vec<usize>> {
+pub fn keep_indices(
+    candidates: &[DedupCandidate],
+    config: &DedupConfig,
+) -> RetrievalResult<Vec<usize>> {
     let count = candidates.len();
     if count == 0 {
         return Ok(Vec::new());

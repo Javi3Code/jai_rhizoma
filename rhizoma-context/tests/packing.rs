@@ -72,7 +72,12 @@ fn zero_budget_drops_every_item_with_reason_budget() {
     assert_eq!(bundle.text, "");
     assert!(bundle.items.is_empty());
     assert_eq!(bundle.dropped.len(), 2);
-    assert!(bundle.dropped.iter().all(|d| d.reason == DropReason::Budget));
+    assert!(
+        bundle
+            .dropped
+            .iter()
+            .all(|d| d.reason == DropReason::Budget)
+    );
     assert_eq!(bundle.dropped[0].item.content, "aaaa");
     assert_eq!(bundle.dropped[1].item.content, "bbbb");
     assert_eq!(bundle.tokens_used, 0);
@@ -144,10 +149,7 @@ fn priority_order_index_tiebreak_is_deterministic() {
 
 #[test]
 fn a_non_finite_score_sorts_as_zero() {
-    let items = vec![
-        plain("aaa", f64::NAN),
-        plain("bbb", 0.0001),
-    ];
+    let items = vec![plain("aaa", f64::NAN), plain("bbb", 0.0001)];
     let bundle = build_context(&items, TokenBudget::new(1000));
     assert_eq!(bundle.items[0].content, "bbb");
     assert_eq!(bundle.items[1].content, "aaa");
@@ -204,10 +206,7 @@ fn tokens_used_never_exceeds_the_budget_without_pinned_items() {
 
 #[test]
 fn dedup_by_id_keeps_the_first_by_priority() {
-    let items = vec![
-        item("a", "", "low", 0.1),
-        item("a", "", "high", 0.9),
-    ];
+    let items = vec![item("a", "", "low", 0.1), item("a", "", "high", 0.9)];
     let bundle = build_context(&items, TokenBudget::new(1000));
     assert_eq!(bundle.items.len(), 1);
     assert_eq!(bundle.items[0].content, "high");
@@ -326,8 +325,8 @@ fn item_token_share_is_the_charged_section_cost() {
 #[test]
 fn pinned_items_are_never_dropped() {
     let items = vec![
-        plain("xxxxxxxx", 1.0),                        // 8 chars -> 2 tokens
-        plain("pppp", 0.0).with_pinned(true),          // 4 chars -> 1 token
+        plain("xxxxxxxx", 1.0),               // 8 chars -> 2 tokens
+        plain("pppp", 0.0).with_pinned(true), // 4 chars -> 1 token
     ];
     let bundle = build_context(&items, TokenBudget::new(1));
     assert_eq!(bundle.items.len(), 1);
@@ -353,10 +352,7 @@ fn pinned_items_reserve_the_budget_before_higher_scoring_items() {
 
 #[test]
 fn output_order_stays_the_audited_priority_order_with_pinned_items() {
-    let items = vec![
-        plain("pppp", 0.1).with_pinned(true),
-        plain("hhhh", 0.9),
-    ];
+    let items = vec![plain("pppp", 0.1).with_pinned(true), plain("hhhh", 0.9)];
     let bundle = build_context(&items, TokenBudget::new(100));
     assert_eq!(bundle.items.len(), 2);
     assert_eq!(bundle.items[0].content, "hhhh");
@@ -377,7 +373,7 @@ fn pinned_items_over_budget_are_kept_and_marked() {
 #[test]
 fn pinned_floor_reports_the_reserved_pinned_cost() {
     let items = vec![
-        plain("pppp", 0.1).with_pinned(true), // 1 token
+        plain("pppp", 0.1).with_pinned(true),     // 1 token
         plain("qqqqqqqq", 0.2).with_pinned(true), // 2 tokens
         plain("unpinned", 0.9),
     ];
@@ -438,10 +434,7 @@ fn search_hits_convert_with_hybrid_score_and_keep_identity() {
 
 #[test]
 fn build_context_from_hits_packs_ranked_hits() {
-    let hits = vec![
-        hit("doc:1", "", "low", 0.2),
-        hit("doc:2", "", "high", 0.9),
-    ];
+    let hits = vec![hit("doc:1", "", "low", 0.2), hit("doc:2", "", "high", 0.9)];
     let bundle = build_context_from_hits(&hits, TokenBudget::new(100));
     let ids: Vec<String> = bundle
         .items

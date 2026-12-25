@@ -390,7 +390,9 @@ pub struct RetrievalPlan {
 impl RetrievalPlan {
     /// Whether the plan's pipeline needs the semantic capability at all.
     pub fn needs_semantics(&self) -> bool {
-        self.strategies.iter().any(|strategy| strategy.needs_semantics())
+        self.strategies
+            .iter()
+            .any(|strategy| strategy.needs_semantics())
     }
 
     /// Whether the plan runs the rerank window.
@@ -525,7 +527,8 @@ pub const RULE_TABLE: [RuleDoc; 13] = [
 /// The deterministic selector port (ADR-008).
 pub trait PlanSelector: Send + Sync {
     /// Selects the plan for `query` from its features and the capability snapshot.
-    fn select(&self, query: &Query, features: &QueryFeatures, caps: &Capabilities) -> RetrievalPlan;
+    fn select(&self, query: &Query, features: &QueryFeatures, caps: &Capabilities)
+    -> RetrievalPlan;
 }
 
 /// The one production selector: first matching rule of [`RULE_TABLE`] wins.
@@ -564,16 +567,32 @@ impl RulePlanSelector {
             return (RuleId::R3, rule_reason(RuleId::R3), Strategy::GraphExpand);
         }
         if !features.breadth_cues.is_empty() {
-            return (RuleId::R4, rule_reason(RuleId::R4), Strategy::HybridWeighted);
+            return (
+                RuleId::R4,
+                rule_reason(RuleId::R4),
+                Strategy::HybridWeighted,
+            );
         }
         if features.has_identifier && features.paraphrase_score >= PARAPHRASE_IDENTIFIER_MAX {
-            return (RuleId::R11, rule_reason(RuleId::R11), Strategy::EntityLookup);
+            return (
+                RuleId::R11,
+                rule_reason(RuleId::R11),
+                Strategy::EntityLookup,
+            );
         }
         if features.paraphrase_score >= PARAPHRASE_DEFINITION_MIN {
-            return (RuleId::R5, rule_reason(RuleId::R5), Strategy::HybridWeighted);
+            return (
+                RuleId::R5,
+                rule_reason(RuleId::R5),
+                Strategy::HybridWeighted,
+            );
         }
         if features.ambiguity >= AMBIGUITY_MIN {
-            return (RuleId::R6, rule_reason(RuleId::R6), Strategy::HybridWeighted);
+            return (
+                RuleId::R6,
+                rule_reason(RuleId::R6),
+                Strategy::HybridWeighted,
+            );
         }
         if query.top_k >= WIDE_WINDOW_MIN_TOP_K {
             return (
@@ -601,7 +620,11 @@ impl RulePlanSelector {
         {
             return (RuleId::R12, rule_reason(RuleId::R12), Strategy::Semantic);
         }
-        (RuleId::R8, rule_reason(RuleId::R8), Strategy::HybridWeighted)
+        (
+            RuleId::R8,
+            rule_reason(RuleId::R8),
+            Strategy::HybridWeighted,
+        )
     }
 }
 
@@ -614,7 +637,12 @@ fn rule_reason(rule: RuleId) -> &'static str {
 }
 
 impl PlanSelector for RulePlanSelector {
-    fn select(&self, query: &Query, features: &QueryFeatures, caps: &Capabilities) -> RetrievalPlan {
+    fn select(
+        &self,
+        query: &Query,
+        features: &QueryFeatures,
+        caps: &Capabilities,
+    ) -> RetrievalPlan {
         let rerank_depth = DEFAULT_RERANK_DEPTH;
         let (rule_id, rule_reason, strategy) = Self::rule_for(query, features, caps);
         build_plan(
@@ -771,7 +799,10 @@ fn build_plan(
 /// The strategy list of one plan: primary first, supporting strategies after.
 fn strategies_for(strategy: Strategy) -> Vec<Strategy> {
     match strategy {
-        Strategy::LexicalOnly | Strategy::Bm25 | Strategy::HybridWeighted | Strategy::ReciprocalRank => {
+        Strategy::LexicalOnly
+        | Strategy::Bm25
+        | Strategy::HybridWeighted
+        | Strategy::ReciprocalRank => {
             vec![strategy]
         }
         Strategy::Semantic => vec![Strategy::Semantic, Strategy::LexicalOnly],

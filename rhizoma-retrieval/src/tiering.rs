@@ -72,11 +72,7 @@ pub fn tiers(scores: &[f64], min_results: usize) -> Vec<Tier> {
     scores
         .iter()
         .map(|score| {
-            let z = if std > 0.0 {
-                (score - mean) / std
-            } else {
-                0.0
-            };
+            let z = if std > 0.0 { (score - mean) / std } else { 0.0 };
             if z > 1.5 || (*score == top_score && margin > 0.0 && count > 1) {
                 Tier::Smart
             } else if z > 0.5 {

@@ -318,7 +318,9 @@ impl ContextPredictor {
             0.0
         };
         let adjacency = adjacency(record, task);
-        WARM_IMPORTANCE_WEIGHT * importance + WARM_RECENCY_WEIGHT * recency + WARM_ADJACENCY_WEIGHT * adjacency
+        WARM_IMPORTANCE_WEIGHT * importance
+            + WARM_RECENCY_WEIGHT * recency
+            + WARM_ADJACENCY_WEIGHT * adjacency
     }
 }
 
@@ -754,10 +756,7 @@ impl WarmupMetrics {
     /// instants), accumulating it and returning the elapsed milliseconds
     /// (clamped at zero when `finished` precedes `started`).
     pub fn record_timing(&mut self, started: Timestamp, finished: Timestamp) -> u64 {
-        let elapsed = finished
-            .millis()
-            .saturating_sub(started.millis())
-            .max(0) as u64;
+        let elapsed = finished.millis().saturating_sub(started.millis()).max(0) as u64;
         self.prewarm_ms = self.prewarm_ms.saturating_add(elapsed);
         self.last_prewarm_ms = Some(elapsed);
         elapsed
