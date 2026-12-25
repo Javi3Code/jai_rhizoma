@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bench;
 pub mod config;
 pub mod doctor;
 pub mod event;
@@ -16,6 +17,11 @@ pub mod redact;
 pub mod sinks;
 pub mod trace;
 
+pub use bench::{
+    BenchComparison, BenchDelta, BenchGroup, BenchGroupKind, BenchTarget, CountDelta,
+    EpochBenchmark, LatencySummary, StageLatencyDelta, VersionBenchmark, bench_target,
+    benchmark_epochs, benchmark_versions, compare_bench_groups, resolve_bench_target,
+};
 pub use config::{
     DEFAULT_MAX_FIELD_BYTES, DEFAULT_MAX_MESSAGE_BYTES, MAX_BOUND_BYTES, ObservabilityConfig,
     ObservabilityError, ObservabilityResult, ObserverHandle, truncate_utf8,

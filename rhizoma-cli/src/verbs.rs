@@ -34,14 +34,17 @@
 //!   seam with the `gaiaEnabled` / `RHIZOMA_GAIA_ENABLED` opt-in gate for the
 //!   writing operations: nothing is simulated;
 //! * `usage`: the opt-in durable usage ledger surface over the T1 ledger file:
-//!   `report` (the per-epoch and per-version aggregates) and `epochs` (the
-//!   recorded epochs with run_id, version and record counts) are read-only
-//!   views over `read_ledger`, and `prune` removes old raw payloads through
-//!   the T1 ledger API — the file is loaded on open and the state only
-//!   changes after the rewrite succeeds — all gated by the explicit `--enabled`
-//!   opt-in approval, with a clean non-zero exit for a missing path, a missing
-//!   or malformed ledger file, a storage failure and the unapproved ledger —
-//!   never a panic.
+//!   `report` (the per-epoch and per-version aggregates), `epochs` (the
+//!   recorded epochs with run_id, version and record counts), `bench` (the
+//!   T4 benchmark harness: per-epoch and per-version latency percentiles of
+//!   the recorded records, optionally a before/after comparison of two
+//!   versions or epochs with `--compare BEFORE AFTER`) and `prune` — all
+//!   read-only views over `read_ledger` except `prune`, which removes old raw
+//!   payloads through the T1 ledger API — the file is loaded on open and the
+//!   state only changes after the rewrite succeeds — all gated by the explicit
+//!   `--enabled` opt-in approval, with a clean non-zero exit for a missing
+//!   path, a missing or malformed ledger file, a storage failure and the
+//!   unapproved ledger — never a panic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -61,8 +64,10 @@ use rhizoma_domain::{
     TemporalBody, TemporalState, Timestamp, WorkingBody, resolve_settings,
 };
 use rhizoma_observability::{
-    EpochAggregate, LEDGER_DISCLOSURE, LedgerConfig, RecordKind, RecordOutcome, UsageLedger,
-    read_ledger,
+    BenchComparison, BenchTarget, EpochAggregate, EpochBenchmark, LEDGER_DISCLOSURE,
+    LatencySummary, LedgerConfig, RecordKind, RecordOutcome, UsageLedger, VersionBenchmark,
+    bench_target, benchmark_epochs, benchmark_versions, compare_bench_groups, read_ledger,
+    resolve_bench_target,
 };
 use rhizoma_server::config::{
     DEFAULT_AGENT, GAIA_AGENT_BASE_URL_ENV, GAIA_AGENT_MODEL_ENV, GAIA_BATCH_SIZE_ENV,
@@ -3547,6 +3552,223 @@ fn usage_report(path: &Path) -> Result<Value, CliError> {
     }))
 }
 
+/// One stage's latency summary as JSON.
+fn latency_summary_json(summary: &LatencySummary) -> Value {
+    json!({
+        "samples": summary.samples(),
+        "p50": summary.p50(),
+        "p95": summary.p95(),
+        "max": summary.max(),
+    })
+}
+
+/// The per-stage latency map of a benchmark group as JSON.
+fn stage_latency_json(stage_latency: &BTreeMap<String, LatencySummary>) -> Value {
+    stage_latency
+        .iter()
+        .map(|(stage, summary)| (stage.clone(), latency_summary_json(summary)))
+        .collect::<Map<String, Value>>()
+        .into()
+}
+
+/// The benchmark harness (T4): the per-epoch and per-version latency
+/// percentiles of the recorded records — nearest-rank p50, p95 and max of
+/// every stage latency stored in the records — plus, with `--compare BEFORE
+/// AFTER`, the before/after comparison of two versions or epochs with the
+/// delta (`after - before`). Read-only over `read_ledger`: no clock, no
+/// randomness, deterministic ordering.
+fn usage_bench(path: &Path, invocation: &Invocation) -> Result<Value, CliError> {
+    require_ledger_file(path)?;
+    let snapshot = read_ledger(path).map_err(runtime)?;
+    let epochs: Vec<Value> = benchmark_epochs(&snapshot)
+        .iter()
+        .map(epoch_bench_json)
+        .collect();
+    let versions: Vec<Value> = benchmark_versions(&snapshot)
+        .iter()
+        .map(version_bench_json)
+        .collect();
+    let mut report = json!({
+        "command": "usage",
+        "operation": "bench",
+        "schema": snapshot.schema(),
+        "path": path.display().to_string(),
+        "ledger_present": true,
+        "epochs": epochs,
+        "versions": versions,
+        "disclosure": LEDGER_DISCLOSURE,
+    });
+    let sides = invocation.values("compare");
+    if !sides.is_empty() {
+        if sides.len() != 2 {
+            return Err(CliError::usage(format!(
+                "--compare takes exactly two sides (BEFORE AFTER), got {}",
+                sides.len()
+            )));
+        }
+        let targets: Vec<BenchTarget> = sides
+            .iter()
+            .map(|side| {
+                resolve_bench_target(&snapshot, side).ok_or_else(|| {
+                    CliError::usage(format!(
+                        "--compare side {side:?} names neither a recorded epoch index nor a \
+                         version of the ledger at {}",
+                        path.display()
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let before = bench_target(&snapshot, &targets[0])
+            .ok_or_else(|| CliError::runtime("the resolved comparison target vanished"))?;
+        let after = bench_target(&snapshot, &targets[1])
+            .ok_or_else(|| CliError::runtime("the resolved comparison target vanished"))?;
+        let comparison = compare_bench_groups(&before, &after);
+        report["comparison"] = comparison_json(&snapshot, &targets[0], &targets[1], &comparison);
+    }
+    Ok(report)
+}
+
+fn epoch_bench_json(benchmark: &EpochBenchmark) -> Value {
+    json!({
+        "epoch": benchmark.epoch(),
+        "run_id": benchmark.run_id(),
+        "version": benchmark.version(),
+        "started_at_ms": benchmark.started_at_ms(),
+        "records": benchmark.records(),
+        "payload_records": benchmark.payload_records(),
+        "unparsed_payloads": benchmark.unparsed_payloads(),
+        "counts_by_kind": kind_counts_json(benchmark.counts_by_kind()),
+        "counts_by_outcome": outcome_counts_json(benchmark.counts_by_outcome()),
+        "stage_latency_ms": stage_latency_json(benchmark.stage_latency()),
+    })
+}
+
+fn version_bench_json(benchmark: &VersionBenchmark) -> Value {
+    json!({
+        "version": benchmark.version(),
+        "epochs": benchmark.epochs(),
+        "records": benchmark.records(),
+        "payload_records": benchmark.payload_records(),
+        "unparsed_payloads": benchmark.unparsed_payloads(),
+        "counts_by_kind": kind_counts_json(benchmark.counts_by_kind()),
+        "counts_by_outcome": outcome_counts_json(benchmark.counts_by_outcome()),
+        "stage_latency_ms": stage_latency_json(benchmark.stage_latency()),
+    })
+}
+
+/// The identity fields one comparison side carries: the epoch metadata for an
+/// epoch target, the version string for a version target.
+fn bench_side_identity(
+    snapshot: &rhizoma_observability::LedgerSnapshot,
+    target: &BenchTarget,
+) -> Value {
+    match target {
+        BenchTarget::Epoch(index) => {
+            let meta = snapshot.epochs().iter().find(|meta| meta.epoch() == *index);
+            json!({
+                "kind": "epoch",
+                "epoch": index,
+                "run_id": meta.map(|meta| meta.run_id().to_string()),
+                "version": meta.map(|meta| meta.version().to_string()),
+                "started_at_ms": meta.map(|meta| meta.started_at_ms()),
+            })
+        }
+        BenchTarget::Version(version) => json!({
+            "kind": "version",
+            "version": version,
+        }),
+    }
+}
+
+fn comparison_json(
+    snapshot: &rhizoma_observability::LedgerSnapshot,
+    before_target: &BenchTarget,
+    after_target: &BenchTarget,
+    comparison: &BenchComparison,
+) -> Value {
+    let side = |group: &rhizoma_observability::BenchGroup| {
+        json!({
+            "records": group.records(),
+            "payload_records": group.payload_records(),
+            "unparsed_payloads": group.unparsed_payloads(),
+            "counts_by_kind": kind_counts_json(group.counts_by_kind()),
+            "counts_by_outcome": outcome_counts_json(group.counts_by_outcome()),
+            "stage_latency_ms": stage_latency_json(group.stage_latency()),
+        })
+    };
+    let mut before = bench_side_identity(snapshot, before_target);
+    let mut after = bench_side_identity(snapshot, after_target);
+    for (key, value) in side(comparison.before()).as_object().expect("side object") {
+        before[key.clone()] = value.clone();
+    }
+    for (key, value) in side(comparison.after()).as_object().expect("side object") {
+        after[key.clone()] = value.clone();
+    }
+    let delta_counts = |counts: &BTreeMap<RecordKind, rhizoma_observability::CountDelta>| -> Value {
+        counts
+            .iter()
+            .map(|(kind, delta)| {
+                (
+                    kind.as_str().to_string(),
+                    json!({
+                        "before": delta.before(),
+                        "after": delta.after(),
+                        "delta": delta.delta(),
+                    }),
+                )
+            })
+            .collect::<Map<String, Value>>()
+            .into()
+    };
+    let delta_outcomes =
+        |counts: &BTreeMap<RecordOutcome, rhizoma_observability::CountDelta>| -> Value {
+            counts
+                .iter()
+                .map(|(outcome, delta)| {
+                    (
+                        outcome.as_str().to_string(),
+                        json!({
+                            "before": delta.before(),
+                            "after": delta.after(),
+                            "delta": delta.delta(),
+                        }),
+                    )
+                })
+                .collect::<Map<String, Value>>()
+                .into()
+        };
+    let stage_deltas: Map<String, Value> = comparison
+        .delta()
+        .stage_latency()
+        .iter()
+        .map(|(stage, delta)| {
+            (
+                stage.clone(),
+                json!({
+                    "before": delta.before().map(latency_summary_json),
+                    "after": delta.after().map(latency_summary_json),
+                    "delta": {
+                        "p50": delta.p50(),
+                        "p95": delta.p95(),
+                        "max": delta.max(),
+                    },
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "before": before,
+        "after": after,
+        "delta": {
+            "records": comparison.delta().records(),
+            "payload_records": comparison.delta().payload_records(),
+            "counts_by_kind": delta_counts(comparison.delta().counts_by_kind()),
+            "counts_by_outcome": delta_outcomes(comparison.delta().counts_by_outcome()),
+            "stage_latency_ms": Value::Object(stage_deltas),
+        },
+    })
+}
+
 fn usage_epochs(path: &Path) -> Result<Value, CliError> {
     require_ledger_file(path)?;
     let snapshot = read_ledger(path).map_err(runtime)?;
@@ -3608,14 +3830,15 @@ fn usage_prune(
 }
 
 fn cmd_usage(invocation: &Invocation) -> Result<Outcome, CliError> {
-    let operation = invocation
-        .operation()
-        .ok_or_else(|| CliError::usage("usage requires an operation: report | epochs | prune"))?;
+    let operation = invocation.operation().ok_or_else(|| {
+        CliError::usage("usage requires an operation: report | epochs | bench | prune")
+    })?;
     let path = usage_ledger_path(invocation, operation)?;
     let config = usage_ledger_config(invocation, &path)?;
     let report = match operation {
         "report" => usage_report(&path)?,
         "epochs" => usage_epochs(&path)?,
+        "bench" => usage_bench(&path, invocation)?,
         "prune" => usage_prune(&config, &path, invocation)?,
         other => {
             return Err(CliError::usage(format!(
