@@ -76,7 +76,8 @@ pub use config::{
     GAIA_UNAVAILABLE_ADMIN_ERROR, GAIA_UNAVAILABLE_REASON, GaiaSettings, LEDGER_ENABLED_ENV,
     LEDGER_PATH_ENV, LOOPBACK_CLIENT_ERROR, LOOPBACK_HOSTS, MAX_ADMIN_BODY_BYTES,
     MULTI_AGENT_WRITE_ROUTES, READ_ONLY_REFUSAL_MESSAGE, ServerConfig, ServerFacts,
-    UsageLedgerSettings, expand_tilde, new_admin_token, validate_agent_endpoint, validate_host,
+    UsageLedgerSettings, expand_tilde, expand_tilde_host, host_home_dir, new_admin_token,
+    validate_agent_endpoint, validate_host,
 };
 pub use envelope::{
     AgentEnvelope, ENVELOPE_VERSION, EnvelopeAction, EnvelopeError, EnvelopePayload,

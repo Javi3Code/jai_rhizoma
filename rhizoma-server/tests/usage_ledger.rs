@@ -74,6 +74,24 @@ fn seed(state: &AppState, id: &str, content: &str) {
         .expect("seed write succeeds");
 }
 
+/// One ranked hit standing for a search row: the fields the packing reads
+/// (id, title, content, hybrid score, provider).
+fn hit(id: &str, content: &str) -> rhizoma_retrieval::SearchHit {
+    rhizoma_retrieval::SearchHit {
+        id: MemoryId::new(id).expect("valid id"),
+        title: String::new(),
+        content: content.to_string(),
+        keyword_score: 0.5,
+        semantic_score: 0.5,
+        rerank_score: 0.0,
+        fusion_score: 0.5,
+        hybrid_score: 0.5,
+        provider: "keyword".to_string(),
+        tier: rhizoma_retrieval::Tier::Weak,
+        degraded_reason: None,
+    }
+}
+
 #[test]
 fn ledger_off_writes_nothing_and_the_request_behaves_as_before() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -229,10 +247,27 @@ fn a_configured_assembler_keeps_its_packing_config_through_the_usage_paths() {
     assert_eq!(ledger.records().len(), 1, "one record lands for the call");
     assert_eq!(ledger.records()[0].kind(), RecordKind::Context);
 
-    // The hits counterpart delegates to the same seam.
-    let hits: Vec<rhizoma_retrieval::SearchHit> = vec![];
+    // The hits counterpart delegates to the same seam — with real hits, so a
+    // PackConfig regression on that path cannot pass unnoticed (T3c R2-001).
+    let hits = vec![hit(
+        "rec-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    )];
     let from_hits = assembler.from_hits_with_usage(&hits, 2000, Some(&emission));
-    assert!(from_hits.is_empty());
+    assert!(
+        !from_hits.text.is_empty(),
+        "the hits path packs the rows, not an empty packet"
+    );
+    assert!(
+        !from_hits.text.contains("ID:"),
+        "the non-default config drops the ID line on the hits path too: {}",
+        from_hits.text
+    );
+    assert_eq!(
+        from_hits,
+        assembler.from_hits(&hits, 2000),
+        "the hits usage path keeps the plain hits path's bundle"
+    );
     assert_eq!(ledger.records().len(), 2, "the hits path lands one more");
 }
 
@@ -275,6 +310,13 @@ fn tilde_expansion_covers_the_home_heads_and_leaves_everything_else_untouched() 
         PathBuf::from("relative/ledger.jsonl")
     );
     assert_eq!(expand_tilde("a/~/b", Some(home)), PathBuf::from("a/~/b"));
+    // The expanded path always stays under the home (usage-telemetry F1
+    // R3-001): a double slash must not join an absolute remainder over the
+    // home and lose it.
+    assert_eq!(expand_tilde("~//tmp/x", Some(home)), home.join("tmp/x"));
+    assert_eq!(expand_tilde("~///tmp/x", Some(home)), home.join("tmp/x"));
+    assert_eq!(expand_tilde("~//", Some(home)), home.to_path_buf());
+    assert_eq!(expand_tilde("~/", Some(home)), home.to_path_buf());
 }
 
 #[test]

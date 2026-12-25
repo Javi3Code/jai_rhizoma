@@ -137,6 +137,10 @@ const LEDGER_TRUTHY: [&str; 4] = ["1", "true", "yes", "on"];
 /// the CLI path heads and the settings-document heads share it, so a `~` in
 /// any host configuration resolves the same way (usage-telemetry F1). A
 /// `home` of `None` keeps `~` verbatim.
+///
+/// The expanded path always stays under `home`: the remainder of a `~/`
+/// spelling never joins over it as an absolute path (`~//tmp/x` would
+/// otherwise lose the home entirely, usage-telemetry F1 R3-001).
 #[must_use]
 pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     if raw == "~" {
@@ -146,10 +150,25 @@ pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     }
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = home {
-            return home.join(rest);
+            return home.join(rest.trim_start_matches('/'));
         }
     }
     PathBuf::from(raw)
+}
+
+/// The one home lookup of the host configuration heads (usage-telemetry F1
+/// R2-001): the CLI wrapper and the settings-document head both expand
+/// through it, so the advertised equivalence rests on a single home source
+/// and cannot drift.
+#[must_use]
+pub fn host_home_dir() -> Option<PathBuf> {
+    rhizoma_domain::DiskFs.home_dir()
+}
+
+/// Expands a leading `~` against the host's one home source
+/// ([`host_home_dir`]); anything else is returned unchanged.
+pub fn expand_tilde_host(raw: &str) -> PathBuf {
+    expand_tilde(raw, host_home_dir().as_deref())
 }
 
 /// The host-level usage ledger settings (usage-telemetry T3b, spec S3): the
@@ -159,6 +178,10 @@ pub fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
 /// [`LEDGER_ENABLED_ENV`] / [`LEDGER_PATH_ENV`] on top (env wins over the
 /// document; the shipped default is off with no path, the `gaia_enabled`
 /// precedent). The ledger only activates when the host config asks for it.
+///
+/// Both heads expand a leading `~` through the one host home source
+/// ([`expand_tilde_host`]), so the document and the environment resolve
+/// `~` the same way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageLedgerSettings {
     /// The opt-in approval (`ledgerEnabled` / `RHIZOMA_LEDGER_ENABLED`).
@@ -208,10 +231,7 @@ impl UsageLedgerSettings {
                 Value::String(text) => {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        settings.path = Some(expand_tilde(
-                            trimmed,
-                            rhizoma_domain::DiskFs.home_dir().as_deref(),
-                        ));
+                        settings.path = Some(expand_tilde_host(trimmed));
                     }
                 }
                 other => {

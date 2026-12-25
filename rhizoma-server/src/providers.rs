@@ -71,6 +71,17 @@ impl Embedder for LoopbackEmbedderAdapter {
             .provider
             .embed(&AiEmbedRequest::new(texts, role))
             .map_err(|error| RetrievalError::EmbedderFailed(error.to_string()))?;
+        // The port contract is one vector per requested text: a cardinality
+        // mismatch refuses loudly as the typed embed failure instead of
+        // dropping trailing vectors silently (usage-telemetry F3
+        // R2-002/R3-001).
+        if embeddings.len() != texts.len() {
+            return Err(RetrievalError::EmbedderFailed(format!(
+                "the embed provider returned a cardinality mismatch: expected {} vectors, got {}",
+                texts.len(),
+                embeddings.len()
+            )));
+        }
         Ok(embeddings
             .into_iter()
             .map(|embedding| embedding.values().to_vec())
@@ -124,16 +135,30 @@ impl Reranker for LoopbackRerankerAdapter {
 /// invented vectors, no stale vectors after a record edit, and no new engine.
 /// A record that is purged or carries no content contributes no vector (the
 /// engine simply scores it through the lexical path).
-#[derive(Debug, Clone)]
+///
+/// The embedder is the retrieval crate's [`Embedder`] port, not a concrete
+/// provider, so the source embeds through the same seam the query side uses
+/// and a cardinality mismatch is observable (usage-telemetry F3
+/// R2-002/R3-001).
+#[derive(Clone)]
 pub struct LiveEmbeddingSource {
     store: Arc<Store>,
-    embedder: Arc<LoopbackProvider>,
+    embedder: Arc<dyn Embedder>,
+}
+
+impl std::fmt::Debug for LiveEmbeddingSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveEmbeddingSource")
+            .field("embedder", &self.embedder.name())
+            .finish_non_exhaustive()
+    }
 }
 
 impl LiveEmbeddingSource {
-    /// Builds the read-path source over the canonical store and provider.
+    /// Builds the read-path source over the canonical store and the embedder
+    /// port it embeds through.
     #[must_use]
-    pub fn new(store: Arc<Store>, embedder: Arc<LoopbackProvider>) -> Self {
+    pub fn new(store: Arc<Store>, embedder: Arc<dyn Embedder>) -> Self {
         Self { store, embedder }
     }
 }
@@ -156,19 +181,25 @@ impl VectorSource for LiveEmbeddingSource {
             return Ok(Vec::new());
         }
         let texts: Vec<String> = rows.iter().map(|(_, content)| content.clone()).collect();
-        let embeddings = self
-            .embedder
-            .embed(&AiEmbedRequest::new(&texts, AiEmbedRole::Document))
-            .map_err(|error| RetrievalError::EmbedderFailed(error.to_string()))?;
+        let embeddings = self.embedder.embed(&texts, EmbedRole::Document)?;
+        // One vector per row, aligned by position: a cardinality mismatch
+        // refuses loudly as the typed embed failure instead of silently
+        // dropping the trailing vectors (usage-telemetry F3
+        // R2-002/R3-001).
+        if embeddings.len() != texts.len() {
+            return Err(RetrievalError::EmbedderFailed(format!(
+                "the embed provider returned a cardinality mismatch: expected {} vectors, got {}",
+                texts.len(),
+                embeddings.len()
+            )));
+        }
         let mut entries = Vec::with_capacity(rows.len());
         for ((id, _), embedding) in rows.into_iter().zip(embeddings) {
-            entries.push(
-                VectorEntry::new(id, embedding.values().to_vec()).map_err(|_| {
-                    RetrievalError::VectorFailed(
-                        "the provider returned an invalid embedding vector".to_string(),
-                    )
-                })?,
-            );
+            entries.push(VectorEntry::new(id, embedding).map_err(|_| {
+                RetrievalError::VectorFailed(
+                    "the provider returned an invalid embedding vector".to_string(),
+                )
+            })?);
         }
         Ok(entries)
     }
@@ -205,6 +236,7 @@ pub fn compose_retrieval_providers(
         return RetrievalProviders::keyword_only(store);
     };
     let provider = Arc::new(provider);
+    let embedder: Arc<dyn Embedder> = Arc::new(LoopbackEmbedderAdapter::new(Arc::clone(&provider)));
     let rerank_configured = settings
         .rerank_base_url
         .as_deref()
@@ -225,13 +257,11 @@ pub fn compose_retrieval_providers(
     };
     RetrievalProviders {
         records: Arc::new(StoreRecordProvider::new(Arc::clone(&store))),
-        embedder: Some(
-            Arc::new(LoopbackEmbedderAdapter::new(Arc::clone(&provider))) as Arc<dyn Embedder>,
-        ),
+        embedder: Some(Arc::clone(&embedder)),
         reranker,
         vectors: Some(Arc::new(LiveEmbeddingSource::new(
             Arc::clone(&store),
-            Arc::clone(&provider),
+            Arc::clone(&embedder),
         )) as Arc<dyn VectorSource>),
         graph: None,
         capabilities: Capabilities {

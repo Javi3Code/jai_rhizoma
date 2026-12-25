@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use rhizoma_observability::{LedgerSnapshot, ObservabilityDoctorReport, RecordOutcome};
 
@@ -32,8 +32,11 @@ zero; no I/O, clock or randomness is involved and no record content ever \
 enters the panel";
 
 /// Where a health section's numbers come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// The serialized names have one source: [`HealthSource::as_str`]. The
+/// [`Serialize`] impl writes `as_str`, so the two can never drift
+/// (usage-telemetry T5 R2-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HealthSource {
     /// The durable usage ledger snapshot.
     UsageLedger,
@@ -46,7 +49,8 @@ pub enum HealthSource {
 }
 
 impl HealthSource {
-    /// Closed serialized source name.
+    /// Closed serialized source name: the one source of the names, written
+    /// verbatim by the [`Serialize`] impl below.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::UsageLedger => "usage_ledger",
@@ -54,6 +58,12 @@ impl HealthSource {
             Self::GaiaCaretaker => "gaia_caretaker",
             Self::DoctorReport => "doctor_report",
         }
+    }
+}
+
+impl Serialize for HealthSource {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -78,6 +88,16 @@ pub struct MemoryHealthCounts {
 /// surfaces (`GaiaService::status` / `metrics`): the six audit metrics, the
 /// persisted counters, the last run summary and the quarantine readout. Every
 /// field is a value the caretaker already computes.
+///
+/// Precedence over the persisted counters (usage-telemetry T5 R2-002): the
+/// panel's `expired` and `pending` come from the live `quarantine` readout,
+/// not from the persisted `counters.expired` / `counters.quarantined`. The
+/// persisted counters are lifetime running totals that survive across runs
+/// and quarantine cycles, while the panel reports the current state of the
+/// quarantine — the readout is the authoritative source for the present
+/// state. From the persisted counters the panel takes only the
+/// `actions_taken` fallback (the lifetime cure-action count while no run
+/// summary exists).
 #[derive(Debug, Clone, Copy)]
 pub struct GaiaHealthInput<'a> {
     /// The six running audit metrics.
@@ -238,6 +258,9 @@ fn gaia_health(input: GaiaHealthInput<'_>) -> GaiaHealth {
         .last_run
         .map(|run| run.actions as u64)
         .unwrap_or(input.counters.cure_actions);
+    // The live quarantine readout wins over the persisted counters: the
+    // panel reports the current state, the counters are lifetime totals
+    // (usage-telemetry T5 R2-002; see [`GaiaHealthInput`]).
     let expired = input.quarantine.expired as u64;
     let records = input.quarantine.records as u64;
     GaiaHealth {
