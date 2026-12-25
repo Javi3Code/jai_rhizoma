@@ -1786,9 +1786,57 @@ fn concurrent_acquires_cannot_both_win_the_lock() {
         }));
     }
     for handle in handles {
-        handle.join().expect("thread joins");
+        handle.join().expect("threads join");
     }
     assert_eq!(winners.load(Ordering::SeqCst), 1, "exactly one run wins");
+}
+
+#[test]
+fn concurrent_reclaims_of_a_stale_lock_cannot_both_win() {
+    let state_dir = tempfile::tempdir().expect("temp dir");
+    let path = state_dir.path().join("gaia-state");
+    let layout = GaiaLayout::new(&path.display().to_string());
+    let config = enabled_config(&path);
+    for round in 0..128 {
+        write_lock(
+            &path,
+            &LockPayload {
+                pid: 999_999,
+                started_at: NOW_MS,
+                ttl: 300,
+            },
+        );
+        let winners = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(8));
+        let attempted = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let layout = layout.clone();
+            let config = config.clone();
+            let start = Arc::clone(&start);
+            let attempted = Arc::clone(&attempted);
+            let winners = Arc::clone(&winners);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let token = acquire_lock(&layout, &config, NOW_MS).ok();
+                // The winner keeps the lock until every contender has tried,
+                // so a later acquire can never be a legitimate sequential win.
+                attempted.wait();
+                if token.is_some() {
+                    winners.fetch_add(1, Ordering::SeqCst);
+                }
+                drop(token);
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("threads join");
+        }
+        assert_eq!(
+            winners.load(Ordering::SeqCst),
+            1,
+            "round {round}: exactly one run wins the stale lock reclaim"
+        );
+    }
 }
 
 // --- ephemeral scratch ------------------------------------------------------------

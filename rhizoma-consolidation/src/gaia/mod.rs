@@ -28,9 +28,9 @@
 //! equal input and an equal clock produce byte-identical state.
 //!
 //! **State directory.** `state.json` (versioned checkpoint), `run.lock`
-//! (atomic `O_CREAT|O_EXCL` mode-0600 single-flight lock with PID/TTL stale
-//! reclaim), `ephemeral/<run_id>/` (per-run scratch, cleaned at run end and
-//! TTL-pruned after a crash), `trace.jsonl` plus rotated segments bounded by
+//! (atomic exclusive mode-0600 single-flight lock with staged publish and
+//! PID/TTL stale reclaim), `ephemeral/<run_id>/` (per-run scratch, cleaned at
+//! run end and TTL-pruned after a crash), `trace.jsonl` plus rotated segments bounded by
 //! `trace_segments` / `max_trace_bytes` with the oldest segment compacted into
 //! the bounded `trace-summary.json`, `quarantine/` records
 //! `{key, content, reason, created_at, expires_at, ...}` bounded by
