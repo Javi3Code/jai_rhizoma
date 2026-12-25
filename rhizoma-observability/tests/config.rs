@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rhizoma_observability::{
-    truncate_utf8, Event, EventSink, InMemorySink, Level, NoopSink, ObservabilityConfig,
-    ObservabilityError, Observer, ObserverHandle, DEFAULT_MAX_FIELD_BYTES,
-    DEFAULT_MAX_MESSAGE_BYTES, MAX_BOUND_BYTES, REDACTED,
+    DEFAULT_MAX_FIELD_BYTES, DEFAULT_MAX_MESSAGE_BYTES, Event, EventSink, InMemorySink, Level,
+    MAX_BOUND_BYTES, NoopSink, ObservabilityConfig, ObservabilityError, Observer, ObserverHandle,
+    REDACTED, truncate_utf8,
 };
 
 #[test]
@@ -191,7 +191,11 @@ fn observer_handle_dispatches_redacted_bounded_events() {
     assert_eq!(delivered.level(), Level::Error);
     assert_eq!(delivered.target(), "rhizoma::test");
     assert_eq!(delivered.timestamp_ms(), 77);
-    assert!(delivered.message().len() <= 32, "message: {}", delivered.message());
+    assert!(
+        delivered.message().len() <= 32,
+        "message: {}",
+        delivered.message()
+    );
     assert!(delivered.message().starts_with("Bearer [REDACTED]"));
     assert!(!delivered.message().contains("abcdefghijklmnop"));
     assert_eq!(delivered.fields()["password"], REDACTED);
@@ -222,17 +226,23 @@ fn observer_handle_sanitize_truncates_utf8_safely() {
 #[test]
 fn observer_handle_works_through_observer_trait_object() {
     let sink = Arc::new(InMemorySink::new(2));
-    let handle = ObserverHandle::new(ObservabilityConfig::default(), sink.clone())
-        .expect("valid config");
+    let handle =
+        ObserverHandle::new(ObservabilityConfig::default(), sink.clone()).expect("valid config");
     let observer: &dyn Observer = &handle;
-    let event = Event::new(Level::Info, "rhizoma::test", "token=abc123", BTreeMap::new(), 5);
+    let event = Event::new(
+        Level::Info,
+        "rhizoma::test",
+        "token=abc123",
+        BTreeMap::new(),
+        5,
+    );
     observer.record(&event);
     let events = sink.events();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].message(), format!("token={REDACTED}"));
 
-    let owned = ObserverHandle::from_sink(ObservabilityConfig::default(), NoopSink)
-        .expect("valid config");
+    let owned =
+        ObserverHandle::from_sink(ObservabilityConfig::default(), NoopSink).expect("valid config");
     Observer::record(&owned, &event);
 }
 

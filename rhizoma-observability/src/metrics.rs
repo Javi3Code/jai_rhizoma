@@ -152,7 +152,9 @@ impl MetricsRegistry {
                     state.dropped += 1;
                     return false;
                 }
-                state.slots.insert(name.to_string(), MetricSlot::Count(delta));
+                state
+                    .slots
+                    .insert(name.to_string(), MetricSlot::Count(delta));
                 true
             }
         }
@@ -175,7 +177,9 @@ impl MetricsRegistry {
                 false
             }
             Some(MetricSlot::Digest(_)) => {
-                state.slots.insert(name.to_string(), MetricSlot::Digest(digest));
+                state
+                    .slots
+                    .insert(name.to_string(), MetricSlot::Digest(digest));
                 true
             }
             None => {
@@ -183,7 +187,9 @@ impl MetricsRegistry {
                     state.dropped += 1;
                     return false;
                 }
-                state.slots.insert(name.to_string(), MetricSlot::Digest(digest));
+                state
+                    .slots
+                    .insert(name.to_string(), MetricSlot::Digest(digest));
                 true
             }
         }

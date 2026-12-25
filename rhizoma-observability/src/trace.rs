@@ -255,8 +255,7 @@ impl RetrievalTrace {
     /// never retained and invalid names are ignored.
     pub fn digest(&mut self, name: &str, data: &str) -> &mut Self {
         if is_valid_name(name) && self.digests.len() < MAX_TRACE_ENTRIES {
-            self.digests
-                .insert(name.to_string(), digest_hex(data));
+            self.digests.insert(name.to_string(), digest_hex(data));
         }
         self
     }

@@ -5,9 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;
 
-use rhizoma_observability::{
-    DEFAULT_MAX_METRICS, METRICS_SCHEMA_ID, MetricsRegistry, digest_hex,
-};
+use rhizoma_observability::{DEFAULT_MAX_METRICS, METRICS_SCHEMA_ID, MetricsRegistry, digest_hex};
 
 #[test]
 fn default_registry_is_bounded_and_local_only() {
@@ -82,8 +80,14 @@ fn capacity_is_enforced_and_dropped_is_reported() {
     assert!(registry.record_digest("second", "payload"));
     assert_eq!(registry.len(), 2);
 
-    assert!(!registry.increment("third", 1), "a new key past the cap is dropped");
-    assert!(!registry.record_digest("fourth", "payload"), "a new digest past the cap is dropped");
+    assert!(
+        !registry.increment("third", 1),
+        "a new key past the cap is dropped"
+    );
+    assert!(
+        !registry.record_digest("fourth", "payload"),
+        "a new digest past the cap is dropped"
+    );
     assert_eq!(registry.len(), 2);
     assert_eq!(registry.dropped(), 2);
 
@@ -123,7 +127,10 @@ fn invalid_metric_names_are_refused_without_storing_content() {
         &"x".repeat(97),
     ] {
         assert!(!registry.increment(invalid, 1), "increment {invalid:?}");
-        assert!(!registry.record_digest(invalid, "payload"), "digest {invalid:?}");
+        assert!(
+            !registry.record_digest(invalid, "payload"),
+            "digest {invalid:?}"
+        );
     }
     assert!(registry.is_empty());
     let rendered = serde_json::to_string(&registry.export()).expect("export serializes");

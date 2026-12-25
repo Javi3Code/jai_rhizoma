@@ -17,7 +17,12 @@ fn trace_artifact_carries_ids_scores_latency_counts_and_digests_only() {
     let mut trace = RetrievalTrace::new("deployment runbook", false, false);
     assert_eq!(trace.schema(), TRACE_SCHEMA_ID);
     assert_eq!(trace.query_digest().len(), 16);
-    assert!(trace.query_digest().chars().all(|ch| ch.is_ascii_hexdigit()));
+    assert!(
+        trace
+            .query_digest()
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit())
+    );
     assert!(!trace.has_vectors());
     assert_eq!(trace.disclosure(), KEYWORD_ONLY_DISCLOSURE);
 
@@ -87,7 +92,10 @@ fn trace_never_contains_query_text_or_record_content() {
     assert!(!rendered.contains("SECRETRECORDCONTENT"));
     assert!(!rendered.contains("deployment"));
     for forbidden_key in ["\"content\"", "\"title\"", "\"message\"", "\"query\""] {
-        assert!(!rendered.contains(forbidden_key), "trace has no {forbidden_key} key");
+        assert!(
+            !rendered.contains(forbidden_key),
+            "trace has no {forbidden_key} key"
+        );
     }
     assert!(rendered.contains("rec-a"));
 }
@@ -140,7 +148,10 @@ fn ids_are_bounded_and_non_finite_numbers_are_clamped() {
     assert_eq!(ranking.latency_ms(), 0.0);
     let rendered = serde_json::to_string(&trace).expect("trace serializes");
     assert!(!rendered.contains("NaN"), "no NaN reaches JSON: {rendered}");
-    assert!(!rendered.contains("inf"), "no infinity reaches JSON: {rendered}");
+    assert!(
+        !rendered.contains("inf"),
+        "no infinity reaches JSON: {rendered}"
+    );
 }
 
 #[test]

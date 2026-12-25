@@ -1,9 +1,7 @@
 //! Observability doctor diagnostics (FASE 8): local-only, export-disabled and
 //! redaction-by-construction checks with no content and no secrets.
 
-use rhizoma_observability::{
-    DOCTOR_SCHEMA_ID, ObservabilityConfig, ObservabilityDoctorReport,
-};
+use rhizoma_observability::{DOCTOR_SCHEMA_ID, ObservabilityConfig, ObservabilityDoctorReport};
 
 #[test]
 fn default_config_doctor_report_is_ok_and_local_only() {
@@ -105,8 +103,17 @@ fn doctor_report_serializes_without_content_or_secret_fields() {
     assert_eq!(json["checks"].as_array().map(Vec::len), Some(7));
 
     let rendered = serde_json::to_string(&report).expect("doctor report serializes");
-    for forbidden in ["\"content\"", "\"title\"", "\"token\"", "\"password\"", "\"secret\""] {
-        assert!(!rendered.contains(forbidden), "doctor report has no {forbidden} key");
+    for forbidden in [
+        "\"content\"",
+        "\"title\"",
+        "\"token\"",
+        "\"password\"",
+        "\"secret\"",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "doctor report has no {forbidden} key"
+        );
     }
     assert!(report.disclosure.contains("no record content"));
     assert!(report.disclosure.contains("exporter"));

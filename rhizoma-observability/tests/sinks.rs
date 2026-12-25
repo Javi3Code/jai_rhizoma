@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 
 use rhizoma_observability::{
-    Event, EventSink, InMemorySink, Level, NoopSink, TracingSink, DEFAULT_IN_MEMORY_CAPACITY,
+    DEFAULT_IN_MEMORY_CAPACITY, Event, EventSink, InMemorySink, Level, NoopSink, TracingSink,
 };
 
 fn event(timestamp_ms: u64) -> Event {

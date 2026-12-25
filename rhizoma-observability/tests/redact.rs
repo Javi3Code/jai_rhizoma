@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use rhizoma_observability::redact::{is_sensitive_key, redact, redact_fields};
-use rhizoma_observability::{RedactionPolicy, REDACTED};
+use rhizoma_observability::{REDACTED, RedactionPolicy};
 
 fn policy() -> RedactionPolicy {
     RedactionPolicy
@@ -48,10 +48,7 @@ fn redacts_env_like_pairs() {
         ("client_secret=abc123", "abc123"),
         ("auth_token=tok_abcdef123456", "tok_abcdef123456"),
         ("Authorization=BearerValue123", "BearerValue123"),
-        (
-            "AUTH_TOKEN=Bearer abcdef123456",
-            "abcdef123456",
-        ),
+        ("AUTH_TOKEN=Bearer abcdef123456", "abcdef123456"),
     ] {
         let out = policy().redact(input);
         assert!(!out.contains(secret), "leaked {secret} in {out}");
@@ -102,10 +99,7 @@ fn redacts_sensitive_field_names_regardless_of_shape() {
         ("nested_auth_token".to_string(), "short".to_string()),
         ("count".to_string(), "5".to_string()),
         ("note".to_string(), "hello world".to_string()),
-        (
-            "leaked".to_string(),
-            "sk-live-abcdefgh12345678".to_string(),
-        ),
+        ("leaked".to_string(), "sk-live-abcdefgh12345678".to_string()),
     ]);
 
     let redacted = policy().redact_fields(&fields);
