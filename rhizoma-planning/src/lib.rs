@@ -1,5 +1,6 @@
-//! `rhizoma-planning` — the opt-in planning and optimization engine (T1
-//! skeleton + T2 typed plan model).
+//! `rhizoma-planning` — the opt-in planning and optimization engine
+//! (T1–T5: skeleton, typed plan model, memory→problem bridge, solver floor
+//! and the experience-informed persistence loop).
 //!
 //! Spec: `odd/tasks/planning.md` — S1 (a separate engine that consumes Rhizoma
 //! memory as its source of knowledge, never another internal memory engine),
@@ -41,8 +42,13 @@
 //! the `Precedes` ordering edges and the importance/feedback weight signals
 //! into a validated [`PlanningProblem`], with typed refusals (duplicate task
 //! id, unknown ordering task, malformed window) and `now` injected as data.
-//! The solver trait (T4) and persistence through the memory boundary (T5) are
-//! later tasks.
+//! The solver trait (T4) and persistence through the memory boundary (T5)
+//! are implemented; their scopes are described below.
+//!
+//! **Scope of T4.** The [`Solver`] trait and the deterministic greedy floor
+//! ([`GreedyFloor`]): the floor always answers and reports degradation
+//! instead of erroring, with the seed injected as data and no system
+//! randomness.
 //!
 //! **Scope of T5.** The experience loop closes through the memory boundary:
 //! [`ledger::PlanLedger`] is the port where a host plugs storage for `Plan`

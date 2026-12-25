@@ -15,7 +15,7 @@ use rhizoma_memory::prospective::{Intention, IntentionDraft, IntentionStatus, Tr
 use rhizoma_planning::bridge::{MemorySurface, OrderingEdge, build_problem};
 use rhizoma_planning::error::PlanningError;
 
-/// Injected reference instant (data, never a clock): 2025-06-15T12:26:40Z.
+/// Injected reference instant (data, never a clock): 2025-06-15T13:26:40Z.
 const NOW_MILLIS: i64 = 1_749_994_000_000;
 
 fn timestamp(millis: i64) -> Timestamp {

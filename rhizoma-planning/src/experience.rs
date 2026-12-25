@@ -18,6 +18,11 @@
 //! - a **failed** outcome subtracts [`OUTCOME_ADJUSTMENT`] — failure lowers
 //!   the weight of the tasks it exercised.
 //!
+//! The history read is fallible (T5b): a storage failure propagates as
+//! [`PlanningError::StorageFailure`](crate::error::PlanningError::StorageFailure)
+//! instead of the loop silently omitting weight adjustments — a host never
+//! believes it has no experience when the ledger is merely unreadable.
+//!
 //! The adjustments are carried into the next problem through the bridge's
 //! weight inputs: a host feeds them as
 //! [`ImportanceInputs::with_feedback_boost`](rhizoma_intelligence::importance::ImportanceInputs::with_feedback_boost)
@@ -28,6 +33,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::error::PlanningResult;
 use crate::ledger::PlanLedger;
 
 /// The weight adjustment one recorded outcome applies to each plan step:
@@ -42,10 +48,17 @@ pub const OUTCOME_ADJUSTMENT: f64 = 0.25;
 /// (each clamped to `[-1, 1]` later, by the importance scorer). Plans without
 /// a recorded outcome contribute nothing — experience only arrives once the
 /// real result is recorded.
+///
+/// # Errors
+///
+/// Returns [`PlanningError::StorageFailure`](crate::error::PlanningError::StorageFailure)
+/// when the ledger's history read fails (T5b): the storage failure
+/// propagates through the port instead of the loop silently omitting weight
+/// adjustments.
 #[must_use = "the adjustments are the point of the loop; do not drop them"]
-pub fn experience_signals(ledger: &dyn PlanLedger) -> BTreeMap<String, f64> {
+pub fn experience_signals(ledger: &dyn PlanLedger) -> PlanningResult<BTreeMap<String, f64>> {
     let mut adjustments: BTreeMap<String, f64> = BTreeMap::new();
-    for entry in ledger.entries() {
+    for entry in ledger.entries()? {
         let Some(outcome) = entry.outcome else {
             continue;
         };
@@ -58,5 +71,5 @@ pub fn experience_signals(ledger: &dyn PlanLedger) -> BTreeMap<String, f64> {
             *adjustments.entry(step.id.clone()).or_insert(0.0) += delta;
         }
     }
-    adjustments
+    Ok(adjustments)
 }

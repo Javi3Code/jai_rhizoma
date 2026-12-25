@@ -18,6 +18,12 @@
 //! - [`PlanningError::InvalidOutcome`] when an outcome carries a non-finite
 //!   or negative observed cost.
 //!
+//! **Reads are fallible** (T5b): every port method returns
+//! [`PlanningResult`](crate::error::PlanningResult), so a host adapter over
+//! real storage can propagate a transient storage failure
+//! ([`PlanningError::StorageFailure`]) through the port instead of the
+//! experience loop silently omitting weight adjustments.
+//!
 //! **One outcome per plan.** [`PlanLedger::record_outcome`] replaces any
 //! earlier outcome for the same plan: the latest real result wins, and
 //! re-recording a plan restarts its cycle (the old outcome belonged to the
@@ -44,8 +50,11 @@ pub struct LedgerEntry {
 /// through the memory boundary.
 ///
 /// The host implements this trait over its storage (a database, a file, a
-/// remote service); the crate itself never performs the I/O. Reads return
-/// `Option` — an absent record is not an error — while writes refuse loudly
+/// remote service); the crate itself never performs the I/O. Every method
+/// returns [`PlanningResult`](crate::error::PlanningResult): a read returns
+/// `Option` — an absent record is not an error — but a storage failure is,
+/// and the adapter propagates it as [`PlanningError::StorageFailure`]
+/// instead of the caller silently missing records. Writes refuse loudly
 /// with typed errors and change nothing when they refuse.
 pub trait PlanLedger: Send + Sync {
     /// Records a plan. The plan is validated first (the full plan-model
@@ -80,7 +89,14 @@ pub trait PlanLedger: Send + Sync {
     fn get_outcome(&self, plan_id: &PlanId) -> PlanningResult<Option<PlanOutcome>>;
 
     /// Every recorded entry, deterministically ordered by plan id ascending.
-    fn entries(&self) -> Vec<LedgerEntry>;
+    /// An empty history is not an error — it is an empty `Vec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlanningError::StorageFailure`] when the adapter's storage
+    /// fails (T5b): the failure propagates through the port instead of the
+    /// caller silently omitting records from the experience loop.
+    fn entries(&self) -> PlanningResult<Vec<LedgerEntry>>;
 }
 
 /// The deterministic in-memory ledger adapter for tests (T5).
@@ -155,7 +171,7 @@ impl PlanLedger for InMemoryLedger {
             .and_then(|entry| entry.outcome.clone()))
     }
 
-    fn entries(&self) -> Vec<LedgerEntry> {
-        self.lock().values().cloned().collect()
+    fn entries(&self) -> PlanningResult<Vec<LedgerEntry>> {
+        Ok(self.lock().values().cloned().collect())
     }
 }
