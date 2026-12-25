@@ -90,9 +90,7 @@ fn http(port: u16, request: &str) -> (u16, String) {
 fn get(port: u16, path: &str) -> (u16, String) {
     http(
         port,
-        &format!(
-            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        ),
+        &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     )
 }
 
@@ -156,7 +154,9 @@ fn studio_admin_token_is_printed_to_the_local_console_only() {
         .expect("admin mode prints the session token to the local console");
     assert!(token.len() >= 20, "a random per-session token: {token:?}");
     assert!(
-        studio.console.starts_with("admin mode: ON -- session token: "),
+        studio
+            .console
+            .starts_with("admin mode: ON -- session token: "),
         "the token line rides on the local console: {:?}",
         studio.console
     );
@@ -166,7 +166,12 @@ fn studio_admin_token_is_printed_to_the_local_console_only() {
     );
 
     // No GET endpoint re-serves the token.
-    for path in ["/api/config", "/api/system", "/api/stats", "/api/gaia/status"] {
+    for path in [
+        "/api/config",
+        "/api/system",
+        "/api/stats",
+        "/api/gaia/status",
+    ] {
         let (status, body) = get(studio.port, path);
         assert_eq!(status, 200, "{path}: {body}");
         assert!(
@@ -206,7 +211,15 @@ fn studio_refuses_a_non_loopback_host_before_a_socket_exists() {
     assert!(stderr.contains("loopback only"), "{stderr}");
     let run = rhiz_run(
         &sandbox,
-        &["studio", "--port", "0", "--host", "evil.example.com", "--db", &store],
+        &[
+            "studio",
+            "--port",
+            "0",
+            "--host",
+            "evil.example.com",
+            "--db",
+            &store,
+        ],
     );
     let stderr = run.expect_usage();
     assert!(stderr.contains("loopback only"), "{stderr}");

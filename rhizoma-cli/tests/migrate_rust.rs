@@ -105,13 +105,7 @@ fn import_runs_the_mandatory_backup_bundle_verify_report_and_idempotent_rerun() 
     let source = seed_export(&sandbox);
     let store = sandbox.path("rhizoma2/store.sqlite3");
     let store_str = store.to_str().expect("utf-8 path");
-    let args = [
-        "migrate-rust",
-        "--from",
-        &source,
-        "--store",
-        store_str,
-    ];
+    let args = ["migrate-rust", "--from", &source, "--store", store_str];
     let run = rhiz_run(&sandbox, &args);
     let report = run.expect_ok();
     assert_eq!(report["command"], "migrate-rust");
@@ -130,10 +124,9 @@ fn import_runs_the_mandatory_backup_bundle_verify_report_and_idempotent_rerun() 
     assert!(bundle.is_dir(), "backup bundle dir: {}", bundle.display());
     assert!(bundle.join("store.sqlite3").is_file());
     assert!(bundle.join("manifest.json").is_file());
-    let manifest: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(bundle.join("manifest.json")).expect("manifest"),
-    )
-    .expect("manifest JSON");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bundle.join("manifest.json")).expect("manifest"))
+            .expect("manifest JSON");
     assert_eq!(manifest["run_id"], report["run_id"]);
     assert_eq!(manifest["backup_file"], "store.sqlite3");
     assert_eq!(manifest["sources"].as_array().map(Vec::len), Some(1));
@@ -144,7 +137,10 @@ fn import_runs_the_mandatory_backup_bundle_verify_report_and_idempotent_rerun() 
 
     // The new store holds exactly the kept records and verifies clean.
     let reopened = Store::open(&store, StoreConfig::default()).expect("reopen");
-    assert_eq!(reopened.list(&RecordQuery::default()).expect("list").len(), 2);
+    assert_eq!(
+        reopened.list(&RecordQuery::default()).expect("list").len(),
+        2
+    );
     assert!(reopened.verify().expect("verify").is_clean());
     assert_eq!(reopened.import_runs().expect("runs").len(), 1);
 
@@ -154,7 +150,10 @@ fn import_runs_the_mandatory_backup_bundle_verify_report_and_idempotent_rerun() 
     assert_eq!(again["run_id"], report["run_id"]);
     assert_eq!(again["pending"], 0);
     let reopened = Store::open(&store, StoreConfig::default()).expect("reopen");
-    assert_eq!(reopened.list(&RecordQuery::default()).expect("list").len(), 2);
+    assert_eq!(
+        reopened.list(&RecordQuery::default()).expect("list").len(),
+        2
+    );
     assert_eq!(reopened.import_runs().expect("runs").len(), 1);
 
     // A verify stage report is clean; the report stage returns the stored run.
@@ -179,13 +178,17 @@ fn import_runs_the_mandatory_backup_bundle_verify_report_and_idempotent_rerun() 
 fn default_store_is_the_new_rhizoma2_directory_and_no_backup_is_an_explicit_override() {
     let sandbox = Sandbox::new("migrate-rust-default");
     let source = seed_export(&sandbox);
-    let run = rhiz_run(&sandbox, &["migrate-rust", "--from", &source, "--no-backup"]);
+    let run = rhiz_run(
+        &sandbox,
+        &["migrate-rust", "--from", &source, "--no-backup"],
+    );
     let report = run.expect_ok();
-    let expected = sandbox
-        .home
-        .join(".local/share/rhizoma2/store.sqlite3");
+    let expected = sandbox.home.join(".local/share/rhizoma2/store.sqlite3");
     assert_eq!(report["store"], expected.display().to_string());
-    assert!(expected.is_file(), "the default Rust store lives in rhizoma2");
+    assert!(
+        expected.is_file(),
+        "the default Rust store lives in rhizoma2"
+    );
     assert_eq!(report["backup_path"], serde_json::Value::Null);
     assert_eq!(report["backup_bundle"], serde_json::Value::Null);
     assert!(
@@ -271,7 +274,10 @@ fn backup_stage_and_restore_rehearsal_into_a_fresh_store() {
     let fresh_store = Store::open(&fresh, StoreConfig::default()).expect("open fresh");
     assert!(fresh_store.verify().expect("verify fresh").is_clean());
     assert_eq!(
-        fresh_store.list(&RecordQuery::default()).expect("list").len(),
+        fresh_store
+            .list(&RecordQuery::default())
+            .expect("list")
+            .len(),
         2
     );
 }
