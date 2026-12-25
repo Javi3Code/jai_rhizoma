@@ -12,6 +12,9 @@ libfuzzer-sys = "0.4"
 rhizoma-storage = { path = "../rhizoma-storage" }
 rhizoma-domain = { path = "../rhizoma-domain" }
 rhizoma-extensions = { path = "../rhizoma-extensions", features = ["sandbox"] }
+rhizoma-sync = { path = "../rhizoma-sync" }
+rhizoma-server = { path = "../rhizoma-server" }
+serde_json = "1.0.157"
 tempfile = "3.27"
 
 [[bin]]
@@ -31,6 +34,27 @@ bench = false
 [[bin]]
 name = "extension_wasm_payload"
 path = "fuzz_targets/extension_wasm_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_oplog_payload"
+path = "fuzz_targets/sync_oplog_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sync_merge_apply"
+path = "fuzz_targets/sync_merge_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_envelope"
+path = "fuzz_targets/agent_envelope.rs"
 test = false
 doc = false
 bench = false
