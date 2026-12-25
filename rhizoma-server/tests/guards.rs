@@ -9,9 +9,8 @@ use std::net::TcpStream;
 use common::{ADMIN_TOKEN, AGENT, CREATED_MS, Harness, episodic};
 use rhizoma_domain::{RecordQuery, Scope};
 use rhizoma_server::{
-    ADMIN_TOKEN_HEADER, GAIA_UNAVAILABLE_ADMIN_ERROR, LOOPBACK_CLIENT_ERROR,
-    MAX_ADMIN_BODY_BYTES, READ_ONLY_REFUSAL_MESSAGE, Server, ServerConfig, ServerError,
-    validate_host,
+    ADMIN_TOKEN_HEADER, GAIA_UNAVAILABLE_ADMIN_ERROR, LOOPBACK_CLIENT_ERROR, MAX_ADMIN_BODY_BYTES,
+    READ_ONLY_REFUSAL_MESSAGE, Server, ServerConfig, ServerError, validate_host,
 };
 
 fn stored_rows(harness: &Harness) -> usize {
@@ -31,12 +30,20 @@ fn loopback_host_and_origin_gate_refuses_non_loopback_requests() {
     assert_eq!(response.status, 403);
     assert_eq!(response.error(), LOOPBACK_CLIENT_ERROR);
 
-    let response = harness.request_full("GET", "/api/stats", &[("Origin", "http://evil.example.com")], "");
+    let response = harness.request_full(
+        "GET",
+        "/api/stats",
+        &[("Origin", "http://evil.example.com")],
+        "",
+    );
     assert_eq!(response.status, 403);
     assert_eq!(response.error(), LOOPBACK_CLIENT_ERROR);
 
     let response = harness.request_full("GET", "/api/stats", &[("Host", "127.0.0.2")], "");
-    assert_eq!(response.status, 403, "127.0.0.2 is outside the closed loopback list");
+    assert_eq!(
+        response.status, 403,
+        "127.0.0.2 is outside the closed loopback list"
+    );
 
     // A request without any Host header is refused too (DNS-rebinding defence).
     let response = harness.send_raw("GET /api/stats HTTP/1.1\r\nConnection: close\r\n\r\n");
@@ -52,7 +59,11 @@ fn loopback_host_with_port_and_loopback_origin_are_accepted() {
         let response = harness.request_full("GET", "/api/stats", &[("Host", host)], "");
         assert_eq!(response.status, 200, "host {host}");
     }
-    for origin in ["http://127.0.0.1:8765", "https://localhost", "http://[::1]:1"] {
+    for origin in [
+        "http://127.0.0.1:8765",
+        "https://localhost",
+        "http://[::1]:1",
+    ] {
         let response = harness.request_full(
             "GET",
             "/api/stats",
@@ -104,7 +115,11 @@ fn read_only_default_refuses_every_write_method_before_routing() {
         }
     }
 
-    assert_eq!(stored_rows(&harness), 0, "no refused write reached the store");
+    assert_eq!(
+        stored_rows(&harness),
+        0,
+        "no refused write reached the store"
+    );
 }
 
 #[test]
@@ -132,7 +147,11 @@ fn admin_mode_requires_the_per_session_token() {
     assert_eq!(response.status, 403);
     assert!(response.error().contains(ADMIN_TOKEN_HEADER));
 
-    assert_eq!(stored_rows(&harness), 0, "refused writes never touch the store");
+    assert_eq!(
+        stored_rows(&harness),
+        0,
+        "refused writes never touch the store"
+    );
 }
 
 #[test]
@@ -143,7 +162,11 @@ fn admin_mode_allowlist_refuses_other_routes_and_other_methods() {
     // A valid token on a route outside the allowlist is refused, allowlist named.
     let response = harness.request_full("POST", "/api/episodes", &headers, "{}");
     assert_eq!(response.status, 403);
-    assert!(response.error().contains("not an allowlisted admin mutation"));
+    assert!(
+        response
+            .error()
+            .contains("not an allowlisted admin mutation")
+    );
     assert!(response.error().contains("/api/admin/gaia/apply"));
     assert!(response.error().contains("/api/admin/gaia/restore"));
 
@@ -197,7 +220,11 @@ fn admin_gaia_preview_validates_op_and_reports_unavailable() {
     assert_eq!(payload["op"], "cure");
     assert_eq!(payload["preview"], true);
     assert_eq!(payload["store_mutated"], false);
-    assert!(payload["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+    assert!(
+        payload["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
 }
 
 #[test]
@@ -330,17 +357,25 @@ fn admin_token_never_leaks_in_get_responses() {
             !response.body.contains(&token),
             "the admin token leaked through {path}"
         );
-        assert!(!response.body.contains("RHIZOMA_"), "env names leaked through {path}");
+        assert!(
+            !response.body.contains("RHIZOMA_"),
+            "env names leaked through {path}"
+        );
     }
 
     let system = harness.get("/api/system").json();
     assert_eq!(system["admin"]["enabled"], true);
     assert_eq!(system["admin"]["token_header"], ADMIN_TOKEN_HEADER);
-    assert!(system["admin"]["mutation_routes"]
-        .as_array()
-        .is_some_and(|routes| routes.iter().any(|route| route == "/api/admin/gaia/apply")));
+    assert!(
+        system["admin"]["mutation_routes"]
+            .as_array()
+            .is_some_and(|routes| routes.iter().any(|route| route == "/api/admin/gaia/apply"))
+    );
     assert_eq!(system["server"]["read_only"], false);
-    assert_eq!(system["server"]["methods"], serde_json::json!(["GET", "POST"]));
+    assert_eq!(
+        system["server"]["methods"],
+        serde_json::json!(["GET", "POST"])
+    );
 
     let config = harness.get("/api/config").json();
     assert_eq!(config["admin"]["enabled"], true);
@@ -365,23 +400,28 @@ fn observability_events_are_redacted_by_construction() {
     assert_eq!(response.status, 400);
 
     let events = harness.sink.events();
-    assert!(!events.is_empty(), "requests are recorded through the observer");
+    assert!(
+        !events.is_empty(),
+        "requests are recorded through the observer"
+    );
 
     let token = harness.token().to_string();
     let mut saw_redacted_path = false;
     for event in &events {
         let rendered = serde_json::to_string(event).expect("event serializes");
-        assert!(!rendered.contains(secret), "secret leaked into an event: {rendered}");
+        assert!(
+            !rendered.contains(secret),
+            "secret leaked into an event: {rendered}"
+        );
         assert!(
             !rendered.contains("SUPERSECRETQUERYVALUE"),
             "query string leaked into an event: {rendered}"
         );
-        assert!(!rendered.contains(&token), "admin token leaked into an event");
-        let path = event
-            .fields()
-            .get("path")
-            .map(String::as_str)
-            .unwrap_or("");
+        assert!(
+            !rendered.contains(&token),
+            "admin token leaked into an event"
+        );
+        let path = event.fields().get("path").map(String::as_str).unwrap_or("");
         if path.contains("[REDACTED]") {
             saw_redacted_path = true;
         }
@@ -389,7 +429,10 @@ fn observability_events_are_redacted_by_construction() {
         assert!(event.fields().contains_key("method"));
         assert!(event.fields().contains_key("status"));
     }
-    assert!(saw_redacted_path, "the secret-shaped path was redacted, not dropped");
+    assert!(
+        saw_redacted_path,
+        "the secret-shaped path was redacted, not dropped"
+    );
 }
 
 #[test]
@@ -456,7 +499,11 @@ fn read_only_default_refuses_writes_on_new_observability_and_v1_routes() {
             assert_eq!(response.header("allow"), Some("GET"));
         }
     }
-    assert_eq!(stored_rows(&harness), 0, "no refused write reached the store");
+    assert_eq!(
+        stored_rows(&harness),
+        0,
+        "no refused write reached the store"
+    );
 }
 
 #[test]
@@ -469,8 +516,7 @@ fn non_loopback_host_and_origin_are_refused_on_new_observability_routes() {
         "/api/retrieval-trace?query=deployment",
         "/v1/export/view",
     ] {
-        let response =
-            harness.request_full("GET", path, &[("Host", "evil.example.com")], "");
+        let response = harness.request_full("GET", path, &[("Host", "evil.example.com")], "");
         assert_eq!(response.status, 403, "Host refusal for {path}");
         assert_eq!(response.error(), LOOPBACK_CLIENT_ERROR);
 
@@ -531,19 +577,19 @@ fn admin_mode_refuses_a_bad_token_on_new_routes_before_the_allowlist() {
             format!("admin mode requires the per-session token in the {ADMIN_TOKEN_HEADER} header")
         );
 
-        let response = harness.request_full(
-            "POST",
-            path,
-            &[(ADMIN_TOKEN_HEADER, "wrong-token")],
-            "{}",
-        );
+        let response =
+            harness.request_full("POST", path, &[(ADMIN_TOKEN_HEADER, "wrong-token")], "{}");
         assert_eq!(response.status, 403, "POST {path} with a bad token");
         assert_eq!(
             response.error(),
             format!("admin mode requires the per-session token in the {ADMIN_TOKEN_HEADER} header")
         );
     }
-    assert_eq!(stored_rows(&harness), before, "refused writes never touch the store");
+    assert_eq!(
+        stored_rows(&harness),
+        before,
+        "refused writes never touch the store"
+    );
 }
 
 #[test]
@@ -560,7 +606,10 @@ fn admin_allowlist_refuses_new_observability_routes_even_with_a_valid_token() {
         let response = harness.request_full("POST", path, &headers, "{}");
         assert_eq!(response.status, 403, "POST {path}");
         let error = response.error();
-        assert!(error.contains("not an allowlisted admin mutation"), "{path}: {error}");
+        assert!(
+            error.contains("not an allowlisted admin mutation"),
+            "{path}: {error}"
+        );
         assert!(error.contains("/api/admin/gaia/apply"));
         assert!(error.contains("/api/admin/gaia/restore"));
     }
@@ -597,24 +646,40 @@ fn new_observability_routes_are_recorded_redacted_without_query_or_content() {
     }
 
     let events = harness.sink.events();
-    assert!(!events.is_empty(), "requests are recorded through the observer");
+    assert!(
+        !events.is_empty(),
+        "requests are recorded through the observer"
+    );
     let mut saw_paths: Vec<String> = Vec::new();
     for event in &events {
         let rendered = serde_json::to_string(event).expect("event serializes");
-        assert!(!rendered.contains("SUPERSECRETQUERYVALUE"), "query leaked: {rendered}");
-        assert!(!rendered.contains(content), "record content leaked: {rendered}");
-        assert!(!rendered.contains("SECRETRECORDCONTENT"), "content fragment leaked: {rendered}");
-        let path = event
-            .fields()
-            .get("path")
-            .map(String::as_str)
-            .unwrap_or("");
-        assert!(!path.contains('?'), "query strings are never recorded: {path}");
+        assert!(
+            !rendered.contains("SUPERSECRETQUERYVALUE"),
+            "query leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains(content),
+            "record content leaked: {rendered}"
+        );
+        assert!(
+            !rendered.contains("SECRETRECORDCONTENT"),
+            "content fragment leaked: {rendered}"
+        );
+        let path = event.fields().get("path").map(String::as_str).unwrap_or("");
+        assert!(
+            !path.contains('?'),
+            "query strings are never recorded: {path}"
+        );
         saw_paths.push(path.to_string());
         assert!(event.fields().contains_key("method"));
         assert!(event.fields().contains_key("status"));
     }
-    for path in ["/api/metrics", "/api/doctor", "/api/retrieval-trace", "/v1/export/view"] {
+    for path in [
+        "/api/metrics",
+        "/api/doctor",
+        "/api/retrieval-trace",
+        "/v1/export/view",
+    ] {
         assert!(
             saw_paths.iter().any(|seen| seen == path),
             "the request to {path} is recorded: {saw_paths:?}"
@@ -653,4 +718,3 @@ fn metrics_and_doctor_exports_never_record_the_request_query_or_content() {
     assert!(!trace_body.contains("SECRETOPERATORQUERY"));
     assert!(!trace_body.contains(&token));
 }
-

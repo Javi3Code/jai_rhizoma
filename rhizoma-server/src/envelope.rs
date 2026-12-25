@@ -235,16 +235,21 @@ impl AgentEnvelope {
     pub fn parse(raw: &str) -> Result<Self, EnvelopeError> {
         let value: serde_json::Value =
             serde_json::from_str(raw).map_err(|error| EnvelopeError::Json(error.to_string()))?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| EnvelopeError::Json("envelope document must be a JSON object".to_string()))?;
+        let object = value.as_object().ok_or_else(|| {
+            EnvelopeError::Json("envelope document must be a JSON object".to_string())
+        })?;
         let version = match object.get("envelope_version") {
             None | Some(serde_json::Value::Null) => return Err(EnvelopeError::MissingVersion),
             Some(serde_json::Value::Number(number)) => number
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok())
                 .ok_or_else(|| invalid("envelope_version", "must be a non-negative integer"))?,
-            Some(_) => return Err(invalid("envelope_version", "must be a non-negative integer")),
+            Some(_) => {
+                return Err(invalid(
+                    "envelope_version",
+                    "must be a non-negative integer",
+                ));
+            }
         };
         if version != ENVELOPE_VERSION {
             return Err(EnvelopeError::UnsupportedVersion(version));
@@ -263,9 +268,11 @@ impl AgentEnvelope {
             _ => return Err(invalid("receiver", "must be a non-empty string")),
         };
         let action = match object.get("action") {
-            Some(serde_json::Value::String(text)) => EnvelopeAction::parse(text).ok_or_else(|| {
-                invalid("action", format!("{text:?} is not one of share, transfer"))
-            })?,
+            Some(serde_json::Value::String(text)) => {
+                EnvelopeAction::parse(text).ok_or_else(|| {
+                    invalid("action", format!("{text:?} is not one of share, transfer"))
+                })?
+            }
             _ => return Err(invalid("action", "must be a non-empty string")),
         };
         let payload_value = object

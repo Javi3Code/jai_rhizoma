@@ -12,17 +12,17 @@ use rhizoma_storage::{AgentRow, EnvelopeAuditRow, SharePermission, ShareRow, Wor
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    ADMIN_APPLY_OPS, ADMIN_MUTATION_ROUTES, DEFAULT_CONTEXT_MAX_TOKENS,
-    DEFAULT_EPISODE_LIMIT, DEFAULT_EXPLAIN_MAX_ITEMS, DEFAULT_SEARCH_TOP_K,
-    GAIA_UNAVAILABLE_ADMIN_ERROR, MAX_CONTEXT_MAX_TOKENS, MAX_EPISODE_FILTER_LENGTH,
-    MAX_EPISODE_LIMIT, MAX_EPISODE_OFFSET, MAX_EXPLAIN_MAX_ITEMS, MAX_KEY_LENGTH,
-    MAX_RESTORE_KEYS, MAX_SEARCH_TOP_K, MAX_TRACE_LIMIT, ServerFacts,
+    ADMIN_APPLY_OPS, ADMIN_MUTATION_ROUTES, DEFAULT_CONTEXT_MAX_TOKENS, DEFAULT_EPISODE_LIMIT,
+    DEFAULT_EXPLAIN_MAX_ITEMS, DEFAULT_SEARCH_TOP_K, GAIA_UNAVAILABLE_ADMIN_ERROR,
+    MAX_CONTEXT_MAX_TOKENS, MAX_EPISODE_FILTER_LENGTH, MAX_EPISODE_LIMIT, MAX_EPISODE_OFFSET,
+    MAX_EXPLAIN_MAX_ITEMS, MAX_KEY_LENGTH, MAX_RESTORE_KEYS, MAX_SEARCH_TOP_K, MAX_TRACE_LIMIT,
+    ServerFacts,
 };
 use crate::error::ServerError;
+use crate::multi_agent::MultiAgentService;
 use crate::params::{
     QueryParams, body_int, body_required_text, bounded_int, bounded_text, percent_decode,
 };
-use crate::multi_agent::MultiAgentService;
 use crate::state::AppState;
 use crate::studio::studio_html;
 use crate::studio_assets;
@@ -85,9 +85,9 @@ impl Reply {
     /// The reply's status code.
     pub fn status(&self) -> u16 {
         match self {
-            Self::Json { status, .. }
-            | Self::Html { status, .. }
-            | Self::Asset { status, .. } => *status,
+            Self::Json { status, .. } | Self::Html { status, .. } | Self::Asset { status, .. } => {
+                *status
+            }
         }
     }
 }
@@ -114,10 +114,7 @@ fn agent_json(row: &AgentRow) -> Value {
     json!({ "id": row.id, "created_at_ms": row.created_at_ms })
 }
 
-fn workspace_json(
-    service: &MultiAgentService,
-    row: &WorkspaceRow,
-) -> Result<Value, ServerError> {
+fn workspace_json(service: &MultiAgentService, row: &WorkspaceRow) -> Result<Value, ServerError> {
     Ok(json!({
         "id": row.id,
         "created_at_ms": row.created_at_ms,
@@ -267,13 +264,7 @@ pub fn dispatch_get(
     match path {
         "/api/search" => {
             let query = params.get("query").unwrap_or("");
-            let top_k = bounded_int(
-                params,
-                "top_k",
-                DEFAULT_SEARCH_TOP_K,
-                MAX_SEARCH_TOP_K,
-                1,
-            )?;
+            let top_k = bounded_int(params, "top_k", DEFAULT_SEARCH_TOP_K, MAX_SEARCH_TOP_K, 1)?;
             let result = state.search(query, top_k)?;
             Ok(Reply::json(to_value(result)?))
         }
@@ -316,7 +307,11 @@ pub fn dispatch_get(
             let record_filter = bounded_text(params, "record_id", MAX_KEY_LENGTH)?;
             let filter = (!record_filter.is_empty()).then_some(record_filter.as_str());
             let service = state.multi_agent();
-            let shares: Vec<Value> = service.list_shares(filter)?.iter().map(share_json).collect();
+            let shares: Vec<Value> = service
+                .list_shares(filter)?
+                .iter()
+                .map(share_json)
+                .collect();
             let envelopes: Vec<Value> = service
                 .audit_log()?
                 .iter()
@@ -333,13 +328,7 @@ pub fn dispatch_get(
         "/api/system" => Ok(Reply::json(state.system_report(facts)?)),
         "/api/graph" => Ok(Reply::json(state.graph()?)),
         "/api/episodes" => {
-            let limit = bounded_int(
-                params,
-                "limit",
-                DEFAULT_EPISODE_LIMIT,
-                MAX_EPISODE_LIMIT,
-                1,
-            )?;
+            let limit = bounded_int(params, "limit", DEFAULT_EPISODE_LIMIT, MAX_EPISODE_LIMIT, 1)?;
             let offset = bounded_int(params, "offset", 0, MAX_EPISODE_OFFSET, 0)?;
             let q = bounded_text(params, "q", MAX_EPISODE_FILTER_LENGTH)?;
             let tag = bounded_text(params, "tag", MAX_EPISODE_FILTER_LENGTH)?;
@@ -560,13 +549,7 @@ pub fn dispatch_post(
                 MAX_CONTEXT_MAX_TOKENS,
                 0,
             )?;
-            let top_k = body_int(
-                body,
-                "top_k",
-                DEFAULT_SEARCH_TOP_K,
-                MAX_SEARCH_TOP_K,
-                1,
-            )?;
+            let top_k = body_int(body, "top_k", DEFAULT_SEARCH_TOP_K, MAX_SEARCH_TOP_K, 1)?;
             Ok(Reply::json(state.build_context(&query, max_tokens, top_k)?))
         }
         "/api/admin/gaia/apply" => {
@@ -592,10 +575,9 @@ pub fn dispatch_post(
                 ));
             }
             let (keys, backup_path) = restore_request(body)?;
-            Ok(Reply::json(state.gaia_restore(
-                keys.as_deref(),
-                backup_path.as_deref(),
-            )?))
+            Ok(Reply::json(
+                state.gaia_restore(keys.as_deref(), backup_path.as_deref())?,
+            ))
         }
         _ => Err(ServerError::Forbidden(format!(
             "{path} is not an allowlisted admin mutation; allowed: {}",

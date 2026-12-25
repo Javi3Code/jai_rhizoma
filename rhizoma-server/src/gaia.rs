@@ -367,11 +367,7 @@ impl AppState {
         backup_path: Option<&str>,
     ) -> Result<Value, ServerError> {
         let service = self.gaia_service()?;
-        report_value(
-            service
-                .restore(keys, backup_path)
-                .map_err(map_gaia_error)?,
-        )
+        report_value(service.restore(keys, backup_path).map_err(map_gaia_error)?)
     }
 
     /// Explicitly deletes expired quarantine entries only.

@@ -19,10 +19,10 @@ use rhizoma_observability::Level;
 use serde_json::{Map, Value, json};
 
 use crate::config::{
-    ADMIN_TOKEN_HEADER, ADMIN_TOKEN_REQUIRED_ERROR, AdminReport,
-    LOOPBACK_CLIENT_ERROR, MAX_ADMIN_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES,
-    MAX_HEADER_COUNT, MAX_REQUEST_LINE_BYTES, READ_ONLY_REFUSAL_MESSAGE, ServerConfig, ServerFacts,
-    new_admin_token, validate_host,
+    ADMIN_TOKEN_HEADER, ADMIN_TOKEN_REQUIRED_ERROR, AdminReport, LOOPBACK_CLIENT_ERROR,
+    MAX_ADMIN_BODY_BYTES, MAX_CONNECTIONS, MAX_HEADER_BYTES, MAX_HEADER_COUNT,
+    MAX_REQUEST_LINE_BYTES, READ_ONLY_REFUSAL_MESSAGE, ServerConfig, ServerFacts, new_admin_token,
+    validate_host,
 };
 use crate::error::ServerError;
 use crate::guard;
@@ -345,15 +345,12 @@ fn handle_connection(inner: &Arc<ServerInner>, mut stream: TcpStream) {
     let (content_type, body) = match &reply {
         Reply::Json { body, .. } => (
             "application/json; charset=utf-8",
-            serde_json::to_vec(body).unwrap_or_else(|_| {
-                b"{\"error\":\"response serialization failed\"}".to_vec()
-            }),
+            serde_json::to_vec(body)
+                .unwrap_or_else(|_| b"{\"error\":\"response serialization failed\"}".to_vec()),
         ),
         Reply::Html { body, .. } => ("text/html; charset=utf-8", body.as_bytes().to_vec()),
         Reply::Asset {
-            content_type,
-            body,
-            ..
+            content_type, body, ..
         } => (*content_type, body.as_bytes().to_vec()),
     };
     let _ = write_http(&mut stream, status, content_type, &body, allow);

@@ -27,12 +27,12 @@
 use std::sync::Arc;
 
 use rhizoma_domain::{
-    AgentId, Clock, Contribution, MemoryId, MemoryRecord, MemoryStatus, OpKind, RecordQuery,
-    Scope, ScopeAction, Timestamp,
+    AgentId, Clock, Contribution, MemoryId, MemoryRecord, MemoryStatus, OpKind, RecordQuery, Scope,
+    ScopeAction, Timestamp,
 };
 use rhizoma_storage::{
-    AccessDecision, AccessError, AgentRow, EnvelopeAuditRow, SharePermission, ShareRow, StorageError,
-    Store, WorkspaceRow,
+    AccessDecision, AccessError, AgentRow, EnvelopeAuditRow, SharePermission, ShareRow,
+    StorageError, Store, WorkspaceRow,
 };
 use serde::Serialize;
 
@@ -67,7 +67,8 @@ fn map_envelope(error: EnvelopeError) -> ServerError {
 
 /// One parsed record id: an invalid id is a loud 400.
 fn memory_id(raw: &str) -> Result<MemoryId, ServerError> {
-    MemoryId::new(raw).map_err(|error| ServerError::BadRequest(format!("invalid memory id: {error}")))
+    MemoryId::new(raw)
+        .map_err(|error| ServerError::BadRequest(format!("invalid memory id: {error}")))
 }
 
 /// Report of one share grant: whether the grant row was inserted, the grant
@@ -155,8 +156,14 @@ impl MultiAgentService {
     /// Registers an agent identity; returns the row and whether it was new.
     pub fn register_agent(&self, agent: &AgentId) -> Result<(AgentRow, bool), ServerError> {
         let at_ms = self.clock.now().millis();
-        let created = self.store.register_agent(agent, at_ms).map_err(map_storage)?;
-        let row = self.store.agent(agent.as_str()).map_err(map_storage)?
+        let created = self
+            .store
+            .register_agent(agent, at_ms)
+            .map_err(map_storage)?;
+        let row = self
+            .store
+            .agent(agent.as_str())
+            .map_err(map_storage)?
             .ok_or_else(|| ServerError::Internal(format!("agent {} disappeared", agent)))?;
         Ok((row, created))
     }
@@ -172,9 +179,17 @@ impl MultiAgentService {
         workspace_id: &str,
     ) -> Result<(WorkspaceRow, bool), ServerError> {
         let at_ms = self.clock.now().millis();
-        let created = self.store.create_workspace(workspace_id, at_ms).map_err(map_storage)?;
-        let row = self.store.workspace(workspace_id).map_err(map_storage)?
-            .ok_or_else(|| ServerError::Internal(format!("workspace {workspace_id} disappeared")))?;
+        let created = self
+            .store
+            .create_workspace(workspace_id, at_ms)
+            .map_err(map_storage)?;
+        let row = self
+            .store
+            .workspace(workspace_id)
+            .map_err(map_storage)?
+            .ok_or_else(|| {
+                ServerError::Internal(format!("workspace {workspace_id} disappeared"))
+            })?;
         Ok((row, created))
     }
 
@@ -184,18 +199,18 @@ impl MultiAgentService {
     }
 
     /// Adds a registered agent to an existing workspace (idempotent).
-    pub fn add_member(
-        &self,
-        workspace_id: &str,
-        agent: &AgentId,
-    ) -> Result<bool, ServerError> {
+    pub fn add_member(&self, workspace_id: &str, agent: &AgentId) -> Result<bool, ServerError> {
         let at_ms = self.clock.now().millis();
-        self.store.add_workspace_member(workspace_id, agent, at_ms).map_err(map_storage)
+        self.store
+            .add_workspace_member(workspace_id, agent, at_ms)
+            .map_err(map_storage)
     }
 
     /// Member agent ids of one workspace, ordered by id.
     pub fn workspace_members(&self, workspace_id: &str) -> Result<Vec<String>, ServerError> {
-        self.store.workspace_members(workspace_id).map_err(map_storage)
+        self.store
+            .workspace_members(workspace_id)
+            .map_err(map_storage)
     }
 
     /// Assigns a record to a workspace (idempotent).
@@ -212,7 +227,9 @@ impl MultiAgentService {
 
     /// Record ids assigned to one workspace, ordered by id.
     pub fn workspace_records(&self, workspace_id: &str) -> Result<Vec<String>, ServerError> {
-        self.store.workspace_records(workspace_id).map_err(map_storage)
+        self.store
+            .workspace_records(workspace_id)
+            .map_err(map_storage)
     }
 
     /// Explicit share grants, optionally filtered by record id.
@@ -233,7 +250,9 @@ impl MultiAgentService {
         record_id: &str,
     ) -> Result<Option<MemoryRecord>, ServerError> {
         let id = memory_id(record_id)?;
-        self.store.get_authorized(agent, &id, None).map_err(map_storage)
+        self.store
+            .get_authorized(agent, &id, None)
+            .map_err(map_storage)
     }
 
     /// Lists the records the acting agent may read (the visibility x share
@@ -243,7 +262,9 @@ impl MultiAgentService {
         agent: &AgentId,
         query: &RecordQuery,
     ) -> Result<Vec<MemoryRecord>, ServerError> {
-        self.store.list_authorized(agent, query).map_err(map_storage)
+        self.store
+            .list_authorized(agent, query)
+            .map_err(map_storage)
     }
 
     /// Issues an explicit share grant on behalf of `actor` and attributes it as
@@ -262,17 +283,20 @@ impl MultiAgentService {
         permission: SharePermission,
     ) -> Result<ShareGrantReport, ServerError> {
         let now = self.clock.now();
-        let granted =
-            self.store
-                .grant_share(record_id, grantee, permission, actor, now.millis())
-                .map_err(map_access)?;
+        let granted = self
+            .store
+            .grant_share(record_id, grantee, permission, actor, now.millis())
+            .map_err(map_access)?;
         let record = if granted {
             self.append_contribution(actor, record_id, OpKind::Share, now)?
         } else {
             self.read_record(actor, record_id)?
                 .ok_or_else(|| ServerError::NotFound(format!("unknown record: {record_id}")))?
         };
-        let share = self.store.shares(Some(record_id)).map_err(map_storage)?
+        let share = self
+            .store
+            .shares(Some(record_id))
+            .map_err(map_storage)?
             .into_iter()
             .find(|row| row.grantee == grantee.as_str() && row.permission == permission.as_str())
             .ok_or_else(|| {
@@ -309,16 +333,27 @@ impl MultiAgentService {
     ) -> Result<MemoryRecord, ServerError> {
         scope.validate().map_err(ServerError::Domain)?;
         let now = self.clock.now();
-        match self.store.authorize_action(actor, record_id, ScopeAction::Share).map_err(map_storage)? {
+        match self
+            .store
+            .authorize_action(actor, record_id, ScopeAction::Share)
+            .map_err(map_storage)?
+        {
             Some(AccessDecision::Allowed) => {}
             Some(AccessDecision::Denied { action }) => {
                 return Err(ServerError::Forbidden(format!(
                     "scope denied: agent {actor} may not {action}"
                 )));
             }
-            None => return Err(ServerError::NotFound(format!("unknown record: {record_id}"))),
+            None => {
+                return Err(ServerError::NotFound(format!(
+                    "unknown record: {record_id}"
+                )));
+            }
         }
-        let current = self.store.get(&memory_id(record_id)?, None).map_err(map_storage)?
+        let current = self
+            .store
+            .get(&memory_id(record_id)?, None)
+            .map_err(map_storage)?
             .ok_or_else(|| ServerError::NotFound(format!("unknown record: {record_id}")))?;
         let mut next = current.clone();
         next.scope = scope;
@@ -361,9 +396,12 @@ impl MultiAgentService {
             next.updated_at = now;
             next.bi_temporal.record_time = now;
             let source = Some(next.provenance.source.clone());
-            next.provenance
-                .contributions
-                .push(Contribution::new(agent.clone(), now, OpKind::Create, source));
+            next.provenance.contributions.push(Contribution::new(
+                agent.clone(),
+                now,
+                OpKind::Create,
+                source,
+            ));
             next.validate().map_err(ServerError::Domain)?;
             self.store
                 .put_authorized(agent, &next, ScopeAction::Write)
@@ -376,7 +414,11 @@ impl MultiAgentService {
 
         // Authorize the write on the existing record before reading anything,
         // so a denied caller learns nothing about the record.
-        match self.store.authorize_action(agent, id.as_str(), ScopeAction::Write).map_err(map_storage)? {
+        match self
+            .store
+            .authorize_action(agent, id.as_str(), ScopeAction::Write)
+            .map_err(map_storage)?
+        {
             Some(AccessDecision::Allowed) => {}
             Some(AccessDecision::Denied { action }) => {
                 return Err(ServerError::Forbidden(format!(
@@ -388,7 +430,10 @@ impl MultiAgentService {
 
         if let Some(seen) = seen_version {
             if seen != version {
-                let current = self.store.get(&id, None).map_err(map_storage)?
+                let current = self
+                    .store
+                    .get(&id, None)
+                    .map_err(map_storage)?
                     .ok_or_else(|| ServerError::NotFound(format!("unknown record: {id}")))?;
                 let local_actor = current
                     .provenance
@@ -413,12 +458,9 @@ impl MultiAgentService {
                 });
                 let versions_json = serde_json::to_string(&versions)
                     .map_err(|error| ServerError::Internal(error.to_string()))?;
-                self.store.upsert_conflict(
-                    id.as_str(),
-                    "content",
-                    &versions_json,
-                    now.millis(),
-                ).map_err(map_storage)?;
+                self.store
+                    .upsert_conflict(id.as_str(), "content", &versions_json, now.millis())
+                    .map_err(map_storage)?;
                 return Ok(WriteOutcome::Conflict {
                     record_id: id.as_str().to_string(),
                     field: "content",
@@ -427,7 +469,10 @@ impl MultiAgentService {
             }
         }
 
-        let current = self.store.get(&id, None).map_err(map_storage)?
+        let current = self
+            .store
+            .get(&id, None)
+            .map_err(map_storage)?
             .ok_or_else(|| ServerError::NotFound(format!("unknown record: {id}")))?;
         if record.owner != current.owner {
             return Err(ServerError::Conflict(format!(
@@ -465,28 +510,49 @@ impl MultiAgentService {
     ) -> Result<TransferReport, ServerError> {
         let now = self.clock.now();
         let id = memory_id(record_id)?;
-        match self.store.authorize_action(actor, record_id, ScopeAction::Share).map_err(map_storage)? {
+        match self
+            .store
+            .authorize_action(actor, record_id, ScopeAction::Share)
+            .map_err(map_storage)?
+        {
             Some(AccessDecision::Allowed) => {}
             Some(AccessDecision::Denied { action }) => {
                 return Err(ServerError::Forbidden(format!(
                     "scope denied: agent {actor} may not {action}"
                 )));
             }
-            None => return Err(ServerError::NotFound(format!("unknown record: {record_id}"))),
+            None => {
+                return Err(ServerError::NotFound(format!(
+                    "unknown record: {record_id}"
+                )));
+            }
         }
-        if self.store.agent(receiver.as_str()).map_err(map_storage)?.is_none() {
+        if self
+            .store
+            .agent(receiver.as_str())
+            .map_err(map_storage)?
+            .is_none()
+        {
             return Err(ServerError::BadRequest(format!(
                 "unknown agent: {receiver}"
             )));
         }
         if let Some(workspace) = target_workspace {
-            if self.store.workspace(workspace).map_err(map_storage)?.is_none() {
+            if self
+                .store
+                .workspace(workspace)
+                .map_err(map_storage)?
+                .is_none()
+            {
                 return Err(ServerError::BadRequest(format!(
                     "unknown workspace: {workspace}"
                 )));
             }
         }
-        let current = self.store.get(&id, None).map_err(map_storage)?
+        let current = self
+            .store
+            .get(&id, None)
+            .map_err(map_storage)?
             .ok_or_else(|| ServerError::NotFound(format!("unknown record: {record_id}")))?;
         let source_workspace = self.workspace_of(record_id)?;
         let audit_id = AgentEnvelope::derive_audit_id(
@@ -528,16 +594,27 @@ impl MultiAgentService {
                 .map_err(|error| ServerError::Internal(error.to_string()))?,
             created_at_ms: now.millis(),
         };
-        let audit_inserted = self.store.record_envelope_audit(&audit_row).map_err(map_storage)?;
-        let share_inserted =
-            self.store
-                .grant_share(record_id, receiver, SharePermission::Write, actor, now.millis())
-                .map_err(map_access)?;
+        let audit_inserted = self
+            .store
+            .record_envelope_audit(&audit_row)
+            .map_err(map_storage)?;
+        let share_inserted = self
+            .store
+            .grant_share(
+                record_id,
+                receiver,
+                SharePermission::Write,
+                actor,
+                now.millis(),
+            )
+            .map_err(map_access)?;
         let workspace_assigned = match target_workspace {
             Some(workspace) => {
                 if let Some(previous) = &envelope.payload.source_workspace {
                     if previous != workspace {
-                        self.store.remove_record_from_workspace(previous, record_id).map_err(map_storage)?;
+                        self.store
+                            .remove_record_from_workspace(previous, record_id)
+                            .map_err(map_storage)?;
                     }
                 }
                 self.store
@@ -563,7 +640,10 @@ impl MultiAgentService {
     /// The first workspace (ordered by id) the record is assigned to, when any.
     fn workspace_of(&self, record_id: &str) -> Result<Option<String>, ServerError> {
         for workspace in self.store.workspaces().map_err(map_storage)? {
-            let records = self.store.workspace_records(&workspace.id).map_err(map_storage)?;
+            let records = self
+                .store
+                .workspace_records(&workspace.id)
+                .map_err(map_storage)?;
             if records.iter().any(|candidate| candidate == record_id) {
                 return Ok(Some(workspace.id));
             }
@@ -619,9 +699,12 @@ impl MultiAgentService {
         next.bi_temporal.record_time = next_at;
         next.provenance = current.provenance.clone();
         let source = Some(next.provenance.source.clone());
-        next.provenance
-            .contributions
-            .push(Contribution::new(actor.clone(), next_at, operation, source));
+        next.provenance.contributions.push(Contribution::new(
+            actor.clone(),
+            next_at,
+            operation,
+            source,
+        ));
         next.validate().map_err(ServerError::Domain)?;
         self.store
             .put_authorized(actor, &next, ScopeAction::Write)

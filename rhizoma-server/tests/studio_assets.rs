@@ -173,11 +173,23 @@ fn bundle_makes_no_external_requests() {
     ] {
         assert!(!body.contains("http://"), "{name} carries no http:// URL");
         assert!(!body.contains("https://"), "{name} carries no https:// URL");
-        assert!(!body.contains("//cdn"), "{name} carries no protocol-relative CDN");
+        assert!(
+            !body.contains("//cdn"),
+            "{name} carries no protocol-relative CDN"
+        );
         assert!(!body.contains("//fonts"), "{name} carries no remote font");
-        assert!(!body.contains("@import"), "{name} imports no remote stylesheet");
-        assert!(!body.contains("xmlns="), "{name} carries no XML namespace URL");
-        assert!(!body.contains("src=\"//"), "{name} loads no protocol-relative script");
+        assert!(
+            !body.contains("@import"),
+            "{name} imports no remote stylesheet"
+        );
+        assert!(
+            !body.contains("xmlns="),
+            "{name} carries no XML namespace URL"
+        );
+        assert!(
+            !body.contains("src=\"//"),
+            "{name} loads no protocol-relative script"
+        );
     }
     // The only script and stylesheet the page loads are the local assets.
     let index = studio_assets::index_html();
@@ -225,7 +237,10 @@ fn every_frontend_api_path_exists_in_the_route_table() {
                 "{\"keys\":[\"studio-probe\"]}"
             };
             let response = harness.admin_post(token, body);
-            assert_eq!(response.status, 503, "{token} is allowlisted and reaches the route");
+            assert_eq!(
+                response.status, 503,
+                "{token} is allowlisted and reaches the route"
+            );
             assert_eq!(response.error(), GAIA_UNAVAILABLE_ADMIN_ERROR);
             continue;
         }
@@ -324,8 +339,14 @@ fn admin_two_step_actions_are_present_and_token_gated() {
         "the token header name is disclosed in the form"
     );
     assert!(!js.contains("localStorage"), "the token is never persisted");
-    assert!(!js.contains("sessionStorage"), "the token is never persisted");
-    assert!(!js.contains("document.cookie"), "the token is never persisted");
+    assert!(
+        !js.contains("sessionStorage"),
+        "the token is never persisted"
+    );
+    assert!(
+        !js.contains("document.cookie"),
+        "the token is never persisted"
+    );
 
     // Two-step UX: a read-only preview renders the plan and only then reveals
     // the confirm button, which sends the admin POST with the token.
@@ -471,7 +492,10 @@ fn served_bundle_is_byte_identical_across_requests_and_harnesses() {
         assert_eq!(one.status, 200, "{path}");
         assert_eq!(one.body, expected, "{path} serves the compiled-in bytes");
         assert_eq!(one.body, again.body, "{path} is byte-identical on repeat");
-        assert_eq!(one.body, other.body, "{path} is byte-identical across harnesses");
+        assert_eq!(
+            one.body, other.body,
+            "{path} is byte-identical across harnesses"
+        );
     }
 }
 
@@ -480,8 +504,14 @@ fn bundle_size_is_reported_and_every_view_has_a_render_function() {
     let assets = studio_assets::assets();
     assert_eq!(assets.len(), studio_assets::ASSET_COUNT);
     let total: usize = assets.iter().map(|asset| asset.body.len()).sum();
-    assert!(total > 10_000, "the shipped bundle carries the real page ({total} bytes)");
-    assert!(total < 512 * 1024, "the shipped bundle stays lightweight ({total} bytes)");
+    assert!(
+        total > 10_000,
+        "the shipped bundle carries the real page ({total} bytes)"
+    );
+    assert!(
+        total < 512 * 1024,
+        "the shipped bundle stays lightweight ({total} bytes)"
+    );
 
     let html = studio_assets::index_html();
     let js = studio_assets::app_js();
@@ -496,7 +526,11 @@ fn bundle_size_is_reported_and_every_view_has_a_render_function() {
         }
         cursor = end;
     }
-    assert_eq!(views.len(), 15, "the navigation publishes exactly fifteen views: {views:?}");
+    assert_eq!(
+        views.len(),
+        15,
+        "the navigation publishes exactly fifteen views: {views:?}"
+    );
     for view in &views {
         let marker = if view.contains('-') {
             format!("async \"{view}\"()")
@@ -514,12 +548,30 @@ fn bundle_size_is_reported_and_every_view_has_a_render_function() {
 fn new_observability_routes_are_referenced_in_the_bundle() {
     let html = studio_assets::index_html();
     let js = studio_assets::app_js();
-    assert!(js.contains("/api/metrics"), "the bundle reads the metrics export");
-    assert!(js.contains("/api/doctor"), "the bundle reads the doctor diagnostics");
-    assert!(html.contains("href=\"/api/metrics\""), "noscript exposes /api/metrics");
-    assert!(html.contains("href=\"/api/doctor\""), "noscript exposes /api/doctor");
-    assert!(js.contains("report.retrieval_trace"), "why-retrieved reads the trace artifact");
-    assert!(js.contains("trace.stages"), "why-retrieved renders the per-stage trace");
+    assert!(
+        js.contains("/api/metrics"),
+        "the bundle reads the metrics export"
+    );
+    assert!(
+        js.contains("/api/doctor"),
+        "the bundle reads the doctor diagnostics"
+    );
+    assert!(
+        html.contains("href=\"/api/metrics\""),
+        "noscript exposes /api/metrics"
+    );
+    assert!(
+        html.contains("href=\"/api/doctor\""),
+        "noscript exposes /api/doctor"
+    );
+    assert!(
+        js.contains("report.retrieval_trace"),
+        "why-retrieved reads the trace artifact"
+    );
+    assert!(
+        js.contains("trace.stages"),
+        "why-retrieved renders the per-stage trace"
+    );
 
     let harness = Harness::read_only();
     for path in ["/api/metrics", "/api/doctor"] {
@@ -558,4 +610,3 @@ fn system_view_renders_metrics_and_doctor_diagnostics() {
     assert!(js.contains("export_enabled"));
     assert!(js.contains("by-construction"));
 }
-

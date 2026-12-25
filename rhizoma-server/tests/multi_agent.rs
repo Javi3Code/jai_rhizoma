@@ -9,7 +9,7 @@ mod common;
 use common::{Harness, agent, episodic, mem_id, ts};
 use rhizoma_domain::{Scope, ScopeAction};
 use rhizoma_server::envelope::{
-    AgentEnvelope, EnvelopeAction, EnvelopeError, EnvelopePayload, ENVELOPE_VERSION,
+    AgentEnvelope, ENVELOPE_VERSION, EnvelopeAction, EnvelopeError, EnvelopePayload,
 };
 use rhizoma_server::multi_agent::{MultiAgentService, WriteOutcome};
 use rhizoma_server::{ADMIN_TOKEN_HEADER, READ_ONLY_REFUSAL_MESSAGE};
@@ -57,7 +57,13 @@ fn admin_session_registers_agents_workspaces_and_grants_shares() {
     let harness = Harness::admin();
     harness.seed_as(
         "agent:alice",
-        &episodic("rec-alice", "alice private note", "agent:alice", Scope::Private(agent("agent:alice")), 1_600_000_000_000),
+        &episodic(
+            "rec-alice",
+            "alice private note",
+            "agent:alice",
+            Scope::Private(agent("agent:alice")),
+            1_600_000_000_000,
+        ),
     );
 
     // A valid token is required on the multi-agent write routes.
@@ -100,7 +106,10 @@ fn admin_session_registers_agents_workspaces_and_grants_shares() {
     );
 
     let members = harness.get("/api/workspaces?workspace=ws-team").json();
-    assert_eq!(members["workspaces"][0]["members"], json!(["agent:alice", "agent:bob"]));
+    assert_eq!(
+        members["workspaces"][0]["members"],
+        json!(["agent:alice", "agent:bob"])
+    );
     let unknown = harness.get("/api/workspaces?workspace=ws-missing").json();
     assert_eq!(unknown["count"], 0);
 
@@ -135,7 +144,10 @@ fn admin_session_registers_agents_workspaces_and_grants_shares() {
         &harness,
     );
     assert_eq!(denied.status, 403, "{}", denied.body);
-    assert_eq!(denied.error(), "scope denied: agent agent:carol may not share");
+    assert_eq!(
+        denied.error(),
+        "scope denied: agent agent:carol may not share"
+    );
 
     // The owner revokes the grant.
     let revoked = admin_with_token(
@@ -145,7 +157,10 @@ fn admin_session_registers_agents_workspaces_and_grants_shares() {
     );
     assert_eq!(revoked.status, 200, "{}", revoked.body);
     assert_eq!(revoked.json()["revoked"], true);
-    assert_eq!(harness.get("/api/shares?record_id=rec-alice").json()["count"], 0);
+    assert_eq!(
+        harness.get("/api/shares?record_id=rec-alice").json()["count"],
+        0
+    );
 
     // Unknown actions and malformed bodies are refused loudly.
     let bad_action = admin_with_token("/api/shares", r#"{"action":"wiretap"}"#, &harness);
@@ -174,7 +189,13 @@ fn explicit_share_is_the_only_way_across_agents_and_contributions_are_attributab
     }
     harness.seed_as(
         "agent:alice",
-        &episodic("rec-alice", "alice private note", "agent:alice", Scope::Private(agent("agent:alice")), 1_600_000_000_000),
+        &episodic(
+            "rec-alice",
+            "alice private note",
+            "agent:alice",
+            Scope::Private(agent("agent:alice")),
+            1_600_000_000_000,
+        ),
     );
     // A global record keeps the existing read route byte-identical.
     harness.seed_as(
@@ -238,7 +259,10 @@ fn system_and_config_disclose_the_multi_agent_routes_without_the_token() {
         payload["admin"]["multi_agent_routes"],
         json!(["/api/agents", "/api/workspaces", "/api/shares"])
     );
-    assert_eq!(payload["admin"]["api_write_routes"], json!(["/api/records", "/api/context"]));
+    assert_eq!(
+        payload["admin"]["api_write_routes"],
+        json!(["/api/records", "/api/context"])
+    );
     assert!(!system.body.contains(harness.token()));
 }
 
@@ -246,12 +270,14 @@ fn system_and_config_disclose_the_multi_agent_routes_without_the_token() {
 
 fn provenance_for(actor: &str, at_ms: i64) -> rhizoma_domain::Provenance {
     let source = rhizoma_domain::SourceRef::new("rhizoma", None, None).expect("source");
-    rhizoma_domain::Provenance::new(source.clone()).with_contribution(rhizoma_domain::Contribution::new(
-        agent(actor),
-        ts(at_ms),
-        rhizoma_domain::OpKind::Share,
-        Some(source),
-    ))
+    rhizoma_domain::Provenance::new(source.clone()).with_contribution(
+        rhizoma_domain::Contribution::new(
+            agent(actor),
+            ts(at_ms),
+            rhizoma_domain::OpKind::Share,
+            Some(source),
+        ),
+    )
 }
 
 fn payload_for(record_id: &str) -> EnvelopePayload {
@@ -320,34 +346,50 @@ fn agent_envelope_is_typed_versioned_validated_and_deterministic() {
         matches!(error, EnvelopeError::UnsupportedVersion(2)),
         "unexpected error: {error:?}"
     );
-    assert!(error.to_string().contains("unsupported; this build reads version 1"));
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported; this build reads version 1")
+    );
 
     let mut doc: Value = serde_json::from_str(&json).expect("json");
     doc["audit_id"] = json!("  ");
     assert!(matches!(
         AgentEnvelope::parse(&doc.to_string()),
-        Err(EnvelopeError::InvalidField { field: "audit_id", .. })
+        Err(EnvelopeError::InvalidField {
+            field: "audit_id",
+            ..
+        })
     ));
 
     let mut doc: Value = serde_json::from_str(&json).expect("json");
     doc["payload"]["record_id"] = json!("");
     assert!(matches!(
         AgentEnvelope::parse(&doc.to_string()),
-        Err(EnvelopeError::InvalidField { field: "payload.record_id", .. })
+        Err(EnvelopeError::InvalidField {
+            field: "payload.record_id",
+            ..
+        })
     ));
 
     let mut doc: Value = serde_json::from_str(&json).expect("json");
     doc["action"] = json!("wiretap");
     assert!(matches!(
         AgentEnvelope::parse(&doc.to_string()),
-        Err(EnvelopeError::InvalidField { field: "action", .. })
+        Err(EnvelopeError::InvalidField {
+            field: "action",
+            ..
+        })
     ));
 
     let mut doc: Value = serde_json::from_str(&json).expect("json");
     doc["payload"]["permission"] = json!("owner");
     assert!(matches!(
         AgentEnvelope::parse(&doc.to_string()),
-        Err(EnvelopeError::InvalidField { field: "payload.permission", .. })
+        Err(EnvelopeError::InvalidField {
+            field: "payload.permission",
+            ..
+        })
     ));
 }
 
@@ -365,7 +407,12 @@ fn register_both(harness: &Harness, alice: &str, bob: &str) {
     service.register_agent(&agent(bob)).expect("register bob");
 }
 
-fn shared_record(id: &str, content: &str, members: [&str; 2], owner: &str) -> rhizoma_domain::MemoryRecord {
+fn shared_record(
+    id: &str,
+    content: &str,
+    members: [&str; 2],
+    owner: &str,
+) -> rhizoma_domain::MemoryRecord {
     let scope = Scope::shared(vec![agent(members[0]), agent(members[1])]).expect("shared scope");
     episodic(id, content, owner, scope, 1_600_000_000_000)
 }
@@ -399,21 +446,32 @@ fn service_reads_and_writes_are_isolated_and_refusals_leave_data_unchanged() {
     assert!(created);
     assert_eq!(record.owner, agent("agent:alice"));
     assert_eq!(record.provenance.contributions.len(), 1);
-    assert_eq!(record.provenance.contributions[0].actor, agent("agent:alice"));
-    assert_eq!(record.provenance.contributions[0].operation, rhizoma_domain::OpKind::Create);
+    assert_eq!(
+        record.provenance.contributions[0].actor,
+        agent("agent:alice")
+    );
+    assert_eq!(
+        record.provenance.contributions[0].operation,
+        rhizoma_domain::OpKind::Create
+    );
 
     // Isolation: bob sees nothing and cannot update or delete.
-    assert!(service
-        .read_record(&agent("agent:bob"), "rec-private")
-        .expect("read")
-        .is_none());
+    assert!(
+        service
+            .read_record(&agent("agent:bob"), "rec-private")
+            .expect("read")
+            .is_none()
+    );
     let visible: Vec<String> = service
         .list_records(&agent("agent:bob"), &rhizoma_domain::RecordQuery::default())
         .expect("list")
         .into_iter()
         .map(|record| record.id.as_str().to_string())
         .collect();
-    assert!(visible.is_empty(), "bob must not see alice's private record: {visible:?}");
+    assert!(
+        visible.is_empty(),
+        "bob must not see alice's private record: {visible:?}"
+    );
 
     let mut tampered = (*record).clone();
     tampered.content = "bob edit".to_string();
@@ -422,11 +480,17 @@ fn service_reads_and_writes_are_isolated_and_refusals_leave_data_unchanged() {
     let error = service
         .write_record(&agent("agent:bob"), tampered, Some(1))
         .expect_err("bob may not update alice's private record");
-    assert_eq!(error.to_string(), "scope denied: agent agent:bob may not write");
+    assert_eq!(
+        error.to_string(),
+        "scope denied: agent agent:bob may not write"
+    );
     let error = service
         .delete_record(&agent("agent:bob"), "rec-private")
         .expect_err("bob may not delete alice's private record");
-    assert_eq!(error.to_string(), "scope denied: agent agent:bob may not admin");
+    assert_eq!(
+        error.to_string(),
+        "scope denied: agent agent:bob may not admin"
+    );
     let stored = harness
         .state
         .store()
@@ -457,7 +521,11 @@ fn service_reads_and_writes_are_isolated_and_refusals_leave_data_unchanged() {
     let outcome = service
         .write_record(&agent("agent:bob"), edit, None)
         .expect("bob write after grant");
-    let WriteOutcome::Written { record: stored, created } = outcome else {
+    let WriteOutcome::Written {
+        record: stored,
+        created,
+    } = outcome
+    else {
         panic!("an authorized update must be written");
     };
     assert!(!created);
@@ -491,7 +559,12 @@ fn concurrent_write_produces_a_conflict_record_with_both_sources_and_no_loss() {
     register_both(&harness, "agent:alice", "agent:bob");
     let service = service(&harness);
 
-    let base = shared_record("rec-shared", "base content", ["agent:alice", "agent:bob"], "agent:alice");
+    let base = shared_record(
+        "rec-shared",
+        "base content",
+        ["agent:alice", "agent:bob"],
+        "agent:alice",
+    );
     let WriteOutcome::Written { record, .. } = service
         .write_record(&agent("agent:alice"), base, None)
         .expect("alice creates")
@@ -510,7 +583,10 @@ fn concurrent_write_produces_a_conflict_record_with_both_sources_and_no_loss() {
     // Bob observed version 1 and writes version 2.
     let mut bob_edit = (*record).clone();
     bob_edit.content = "bob edit".to_string();
-    let WriteOutcome::Written { record: after_bob, created } = service
+    let WriteOutcome::Written {
+        record: after_bob,
+        created,
+    } = service
         .write_record(&agent("agent:bob"), bob_edit, Some(1))
         .expect("bob writes")
     else {
@@ -543,10 +619,23 @@ fn concurrent_write_produces_a_conflict_record_with_both_sources_and_no_loss() {
     };
     assert_eq!(record_id, "rec-shared");
     assert_eq!(field, "content");
-    assert_eq!(versions.len(), 2, "both competing versions survive: {versions:?}");
-    let actors: Vec<&str> = versions.iter().map(|version| version.actor.as_str()).collect();
-    assert!(actors.contains(&"agent:alice") && actors.contains(&"agent:bob"), "{actors:?}");
-    let values: Vec<&str> = versions.iter().map(|version| version.value.as_str()).collect();
+    assert_eq!(
+        versions.len(),
+        2,
+        "both competing versions survive: {versions:?}"
+    );
+    let actors: Vec<&str> = versions
+        .iter()
+        .map(|version| version.actor.as_str())
+        .collect();
+    assert!(
+        actors.contains(&"agent:alice") && actors.contains(&"agent:bob"),
+        "{actors:?}"
+    );
+    let values: Vec<&str> = versions
+        .iter()
+        .map(|version| version.value.as_str())
+        .collect();
     assert!(
         values.contains(&"alice edit") && values.contains(&"bob edit"),
         "no version is lost: {values:?}"
@@ -590,7 +679,9 @@ fn concurrent_write_produces_a_conflict_record_with_both_sources_and_no_loss() {
     // Retrying with the fresh version resolves the write and keeps attribution.
     let mut retry = stored.clone();
     retry.content = "alice edit".to_string();
-    let WriteOutcome::Written { record: resolved, .. } = service
+    let WriteOutcome::Written {
+        record: resolved, ..
+    } = service
         .write_record(&agent("agent:alice"), retry, Some(2))
         .expect("fresh version applies")
     else {
@@ -604,7 +695,11 @@ fn concurrent_write_produces_a_conflict_record_with_both_sources_and_no_loss() {
         resolved.provenance.contributions
     );
     assert_eq!(
-        resolved.provenance.contributions.last().map(|contribution| contribution.actor.clone()),
+        resolved
+            .provenance
+            .contributions
+            .last()
+            .map(|contribution| contribution.actor.clone()),
         Some(agent("agent:alice"))
     );
 }
@@ -645,10 +740,18 @@ fn transfer_uses_the_audited_envelope_and_grants_the_receiver_explicit_access() 
     assert_eq!(report.envelope.receiver, agent("agent:bob"));
     assert_eq!(report.envelope.action, EnvelopeAction::Transfer);
     assert_eq!(report.envelope.payload.record_id, "rec-move");
-    assert_eq!(report.envelope.payload.target_workspace.as_deref(), Some("ws-b"));
+    assert_eq!(
+        report.envelope.payload.target_workspace.as_deref(),
+        Some("ws-b")
+    );
     assert!(!report.envelope.provenance.contributions.is_empty());
     assert_eq!(
-        report.envelope.provenance.contributions.last().map(|contribution| contribution.actor.clone()),
+        report
+            .envelope
+            .provenance
+            .contributions
+            .last()
+            .map(|contribution| contribution.actor.clone()),
         Some(agent("agent:alice"))
     );
     assert!(report.audit_inserted);
@@ -678,7 +781,10 @@ fn transfer_uses_the_audited_envelope_and_grants_the_receiver_explicit_access() 
             .iter()
             .map(|contribution| contribution.operation)
             .collect::<Vec<_>>(),
-        vec![rhizoma_domain::OpKind::Create, rhizoma_domain::OpKind::Share]
+        vec![
+            rhizoma_domain::OpKind::Create,
+            rhizoma_domain::OpKind::Share
+        ]
     );
     assert_eq!(
         harness
@@ -688,10 +794,12 @@ fn transfer_uses_the_audited_envelope_and_grants_the_receiver_explicit_access() 
             .expect("ws-b records"),
         vec!["rec-move"]
     );
-    assert!(service
-        .read_record(&agent("agent:carol"), "rec-move")
-        .expect("read")
-        .is_none());
+    assert!(
+        service
+            .read_record(&agent("agent:carol"), "rec-move")
+            .expect("read")
+            .is_none()
+    );
 
     // A stranger cannot transfer the record.
     let denied = service
@@ -702,7 +810,10 @@ fn transfer_uses_the_audited_envelope_and_grants_the_receiver_explicit_access() 
             Some("ws-b"),
         )
         .expect_err("stranger may not transfer");
-    assert_eq!(denied.to_string(), "scope denied: agent agent:carol may not share");
+    assert_eq!(
+        denied.to_string(),
+        "scope denied: agent agent:carol may not share"
+    );
 }
 
 /// The isolation matrix at the service layer: visibility x granted permission x
@@ -851,15 +962,14 @@ fn service_isolation_matrix_covers_every_visibility_permission_and_operation() {
                     .len();
                 let fingerprint_before = harness.state.store().content_fingerprint();
 
-                let denial_message = format!("scope denied: agent {actor} may not {}", op.denied_action());
+                let denial_message =
+                    format!("scope denied: agent {actor} may not {}", op.denied_action());
                 match op {
                     Op::Create => {
                         let new_scope = match visibility {
                             Visibility::Private => Scope::Private(actor.clone()),
-                            Visibility::Shared => {
-                                Scope::shared(vec![owner.clone(), actor.clone()])
-                                    .expect("shared scope")
-                            }
+                            Visibility::Shared => Scope::shared(vec![owner.clone(), actor.clone()])
+                                .expect("shared scope"),
                             Visibility::Global => Scope::Global,
                         };
                         let created = episodic(
@@ -869,15 +979,22 @@ fn service_isolation_matrix_covers_every_visibility_permission_and_operation() {
                             new_scope,
                             1_600_000_000_000,
                         );
-                        let outcome = service
-                            .write_record(&actor, created, None)
-                            .unwrap_or_else(|error| panic!("{tag}: create must be allowed: {error}"));
+                        let outcome =
+                            service
+                                .write_record(&actor, created, None)
+                                .unwrap_or_else(|error| {
+                                    panic!("{tag}: create must be allowed: {error}")
+                                });
                         match outcome {
                             WriteOutcome::Written { record, created } => {
                                 assert!(created, "{tag}");
                                 assert_eq!(record.owner, actor, "{tag}");
                                 assert_eq!(
-                                    record.provenance.contributions.last().map(|c| c.actor.clone()),
+                                    record
+                                        .provenance
+                                        .contributions
+                                        .last()
+                                        .map(|c| c.actor.clone()),
                                     Some(actor.clone()),
                                     "{tag}: the create is attributed"
                                 );
@@ -907,9 +1024,16 @@ fn service_isolation_matrix_covers_every_visibility_permission_and_operation() {
                             match outcome.unwrap_or_else(|error| panic!("{tag}: update: {error}")) {
                                 WriteOutcome::Written { record, created } => {
                                     assert!(!created, "{tag}");
-                                    assert_eq!(record.content, format!("service updated for {tag}"));
                                     assert_eq!(
-                                        record.provenance.contributions.last().map(|c| c.actor.clone()),
+                                        record.content,
+                                        format!("service updated for {tag}")
+                                    );
+                                    assert_eq!(
+                                        record
+                                            .provenance
+                                            .contributions
+                                            .last()
+                                            .map(|c| c.actor.clone()),
                                         Some(actor.clone()),
                                         "{tag}: the update is attributed"
                                     );
@@ -923,7 +1047,8 @@ fn service_isolation_matrix_covers_every_visibility_permission_and_operation() {
                             );
                             allowed += 1;
                         } else {
-                            let error = outcome.expect_err(&format!("{tag}: update must be denied"));
+                            let error =
+                                outcome.expect_err(&format!("{tag}: update must be denied"));
                             assert_eq!(error.to_string(), denial_message, "{tag}");
                             let stored = harness
                                 .state
@@ -943,7 +1068,9 @@ fn service_isolation_matrix_covers_every_visibility_permission_and_operation() {
                     Op::Delete => {
                         let outcome = service.delete_record(&actor, &record_id);
                         if expected_allowed {
-                            assert!(outcome.unwrap_or_else(|error| panic!("{tag}: delete: {error}")));
+                            assert!(
+                                outcome.unwrap_or_else(|error| panic!("{tag}: delete: {error}"))
+                            );
                             let stored = harness
                                 .state
                                 .store()
@@ -953,7 +1080,8 @@ fn service_isolation_matrix_covers_every_visibility_permission_and_operation() {
                             assert_eq!(stored.status.as_str(), "purged", "{tag}");
                             allowed += 1;
                         } else {
-                            let error = outcome.expect_err(&format!("{tag}: delete must be denied"));
+                            let error =
+                                outcome.expect_err(&format!("{tag}: delete must be denied"));
                             assert_eq!(error.to_string(), denial_message, "{tag}");
                             let stored = harness
                                 .state
@@ -971,17 +1099,29 @@ fn service_isolation_matrix_covers_every_visibility_permission_and_operation() {
                         }
                     }
                     Op::Share => {
-                        let outcome = service.grant_share(&actor, &record_id, &third, SharePermission::Read);
+                        let outcome =
+                            service.grant_share(&actor, &record_id, &third, SharePermission::Read);
                         if expected_allowed {
-                            let report = outcome.unwrap_or_else(|error| panic!("{tag}: share: {error}"));
+                            let report =
+                                outcome.unwrap_or_else(|error| panic!("{tag}: share: {error}"));
                             assert!(report.granted, "{tag}");
                             assert_eq!(
-                                harness.state.store().shares(Some(&record_id)).expect("shares").len(),
+                                harness
+                                    .state
+                                    .store()
+                                    .shares(Some(&record_id))
+                                    .expect("shares")
+                                    .len(),
                                 shares_before + 1,
                                 "{tag}"
                             );
                             assert_eq!(
-                                report.record.provenance.contributions.last().map(|c| c.operation),
+                                report
+                                    .record
+                                    .provenance
+                                    .contributions
+                                    .last()
+                                    .map(|c| c.operation),
                                 Some(rhizoma_domain::OpKind::Share),
                                 "{tag}: the share is attributed"
                             );
@@ -990,7 +1130,12 @@ fn service_isolation_matrix_covers_every_visibility_permission_and_operation() {
                             let error = outcome.expect_err(&format!("{tag}: share must be denied"));
                             assert_eq!(error.to_string(), denial_message, "{tag}");
                             assert_eq!(
-                                harness.state.store().shares(Some(&record_id)).expect("shares").len(),
+                                harness
+                                    .state
+                                    .store()
+                                    .shares(Some(&record_id))
+                                    .expect("shares")
+                                    .len(),
                                 shares_before,
                                 "{tag}: no grant row on denial"
                             );
@@ -1042,11 +1187,16 @@ fn set_visibility_requires_share_and_attributes_the_change() {
             Scope::shared(vec![agent("agent:alice"), agent("agent:carol")]).expect("shared"),
         )
         .expect_err("carol may not share");
-    assert_eq!(denied.to_string(), "scope denied: agent agent:carol may not share");
-    assert!(service
-        .read_record(&agent("agent:carol"), "rec-vis")
-        .expect("read")
-        .is_none());
+    assert_eq!(
+        denied.to_string(),
+        "scope denied: agent agent:carol may not share"
+    );
+    assert!(
+        service
+            .read_record(&agent("agent:carol"), "rec-vis")
+            .expect("read")
+            .is_none()
+    );
 
     // The owner publishes it to a shared scope with bob, attributed as a share.
     let updated = service
@@ -1064,10 +1214,17 @@ fn set_visibility_requires_share_and_attributes_the_change() {
             .iter()
             .map(|contribution| contribution.operation)
             .collect::<Vec<_>>(),
-        vec![rhizoma_domain::OpKind::Create, rhizoma_domain::OpKind::Share]
+        vec![
+            rhizoma_domain::OpKind::Create,
+            rhizoma_domain::OpKind::Share
+        ]
     );
     assert_eq!(
-        updated.provenance.contributions.last().map(|c| c.actor.clone()),
+        updated
+            .provenance
+            .contributions
+            .last()
+            .map(|c| c.actor.clone()),
         Some(agent("agent:alice"))
     );
     assert_eq!(
@@ -1077,15 +1234,20 @@ fn set_visibility_requires_share_and_attributes_the_change() {
             .map(|record| record.content),
         Some("alice private note".to_string())
     );
-    assert!(service
-        .read_record(&agent("agent:carol"), "rec-vis")
-        .expect("read")
-        .is_none());
+    assert!(
+        service
+            .read_record(&agent("agent:carol"), "rec-vis")
+            .expect("read")
+            .is_none()
+    );
     // The previous version stays reconstructible in the append-only history.
     let as_of = harness
         .state
         .store()
-        .get(&mem_id("rec-vis"), Some(updated.bi_temporal.record_time.millis() - 1))
+        .get(
+            &mem_id("rec-vis"),
+            Some(updated.bi_temporal.record_time.millis() - 1),
+        )
         .expect("as-of")
         .expect("old version");
     assert_eq!(as_of.scope, Scope::Private(agent("agent:alice")));
@@ -1099,7 +1261,9 @@ fn set_visibility_requires_share_and_attributes_the_change() {
         )
         .expect_err("owner may not hand the record to a private scope of another agent");
     assert!(
-        error.to_string().contains("own a private scope it does not own"),
+        error
+            .to_string()
+            .contains("own a private scope it does not own"),
         "{error}"
     );
 }

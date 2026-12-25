@@ -197,8 +197,8 @@ fn main() {
         black_box(reply);
     });
     let graph_ms = measure_ms(API_SAMPLES, || {
-        let reply =
-            dispatch_get(&state, "/api/graph", &QueryParams::default(), &facts).expect("graph route");
+        let reply = dispatch_get(&state, "/api/graph", &QueryParams::default(), &facts)
+            .expect("graph route");
         black_box(reply);
     });
     let timeline_ms = measure_ms(API_SAMPLES, || {
@@ -247,18 +247,16 @@ fn main() {
     println!(
         "rhizoma_studio_bench records={RECORDS} seed_ms={seed_ms:.3} \
          store_bytes={}",
-        fs::metadata(&store_path).map(|meta| meta.len()).unwrap_or(0)
+        fs::metadata(&store_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0)
     );
     println!(
         "rhizoma_studio_bench api_paged_episodes_median_ms={episodes_ms:.3} \
          samples={API_SAMPLES}"
     );
-    println!(
-        "rhizoma_studio_bench api_graph_median_ms={graph_ms:.3} samples={API_SAMPLES}"
-    );
-    println!(
-        "rhizoma_studio_bench api_timeline_median_ms={timeline_ms:.3} samples={API_SAMPLES}"
-    );
+    println!("rhizoma_studio_bench api_graph_median_ms={graph_ms:.3} samples={API_SAMPLES}");
+    println!("rhizoma_studio_bench api_timeline_median_ms={timeline_ms:.3} samples={API_SAMPLES}");
     println!(
         "rhizoma_studio_bench html_render_median_us={html_us:.3} \
          bundle_bytes={bundle_bytes} samples={HTML_SAMPLES}"

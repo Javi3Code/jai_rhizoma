@@ -34,7 +34,10 @@ fn exported_document_reads_under_canonical_and_legacy_schema_ids() {
     harness.seed(&record);
 
     let document = harness.get("/api/export/view").json();
-    assert_eq!(document["schema"], VIEW_SCHEMA_ID, "Studio emits rhizoma-view/1");
+    assert_eq!(
+        document["schema"], VIEW_SCHEMA_ID,
+        "Studio emits rhizoma-view/1"
+    );
     assert_eq!(validate_view_document(&document), Ok(()));
 
     let mut legacy = document.clone();
