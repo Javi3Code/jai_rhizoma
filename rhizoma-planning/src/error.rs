@@ -113,11 +113,23 @@ pub enum PlanningError {
         task: String,
     },
 
-    /// An ordering edge names a task that is not part of the problem.
-    #[error("ordering edge names unknown task '{task}'")]
-    UnknownOrderingTask {
-        /// The task id the edge names but the problem does not carry.
+    /// An ordering edge makes a candidate task precede itself: a task
+    /// cannot depend on itself.
+    #[error(
+        "ordering edge makes task '{task}' precede itself: a task cannot \
+         depend on itself"
+    )]
+    OrderingSelfEdge {
+        /// The task the edge names as both of its endpoints.
         task: String,
+    },
+
+    /// The candidate-task dependency graph contains a cycle: following the
+    /// `Precedes` edges returns to a task already on the path.
+    #[error("ordering dependency cycle: {cycle}")]
+    OrderingDependencyCycle {
+        /// The cycle path, formatted as `a -> b -> a`.
+        cycle: String,
     },
 
     /// The planning time window is malformed: its start is after its end.

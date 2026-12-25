@@ -438,16 +438,28 @@ fn duplicate_task_id_is_refused_without_state_change() {
 }
 
 #[test]
-fn ordering_edge_naming_unknown_task_is_refused_without_state_change() {
+fn ordering_edges_touching_non_candidate_records_are_ignored_without_state_change() {
     let scorer = ImportanceScorer::neutral();
     let feedback = FeedbackModel::neutral();
     let signals = BTreeMap::new();
 
-    // The successor names a task that is not in the problem.
-    let intentions = [pending_at("a", "2025-07-01T00:00:00Z")];
+    // A real memory graph carries historical edges: an edge whose endpoint
+    // is not a candidate task (done/cancelled intention, or a record the
+    // problem never saw) is ignored, not refused (T3b advisory).
+    let intentions = [
+        pending_at("a", "2025-07-01T00:00:00Z"),
+        done("past"),
+        cancelled("retired"),
+    ];
     let before = intentions.clone();
-    let ordering = [precedes("a", "ghost")];
-    let error = build_problem(&surface(
+    let ordering = [
+        precedes("past", "a"),       // historical predecessor
+        precedes("a", "ghost"),      // unknown successor record
+        precedes("phantom", "a"),    // unknown predecessor record
+        precedes("past", "retired"), // both endpoints historical
+    ];
+
+    let problem = build_problem(&surface(
         &intentions,
         window(None, None),
         &ordering,
@@ -455,60 +467,16 @@ fn ordering_edge_naming_unknown_task_is_refused_without_state_change() {
         &feedback,
         &signals,
     ))
-    .expect_err("unknown successor is refused");
-    assert_eq!(
-        error,
-        PlanningError::UnknownOrderingTask {
-            task: "ghost".into()
-        }
-    );
-    assert_eq!(
-        error.to_string(),
-        "ordering edge names unknown task 'ghost'"
-    );
+    .expect("historical edges are ignored, not refused");
+
+    // The candidate task is untouched: no dependency was added.
+    assert_eq!(problem.tasks.len(), 1);
+    assert_eq!(problem.tasks[0].id, "a");
+    assert!(problem.tasks[0].depends_on.is_empty());
+
+    // Refusal-free build changes no state: the surfaces are untouched.
     assert_eq!(intentions, before);
-
-    // The predecessor names a task that is not in the problem.
-    let ordering = [precedes("phantom", "a")];
-    let error = build_problem(&surface(
-        &intentions,
-        window(None, None),
-        &ordering,
-        &scorer,
-        &feedback,
-        &signals,
-    ))
-    .expect_err("unknown predecessor is refused");
-    assert_eq!(
-        error,
-        PlanningError::UnknownOrderingTask {
-            task: "phantom".into()
-        }
-    );
-    assert_eq!(
-        error.to_string(),
-        "ordering edge names unknown task 'phantom'"
-    );
-
-    // A done intention is not a candidate task, so an edge naming it is unknown.
-    let intentions = [pending_at("a", "2025-07-01T00:00:00Z"), done("past")];
-    let ordering = [precedes("past", "a")];
-    let error = build_problem(&surface(
-        &intentions,
-        window(None, None),
-        &ordering,
-        &scorer,
-        &feedback,
-        &signals,
-    ))
-    .expect_err("an edge naming a non-candidate is refused");
-    assert_eq!(
-        error,
-        PlanningError::UnknownOrderingTask {
-            task: "past".into()
-        }
-    );
-    assert_eq!(error.to_string(), "ordering edge names unknown task 'past'");
+    assert_eq!(ordering.len(), 4);
 }
 
 #[test]
@@ -552,4 +520,193 @@ fn inverted_time_window_is_refused_without_state_change() {
     // Refusal changes no state.
     assert_eq!(intentions, before);
     assert_eq!(inverted.start.map(Timestamp::millis), Some(1_000));
+}
+
+#[test]
+fn ordering_self_edge_is_refused_without_state_change() {
+    let intentions = [pending_at("a", "2025-07-01T00:00:00Z")];
+    let before = intentions.clone();
+    // `a` precedes itself: a task cannot depend on itself (T3b advisory).
+    let ordering = [precedes("a", "a")];
+    let scorer = ImportanceScorer::neutral();
+    let feedback = FeedbackModel::neutral();
+    let signals = BTreeMap::new();
+
+    let error = build_problem(&surface(
+        &intentions,
+        window(None, None),
+        &ordering,
+        &scorer,
+        &feedback,
+        &signals,
+    ))
+    .expect_err("a self-edge is refused");
+
+    assert_eq!(error, PlanningError::OrderingSelfEdge { task: "a".into() });
+    assert_eq!(
+        error.to_string(),
+        "ordering edge makes task 'a' precede itself: a task cannot depend on itself"
+    );
+
+    // Refusal changes no state: the surfaces are untouched.
+    assert_eq!(intentions, before);
+    assert_eq!(ordering.len(), 1);
+}
+
+#[test]
+fn ordering_self_edge_on_a_non_candidate_is_ignored() {
+    // A self-edge whose endpoint is history is ignored like any other
+    // non-candidate edge: only candidate self-edges are refused.
+    let intentions = [done("x")];
+    let ordering = [precedes("x", "x")];
+    let scorer = ImportanceScorer::neutral();
+    let feedback = FeedbackModel::neutral();
+    let signals = BTreeMap::new();
+
+    let problem = build_problem(&surface(
+        &intentions,
+        window(None, None),
+        &ordering,
+        &scorer,
+        &feedback,
+        &signals,
+    ))
+    .expect("a historical self-edge is ignored");
+    assert!(problem.tasks.is_empty());
+}
+
+#[test]
+fn ordering_dependency_cycle_is_refused_without_state_change() {
+    let intentions = [
+        pending_at("a", "2025-07-01T00:00:00Z"),
+        pending_at("b", "2025-07-02T00:00:00Z"),
+        pending_at("c", "2025-07-03T00:00:00Z"),
+    ];
+    let before = intentions.clone();
+    // a precedes b, b precedes c, c precedes a: a dependency cycle (T3b).
+    let ordering = [precedes("a", "b"), precedes("b", "c"), precedes("c", "a")];
+    let scorer = ImportanceScorer::neutral();
+    let feedback = FeedbackModel::neutral();
+    let signals = BTreeMap::new();
+
+    let error = build_problem(&surface(
+        &intentions,
+        window(None, None),
+        &ordering,
+        &scorer,
+        &feedback,
+        &signals,
+    ))
+    .expect_err("a dependency cycle is refused");
+
+    assert_eq!(
+        error,
+        PlanningError::OrderingDependencyCycle {
+            cycle: "a -> b -> c -> a".into()
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "ordering dependency cycle: a -> b -> c -> a"
+    );
+
+    // Refusal changes no state: the surfaces are untouched.
+    assert_eq!(intentions, before);
+    assert_eq!(ordering.len(), 3);
+}
+
+#[test]
+fn mutual_ordering_dependency_cycle_is_refused() {
+    let intentions = [
+        pending_at("a", "2025-07-01T00:00:00Z"),
+        pending_at("b", "2025-07-02T00:00:00Z"),
+    ];
+    let ordering = [precedes("a", "b"), precedes("b", "a")];
+    let scorer = ImportanceScorer::neutral();
+    let feedback = FeedbackModel::neutral();
+    let signals = BTreeMap::new();
+
+    let error = build_problem(&surface(
+        &intentions,
+        window(None, None),
+        &ordering,
+        &scorer,
+        &feedback,
+        &signals,
+    ))
+    .expect_err("a two-task cycle is refused");
+
+    assert_eq!(
+        error,
+        PlanningError::OrderingDependencyCycle {
+            cycle: "a -> b -> a".into()
+        }
+    );
+    assert_eq!(error.to_string(), "ordering dependency cycle: a -> b -> a");
+}
+
+#[test]
+fn a_cycle_through_a_non_candidate_is_ignored() {
+    // Every edge of the would-be cycle touches `x`, which is not a
+    // candidate task: all edges are ignored, so no cycle exists.
+    let intentions = [pending_at("a", "2025-07-01T00:00:00Z"), done("x")];
+    let ordering = [precedes("x", "a"), precedes("a", "x")];
+    let scorer = ImportanceScorer::neutral();
+    let feedback = FeedbackModel::neutral();
+    let signals = BTreeMap::new();
+
+    let problem = build_problem(&surface(
+        &intentions,
+        window(None, None),
+        &ordering,
+        &scorer,
+        &feedback,
+        &signals,
+    ))
+    .expect("a cycle through history is ignored");
+    assert_eq!(problem.tasks.len(), 1);
+    assert!(problem.tasks[0].depends_on.is_empty());
+}
+
+#[test]
+fn non_precedes_kinds_are_ignored_even_when_they_would_be_self_or_cyclic_edges() {
+    // Only `Precedes` imposes a dependency (T3b naming advisory): a
+    // `Supersedes` or `Contradicts` self-edge or mutual pair is ignored
+    // even though the same shape under `Precedes` would be refused.
+    let intentions = [
+        pending_at("a", "2025-07-01T00:00:00Z"),
+        pending_at("b", "2025-07-02T00:00:00Z"),
+    ];
+    let ordering = [
+        OrderingEdge {
+            kind: RelationKind::Supersedes,
+            from: "a".into(),
+            to: "a".into(),
+        },
+        OrderingEdge {
+            kind: RelationKind::Contradicts,
+            from: "a".into(),
+            to: "b".into(),
+        },
+        OrderingEdge {
+            kind: RelationKind::Contradicts,
+            from: "b".into(),
+            to: "a".into(),
+        },
+    ];
+    let scorer = ImportanceScorer::neutral();
+    let feedback = FeedbackModel::neutral();
+    let signals = BTreeMap::new();
+
+    let problem = build_problem(&surface(
+        &intentions,
+        window(None, None),
+        &ordering,
+        &scorer,
+        &feedback,
+        &signals,
+    ))
+    .expect("non-Precedes kinds are ignored");
+    assert_eq!(problem.tasks.len(), 2);
+    assert!(problem.tasks.iter().all(|task| task.depends_on.is_empty()));
 }
