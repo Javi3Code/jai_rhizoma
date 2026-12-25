@@ -34,17 +34,25 @@
 //! **Scope of T2.** The typed planning model only: [`Plan`]/[`PlanStep`] with
 //! the in-crate dependency edge (S2), the content-addressed [`PlanId`] with
 //! `verify_id`, the [`PlanOutcome`] record (S9) and pure validation that
-//! refuses before any write or acceptance. The memory→problem bridge (T3),
-//! the solver trait (T4) and persistence through the memory boundary (T5) are
+//! refuses before any write or acceptance.
+//!
+//! **Scope of T3.** The memory→problem bridge ([`bridge::build_problem`]): a
+//! pure function turning prospective [`Intention`]s, the event-time window,
+//! the `Precedes` ordering edges and the importance/feedback weight signals
+//! into a validated [`PlanningProblem`], with typed refusals (duplicate task
+//! id, unknown ordering task, malformed window) and `now` injected as data.
+//! The solver trait (T4) and persistence through the memory boundary (T5) are
 //! later tasks.
 
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 pub mod config;
 pub mod engine;
 pub mod error;
 pub mod plan;
 
+pub use bridge::{MemorySurface, OrderingEdge, PlanningProblem, PlanningTask, build_problem};
 pub use config::PlanningConfig;
 pub use engine::PlanningEngine;
 pub use error::{PlanningError, PlanningResult};

@@ -1228,6 +1228,9 @@ dependencies = [
 name = "rhizoma-planning"
 version = "0.1.0"
 dependencies = [
+ "rhizoma-domain",
+ "rhizoma-intelligence",
+ "rhizoma-memory",
  "serde",
  "serde_json",
  "thiserror",
