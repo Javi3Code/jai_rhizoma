@@ -1228,6 +1228,7 @@ dependencies = [
 name = "rhizoma-planning"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "rhizoma-domain",
  "rhizoma-intelligence",
  "rhizoma-memory",
