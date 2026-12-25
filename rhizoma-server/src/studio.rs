@@ -18,23 +18,21 @@ use rhizoma_observability::{RetrievalTrace, TraceStageName};
 use rhizoma_retrieval::SearchRequest;
 use serde_json::{Value, json};
 
-use crate::config::{
-    GAIA_STATE_MISSING_REASON, GAIA_UNAVAILABLE_REASON, MAX_EXPLAIN_MAX_ITEMS,
-};
+use crate::config::{GAIA_STATE_MISSING_REASON, GAIA_UNAVAILABLE_REASON, MAX_EXPLAIN_MAX_ITEMS};
 use crate::error::ServerError;
 use crate::gaia::PREVIEW_NOTE;
 use crate::state::{AppState, display_title, is_active_record};
 
 /// The closed set of function words the audited `note_terms` drops.
 const LINK_STOPWORDS: &[&str] = &[
-    "all", "also", "and", "any", "are", "but", "can", "com", "con", "could", "del", "des",
-    "desde", "does", "donde", "each", "entre", "era", "esta", "este", "esto", "estos", "estas",
-    "fue", "han", "has", "hasta", "have", "hay", "her", "his", "into", "las", "los", "mas",
-    "más", "may", "muy", "not", "otra", "otro", "para", "per", "pero", "por", "porque", "que",
-    "qué", "según", "segun", "ser", "she", "sin", "sobre", "son", "sus", "that", "the", "their",
-    "them", "then", "there", "these", "they", "this", "those", "todo", "todos", "tras", "una",
-    "unas", "uno", "unos", "was", "were", "what", "when", "where", "which", "while", "who",
-    "will", "with", "would", "you", "your",
+    "all", "also", "and", "any", "are", "but", "can", "com", "con", "could", "del", "des", "desde",
+    "does", "donde", "each", "entre", "era", "esta", "este", "esto", "estos", "estas", "fue",
+    "han", "has", "hasta", "have", "hay", "her", "his", "into", "las", "los", "mas", "más", "may",
+    "muy", "not", "otra", "otro", "para", "per", "pero", "por", "porque", "que", "qué", "según",
+    "segun", "ser", "she", "sin", "sobre", "son", "sus", "that", "the", "their", "them", "then",
+    "there", "these", "they", "this", "those", "todo", "todos", "tras", "una", "unas", "uno",
+    "unos", "was", "were", "what", "when", "where", "which", "while", "who", "will", "with",
+    "would", "you", "your",
 ];
 
 /// Minimum term length of the audited `note_terms`.
@@ -146,14 +144,16 @@ pub fn iso8601_utc(millis: i64) -> String {
     let minute = (ms_of_day % 3_600_000) / 60_000;
     let second = (ms_of_day % 60_000) / 1_000;
     let millis_part = ms_of_day % 1_000;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis_part:03}Z"
-    )
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis_part:03}Z")
 }
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let shifted = days + 719_468;
-    let era = (if shifted >= 0 { shifted } else { shifted - 146_096 }) / 146_097;
+    let era = (if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    }) / 146_097;
     let day_of_era = shifted - era * 146_097;
     let year_of_era =
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
@@ -234,9 +234,7 @@ impl AppState {
         };
         match self.store().get(&id, None)? {
             Some(record) => serde_json::to_value(record).map_err(internal),
-            None => Err(ServerError::NotFound(format!(
-                "unknown episode: {id_raw}"
-            ))),
+            None => Err(ServerError::NotFound(format!("unknown episode: {id_raw}"))),
         }
     }
 
@@ -502,7 +500,10 @@ impl AppState {
             })
             .collect();
         items.sort_by(|left, right| right.score.total_cmp(&left.score));
-        let bundle = self.context().from_items(&items, max_tokens);
+        let usage = self.usage_emission();
+        let bundle = self
+            .context()
+            .from_items_with_usage(&items, max_tokens, usage.as_ref());
         let items_json = self.bundle_items_json(&bundle)?;
         let dropped = serde_json::to_value(&bundle.dropped).map_err(internal)?;
         Ok(json!({
@@ -520,11 +521,7 @@ impl AppState {
 
     /// Why each memory is retrieved for `query`: the keyword evidence plus the
     /// live retrieval plan trace, with the keyword-only disclosure preserved.
-    pub fn retrieval_explain(
-        &self,
-        query: &str,
-        max_items: usize,
-    ) -> Result<Value, ServerError> {
+    pub fn retrieval_explain(&self, query: &str, max_items: usize) -> Result<Value, ServerError> {
         if query.trim().is_empty() {
             return Err(ServerError::BadRequest("missing query".to_string()));
         }
@@ -669,7 +666,8 @@ impl AppState {
             .digest("query", query);
         let trace_value = serde_json::to_value(&trace).map_err(internal)?;
         self.metrics().increment("retrieval_explanations_total", 1);
-        self.metrics().increment("retrieval_matched_total", total as u64);
+        self.metrics()
+            .increment("retrieval_matched_total", total as u64);
         self.metrics().record_digest("last_retrieval_query", query);
 
         Ok(json!({
@@ -949,7 +947,10 @@ mod tests {
     #[test]
     fn studio_keyword_score_counts_a_point_per_term_and_column() {
         let terms = note_terms("deployment");
-        assert_eq!(studio_keyword_score(&terms, "deployment", "deployment"), 2.0);
+        assert_eq!(
+            studio_keyword_score(&terms, "deployment", "deployment"),
+            2.0
+        );
         assert_eq!(studio_keyword_score(&terms, "", "deployment runs"), 1.0);
         assert_eq!(studio_keyword_score(&terms, "", "nothing"), 0.0);
     }

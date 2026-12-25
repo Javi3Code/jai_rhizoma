@@ -59,12 +59,41 @@ impl AppState {
     /// filter. An absent or empty pool and an absent or empty filter keep the
     /// canonical-store path byte for byte; a supplied pool is used instead of
     /// the full store pool and is validated by the service layer.
+    ///
+    /// When the host configuration approved the usage ledger
+    /// (usage-telemetry T3b), the request carries one usage emission handle:
+    /// the search appends one best-effort usage record (query digest only)
+    /// and every ledger refusal is swallowed. With the ledger off the request
+    /// stays untouched.
     pub fn search_with(
         &self,
         query: &str,
         top_k: usize,
         pool: Option<&[CandidateRow]>,
         scope: Option<&ScopeFilter>,
+    ) -> Result<SearchResult, ServerError> {
+        self.search_inner(query, top_k, pool, scope, true)
+    }
+
+    /// The retrieval behind one context request (usage-telemetry T3b): the
+    /// context paths record the assembled packet instead, so a context
+    /// request lands exactly one usage record (kind `context`) and the inner
+    /// search stays unrecorded.
+    pub fn search_for_context(
+        &self,
+        query: &str,
+        top_k: usize,
+    ) -> Result<SearchResult, ServerError> {
+        self.search_inner(query, top_k, None, None, false)
+    }
+
+    fn search_inner(
+        &self,
+        query: &str,
+        top_k: usize,
+        pool: Option<&[CandidateRow]>,
+        scope: Option<&ScopeFilter>,
+        record: bool,
     ) -> Result<SearchResult, ServerError> {
         if query.trim().is_empty() {
             return Err(ServerError::BadRequest("missing query".to_string()));
@@ -74,7 +103,12 @@ impl AppState {
                 "top_k must be within 1..{MAX_SEARCH_TOP_K}, got {top_k}"
             )));
         }
-        let request = SearchRequest::new(query).with_top_k(top_k);
+        let mut request = SearchRequest::new(query).with_top_k(top_k);
+        if record {
+            if let Some(usage) = self.usage_emission() {
+                request = request.with_usage(usage);
+            }
+        }
         let pool = pool.filter(|rows| !rows.is_empty());
         if pool.is_none() && scope.is_none() {
             return Ok(self.retriever().search(&request));
@@ -142,8 +176,11 @@ impl AppState {
                 "max_tokens must be within 0..{MAX_CONTEXT_MAX_TOKENS}, got {max_tokens}"
             )));
         }
-        let search = self.search(query, top_k)?;
-        let bundle = self.context().from_hits(&search.results, max_tokens);
+        let search = self.search_for_context(query, top_k)?;
+        let usage = self.usage_emission();
+        let bundle =
+            self.context()
+                .from_hits_with_usage(&search.results, max_tokens, usage.as_ref());
         let items = self.bundle_items_json(&bundle)?;
         let dropped = serde_json::to_value(&bundle.dropped)
             .map_err(|error| ServerError::Internal(error.to_string()))?;
@@ -292,7 +329,6 @@ impl AppState {
         Ok(items)
     }
 }
-
 
 /// One caller-supplied candidate row (`{id,title,content}`), shared by the
 /// `smart_search` `keyword_results` pool and the `find_related` `corpus`.
@@ -500,9 +536,7 @@ pub fn parse_candidate_rows(
         };
         let raw_id = match object.get("id") {
             Some(Value::String(text)) => text.clone(),
-            Some(Value::Number(number)) if number.is_i64() || number.is_u64() => {
-                number.to_string()
-            }
+            Some(Value::Number(number)) if number.is_i64() || number.is_u64() => number.to_string(),
             other => {
                 let shown = other.map_or_else(|| "None".to_string(), json_repr);
                 return Err(ServerError::BadRequest(format!(
@@ -627,7 +661,9 @@ impl AppState {
             }
         };
         let Some(target) = target else {
-            return Ok(RelatedResult::empty(RelatedDegradedReason::ContentUnresolved));
+            return Ok(RelatedResult::empty(
+                RelatedDegradedReason::ContentUnresolved,
+            ));
         };
         let corpus: Vec<NeighbourCandidate> = match &request.corpus {
             Some(rows) if !rows.is_empty() => {

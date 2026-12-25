@@ -104,8 +104,7 @@ pub const GAIA_UNAVAILABLE_REASON: &str =
 
 /// The honest unavailability reason of the Gaia read views when the state
 /// directory does not exist yet: a read view never creates caretaker state.
-pub const GAIA_STATE_MISSING_REASON: &str =
-    "the gaia state directory does not exist yet; gaia has never run and read views never create \
+pub const GAIA_STATE_MISSING_REASON: &str = "the gaia state directory does not exist yet; gaia has never run and read views never create \
 state";
 
 /// The environment head of the Gaia opt-in approval.
@@ -122,6 +121,130 @@ pub const GAIA_MAX_STATE_BYTES_ENV: &str = "RHIZOMA_GAIA_MAX_STATE_BYTES";
 pub const GAIA_AGENT_MODEL_ENV: &str = "RHIZOMA_GAIA_AGENT_MODEL";
 /// The environment head of the optional agent endpoint.
 pub const GAIA_AGENT_BASE_URL_ENV: &str = "RHIZOMA_GAIA_AGENT_BASE_URL";
+
+/// The environment head of the usage ledger opt-in approval (above the
+/// settings key `ledgerEnabled`; the ledger ships off in code).
+pub const LEDGER_ENABLED_ENV: &str = "RHIZOMA_LEDGER_ENABLED";
+/// The environment head of the usage ledger path (above the settings key
+/// `ledgerPath`).
+pub const LEDGER_PATH_ENV: &str = "RHIZOMA_LEDGER_PATH";
+
+/// The spellings that turn an environment opt-in on (the audited truthy set).
+const LEDGER_TRUTHY: [&str; 4] = ["1", "true", "yes", "on"];
+
+/// The host-level usage ledger settings (usage-telemetry T3b, spec S3): the
+/// explicit opt-in approval plus the JSON Lines ledger path, read from the
+/// existing host configuration surface — the settings document keys
+/// `ledgerEnabled` / `ledgerPath` with the environment heads
+/// [`LEDGER_ENABLED_ENV`] / [`LEDGER_PATH_ENV`] on top (env wins over the
+/// document; the shipped default is off with no path, the `gaia_enabled`
+/// precedent). The ledger only activates when the host config asks for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageLedgerSettings {
+    /// The opt-in approval (`ledgerEnabled` / `RHIZOMA_LEDGER_ENABLED`).
+    pub enabled: bool,
+    /// The JSON Lines ledger path (`ledgerPath` / `RHIZOMA_LEDGER_PATH`).
+    pub path: Option<PathBuf>,
+}
+
+impl UsageLedgerSettings {
+    /// Sets the opt-in approval.
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets the ledger path.
+    #[must_use]
+    pub fn with_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// Reads the `ledger*` keys of one settings document with their
+    /// documented shapes: a bool and a non-empty string. A wrong shape is a
+    /// loud refusal naming the key, never a silent fall back to the default;
+    /// an absent, `null` or blank key means "not stated here".
+    pub fn from_document(document: &Map<String, Value>) -> Result<Self, ServerError> {
+        let mut settings = Self::default();
+        if let Some(value) = document.get("ledgerEnabled") {
+            match value {
+                Value::Null => {}
+                Value::Bool(enabled) => settings.enabled = *enabled,
+                other => {
+                    return Err(ServerError::Configuration(format!(
+                        "settings key 'ledgerEnabled' must be bool, got {}",
+                        json_type_name(other)
+                    )));
+                }
+            }
+        }
+        if let Some(value) = document.get("ledgerPath") {
+            match value {
+                Value::Null => {}
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        settings.path = Some(PathBuf::from(trimmed));
+                    }
+                }
+                other => {
+                    return Err(ServerError::Configuration(format!(
+                        "settings key 'ledgerPath' must be string, got {}",
+                        json_type_name(other)
+                    )));
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    /// The resolved host settings: the settings document with the environment
+    /// heads applied on top. A non-blank `RHIZOMA_LEDGER_ENABLED` takes the
+    /// audited truthy set (`1`/`true`/`yes`/`on`, case-insensitive) and every
+    /// other non-blank value is an explicit off; a non-blank
+    /// `RHIZOMA_LEDGER_PATH` names the path. The lookup receives the variable
+    /// name and returns its non-blank value, so the host keeps its own env
+    /// seam (and may expand it, e.g. `~/`).
+    pub fn resolve(
+        document: &Map<String, Value>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ServerError> {
+        let mut settings = Self::from_document(document)?;
+        if let Some(raw) = env(LEDGER_ENABLED_ENV) {
+            settings.enabled = LEDGER_TRUTHY.contains(&raw.to_ascii_lowercase().as_str());
+        }
+        if let Some(raw) = env(LEDGER_PATH_ENV) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                settings.path = Some(PathBuf::from(trimmed));
+            }
+        }
+        Ok(settings)
+    }
+
+    /// The T1 ledger config for this host state: `None` while the opt-in is
+    /// off (the request paths stay untouched); an enabled approval without a
+    /// path is a loud refusal, never a silent fall back to a default path.
+    pub fn ledger_config(
+        &self,
+    ) -> Result<Option<rhizoma_observability::LedgerConfig>, ServerError> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let Some(path) = &self.path else {
+            return Err(ServerError::Configuration(
+                "the usage ledger is enabled but no ledger path is configured \
+                 (settings key 'ledgerPath' or RHIZOMA_LEDGER_PATH)"
+                    .to_string(),
+            ));
+        };
+        Ok(Some(
+            rhizoma_observability::LedgerConfig::new(path.clone()).with_enabled(true),
+        ))
+    }
+}
 
 /// Validates the bind host against the closed loopback list, before any socket.
 pub fn validate_host(host: &str) -> Result<String, ServerError> {
@@ -438,6 +561,10 @@ pub struct ServerConfig {
     /// (the Studio read views report the honest unavailability and the admin
     /// mutations refuse with 503).
     pub gaia: GaiaSettings,
+    /// The resolved host usage ledger settings; the default is off with no
+    /// path, so the usage emission paths stay untouched unless the host
+    /// configuration asks for the ledger.
+    pub usage_ledger: UsageLedgerSettings,
 }
 
 impl ServerConfig {
@@ -457,6 +584,7 @@ impl ServerConfig {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             clock: None,
             gaia: GaiaSettings::default(),
+            usage_ledger: UsageLedgerSettings::default(),
         }
     }
 
@@ -511,6 +639,12 @@ impl ServerConfig {
     /// Sets the resolved Gaia caretaker settings.
     pub fn with_gaia(mut self, gaia: GaiaSettings) -> Self {
         self.gaia = gaia;
+        self
+    }
+
+    /// Sets the resolved host usage ledger settings.
+    pub fn with_usage_ledger(mut self, usage_ledger: UsageLedgerSettings) -> Self {
+        self.usage_ledger = usage_ledger;
         self
     }
 
@@ -574,8 +708,7 @@ fn fallback_entropy(bytes: &mut [u8; 32]) {
 }
 
 fn base64_url_no_pad(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let first = chunk[0];
