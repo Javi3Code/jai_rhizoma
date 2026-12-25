@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [2.0.0](#200---unreleased) | — | The Rust migration (FASE 0–9): an 18-crate Cargo workspace with the canonical SQLite store, hybrid retrieval, multi-agent isolation, CRDT-ready sync, local inference, a Wasmtime sandbox, Studio and observability; G10 executed 2026-12-25 under owner decision — the Python transition state removed from repo and host, reversible via the retained backup |
+| [2.0.0](#200---unreleased) | — | The Rust migration (FASE 0–9): a 19-crate Cargo workspace with the canonical SQLite store, hybrid retrieval, multi-agent isolation, CRDT-ready sync, local inference, a Wasmtime sandbox, Studio and observability; G10 executed 2026-12-25 under owner decision — the Python transition state removed from repo and host, reversible via the retained backup |
 | [Unreleased](#unreleased) | — | The dashboard observability batch: Studio gains memory browsing with paging/filters/search, an opt-in live refresh, a token-budget visualization, a retrieval trace with scores and per-stage latency, a read-only `rhizoma-view/1` export button, hash deep-linking with a structured memory detail, a Gaia action timeline with two-step admin UX, and visual month timeline + deterministic radial graph |
 | [0.9.0](#090---2026-12-24) | 2026-12-24 | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
 | [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
@@ -92,6 +92,11 @@ repository and the host, reversible via the retained backup.
   `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`. G10 was executed 2026-12-25
   under owner decision; the Python transition state was removed from the repository and the
   host, reversible via the retained backup.
+- feat(planning): `rhizoma-planning`, the opt-in planning engine — turns Rhizoma memory into a
+  validated planning problem, solves it with a deterministic greedy floor that always answers,
+  and records the plan and its outcome back; ships inert (`PlanningConfig::default().enabled
+  == false`) and pure (no clock, randomness, I/O or network). No product surface changed: no
+  MCP tool, CLI verb or server route was added.
 
 ### Changed
 

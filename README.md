@@ -15,7 +15,7 @@ git-ignored).
 
 ## The workspace
 
-18 crates under one Cargo workspace (`resolver = "3"`, edition 2024, `rust-version = "1.85"`,
+19 crates under one Cargo workspace (`resolver = "3"`, edition 2024, `rust-version = "1.85"`,
 committed `Cargo.lock`). The dependency DAG is enforced by the `workspace_dag` policy test
 (`rhizoma-domain/tests/workspace_dag.rs`).
 
@@ -36,6 +36,7 @@ committed `Cargo.lock`). The dependency DAG is enforced by the `workspace_dag` p
 | `rhizoma-context` | token-budgeted packing, structure-aware compaction, predictive warm-up |
 | `rhizoma-sync` | op-log, version-vector merge, conflict records (hand-rolled per-field merge, ADR-017), replica transport |
 | `rhizoma-consolidation` | clustering, duplicate fusion, gist promotion, plan journal with `revert`, the bounded Gaia caretaker |
+| `rhizoma-planning` | opt-in planning engine: turns Rhizoma memory into a validated planning problem, solves it with a deterministic greedy floor, and records the outcome back; ships inert (`PlanningConfig::default().enabled == false`), is pure (no clock, randomness, I/O or network) and has no MCP/CLI/server surface yet |
 | `rhizoma-server` | composition root, service layer, std-only loopback HTTP/1.1 server, Studio bundle, admin gate |
 | `rhizoma-mcp` | stdio JSON-RPC MCP server with the frozen tool names and input schemas |
 | `rhizoma-cli` | the `rhiz` CLI (legacy alias `jai-ctx`): one JSON document on stdout, exit codes 0/1/2, credentials never printed |
