@@ -8,8 +8,8 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [2.1.0](#210---2026-12-25) | 2026-12-25 | The headless store bridge for `rhiz export-view` (`--store` reads the LocalStore's rows read-only through the additive `export_store_rows()` seam), the usage-telemetry wave — the opt-in durable usage ledger, `rhiz usage`, the product-health panel and the settings-gated semantic-provider composition on the read path — plus the bridge hardening (bounded connect/read timeouts, a 64 MiB body cap, `--url` with `--fixture` a usage error) |
 | [2.0.0](#200---unreleased) | — | The Rust migration (FASE 0–9): a 19-crate Cargo workspace with the canonical SQLite store, hybrid retrieval, multi-agent isolation, CRDT-ready sync, local inference, a Wasmtime sandbox, Studio and observability; G10 executed 2026-12-25 under owner decision — the Python transition state removed from repo and host, reversible via the retained backup |
-| [Unreleased](#unreleased) | — | The dashboard observability batch: Studio gains memory browsing with paging/filters/search, an opt-in live refresh, a token-budget visualization, a retrieval trace with scores and per-stage latency, a read-only `rhizoma-view/1` export button, hash deep-linking with a structured memory detail, a Gaia action timeline with two-step admin UX, and visual month timeline + deterministic radial graph |
 | [0.9.0](#090---2026-12-24) | 2026-12-24 | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
 | [0.8.0](#080---2026-12-23) | 2026-12-23 | The local-inference wave: keyless loopback embeddings and rerank (`NaNProvider` sends no `Authorization` header when the base URL is loopback and no key is set, a remote endpoint still requires one) and the complete keyless Jai inference preset pinned in the shipped settings example |
 | [0.7.0](#070---2026-12-23) | 2026-12-23 | The consolidation-and-optimization release: conditional undo with a drift guard, recoverable migrations, atomic store creation and the ANN immutability contract, plus opt-in parallel embedding fan-out, rerank cache journaling and the persisted IVF ANN sidecar — defaults byte-identical, ANN stays opt-in |
@@ -165,7 +165,7 @@ repository and the host, reversible via the retained backup.
 
 ---
 
-## [Unreleased]
+## [2.1.0] - 2026-12-25
 
 ### Added
 
