@@ -1,32 +1,51 @@
 //! `rhizoma-planning` — the opt-in planning and optimization engine (T1
-//! skeleton).
+//! skeleton + T2 typed plan model).
 //!
 //! Spec: `odd/tasks/planning.md` — S1 (a separate engine that consumes Rhizoma
 //! memory as its source of knowledge, never another internal memory engine),
 //! S2 (two engines, not mixed: Rhizoma stays the knowledge base and the
 //! planner stays the solver; the `Intention` shape and the `RelationKind`
-//! vocabulary stay untouched) and S8 (a decoupled module and a proof of
-//! concept before any official architecture: inert, opt-in, and with no
-//! MCP/CLI/server exposure).
+//! vocabulary stay untouched — the plan dependency edge lives inside this
+//! crate), S7 (agent-task planning with dependencies, priorities, costs and a
+//! budget), S8 (a decoupled module and a proof of concept before any
+//! official architecture: inert, opt-in, and with no MCP/CLI/server exposure)
+//! and S9 (the experience-informed cycle: a content-addressed plan record and
+//! a typed outcome record).
 //!
 //! **Purity (ADR-003 rule 3).** No system clock, no randomness, no filesystem
-//! access, no network: this crate is pure and byte-reproducible.
+//! access, no network: this crate is pure and byte-reproducible. Timestamps
+//! are injected as data (`Plan::created_at`, `PlanOutcome::observed_at`),
+//! never read from a clock (`rhizoma-temporal/src/lib.rs:1-5`).
 //!
 //! **Opt-in gate.** [`PlanningConfig::default`] carries `enabled = false`: the
-//! engine ships off and every entry point refuses loudly with
+//! engine ships off and every action entry point refuses loudly with
 //! [`PlanningError::Disabled`] until the opt-in is approved
 //! ([`PlanningConfig::enabled_default`]), mirroring the `gaia_enabled`
 //! precedent in `rhizoma-consolidation`.
 //!
-//! **Scope of T1.** The skeleton and the gate only: the plan model, the
-//! memory→problem bridge, the solver trait and persistence are T2+.
+//! **What is gated vs what is pure.** Gated (refuse while the opt-in is off):
+//! [`PlanningEngine::run`], the engine's action entry point, and
+//! [`PlanningConfig::require_enabled`]. Pure and never gated: value
+//! construction and validation — [`PlanId::new`], [`Plan::new`],
+//! [`Plan::validate`], [`Plan::verify_id`], [`Plan::total_cost`] and
+//! [`PlanOutcome`] records — they touch no engine state and no external
+//! world.
+//!
+//! **Scope of T2.** The typed planning model only: [`Plan`]/[`PlanStep`] with
+//! the in-crate dependency edge (S2), the content-addressed [`PlanId`] with
+//! `verify_id`, the [`PlanOutcome`] record (S9) and pure validation that
+//! refuses before any write or acceptance. The memory→problem bridge (T3),
+//! the solver trait (T4) and persistence through the memory boundary (T5) are
+//! later tasks.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod plan;
 
 pub use config::PlanningConfig;
 pub use engine::PlanningEngine;
 pub use error::{PlanningError, PlanningResult};
+pub use plan::{PLAN_VERSION, Plan, PlanId, PlanOutcome, PlanStep};

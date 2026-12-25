@@ -6,7 +6,10 @@
 use thiserror::Error;
 
 /// Errors returned by the planning engine.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+///
+/// `PartialEq` but not `Eq`: refusals carrying `f64` costs compare by the
+/// float equality `PartialEq` provides.
+#[derive(Debug, Clone, PartialEq, Error)]
 pub enum PlanningError {
     /// The engine is opt-in: an explicit `enabled` approval is required.
     #[error(
@@ -15,6 +18,61 @@ pub enum PlanningError {
          or PlanningConfig::with_enabled(true)"
     )]
     Disabled,
+
+    /// Two plan steps share the same id: step ids must be unique.
+    #[error("duplicate plan step id '{step}': step ids must be unique")]
+    DuplicateStepId {
+        /// The repeated step id.
+        step: String,
+    },
+
+    /// A plan step carries a negative cost.
+    #[error("plan step '{step}' carries negative cost {cost}: costs must not be negative")]
+    NegativeCost {
+        /// The offending step id.
+        step: String,
+        /// The negative cost observed.
+        cost: f64,
+    },
+
+    /// A plan step depends on a step that does not exist in the plan.
+    #[error("plan step '{step}' depends on unknown step '{dependency}'")]
+    UnknownDependency {
+        /// The dependent step id.
+        step: String,
+        /// The missing dependency id.
+        dependency: String,
+    },
+
+    /// The plan dependency graph contains a cycle.
+    #[error("plan step dependency cycle: {cycle}")]
+    DependencyCycle {
+        /// The cycle path, formatted as `a -> b -> a`.
+        cycle: String,
+    },
+
+    /// The total step cost exceeds the plan budget.
+    #[error("plan cost {total_cost} exceeds budget {budget}")]
+    BudgetExceeded {
+        /// The summed step cost.
+        total_cost: f64,
+        /// The plan budget.
+        budget: f64,
+    },
+
+    /// A plan id raw string is invalid.
+    #[error(
+        "invalid plan id '{raw}': ids must be non-blank, at most 256 characters, \
+         and free of control characters"
+    )]
+    InvalidPlanId {
+        /// The rejected raw id.
+        raw: String,
+    },
+
+    /// The plan could not be serialized to canonical JSON.
+    #[error("malformed plan: {0}")]
+    MalformedPlan(String),
 }
 
 /// Convenience result alias used across the crate.
