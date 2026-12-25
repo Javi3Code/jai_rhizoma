@@ -23,8 +23,11 @@
 //! **Validation runs before any write or acceptance** and is pure: it takes
 //! the plan by reference, refuses with typed [`PlanningError`] values carrying
 //! exact messages, and leaves nothing changed. The refusal order is fixed:
-//! duplicate step id → negative cost → unknown dependency → dependency cycle →
-//! budget overrun.
+//! duplicate step id → non-finite cost → negative cost → unknown dependency →
+//! dependency cycle → non-finite budget → budget overrun → unsupported
+//! version → plan id mismatch. The last two apply to [`Plan::validate`] on a
+//! directly built value: the version must be [`PLAN_VERSION`] and the stored
+//! id must equal the recomputed content id.
 //!
 //! **Gate boundary.** Value construction ([`Plan::new`], [`PlanOutcome`]) and
 //! pure validation are NOT gated; only the engine's action entry point
@@ -32,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{PlanningError, PlanningResult};
 
@@ -43,7 +46,7 @@ pub const PLAN_VERSION: u32 = 1;
 ///
 /// Mirrors `PlanId` in `rhizoma-consolidation`: a 64-bit FNV-1a digest over
 /// the canonical JSON of the plan content, formatted as `plan-<16 hex>`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct PlanId(String);
 
@@ -61,6 +64,20 @@ impl PlanId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Deserialization enforces the same invariants as [`PlanId::new`]: a
+/// serialized plan or outcome can never smuggle a blank, control-character or
+/// overlong id past the constructor. The refusal is the typed
+/// [`PlanningError::InvalidPlanId`] message, surfaced through serde.
+impl<'de> Deserialize<'de> for PlanId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -114,6 +131,12 @@ impl Plan {
         mut steps: Vec<PlanStep>,
     ) -> PlanningResult<Self> {
         canonicalize_steps(&mut steps);
+        // Signed zero is canonicalized to one form before hashing, so
+        // numerically equal plans (`-0.0` vs `0.0`) share one id.
+        let budget = canonicalize_zero(budget);
+        for step in &mut steps {
+            step.cost = canonicalize_zero(step.cost);
+        }
         let created_at = created_at.into();
         // Validation runs before acceptance.
         validate_content(&steps, budget)?;
@@ -129,12 +152,30 @@ impl Plan {
 
     /// Pure validation: refuses before any write or acceptance and leaves
     /// nothing changed. The refusal order is fixed — duplicate step id,
-    /// negative cost, unknown dependency, dependency cycle, budget overrun.
+    /// non-finite cost, negative cost, unknown dependency, dependency cycle,
+    /// non-finite budget, budget overrun, unsupported version, plan id
+    /// mismatch. On a directly built value the version must be
+    /// [`PLAN_VERSION`] and the stored id must equal the id recomputed from
+    /// the content.
     ///
     /// The returned `Result` is already `#[must_use]`; no separate attribute
     /// (clippy `double_must_use`).
     pub fn validate(&self) -> Result<(), PlanningError> {
-        validate_content(&self.steps, self.budget)
+        validate_content(&self.steps, self.budget)?;
+        if self.version != PLAN_VERSION {
+            return Err(PlanningError::UnsupportedVersion {
+                version: self.version,
+                expected: PLAN_VERSION,
+            });
+        }
+        let recomputed = content_id(self.version, &self.created_at, self.budget, &self.steps)?;
+        if recomputed != self.plan_id {
+            return Err(PlanningError::PlanIdMismatch {
+                stored: self.plan_id.as_str().to_string(),
+                recomputed: recomputed.as_str().to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Recomputes the content digest and compares it with `plan_id`.
@@ -167,6 +208,13 @@ pub struct PlanOutcome {
     pub observed_at: String,
 }
 
+/// Canonicalizes signed zero to the single form `0.0`: `-0.0 + 0.0` is `0.0`
+/// in IEEE 754 and every other value is unchanged, so the hashed canonical
+/// JSON never distinguishes `-0.0` from `0.0`.
+fn canonicalize_zero(value: f64) -> f64 {
+    value + 0.0
+}
+
 /// Orders the steps canonically — `(priority desc, id asc)` — and sorts and
 /// deduplicates each step's dependency list, so the hashed form never depends
 /// on input order.
@@ -195,8 +243,15 @@ fn validate_content(steps: &[PlanStep], budget: f64) -> Result<(), PlanningError
         }
     }
 
-    // 2. Negative costs.
+    // 2. Non-finite costs, then negative costs: NaN and ±inf slip past the
+    // ordering comparison, so they are refused explicitly and first.
     for step in steps {
+        if !step.cost.is_finite() {
+            return Err(PlanningError::NonFiniteCost {
+                step: step.id.clone(),
+                cost: step.cost,
+            });
+        }
         if step.cost < 0.0 {
             return Err(PlanningError::NegativeCost {
                 step: step.id.clone(),
@@ -223,7 +278,11 @@ fn validate_content(steps: &[PlanStep], budget: f64) -> Result<(), PlanningError
         return Err(PlanningError::DependencyCycle { cycle });
     }
 
-    // 5. Budget overrun.
+    // 5. Non-finite budget, then budget overrun: NaN and ±inf slip past the
+    // ordering comparison, so they are refused explicitly and first.
+    if !budget.is_finite() {
+        return Err(PlanningError::NonFiniteBudget { budget });
+    }
     let total_cost: f64 = steps.iter().map(|step| step.cost).sum();
     if total_cost > budget {
         return Err(PlanningError::BudgetExceeded { total_cost, budget });

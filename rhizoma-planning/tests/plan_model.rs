@@ -278,3 +278,232 @@ fn plan_outcome_is_a_typed_record() {
     let back: PlanOutcome = serde_json::from_str(&json).expect("deserialize outcome");
     assert_eq!(back, outcome);
 }
+
+// ---------------------------------------------------------------------------
+// T2b: hardening against the T2 review advisories (S7, S9).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn non_finite_cost_is_refused() {
+    // NaN and ±inf slip past `cost < 0.0`, so they are refused explicitly.
+    // ±inf compare equal under `PartialEq`, so whole-value equality works.
+    for cost in [f64::INFINITY, f64::NEG_INFINITY] {
+        let plan = direct_plan(10.0, vec![step("a", 1, cost, vec![])]);
+        assert_refused(
+            &plan,
+            PlanningError::NonFiniteCost {
+                step: "a".to_string(),
+                cost,
+            },
+            &format!("plan step 'a' carries non-finite cost {cost}: costs must be finite"),
+        );
+    }
+
+    // NaN never equals itself under `PartialEq`, so the variant shape and the
+    // exact message are pinned instead of whole-value equality.
+    let plan = direct_plan(10.0, vec![step("a", 1, f64::NAN, vec![])]);
+    let before = plan.clone();
+    let err = plan.validate().expect_err("validation must refuse");
+    assert!(matches!(
+        err,
+        PlanningError::NonFiniteCost { ref step, .. } if step == "a"
+    ));
+    assert_eq!(
+        err.to_string(),
+        "plan step 'a' carries non-finite cost NaN: costs must be finite"
+    );
+    // NaN never equals itself under `PartialEq`, so "no state change" is
+    // pinned field by field, with the NaN cost still NaN.
+    assert_eq!(plan.version, before.version);
+    assert_eq!(plan.plan_id, before.plan_id);
+    assert_eq!(plan.created_at, before.created_at);
+    assert_eq!(plan.budget, before.budget);
+    assert_eq!(plan.steps.len(), before.steps.len());
+    assert_eq!(plan.steps[0].id, before.steps[0].id);
+    assert!(plan.steps[0].cost.is_nan());
+}
+
+#[test]
+fn non_finite_budget_is_refused() {
+    // NaN and ±inf slip past `total_cost > budget`, so they are refused too.
+    for budget in [f64::INFINITY, f64::NEG_INFINITY] {
+        let plan = direct_plan(budget, vec![step("a", 1, 1.0, vec![])]);
+        assert_refused(
+            &plan,
+            PlanningError::NonFiniteBudget { budget },
+            &format!("plan budget {budget} is not finite: budgets must be finite"),
+        );
+    }
+
+    // NaN never equals itself under `PartialEq`: pin the variant and message.
+    let plan = direct_plan(f64::NAN, vec![step("a", 1, 1.0, vec![])]);
+    let before = plan.clone();
+    let err = plan.validate().expect_err("validation must refuse");
+    assert!(matches!(err, PlanningError::NonFiniteBudget { .. }));
+    assert_eq!(
+        err.to_string(),
+        "plan budget NaN is not finite: budgets must be finite"
+    );
+    // NaN never equals itself under `PartialEq`, so "no state change" is
+    // pinned field by field, with the NaN budget still NaN.
+    assert_eq!(plan.version, before.version);
+    assert_eq!(plan.plan_id, before.plan_id);
+    assert_eq!(plan.created_at, before.created_at);
+    assert!(plan.budget.is_nan());
+    assert_eq!(plan.steps.len(), before.steps.len());
+    assert_eq!(plan.steps[0].cost, before.steps[0].cost);
+}
+
+#[test]
+fn construction_with_non_finite_numbers_returns_no_plan() {
+    // Acceptance refuses before any plan exists: nothing is returned.
+    // NaN never equals itself under `PartialEq`: pin the variant and message.
+    let err = Plan::new(CREATED_AT, f64::NAN, vec![step("a", 1, 1.0, vec![])]).unwrap_err();
+    assert!(matches!(err, PlanningError::NonFiniteBudget { .. }));
+    assert_eq!(
+        err.to_string(),
+        "plan budget NaN is not finite: budgets must be finite"
+    );
+
+    let err = Plan::new(CREATED_AT, 10.0, vec![step("a", 1, f64::INFINITY, vec![])]).unwrap_err();
+    assert_eq!(
+        err,
+        PlanningError::NonFiniteCost {
+            step: "a".to_string(),
+            cost: f64::INFINITY,
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "plan step 'a' carries non-finite cost inf: costs must be finite"
+    );
+}
+
+#[test]
+fn signed_zero_is_canonicalized_to_one_form() {
+    // `-0.0` serializes differently from `0.0`; numerically equal plans must
+    // still share one content-addressed id.
+    let negative =
+        Plan::new(CREATED_AT, -0.0, vec![step("a", 1, -0.0, vec![])]).expect("valid plan");
+    let positive = Plan::new(CREATED_AT, 0.0, vec![step("a", 1, 0.0, vec![])]).expect("valid plan");
+
+    assert_eq!(
+        negative.plan_id, positive.plan_id,
+        "numerically equal plans must share one id"
+    );
+    assert_eq!(
+        negative, positive,
+        "canonical construction must equalize signed zero"
+    );
+
+    // The stored form holds the single canonical zero, bit for bit.
+    assert_eq!(negative.budget.to_bits(), 0.0f64.to_bits());
+    assert_eq!(negative.steps[0].cost.to_bits(), 0.0f64.to_bits());
+    assert!(negative.verify_id());
+}
+
+#[test]
+fn plan_id_deserialization_enforces_constructor_invariants() {
+    // A serialized record must not smuggle an id `PlanId::new` refuses. The
+    // typed refusal message is carried verbatim; serde_json appends its own
+    // position metadata (`at line … column …`), so the exact typed message is
+    // pinned as a prefix.
+    let blank = serde_json::from_str::<PlanOutcome>(
+        r#"{"plan_id":"","succeeded":true,"observed_cost":1.0,"observed_at":"2026-01-02T00:00:00Z"}"#,
+    )
+    .unwrap_err();
+    assert!(
+        blank
+            .to_string()
+            .starts_with(&PlanningError::InvalidPlanId { raw: String::new() }.to_string())
+    );
+
+    let control = serde_json::from_str::<PlanOutcome>(
+        r#"{"plan_id":"plan-\u0007","succeeded":true,"observed_cost":1.0,"observed_at":"2026-01-02T00:00:00Z"}"#,
+    )
+    .unwrap_err();
+    assert!(
+        control.to_string().starts_with(
+            &PlanningError::InvalidPlanId {
+                raw: "plan-\u{7}".to_string(),
+            }
+            .to_string()
+        )
+    );
+
+    let long = "x".repeat(257);
+    let overlong = serde_json::from_str::<PlanOutcome>(&format!(
+        r#"{{"plan_id":"{long}","succeeded":true,"observed_cost":1.0,"observed_at":"2026-01-02T00:00:00Z"}}"#
+    ))
+    .unwrap_err();
+    assert!(
+        overlong
+            .to_string()
+            .starts_with(&PlanningError::InvalidPlanId { raw: long }.to_string())
+    );
+
+    // A tampered serialized Plan is refused on deserialization too.
+    let plan = Plan::new(CREATED_AT, 10.0, vec![step("a", 1, 2.0, vec![])]).expect("valid plan");
+    let mut value = serde_json::to_value(&plan).expect("serialize plan");
+    value["plan_id"] = serde_json::json!("  ");
+    let err = serde_json::from_value::<Plan>(value).unwrap_err();
+    assert!(
+        err.to_string().starts_with(
+            &PlanningError::InvalidPlanId {
+                raw: "  ".to_string()
+            }
+            .to_string()
+        )
+    );
+
+    // A valid id still deserializes unchanged.
+    let json = serde_json::to_string(&plan).expect("serialize plan");
+    let back: Plan = serde_json::from_str(&json).expect("deserialize plan");
+    assert_eq!(back, plan);
+}
+
+#[test]
+fn validate_checks_the_version() {
+    let mut plan =
+        Plan::new(CREATED_AT, 10.0, vec![step("a", 1, 2.0, vec![])]).expect("valid plan");
+    plan.version = PLAN_VERSION + 1;
+    let before = plan.clone();
+    let err = plan
+        .validate()
+        .expect_err("a wrong version must be refused");
+    assert_eq!(
+        err,
+        PlanningError::UnsupportedVersion {
+            version: PLAN_VERSION + 1,
+            expected: PLAN_VERSION,
+        }
+    );
+    assert_eq!(err.to_string(), "unsupported plan version 2: expected 1");
+    assert_eq!(plan, before, "a refused validation must change no state");
+}
+
+#[test]
+fn validate_checks_the_plan_id_against_recomputed_content() {
+    let mut plan =
+        Plan::new(CREATED_AT, 10.0, vec![step("a", 1, 2.0, vec![])]).expect("valid plan");
+    let recomputed = plan.plan_id.clone();
+    plan.plan_id = PlanId::new("plan-deadbeefdeadbeef").expect("valid raw plan id");
+    let before = plan.clone();
+    let err = plan
+        .validate()
+        .expect_err("a mismatched id must be refused");
+    assert_eq!(
+        err,
+        PlanningError::PlanIdMismatch {
+            stored: "plan-deadbeefdeadbeef".to_string(),
+            recomputed: recomputed.as_str().to_string(),
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "plan id mismatch: stored 'plan-deadbeefdeadbeef' but content recomputes to '{recomputed}'"
+        )
+    );
+    assert_eq!(plan, before, "a refused validation must change no state");
+}
