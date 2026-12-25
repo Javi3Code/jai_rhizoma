@@ -70,6 +70,29 @@ pub enum PlanningError {
         raw: String,
     },
 
+    /// Two candidate tasks share the same id: task ids must be unique.
+    #[error("duplicate task id '{task}': task ids must be unique")]
+    DuplicateTaskId {
+        /// The repeated task id.
+        task: String,
+    },
+
+    /// An ordering edge names a task that is not part of the problem.
+    #[error("ordering edge names unknown task '{task}'")]
+    UnknownOrderingTask {
+        /// The task id the edge names but the problem does not carry.
+        task: String,
+    },
+
+    /// The planning time window is malformed: its start is after its end.
+    #[error("time window is malformed: start {start} is after end {end}")]
+    InvalidTimeWindow {
+        /// The window start in Unix milliseconds.
+        start: i64,
+        /// The window end in Unix milliseconds.
+        end: i64,
+    },
+
     /// The plan could not be serialized to canonical JSON.
     #[error("malformed plan: {0}")]
     MalformedPlan(String),
