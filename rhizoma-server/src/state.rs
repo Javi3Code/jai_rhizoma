@@ -15,7 +15,7 @@ use rhizoma_ai::{
 };
 use rhizoma_context::{
     ContextBundle, ContextItem, HeuristicTokenCounter, PackConfig, TokenBudget, UsageEmission,
-    build_context_with, build_context_with_usage, item_token_share,
+    build_context_with, build_context_with_usage_and_config, item_token_share,
 };
 use rhizoma_domain::{
     AgentId, Clock, MemoryId, MemoryRecord, MemoryStatus, RecordQuery, RhizomaSettings,
@@ -407,8 +407,9 @@ impl ContextAssembler {
     /// the assembled packet appends one best-effort usage record (kind
     /// `context`, digest only) through the shipped usage seam; with `None`
     /// the call is identical to [`from_hits`](Self::from_hits). The emission
-    /// seam packs with the shipped heuristic counter and default packing
-    /// config — exactly what the default composition carries.
+    /// seam packs with this assembler's own counter and packing config
+    /// (advisory R3-001): a configured assembler never silently falls back
+    /// to the shipped defaults on the usage path.
     pub fn from_hits_with_usage(
         &self,
         hits: &[rhizoma_retrieval::SearchHit],
@@ -421,14 +422,22 @@ impl ContextAssembler {
 
     /// Packs explicit context items under `max_tokens` and records one usage
     /// event through the emission handle (usage-telemetry T3b): the emission
-    /// counterpart of [`from_items`](Self::from_items).
+    /// counterpart of [`from_items`](Self::from_items), packing with this
+    /// assembler's own packing config (advisory R3-001) so the usage path
+    /// never diverges from the plain path.
     pub fn from_items_with_usage(
         &self,
         items: &[ContextItem],
         max_tokens: usize,
         usage: Option<&UsageEmission>,
     ) -> ContextBundle {
-        build_context_with_usage(items, TokenBudget::new(max_tokens), usage)
+        build_context_with_usage_and_config(
+            items,
+            TokenBudget::new(max_tokens),
+            &HeuristicTokenCounter,
+            &self.config,
+            usage,
+        )
     }
 
     /// The token cost the packing charges for one item's rendered section.

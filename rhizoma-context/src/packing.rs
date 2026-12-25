@@ -252,7 +252,31 @@ pub fn build_context_with_usage(
     budget: TokenBudget,
     usage: Option<&UsageEmission>,
 ) -> ContextBundle {
-    let bundle = build_context(items, budget);
+    build_context_with_usage_and_config(
+        items,
+        budget,
+        &HeuristicTokenCounter,
+        &PackConfig::default(),
+        usage,
+    )
+}
+
+/// The config-aware counterpart of [`build_context_with_usage`]
+/// (usage-telemetry T3b advisory R3-001): the emission seam packs with the
+/// caller's own counter and packing config instead of the shipped defaults,
+/// so a configured caller (for example a `ContextAssembler` carrying a
+/// non-default `PackConfig`) produces the same bundle through the usage path
+/// as through the plain path, with `None` and with `Some` alike. The emission
+/// itself is identical: one best-effort record per call, refusals swallowed.
+#[must_use]
+pub fn build_context_with_usage_and_config(
+    items: &[ContextItem],
+    budget: TokenBudget,
+    counter: &dyn TokenCounter,
+    config: &PackConfig,
+    usage: Option<&UsageEmission>,
+) -> ContextBundle {
+    let bundle = build_context_with(items, budget, counter, config);
     if let Some(usage) = usage {
         let outcome = if bundle.is_empty() {
             RecordOutcome::Abstain

@@ -12,12 +12,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use common::{AGENT, CREATED_MS, episodic};
-use rhizoma_domain::{Clock, Scope, Timestamp};
+use rhizoma_context::{ContextItem, PackConfig, UsageEmission};
+use rhizoma_domain::{Clock, MemoryId, Scope, Timestamp};
 use rhizoma_observability::{
-    EventSink, InMemorySink, ObservabilityConfig, ObserverHandle, RecordKind, read_ledger,
+    EventSink, InMemorySink, LedgerConfig, ObservabilityConfig, ObserverHandle, RecordKind,
+    RecordOutcome, UsageLedger, read_ledger,
 };
 use rhizoma_server::config::UsageLedgerSettings;
-use rhizoma_server::{AppState, ServerConfig};
+use rhizoma_server::{AppState, ContextAssembler, ServerConfig};
+use rhizoma_server::{LEDGER_ENABLED_ENV, LEDGER_PATH_ENV};
 
 /// A deterministic stepping clock: every read moves the instant one second
 /// forward (the same shape as the shared harness clock).
@@ -180,6 +183,230 @@ fn context_paths_record_one_context_record_each() {
     assert!(
         !text.contains(query),
         "no raw query text in the ledger file"
+    );
+}
+
+#[test]
+fn a_configured_assembler_keeps_its_packing_config_through_the_usage_paths() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ledger_path = dir.path().join("usage-ledger.jsonl");
+    let ledger = Arc::new(
+        UsageLedger::new(LedgerConfig::new(&ledger_path).with_enabled(true))
+            .expect("an enabled ledger with a path must compose"),
+    );
+    ledger
+        .open_epoch("run-config", "0.0.0", 1_000)
+        .expect("the existing ledger must open its epoch");
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+
+    // A non-default packing config: the section ID line is dropped.
+    let assembler = ContextAssembler::new(PackConfig { include_ids: false });
+    let items = vec![
+        ContextItem::new("the deployment ships as a zero-dependency wheel")
+            .with_id(MemoryId::new("rec-wheel").expect("valid id")),
+    ];
+
+    let plain = assembler.from_items(&items, 2000);
+    assert!(
+        !plain.text.contains("ID:"),
+        "the non-default config drops the ID line: {}",
+        plain.text
+    );
+
+    // usage = None: the usage path must produce the plain path's bundle.
+    let inert = assembler.from_items_with_usage(&items, 2000, None);
+    assert_eq!(
+        inert, plain,
+        "usage = None keeps the assembler's own packing config"
+    );
+
+    // usage = Some: the same bundle under the same config, plus one record.
+    let recorded = assembler.from_items_with_usage(&items, 2000, Some(&emission));
+    assert_eq!(
+        recorded, plain,
+        "usage = Some keeps the assembler's own packing config"
+    );
+    assert_eq!(ledger.records().len(), 1, "one record lands for the call");
+    assert_eq!(ledger.records()[0].kind(), RecordKind::Context);
+
+    // The hits counterpart delegates to the same seam.
+    let hits: Vec<rhizoma_retrieval::SearchHit> = vec![];
+    let from_hits = assembler.from_hits_with_usage(&hits, 2000, Some(&emission));
+    assert!(from_hits.is_empty());
+    assert_eq!(ledger.records().len(), 2, "the hits path lands one more");
+}
+
+/// One settings document from key/value pairs.
+fn document(pairs: &[(&str, serde_json::Value)]) -> serde_json::Map<String, serde_json::Value> {
+    pairs
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect()
+}
+
+#[test]
+fn the_document_keys_resolve_the_ledger_without_any_environment() {
+    let document = document(&[
+        ("ledgerEnabled", serde_json::json!(true)),
+        ("ledgerPath", serde_json::json!("/tmp/usage-ledger.jsonl")),
+    ]);
+    let settings =
+        UsageLedgerSettings::resolve(&document, |_| None).expect("the document resolves");
+    assert!(settings.enabled, "the document key turns the ledger on");
+    assert_eq!(
+        settings.path.as_deref(),
+        Some(Path::new("/tmp/usage-ledger.jsonl")),
+        "the document key names the path"
+    );
+    let config = settings
+        .ledger_config()
+        .expect("an enabled ledger with a path composes");
+    assert!(config.is_some(), "the resolved config reaches the ledger");
+}
+
+#[test]
+fn the_environment_heads_win_over_the_document() {
+    let document = document(&[
+        ("ledgerEnabled", serde_json::json!(false)),
+        ("ledgerPath", serde_json::json!("/document/ledger.jsonl")),
+    ]);
+    let settings = UsageLedgerSettings::resolve(&document, |key| match key {
+        LEDGER_ENABLED_ENV => Some("yes".to_string()),
+        LEDGER_PATH_ENV => Some("/environment/ledger.jsonl".to_string()),
+        _ => None,
+    })
+    .expect("the document plus environment resolves");
+    assert!(
+        settings.enabled,
+        "the environment turns a document opt-in on"
+    );
+    assert_eq!(
+        settings.path.as_deref(),
+        Some(Path::new("/environment/ledger.jsonl")),
+        "the environment path wins over the document path"
+    );
+}
+
+#[test]
+fn a_non_truthy_environment_value_disables_a_document_opt_in() {
+    let document = document(&[
+        ("ledgerEnabled", serde_json::json!(true)),
+        ("ledgerPath", serde_json::json!("/tmp/usage-ledger.jsonl")),
+    ]);
+    let settings = UsageLedgerSettings::resolve(&document, |key| {
+        if key == LEDGER_ENABLED_ENV {
+            Some("0".to_string())
+        } else {
+            None
+        }
+    })
+    .expect("the document plus environment resolves");
+    assert!(
+        !settings.enabled,
+        "a non-truthy environment value is an explicit off"
+    );
+    let config = settings
+        .ledger_config()
+        .expect("an off ledger composes to None");
+    assert!(
+        config.is_none(),
+        "an off ledger keeps the request paths untouched"
+    );
+}
+
+#[test]
+fn enabled_without_a_path_is_a_loud_refusal() {
+    let document = document(&[("ledgerEnabled", serde_json::json!(true))]);
+    let settings =
+        UsageLedgerSettings::resolve(&document, |_| None).expect("the document resolves");
+    let error = settings
+        .ledger_config()
+        .expect_err("an enabled ledger without a path must refuse");
+    let message = error.to_string();
+    assert!(
+        message.contains("ledgerPath") && message.contains("RHIZOMA_LEDGER_PATH"),
+        "the refusal names both configured heads: {message}"
+    );
+}
+
+#[test]
+fn a_malformed_key_shape_is_a_loud_refusal_naming_the_key() {
+    let bad_bool = document(&[("ledgerEnabled", serde_json::json!("yes"))]);
+    let error = UsageLedgerSettings::resolve(&bad_bool, |_| None)
+        .expect_err("a string where a bool belongs must refuse");
+    let message = error.to_string();
+    assert!(
+        message.contains("ledgerEnabled") && message.contains("str"),
+        "the refusal names the key and the rejected shape: {message}"
+    );
+
+    let bad_path = document(&[("ledgerPath", serde_json::json!(5))]);
+    let error = UsageLedgerSettings::resolve(&bad_path, |_| None)
+        .expect_err("a number where a string belongs must refuse");
+    let message = error.to_string();
+    assert!(
+        message.contains("ledgerPath") && message.contains("int"),
+        "the refusal names the key and the rejected shape: {message}"
+    );
+}
+
+#[test]
+fn an_existing_ledger_file_is_reused_and_appended_not_replaced() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ledger_path = dir.path().join("usage-ledger.jsonl");
+    {
+        // A previous run left an open epoch and a record behind.
+        let existing = UsageLedger::new(LedgerConfig::new(&ledger_path).with_enabled(true))
+            .expect("an enabled ledger with a path must compose");
+        existing
+            .open_epoch("run-existing", "9.9.9", 500)
+            .expect("the previous run opens its epoch");
+        existing
+            .record(
+                RecordKind::Query,
+                RecordOutcome::Ok,
+                "previous run query",
+                None,
+            )
+            .expect("the previous run records its query");
+    }
+
+    let (ledger, _) = enabled_ledger(dir.path());
+    let state = open_state(dir.path(), Some(ledger));
+    seed(
+        &state,
+        "rec-wheel",
+        "the deployment ships as a zero-dependency wheel",
+    );
+    state
+        .search("zero dependency wheel", 5)
+        .expect("the search succeeds");
+
+    let snapshot = read_ledger(&ledger_path).expect("the ledger reads back");
+    assert_eq!(
+        snapshot.epochs().len(),
+        1,
+        "the existing epoch stays the only epoch"
+    );
+    assert_eq!(
+        snapshot.epochs()[0].run_id(),
+        "run-existing",
+        "the epoch metadata survives"
+    );
+    assert_eq!(
+        snapshot.records().len(),
+        2,
+        "the new query record appends to the existing one"
+    );
+    assert_eq!(
+        snapshot.records()[0].epoch(),
+        snapshot.epochs()[0].epoch(),
+        "the pre-existing record stays in the existing epoch"
+    );
+    assert_eq!(
+        snapshot.records().last().expect("a record landed").kind(),
+        RecordKind::Query,
+        "the new search record appends"
     );
 }
 
