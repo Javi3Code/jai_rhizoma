@@ -1,0 +1,13 @@
+[package]
+name = "rhizoma-planning"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[lints.cargo]
+unused_dependencies = "allow"
