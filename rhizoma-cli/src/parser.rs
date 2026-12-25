@@ -62,6 +62,9 @@ pub struct OptSpec {
     pub takes_value: bool,
     /// Whether the option may be repeated.
     pub repeatable: bool,
+    /// How many consecutive value tokens the option consumes (1 for every
+    /// option; 2 for the comparison pairs such as `--compare BEFORE AFTER`).
+    pub value_count: usize,
     /// One-line help text.
     pub help: &'static str,
 }
@@ -71,6 +74,7 @@ const fn flag(name: &'static str, help: &'static str) -> OptSpec {
         name,
         takes_value: false,
         repeatable: false,
+        value_count: 1,
         help,
     }
 }
@@ -80,6 +84,7 @@ const fn value(name: &'static str, help: &'static str) -> OptSpec {
         name,
         takes_value: true,
         repeatable: false,
+        value_count: 1,
         help,
     }
 }
@@ -89,6 +94,19 @@ const fn repeated(name: &'static str, help: &'static str) -> OptSpec {
         name,
         takes_value: true,
         repeatable: true,
+        value_count: 1,
+        help,
+    }
+}
+
+/// A value option consuming exactly two consecutive tokens, like
+/// `--compare BEFORE AFTER`.
+const fn pair(name: &'static str, help: &'static str) -> OptSpec {
+    OptSpec {
+        name,
+        takes_value: true,
+        repeatable: false,
+        value_count: 2,
         help,
     }
 }
@@ -806,6 +824,10 @@ const USAGE_BEFORE_SEQ_OPT: OptSpec = value(
     "before-seq",
     "prune the raw payloads of the records with seq < N (non-negative integer; default 0, which prunes nothing — no record has seq < 0, so the boundary is always explicit; aggregates and epoch metadata always survive pruning)",
 );
+const USAGE_COMPARE_OPT: OptSpec = pair(
+    "compare",
+    "the two sides of a before/after comparison (BEFORE AFTER, exactly two values): each side is a version string or a non-negative epoch index — an index naming a recorded epoch resolves first, then the exact version; the delta is after minus before",
+);
 
 const USAGE_SUBS: &[SubSpec] = &[
     SubSpec {
@@ -820,6 +842,14 @@ const USAGE_SUBS: &[SubSpec] = &[
         name: "epochs",
         summary: "the recorded epochs with their run_id, version and record count (read-only)",
         opts: &[USAGE_LEDGER_OPT, USAGE_ENABLED_OPT],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "bench",
+        summary: "the benchmark harness: per-epoch and per-version latency percentiles of the recorded records, optionally a before/after comparison of two versions or epochs with the deltas (read-only)",
+        opts: &[USAGE_LEDGER_OPT, USAGE_ENABLED_OPT, USAGE_COMPARE_OPT],
         positionals: "",
         min_pos: 0,
         max_pos: 0,
@@ -1000,7 +1030,7 @@ pub const VERB_SPECS: &[VerbSpec] = &[
     },
     VerbSpec {
         name: "usage",
-        summary: "the opt-in durable usage ledger readout: per-epoch and per-version aggregates (report) and the recorded epochs (epochs)",
+        summary: "the opt-in durable usage ledger readout: per-epoch and per-version aggregates (report), the recorded epochs (epochs) and the benchmark percentiles with a before/after comparison (bench)",
         opts: NO_OPTS,
         subs: USAGE_SUBS,
         positionals: "",
@@ -1161,7 +1191,7 @@ fn describe_opt(opt: &OptSpec) -> String {
 }
 
 /// The audited exit-code/credential epilog.
-const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger surface: report (the per-epoch and\n  per-version aggregates), epochs (the recorded epochs with run_id, version and record counts)\n  and prune (remove the raw payloads of the records with seq < --before-seq, default 0 which\n  prunes nothing; aggregates and epoch metadata always survive) over the JSON Lines ledger at\n  --ledger PATH. Every operation is gated by the explicit --enabled opt-in approval; a missing\n  path, a missing or malformed ledger file and the unapproved ledger each refuse loudly (exit\n  2 for usage, exit 1 for runtime) and never panic.\n";
+const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger surface: report (the per-epoch and\n  per-version aggregates), epochs (the recorded epochs with run_id, version and record counts),\n  bench (the benchmark harness: per-epoch and per-version latency percentiles of the recorded\n  records — p50, p95 and max of every stage latency stored in the records — plus a before/after\n  comparison of two versions or epochs with --compare BEFORE AFTER, whose delta is after minus\n  before) and prune (remove the raw payloads of the records with seq < --before-seq, default 0 which\n  prunes nothing; aggregates and epoch metadata always survive) over the JSON Lines ledger at\n  --ledger PATH. Every operation is gated by the explicit --enabled opt-in approval; a missing\n  path, a missing or malformed ledger file and the unapproved ledger each refuse loudly (exit\n  2 for usage, exit 1 for runtime) and never panic.\n";
 
 /// Parses `argv` (without the program name) into a validated invocation or help.
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
@@ -1264,21 +1294,39 @@ pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
             )));
         };
         if opt.takes_value {
-            let value = match inline_value {
-                Some(value) => value,
+            let values = match inline_value {
+                Some(value) => {
+                    if opt.value_count != 1 {
+                        return Err(CliError::usage(format!(
+                            "--{name} takes {} values, not an inline --{name}=VALUE",
+                            opt.value_count
+                        )));
+                    }
+                    vec![value]
+                }
                 None => {
-                    let Some(next) = tail.get(index) else {
-                        return Err(CliError::usage(format!("--{name} requires a value")));
-                    };
-                    index += 1;
-                    next.clone()
+                    let mut collected = Vec::with_capacity(opt.value_count);
+                    for _ in 0..opt.value_count {
+                        let Some(next) = tail.get(index) else {
+                            // The single-value wording is the audited one and
+                            // stays byte-identical for every existing option.
+                            return Err(CliError::usage(if opt.value_count == 1 {
+                                format!("--{name} requires a value")
+                            } else {
+                                format!("--{name} requires {} value(s)", opt.value_count)
+                            }));
+                        };
+                        index += 1;
+                        collected.push(next.clone());
+                    }
+                    collected
                 }
             };
             let slot = options.entry(opt.name).or_default();
             if !slot.is_empty() && !opt.repeatable {
                 return Err(CliError::usage(format!("--{name} may be given once")));
             }
-            slot.push(value);
+            slot.extend(values);
         } else {
             if inline_value.is_some() {
                 return Err(CliError::usage(format!("--{name} takes no value")));

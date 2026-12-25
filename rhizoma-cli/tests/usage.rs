@@ -280,7 +280,7 @@ fn usage_requires_an_operation_and_the_help_text_describes_the_surface() {
     let missing_operation = rhiz_run(&sandbox, &["usage"]);
     let stderr = missing_operation.expect_usage();
     assert!(
-        stderr.contains("requires an operation: report | epochs | prune"),
+        stderr.contains("requires an operation: report | epochs | bench | prune"),
         "the verb names its operations: {stderr}"
     );
 
@@ -315,10 +315,12 @@ fn usage_requires_an_operation_and_the_help_text_describes_the_surface() {
     for token in [
         "report",
         "epochs",
+        "bench",
         "prune",
         "--ledger",
         "--enabled",
         "--before-seq",
+        "--compare",
     ] {
         assert!(
             verb_help.stdout.contains(token),
