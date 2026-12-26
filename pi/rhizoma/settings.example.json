@@ -15,11 +15,5 @@
   "ledgerPath": null,
   "outputGuardrail": null,
   "modelPlacement": null,
-  "rhizomaMode": null,
-  "observability": {
-    "enabled": true,
-    "localOnly": true,
-    "exportEnabled": false,
-    "note": "Rust rhizoma-observability is active locally only: redacted tracing/logging, bounded in-process metrics/traces and read-only doctor diagnostics. export_enabled stays false by architecture — no external telemetry exporter or network path exists."
-  }
+  "rhizomaMode": null
 }

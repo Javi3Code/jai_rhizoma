@@ -40,9 +40,13 @@ The extension spawns `rhizoma-mcp`. `install.sh` installs `rhiz` and
 
 Copy `settings.example.json` to `~/.pi/agent/rhizoma.json` and edit it (the
 installer never writes that file). The extension reads, in order:
-`RHIZOMA_SETTINGS`, `~/.pi/agent/rhizoma.json`, the legacy
-`jai-context-retrieval.json` / `smart-retrieval.json` files, then the bundled
-`settings.example.json`.
+`RHIZOMA_SETTINGS`, the legacy `SMART_RETRIEVAL_SETTINGS` override, then
+`~/.pi/agent/rhizoma.json`, the legacy `jai-context-retrieval.json` /
+`smart-retrieval.json` files, then the bundled `settings.example.json`. On
+first run, with no user file anywhere in that chain, the bundled preset
+auto-activates: the extension registers the MCP server from
+`settings.example.json` and hands it to the child via `RHIZOMA_SETTINGS`, so
+the keyless local configuration is effective immediately.
 
 The shipped preset is a keyless local configuration:
 
@@ -51,15 +55,36 @@ The shipped preset is a keyless local configuration:
   omlx/Jai inference proxy, no API key).
 - `localStorePath` = `~/.local/share/rhizoma2/store.sqlite3` — the canonical
   Rust store.
-- `observability` documents the honest telemetry boundary: Rust
-  `rhizoma-observability` is active in-process with redaction by construction,
-  bounded local metrics/traces and read-only doctor diagnostics, while
-  `export_enabled` remains `false` by architecture — there is no external
-  telemetry exporter and no network path.
+
+The telemetry boundary is architectural, not a settings key: Rust
+`rhizoma-observability` is active in-process with redaction by construction,
+bounded local metrics/traces and read-only doctor diagnostics, while
+`export_enabled` remains `false` by architecture — there is no external
+telemetry exporter and no network path. The `rhizoma-mcp` child builds its
+observability config from typed defaults; no settings key controls it.
+
+Boolean knobs (`keywordIndex`, `engramBound`, `outputGuardrail`, `ann`) are
+two-way: when the key is present in the settings file, its value wins over
+any inherited `RHIZOMA_*` environment variable; when absent, inheritance is
+untouched. The Rust resolver only accepts the literal `"1"` to turn a knob
+on and loudly refuses any other non-empty value, so `false` is forwarded as
+a blank env value, which the resolver reads as absence and resolves from this
+settings file instead. There is no environment literal that means "off", and
+the workspace `.rhizoma.json` layer still outranks the global file in the
+resolver chain.
+
+`ledgerEnabled` and `ledgerPath` are consumed directly by the `rhiz` CLI and
+`rhizoma-server` usage ledger (env heads `RHIZOMA_LEDGER_ENABLED` /
+`RHIZOMA_LEDGER_PATH` on top) from this same settings file; the
+`rhizoma-mcp` child does not read them, so the extension does not forward
+them.
 
 No credential belongs in a settings file. A credential-shaped key or a URL
 with userinfo stops the extension from loading with an error naming the file;
-credentials stay in the environment only.
+credentials stay in the environment only. The MCP child also receives only an
+allowlisted environment — the Rhizoma env family (`RHIZOMA_*`, legacy
+`JAI_CTX_*` / `NAN_*`, `SMART_RETRIEVAL_SETTINGS`) plus minimal system basics
+(`PATH`, `HOME`, `LANG`/`LC_*`, `TMPDIR`) — never the host's full environment.
 
 ## Engram → canonical store migration
 
