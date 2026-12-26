@@ -79,6 +79,9 @@ use rhizoma_observability::ledger::{
     DEFAULT_MAX_BYTES, LEDGER_SCHEMA_ID, QueryMineOptions, TombstoneFilter, aggregates_over,
     mine_queries,
 };
+use rhizoma_observability::telemetry_env::{
+    SAMPLE_ENV, TEST_MODE_ENV, sample_rate_from_raw, test_mode_from_raw,
+};
 use rhizoma_observability::{
     BenchComparison, BenchTarget, EpochAggregate, EpochBenchmark, LEDGER_DISCLOSURE,
     LatencySummary, LedgerConfig, RecordKind, RecordOutcome, UsageLedger, VersionBenchmark,
@@ -3899,7 +3902,9 @@ fn tombstone_filter(invocation: &Invocation) -> Result<TombstoneFilter, CliError
 }
 
 /// Parse a UTC date or instant into epoch milliseconds: `YYYY-MM-DD` (UTC
-/// midnight) or `YYYY-MM-DDTHH:MM:SSZ`. Strict: any other shape is refused.
+/// midnight) or `YYYY-MM-DDTHH:MM:SSZ`. Strict (T8 item 5): the instant
+/// form requires the trailing `Z` — UTC offsets (`+01:00`, `-05:00`) and a
+/// missing `Z` are refused; any other shape is refused.
 fn parse_utc_instant(raw: &str) -> Option<i64> {
     let (date, time) = match raw.split_once('T') {
         Some((date, time)) => (date, Some(time)),
@@ -3942,7 +3947,11 @@ fn parse_utc_instant(raw: &str) -> Option<i64> {
     }
     let mut millis = days_from_civil(year, month, day) * 86_400_000;
     if let Some(time) = time {
-        let time = time.strip_suffix('Z').unwrap_or(time);
+        // The instant form requires the trailing `Z` (T8 item 5): offsets
+        // and a missing `Z` are refused, never silently accepted.
+        let Some(time) = time.strip_suffix('Z') else {
+            return None;
+        };
         let time_parts: Vec<&str> = time.split(':').collect();
         if time_parts.len() != 3
             || !time_parts
@@ -4082,20 +4091,20 @@ fn usage_compact(path: &Path, invocation: &Invocation) -> Result<Value, CliError
     }))
 }
 
-/// The telemetry environment contract strings (the retired Python tool's
-/// contract, carried verbatim): `NAN_TELEMETRY_MODE` tags records as test and
-/// `NAN_TELEMETRY_SAMPLE` keeps a deterministic share of events. Read here
-/// for the readout only — the emission side lives in the retrieval telemetry.
-const NAN_TELEMETRY_MODE_ENV: &str = "NAN_TELEMETRY_MODE";
-const NAN_TELEMETRY_SAMPLE_ENV: &str = "NAN_TELEMETRY_SAMPLE";
+/// The telemetry environment contract strings and their effective readings
+/// are the shared `rhizoma-observability` telemetry-env helpers (T8 item
+/// 10): the emission side (`rhizoma-retrieval`'s telemetry seam) and this
+/// readout call the same rule, so the two can never drift. Read here for
+/// the `usage paths` readout only — the emission side lives in the
+/// retrieval telemetry.
 
 /// The raw `NAN_TELEMETRY_MODE` value and its effective test-mode reading
 /// (trimmed, case-insensitive `test`; unset means off), mirroring the
-/// emission-side rule.
+/// emission-side rule through the shared helper.
 fn telemetry_mode_env() -> (Option<String>, bool) {
-    match std::env::var(NAN_TELEMETRY_MODE_ENV) {
+    match std::env::var(TEST_MODE_ENV) {
         Ok(raw) => {
-            let test_mode = raw.trim().to_ascii_lowercase() == "test";
+            let test_mode = test_mode_from_raw(&raw);
             (Some(raw), test_mode)
         }
         Err(_) => (None, false),
@@ -4104,16 +4113,11 @@ fn telemetry_mode_env() -> (Option<String>, bool) {
 
 /// The raw `NAN_TELEMETRY_SAMPLE` value and its effective sample rate:
 /// unset, blank, invalid or out-of-range means 1.0 (keep every event),
-/// exactly the emission-side `_sample_rate` rule.
+/// exactly the emission-side `_sample_rate` rule through the shared helper.
 fn telemetry_sample_env() -> (Option<String>, f64) {
-    match std::env::var(NAN_TELEMETRY_SAMPLE_ENV) {
+    match std::env::var(SAMPLE_ENV) {
         Ok(raw) => {
-            let rate = raw.trim().parse::<f64>().unwrap_or(1.0);
-            let rate = if !rate.is_finite() || rate < 0.0 || rate > 1.0 {
-                1.0
-            } else {
-                rate
-            };
+            let rate = sample_rate_from_raw(&raw);
             (Some(raw), rate)
         }
         Err(_) => (None, 1.0),
@@ -4223,12 +4227,12 @@ fn usage_paths(path: &Path) -> Result<Value, CliError> {
         },
         "telemetry_env": {
             "mode": {
-                "env": NAN_TELEMETRY_MODE_ENV,
+                "env": TEST_MODE_ENV,
                 "raw": mode_raw,
                 "test_mode": test_mode,
             },
             "sample": {
-                "env": NAN_TELEMETRY_SAMPLE_ENV,
+                "env": SAMPLE_ENV,
                 "raw": sample_raw,
                 "rate": sample_rate,
             },

@@ -1135,10 +1135,25 @@ fn tombstone_filters_or_combine_flip_pruned_and_preserve_line_and_seq_integrity(
         "tombstoning flips the flag and never strips the payload"
     );
 
-    // seq/epoch integrity: every line survives, in order, with its original
-    // seq, and both epoch lines are untouched.
+    // seq/epoch integrity: every record line survives, in order, with its
+    // original seq, both epoch lines are untouched, and the pass appended
+    // one tombstone audit line per flipped seq (T8 item 2).
     let lines = file_lines(&path);
-    assert_eq!(lines.len(), 5, "two epoch lines plus three record lines");
+    assert_eq!(
+        lines.iter().filter(|line| line["type"] == "record").count(),
+        3,
+        "three record lines survive"
+    );
+    assert_eq!(
+        lines.iter().filter(|line| line["type"] == "epoch").count(),
+        2,
+        "both epoch lines survive"
+    );
+    assert_eq!(
+        lines.iter().filter(|line| line["type"] == "tombstone_audit").count(),
+        2,
+        "the first tombstone pass appended one audit per flipped seq"
+    );
     let seqs: Vec<u64> = lines
         .iter()
         .filter(|line| line["type"] == "record")
@@ -1189,6 +1204,116 @@ fn tombstone_refuses_a_malformed_ledger_line_and_preserves_the_file() {
         "the malformed line is preserved untouched: the tombstone pass never \
          rewrites a file it cannot fully parse"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Tombstone audit trail (T8 item 2): tombstoning is irreversible by design,
+// so every flip is recorded as an additive `tombstone_audit` line carrying
+// the flipped seq and the instant it flipped. The schema stays
+// `rhizoma-usage-ledger/1` and backward compatible: a ledger without audit
+// lines parses exactly as before, and the reader accepts the new kind.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tombstone_passes_append_an_audit_record_per_flipped_seq() {
+    let scratch = Scratch::new("tombstone-audit");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-alpha",
+            Some(&query_payload_json("alpha", Some(2), None, Some(5))),
+        )
+        .unwrap();
+    ledger
+        .record_with_test(
+            Query,
+            RO::Ok,
+            "q-beta",
+            Some(&query_payload_json("beta", Some(0), None, Some(3))),
+            true,
+        )
+        .unwrap();
+    ledger.open_epoch("run-b", "1.1.0", 5_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-gamma",
+            Some(&query_payload_json("gamma", Some(1), None, Some(4))),
+        )
+        .unwrap();
+
+    // No audit lines before any tombstone: the pre-audit shape is untouched.
+    let audit_seqs = |path: &Path| -> Vec<u64> {
+        file_lines(path)
+            .iter()
+            .filter(|line| line["type"] == "tombstone_audit")
+            .map(|line| line["seq"].as_u64().expect("audit seq"))
+            .collect()
+    };
+    assert!(
+        audit_seqs(&path).is_empty(),
+        "a fresh ledger carries no tombstone audits"
+    );
+
+    // The OR filter flips seq 1 (test tag) and seq 2 (query "gamma").
+    let filter = TombstoneFilter {
+        test: true,
+        query_substring: Some("gamma".to_string()),
+        ..TombstoneFilter::default()
+    };
+    let report = ledger.tombstone(&filter).unwrap();
+    assert_eq!(report.tombstoned(), 2);
+
+    // Exactly one audit record per flipped seq, each carrying the instant.
+    assert_eq!(audit_seqs(&path), vec![1, 2]);
+    for line in file_lines(&path) {
+        if line["type"] == "tombstone_audit" {
+            assert!(
+                line["tombstoned_at_ms"].as_i64().is_some(),
+                "every audit record carries its instant: {line}"
+            );
+        }
+    }
+    // The record and epoch lines are untouched by the audit.
+    let lines = file_lines(&path);
+    let record_seqs: Vec<u64> = lines
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .map(|line| line["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(record_seqs, vec![0, 1, 2]);
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line["type"] == "epoch")
+            .all(|line| line["run_id"].as_str().is_some()),
+        "the epoch headers survive the audit rewrite"
+    );
+
+    // A reopen keeps the audits and appends new ones: the second pass flips
+    // seq 0 (epoch start 1000 < 3000) and the audit history accumulates.
+    drop(ledger);
+    let reopened = enabled_ledger(&path);
+    let filter = TombstoneFilter {
+        before_started_at_ms: Some(3_000),
+        ..TombstoneFilter::default()
+    };
+    assert_eq!(reopened.tombstone(&filter).unwrap().tombstoned(), 1);
+    assert_eq!(audit_seqs(&path), vec![1, 2, 0]);
+
+    // The in-memory reader parses the audit lines: the snapshot exposes them
+    // and the records/aggregates stay intact (a reader that ignores unknown
+    // kinds keeps working; this reader knows the additive kind).
+    let snapshot = read_ledger(&path).expect("the audited ledger must parse");
+    assert_eq!(snapshot.tombstone_audits().len(), 3);
+    assert_eq!(snapshot.records().len(), 3);
+    assert_eq!(snapshot.aggregates().len(), 2);
+    assert_eq!(snapshot.schema(), rhizoma_observability::LEDGER_SCHEMA_ID);
 }
 
 // ---------------------------------------------------------------------------
@@ -1659,4 +1784,215 @@ fn a_post_rotation_rewrite_keeps_the_open_epoch_header_even_without_new_records(
     drop(ledger);
     let reopened = enabled_ledger(&path);
     assert_eq!(reopened.open_epoch("run-c", "1.2.0", 3_000).unwrap(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Combined prune pass (T8 item 6): one test combining the `--before-seq`
+// strip boundary with the OR-combined S7 filters (`--test`, `--query`,
+// `--before`) through `prune_with_tombstones`, proving the filter
+// interaction (the filter matches against the payloads as they stand before
+// the strip; the strip runs first and the tombstone loop never recounts a
+// record the strip already flipped) and that a record no filter matches is
+// left stored-data-unchanged.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_combined_prune_pass_interacts_the_strip_boundary_with_the_or_filters() {
+    let scratch = Scratch::new("combined-prune");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    // Four epochs so each filter matches a distinct record and one record
+    // matches nothing: seq 0 (epoch start 1000), seq 1 (test tag, start
+    // 5000), seq 2 (query "gamma", start 9000), seq 3 (start 13000, no
+    // match for any filter).
+    ledger.open_epoch("run-0", "1.0.0", 1_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-alpha",
+            Some(&query_payload_json("alpha", Some(1), None, None)),
+        )
+        .unwrap();
+    ledger.open_epoch("run-1", "1.1.0", 5_000).unwrap();
+    ledger
+        .record_with_test(
+            Query,
+            RO::Ok,
+            "q-beta",
+            Some(&query_payload_json("beta", Some(0), None, None)),
+            true,
+        )
+        .unwrap();
+    ledger.open_epoch("run-2", "1.2.0", 9_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-gamma",
+            Some(&query_payload_json("gamma", Some(2), None, None)),
+        )
+        .unwrap();
+    ledger.open_epoch("run-3", "1.3.0", 13_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-delta",
+            Some(&query_payload_json("delta", Some(3), None, None)),
+        )
+        .unwrap();
+
+    // The combined pass: strip below seq 2 AND tombstone the OR filter
+    // (test tag OR query "gamma" OR epoch start before 6000).
+    let filter = TombstoneFilter {
+        test: true,
+        query_substring: Some("gamma".to_string()),
+        before_started_at_ms: Some(6_000),
+    };
+    let report = ledger.prune_with_tombstones(2, &filter).unwrap();
+    // The strip flips seq 0 and seq 1 (payloads below the boundary); the
+    // tombstone loop then flips only seq 2 — seq 0 and seq 1 already carry
+    // the pruned flag from the strip, so they are never recounted, and seq
+    // 3 matches no filter.
+    assert_eq!(report.pruned(), 2, "seq 0 and seq 1 strip below the boundary");
+    assert_eq!(report.tombstoned(), 1, "only seq 2 is newly tombstoned");
+    assert_eq!(report.records(), 4);
+    assert_eq!(report.epochs(), 4);
+
+    let records = ledger.records();
+    assert!(records[0].pruned() && records[0].raw_payload().is_none());
+    assert!(records[1].pruned() && records[1].raw_payload().is_none());
+    assert!(
+        records[2].pruned() && records[2].raw_payload().is_some(),
+        "tombstoning flips the flag and never strips the payload"
+    );
+    // The record no filter matches is left stored-data-unchanged.
+    assert!(
+        !records[3].pruned() && records[3].raw_payload().is_some(),
+        "the unmatched record keeps its payload and its live flag"
+    );
+    assert_eq!(
+        records[3].query_payload().query.as_deref(),
+        Some("delta"),
+        "the unmatched record's payload is untouched"
+    );
+
+    // Exactly one audit record, for the one newly tombstoned seq (T8 item
+    // 2): the strip flips are retention strips, not tombstone flips.
+    let audit_seqs: Vec<u64> = file_lines(&path)
+        .iter()
+        .filter(|line| line["type"] == "tombstone_audit")
+        .map(|line| line["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(audit_seqs, vec![2]);
+
+    // Every line survives: four epochs, four records, one audit.
+    let lines = file_lines(&path);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "epoch").count(), 4);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "record").count(), 4);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "tombstone_audit").count(), 1);
+
+    // A repeated pass is a no-op: nothing left to flip, nothing written.
+    let before = fs::read_to_string(&path).unwrap();
+    let repeat = ledger.prune_with_tombstones(2, &filter).unwrap();
+    assert_eq!(repeat.pruned(), 0);
+    assert_eq!(repeat.tombstoned(), 0);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        before,
+        "a pass that flips nothing writes nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Strip/tombstone skip-test split (T8 item 7 fix): the strip pass skips only
+// already-STRIPPED records (a tombstoned record below the boundary keeps
+// being stripped — pre-T8 retention), while the tombstone flip pass skips
+// already-FLIPPED records. Both skip tests live next to each other in
+// `retention_strip_target` / `retention_flip_target`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_tombstoned_record_below_the_prune_boundary_still_has_its_payload_stripped() {
+    let scratch = Scratch::new("tombstone-then-prune");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-alpha",
+            Some(&query_payload_json("alpha", Some(1), None, None)),
+        )
+        .unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-beta",
+            Some(&query_payload_json("beta", Some(2), None, None)),
+        )
+        .unwrap();
+
+    // Tombstone seq 0: the flag flips and the payload stays on disk.
+    let filter = TombstoneFilter {
+        query_substring: Some("alpha".to_string()),
+        ..TombstoneFilter::default()
+    };
+    assert_eq!(ledger.tombstone(&filter).unwrap().tombstoned(), 1);
+    assert!(
+        ledger.records()[0].raw_payload().is_some(),
+        "tombstoning flips the flag and never strips the payload"
+    );
+
+    // Pruning below seq 2 strips BOTH payloads: the tombstoned record's
+    // payload is stripped too (pre-T8 retention — the strip pass skips only
+    // already-stripped records, never tombstoned ones).
+    let report = ledger.prune_raw_payloads(2).unwrap();
+    assert_eq!(
+        report.pruned(),
+        2,
+        "the tombstoned record below the boundary is stripped as well"
+    );
+    assert!(ledger.records()[0].raw_payload().is_none());
+    assert!(ledger.records()[1].raw_payload().is_none());
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("alpha") && !text.contains("beta"),
+        "the file shows both raw payloads gone: {text}"
+    );
+
+    // Prune twice: the second pass is a no-op (already-stripped records are
+    // skipped, and a pass that flips nothing writes nothing).
+    let before = fs::read_to_string(&path).unwrap();
+    let repeat = ledger.prune_raw_payloads(2).unwrap();
+    assert_eq!(repeat.pruned(), 0, "the second prune pass strips nothing");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        before,
+        "a pass that flips nothing writes nothing"
+    );
+
+    // Tombstone twice: the second pass is a no-op as well.
+    let tombstone_repeat = ledger.tombstone(&filter).unwrap();
+    assert_eq!(tombstone_repeat.tombstoned(), 0, "the second tombstone pass flips nothing");
+
+    // A record stripped by prune is NOT re-tombstoned: the preview excludes
+    // it (already handled), and the strip removed the query text the filter
+    // would have matched anyway.
+    assert!(
+        ledger.tombstone_candidates(&filter).is_empty(),
+        "a stripped record is never re-tombstoned"
+    );
+    let broad = TombstoneFilter::default();
+    assert!(
+        ledger.tombstone_candidates(&TombstoneFilter {
+            before_started_at_ms: Some(2_000),
+            ..broad
+        })
+        .is_empty(),
+        "stripped records are excluded from every tombstone filter"
+    );
 }

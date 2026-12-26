@@ -255,3 +255,88 @@ fn purge_removes_only_compact_archives_older_than_the_keep_window() {
     .expect("the purge runs");
     assert_eq!(purged, vec![scratch.path(recent_archive)]);
 }
+// ---------------------------------------------------------------------------
+// Golden archive fixture (T8 item 8): the single-pass aggregation must keep
+// the archive bytes identical for the same input. The golden pins the exact
+// pretty-printed document the fixture snapshot produces; the ledger path is
+// normalized to a placeholder because the scratch path carries the test pid.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_compact_archive_bytes_are_pinned_by_the_golden_fixture() {
+    let scratch = Scratch::new("golden-archive");
+    let snapshot = fixture_snapshot(&scratch);
+    let ledger_path = scratch.path("usage-ledger.jsonl");
+    let out = scratch.path("golden.json");
+    rhizoma_observability::compact::write_compact_archive(&snapshot, &ledger_path, &out)
+        .expect("the archive writes");
+    let text = fs::read_to_string(&out).expect("the archive exists");
+    let normalized = text.replace(
+        &format!("\"ledger\": \"{}\"", ledger_path.display()),
+        "\"ledger\": \"<ledger>\"",
+    );
+    let golden = golden_archive();
+    assert_eq!(
+        normalized, golden,
+        "the compact archive bytes must stay identical for the same input \
+         (single-pass aggregation, T8 item 8)"
+    );
+}
+
+/// The golden archive document for [`fixture_snapshot`]: the exact
+/// pretty-printed bytes the aggregation produces (keys in serde's canonical
+/// order), with the ledger path normalized to `<ledger>` and the disclosure
+/// interpolated from the constant. Any change to the aggregation output —
+/// including a change in the single-pass rewrite (T8 item 8) — breaks this
+/// pin.
+fn golden_archive() -> String {
+    format!(
+        r#"{{
+  "days": [
+    {{
+      "counts_by_kind": {{
+        "ingest": 1,
+        "query": 3
+      }},
+      "counts_by_outcome": {{
+        "abstain": 1,
+        "degraded": 1,
+        "ok": 2
+      }},
+      "day": "2023-11-14",
+      "degraded_rate": 0.25,
+      "empty_rate": 0.25,
+      "records": 4,
+      "total_ms": {{
+        "p50": 30.0,
+        "p95": 100.0,
+        "samples": 4
+      }}
+    }},
+    {{
+      "counts_by_kind": {{
+        "ingest": 1,
+        "query": 1
+      }},
+      "counts_by_outcome": {{
+        "ok": 2
+      }},
+      "day": "2023-11-15",
+      "degraded_rate": 0.0,
+      "empty_rate": 0.0,
+      "records": 2,
+      "total_ms": {{
+        "p50": 20.0,
+        "p95": 20.0,
+        "samples": 1
+      }}
+    }}
+  ],
+  "disclosure": "{LEDGER_DISCLOSURE}",
+  "ledger": "<ledger>",
+  "records": 6,
+  "schema": "rhizoma-usage-compact/1"
+}}
+"#
+    )
+}
