@@ -647,11 +647,18 @@ fn rotation_moves_an_oversized_ledger_to_a_dated_sibling_and_starts_a_fresh_file
     assert_eq!(rotated[1]["type"], "record");
     assert_eq!(rotated[1]["seq"], 0);
 
-    // The fresh file holds only the record written after the rotation.
+    // The fresh file holds only the post-rotation record, carrying the
+    // re-emitted open epoch header (T7 hardening, R4): the live file is
+    // self-describing, so a reopen continues the epoch counter.
     let fresh = file_lines(&path);
-    assert_eq!(fresh.len(), 1, "the fresh file must hold only the post-rotation record");
-    assert_eq!(fresh[0]["type"], "record");
-    assert_eq!(fresh[0]["seq"], 1);
+    assert_eq!(
+        fresh.len(),
+        2,
+        "the fresh file must hold the epoch header and the post-rotation record"
+    );
+    assert_eq!(fresh[0]["type"], "epoch");
+    assert_eq!(fresh[1]["type"], "record");
+    assert_eq!(fresh[1]["seq"], 1);
 }
 
 #[test]
@@ -1182,4 +1189,347 @@ fn tombstone_refuses_a_malformed_ledger_line_and_preserves_the_file() {
         "the malformed line is preserved untouched: the tombstone pass never \
          rewrites a file it cannot fully parse"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Rotation hardening (T7, S8): the review advisories on the T1 rotation —
+// the exact 1 MiB boundary, same-second numeric suffixes, the rotation
+// boundary that keeps a post-rotation rewrite from duplicating the rotated
+// prefix, the re-emitted epoch header, and the rotation-failure counter.
+// ---------------------------------------------------------------------------
+
+/// The exact byte length of the record line the ledger writes for `seq` in
+/// epoch 0 of `oversized_ledger`'s fixture (same encoding path, so the
+/// length pins the real line).
+fn record_line_len(seq: u64) -> u64 {
+    let value = serde_json::json!({
+        "type": "record",
+        "seq": seq,
+        "epoch": 0,
+        "run_id": "run-a",
+        "version": "1.0.0",
+        "started_at_ms": 1_000,
+        "kind": "query",
+        "outcome": "ok",
+        "content_digest": digest_hex("q1"),
+        "raw_payload": null,
+        "pruned": false,
+    });
+    serde_json::to_string(&value).expect("the record line must encode").len() as u64 + 1
+}
+
+/// Pads `path` with `0` JSON-number lines (2 bytes each) plus a final bare
+/// `0` when a single byte remains, so the file size is exactly `target`.
+fn pad_exact(path: &Path, target: u64) {
+    use std::io::Write;
+    let current = fs::metadata(path).expect("the ledger must exist").len();
+    assert!(target >= current, "the padding target must not shrink the file");
+    let mut remaining = target - current;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("the ledger must be appendable");
+    while remaining >= 2 {
+        file.write_all(b"0\n").expect("the pad must write");
+        remaining -= 2;
+    }
+    if remaining == 1 {
+        file.write_all(b"0").expect("the pad must write");
+    }
+}
+
+#[test]
+fn the_rotation_boundary_is_exact_at_one_mebibyte() {
+    let scratch = Scratch::new("rotate-exact");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+
+    // Pad so the next record write lands the file at exactly 1 MiB - 1: a
+    // file below the bound must not rotate on the next write.
+    let next_record = record_line_len(1);
+    pad_exact(&path, rhizoma_observability::ledger::DEFAULT_MAX_BYTES - 1 - next_record);
+    ledger.record(Query, RO::Ok, "q1", None).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().len(),
+        rhizoma_observability::ledger::DEFAULT_MAX_BYTES - 1
+    );
+    assert!(
+        siblings(&path).is_empty(),
+        "a 1 MiB-1 ledger must not rotate on the next write"
+    );
+
+    // Pad to exactly 1 MiB: the next write rotates before appending.
+    pad_exact(&path, rhizoma_observability::ledger::DEFAULT_MAX_BYTES);
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+    let sibs = siblings(&path);
+    assert_eq!(
+        sibs.len(),
+        1,
+        "a ledger at exactly 1 MiB must rotate on the next write, got {sibs:?}"
+    );
+    assert_dated_sibling_shape(&sibs[0]);
+    let fresh = file_lines(&path);
+    assert_eq!(
+        fresh.len(),
+        2,
+        "the fresh file must hold the epoch header and the post-rotation record"
+    );
+    assert_eq!(fresh[0]["type"], "epoch");
+    assert_eq!(fresh[1]["seq"], 1);
+}
+
+#[test]
+fn same_second_rotations_take_numeric_suffixes_and_lose_nothing() {
+    let scratch = Scratch::new("rotate-same-second");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+
+    // First rotation: the plain dated name.
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+    let sibs = siblings(&path);
+    assert_eq!(sibs.len(), 1, "the first rotation takes the plain dated name");
+    let first_name = sibs[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        !first_name.contains(".2.jsonl"),
+        "the first same-second rotation must not carry a numeric suffix, got {first_name}"
+    );
+
+    // Second rotation within the same second: the numeric suffix kicks in
+    // instead of overwriting the first sibling.
+    ledger.record(Query, RO::Ok, "q3", Some(&big_payload())).unwrap();
+    ledger.record(Query, RO::Ok, "q4", None).unwrap();
+    let sibs = siblings(&path);
+    assert_eq!(
+        sibs.len(),
+        2,
+        "the second same-second rotation must take a numeric suffix, got {sibs:?}"
+    );
+    let names: Vec<String> = sibs
+        .iter()
+        .map(|sib| sib.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    // Exactly one sibling carries the numeric suffix; the other keeps the
+    // plain dated name. (Sort order is not assumed: `.2.jsonl` sorts before
+    // `.jsonl` because '2' < 'j'.)
+    let suffixed: Vec<&String> = names.iter().filter(|name| name.ends_with(".2.jsonl")).collect();
+    assert_eq!(
+        suffixed.len(),
+        1,
+        "exactly one sibling must carry the numeric suffix 2, got {names:?}"
+    );
+    assert_eq!(
+        names.len() - suffixed.len(),
+        1,
+        "exactly one sibling must keep the plain dated name, got {names:?}"
+    );
+    // Both siblings share the same UTC stamp: the rotations happened in the
+    // same second, so the suffix is what keeps them distinct.
+    let stamp_of = |name: &str| {
+        let rest = name.strip_prefix("ledger.jsonl.").expect("sibling prefix");
+        rest[..16].to_owned()
+    };
+    assert_eq!(
+        stamp_of(&names[0]),
+        stamp_of(&names[1]),
+        "both rotations must carry the same UTC stamp, got {names:?}"
+    );
+    // The suffixed stamp is a well-formed UTC stamp, and the plain sibling
+    // keeps the exact dated shape.
+    let stamp = stamp_of(suffixed[0]);
+    assert!(
+        stamp[..8].chars().all(|c| c.is_ascii_digit())
+            && &stamp[8..9] == "T"
+            && stamp[9..15].chars().all(|c| c.is_ascii_digit())
+            && stamp.ends_with('Z'),
+        "the suffixed sibling stamp must be YYYYMMDDTHHMMSSZ, got {stamp}"
+    );
+    let plain: Vec<&String> = names.iter().filter(|name| !name.ends_with(".2.jsonl")).collect();
+    assert_dated_sibling_shape(Path::new(plain[0]));
+
+    // No record is lost across the two same-second rotations.
+    let mut record_seqs: Vec<u64> = Vec::new();
+    for file in std::iter::once(&path).chain(sibs.iter()) {
+        for line in file_lines(file) {
+            if line["type"] == "record" {
+                record_seqs.push(line["seq"].as_u64().expect("record seq"));
+            }
+        }
+    }
+    record_seqs.sort_unstable();
+    assert_eq!(record_seqs, vec![0, 1, 2, 3], "rotation must lose no record");
+}
+
+#[test]
+fn a_post_rotation_rewrite_never_duplicates_the_rotated_prefix() {
+    let scratch = Scratch::new("rotate-rewrite");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger.record(Query, RO::Ok, "q1", Some("alpha")).unwrap();
+    ledger.record(Query, RO::Ok, "q2", Some(&big_payload())).unwrap();
+    // The next write rotates: the sibling keeps seqs 0 and 1. q3 carries the
+    // additive JSON query payload so the tombstone filter below matches it.
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q3",
+            Some(&query_payload_json("gamma", Some(1), None, None)),
+        )
+        .unwrap();
+    let sibs = siblings(&path);
+    assert_eq!(sibs.len(), 1);
+    let sibling_seqs = |file: &Path| -> Vec<u64> {
+        file_lines(file)
+            .iter()
+            .filter(|line| line["type"] == "record")
+            .map(|line| line["seq"].as_u64().expect("record seq"))
+            .collect()
+    };
+    assert_eq!(sibling_seqs(&sibs[0]), vec![0, 1]);
+
+    // The retention rewrite must supersede only the post-rotation records:
+    // the rotated prefix stays in its sibling and is never re-materialized
+    // into the active file.
+    let report = ledger.prune_raw_payloads(2).unwrap();
+    assert_eq!(report.pruned(), 2);
+    assert_eq!(sibling_seqs(&path), vec![2], "the active file must keep only the post-rotation record");
+    assert_eq!(sibling_seqs(&sibs[0]), vec![0, 1], "the sibling keeps its own history untouched");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("alpha"), "the pruned payload must be gone from the active file");
+    assert!(text.contains("gamma"), "the retained payload must survive the rewrite");
+    let sibling_text = fs::read_to_string(&sibs[0]).unwrap();
+    assert!(
+        sibling_text.contains("alpha"),
+        "the sibling must keep its pre-rotation payloads"
+    );
+
+    // The tombstone rewrite path is rotation-aware too: a second rewrite
+    // still keeps only the post-rotation record in the active file.
+    let filter = TombstoneFilter {
+        query_substring: Some("gamma".to_string()),
+        ..TombstoneFilter::default()
+    };
+    assert_eq!(ledger.tombstone(&filter).unwrap().tombstoned(), 1);
+    assert_eq!(sibling_seqs(&path), vec![2]);
+    assert_eq!(sibling_seqs(&sibs[0]), vec![0, 1]);
+
+    // The in-memory view is untouched by the rotation and the rewrites.
+    assert_eq!(ledger.records().len(), 3);
+}
+
+#[test]
+fn rotation_re_emits_the_open_epoch_header_and_reopening_continues_the_counter() {
+    let scratch = Scratch::new("rotate-epoch");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger.open_epoch("run-b", "1.1.0", 2_000).unwrap(); // epoch 1
+    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    // The next write rotates; the open epoch is epoch 1.
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+
+    // The live file is self-describing: it carries the open epoch header.
+    let fresh = file_lines(&path);
+    assert_eq!(fresh[0]["type"], "epoch", "the post-rotation live file must carry the epoch header");
+    assert_eq!(fresh[0]["epoch"], 1);
+    assert_eq!(fresh[0]["run_id"], "run-b");
+    assert_eq!(fresh[1]["type"], "record");
+    assert_eq!(fresh[1]["seq"], 1);
+
+    // Reopening continues the epoch counter instead of resetting to 0 and
+    // colliding with the sibling's epoch 0.
+    drop(ledger);
+    let reopened = enabled_ledger(&path);
+    assert_eq!(reopened.open_epoch("run-c", "1.2.0", 3_000).unwrap(), 2);
+    assert_eq!(reopened.record(Query, RO::Ok, "q3", None).unwrap(), 2);
+    let lines = file_lines(&path);
+    let last = lines.last().expect("the ledger must have lines");
+    assert_eq!(last["type"], "record");
+    assert_eq!(last["seq"], 2);
+    assert_eq!(last["epoch"], 2);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_failed_rotation_increments_the_counter_and_the_write_still_lands() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("rotate-fail-counter");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    assert_eq!(ledger.rotation_failures(), 0, "a fresh ledger has no rotation failures");
+
+    // A read-only directory: the rotation cannot happen, but the write still
+    // lands in the active file and the failure is counted.
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o500)).unwrap();
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+    ledger.record(Query, RO::Ok, "q3", None).unwrap();
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        ledger.rotation_failures(),
+        2,
+        "each failed rotation must increment the counter"
+    );
+    let lines = file_lines(&path);
+    assert_eq!(lines.len(), 4, "the active file must keep every line");
+    assert!(siblings(&path).is_empty(), "a failed rotation must not produce a sibling");
+
+    // Once the directory is writable again, the rotation succeeds and the
+    // counter stays put: it counts failures only. q4 is small so the fresh
+    // file stays below the bound and q5 does not rotate a second time.
+    ledger.record(Query, RO::Ok, "q4", None).unwrap();
+    ledger.record(Query, RO::Ok, "q5", None).unwrap();
+    assert_eq!(ledger.rotation_failures(), 2, "a successful rotation must not increment the counter");
+    assert_eq!(siblings(&path).len(), 1);
+    let fresh = file_lines(&path);
+    assert_eq!(
+        fresh.len(),
+        3,
+        "the fresh file must hold the epoch header and the post-rotation records"
+    );
+    assert_eq!(fresh[0]["type"], "epoch");
+    assert_eq!(fresh[1]["seq"], 3);
+    assert_eq!(fresh[2]["seq"], 4);
+}
+
+#[test]
+fn a_post_rotation_rewrite_keeps_the_open_epoch_header_even_without_new_records() {
+    let scratch = Scratch::new("rotate-rewrite-epoch");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    // The next write rotates; opening an epoch with no record after the
+    // rotation leaves the active file without any post-rotation record.
+    ledger.open_epoch("run-b", "1.1.0", 2_000).unwrap();
+
+    // A rewrite after the rotation must keep the live file self-describing:
+    // the open epoch header survives even though no post-rotation record
+    // belongs to it.
+    ledger.prune_raw_payloads(0).unwrap();
+    let lines = file_lines(&path);
+    let epoch_lines: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "epoch")
+        .collect();
+    assert_eq!(
+        epoch_lines.len(),
+        1,
+        "the rewrite must keep exactly the open epoch header, got {lines:?}"
+    );
+    assert_eq!(epoch_lines[0]["epoch"], 1);
+    assert_eq!(epoch_lines[0]["run_id"], "run-b");
+    assert!(
+        lines.iter().all(|line| line["type"] != "record"),
+        "no post-rotation record exists, so none may be re-materialized: {lines:?}"
+    );
+
+    // Reopening continues the epoch counter from the header.
+    drop(ledger);
+    let reopened = enabled_ledger(&path);
+    assert_eq!(reopened.open_epoch("run-c", "1.2.0", 3_000).unwrap(), 2);
 }

@@ -9,6 +9,15 @@
 //! digest; raw payloads are redacted through [`crate::redact`] before storage.
 //! Retention pruning removes old *raw payload* fields only: aggregates and
 //! epoch metadata always survive.
+//!
+//! Size-based rotation (S8) moves an oversized live file to a dated sibling
+//! `<path>.<UTCstamp>.jsonl`, reserving the sibling name with `O_EXCL` before
+//! renaming onto it and re-emitting the open epoch header into the fresh
+//! file. A rewrite (prune/tombstone) supersedes only the records written
+//! after the last rotation — the rotated sibling keeps its own history and
+//! is never re-materialized into the active file. Failed rotations are
+//! best-effort (the write still lands) and counted in memory by
+//! [`UsageLedger::rotation_failures`].
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -838,6 +847,15 @@ struct LedgerState {
     records: Vec<LedgerRecord>,
     next_epoch: u64,
     next_seq: u64,
+    /// Seq of the first record written after the last successful rotation;
+    /// `None` when the file has never rotated. A rewrite supersedes only the
+    /// records at or after this boundary: the rotated prefix lives in its
+    /// dated sibling and is never re-materialized (T7 hardening, R3/R4).
+    rotation_boundary: Option<u64>,
+    /// Failed rotation attempts since construction (T7 hardening, R4): the
+    /// name reservation or the rename failed and the write still landed in
+    /// the active file. In-memory state, never persisted.
+    rotation_failures: u64,
 }
 
 /// Durable usage ledger: append-only, epoch-stamped, digest-only records.
@@ -923,7 +941,7 @@ impl UsageLedger {
         };
         // Advance the counter only once the epoch line is durably written:
         // a storage failure must not skip identifiers.
-        self.append_line(&epoch_line_json(&meta))?;
+        self.append_line(state, &epoch_line_json(&meta))?;
         state.next_epoch = epoch + 1;
         state.epochs.push(meta);
         Ok(epoch)
@@ -1006,7 +1024,7 @@ impl UsageLedger {
         };
         // Advance the counter only once the record line is durably written:
         // a storage failure must not skip identifiers.
-        self.append_line(&record_line_json(&record))?;
+        self.append_line(state, &record_line_json(&record))?;
         state.next_seq = seq + 1;
         state.records.push(record);
         Ok(seq)
@@ -1020,6 +1038,14 @@ impl UsageLedger {
     /// In-memory reader: the opened epochs, in open order.
     pub fn epochs(&self) -> Vec<EpochMeta> {
         self.lock().epochs.clone()
+    }
+
+    /// Number of failed rotation attempts since construction (T7 hardening,
+    /// R4): the sibling name reservation or the rename failed and the write
+    /// still landed in the active file. In-memory state; a fresh ledger
+    /// reports 0 and a successful rotation never increments it.
+    pub fn rotation_failures(&self) -> u64 {
+        self.lock().rotation_failures
     }
 
     /// Per-epoch aggregates: counts by kind and outcome. Always available,
@@ -1150,12 +1176,13 @@ impl UsageLedger {
             .ok_or_else(|| LedgerError::Storage("ledger_path is required but missing".to_string()))
     }
 
-    fn append_line(&self, value: &serde_json::Value) -> LedgerResult<()> {
+    fn append_line(&self, state: &mut LedgerState, value: &serde_json::Value) -> LedgerResult<()> {
         // Size-based rotation (the Python `_maybe_rotate` contract): a file at
         // or past DEFAULT_MAX_BYTES rotates on the next write. Rotation is
         // best-effort — a failed rotation never corrupts the active file and
-        // the write still lands in it.
-        if let Err(error) = self.maybe_rotate() {
+        // the write still lands in it; the failure is counted on the ledger
+        // state (T7 hardening, R4).
+        if let Err(error) = self.maybe_rotate(state) {
             let _ = error;
         }
         let path = self.ledger_path()?;
@@ -1173,9 +1200,15 @@ impl UsageLedger {
     /// renames it to a dated sibling `<path>.<UTCstamp>.jsonl` (a numeric
     /// suffix keeps a same-second rotation from ever overwriting a sibling,
     /// so no record is lost) and starts a fresh file carrying the same
-    /// permissions. Rename-then-create: a failed rotation leaves the active
-    /// file untouched.
-    fn maybe_rotate(&self) -> LedgerResult<()> {
+    /// permissions and the open epoch header. Rename-then-create: a failed
+    /// rotation leaves the active file untouched and is counted in
+    /// `rotation_failures`.
+    ///
+    /// The sibling name is reserved with `create_new` (`O_EXCL`) before the
+    /// rename lands on it: a sibling another process creates in the window
+    /// can never be overwritten (POSIX rename overwrites); a reservation
+    /// collision takes the next numeric suffix. The in-process mutex stays.
+    fn maybe_rotate(&self, state: &mut LedgerState) -> LedgerResult<()> {
         let path = self.ledger_path()?;
         let metadata = match fs::metadata(path) {
             Ok(metadata) => metadata,
@@ -1188,31 +1221,92 @@ impl UsageLedger {
             return Ok(());
         }
         let stamp = utc_stamp(SystemTime::now());
-        let mut rotated = rotated_path(path, &stamp, None);
-        let mut suffix = 2u32;
-        while rotated.exists() {
-            rotated = rotated_path(path, &stamp, Some(suffix));
-            suffix += 1;
-        }
         let permissions = metadata.permissions();
-        fs::rename(path, &rotated)
-            .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
+        let mut suffix: Option<u32> = None;
+        let rotated = loop {
+            let candidate = rotated_path(path, &stamp, suffix);
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(_reserved) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    suffix = Some(suffix.map_or(2, |n| n + 1));
+                }
+                Err(error) => {
+                    state.rotation_failures += 1;
+                    return Err(LedgerError::Storage(format!("{}: {error}", candidate.display())));
+                }
+            }
+        };
+        if let Err(error) = fs::rename(path, &rotated) {
+            // The rename failed after the reservation: drop the reserved
+            // empty file so a failed rotation leaves no stray sibling behind.
+            let _ = fs::remove_file(&rotated);
+            state.rotation_failures += 1;
+            return Err(LedgerError::Storage(format!("{}: {error}", path.display())));
+        }
+        // The rotated prefix is now the sibling's own history: the boundary
+        // marks the first record written after this rotation, so a rewrite
+        // supersedes only the records at or after it (T7 hardening, R3/R4).
+        state.rotation_boundary = Some(state.next_seq);
         // Start the fresh file with the same permissions, so a restricted
-        // ledger never becomes world-readable through the rotation. A failure
-        // here is not fatal: the next append creates the fresh file.
-        if let Ok(file) = OpenOptions::new().append(true).create(true).open(path) {
+        // ledger never becomes world-readable through the rotation, and
+        // re-emit the open epoch header so the live file is self-describing
+        // and a reopen continues the epoch counter instead of colliding with
+        // the sibling's epoch 0 (T7 hardening, R4). Both are best-effort:
+        // the triggering append creates the fresh file and lands the record
+        // either way.
+        if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(path) {
             let _ = file.set_permissions(permissions);
+            if let Some(meta) = state.epochs.last() {
+                if let Ok(line) = encode_line(&epoch_line_json(meta)) {
+                    let _ = file.write_all(line.as_bytes());
+                }
+            }
         }
         Ok(())
     }
 
     fn rewrite_file(&self, state: &LedgerState) -> LedgerResult<()> {
         let path = self.ledger_path()?;
-        let mut lines: Vec<String> = Vec::with_capacity(state.epochs.len() + state.records.len());
-        for meta in &state.epochs {
+        // Rotation-aware supersede (T7 hardening, R3/R4): after a rotation the
+        // rotated prefix lives in its dated sibling and is never
+        // re-materialized into the active file. Only the records written
+        // after the last rotation are rewritten, plus the epoch headers they
+        // belong to and the open epoch header (so the live file stays
+        // self-describing). Before any rotation the rewrite supersedes the
+        // whole ledger, as always.
+        let rotated = state.rotation_boundary.is_some();
+        let active: Vec<&LedgerRecord> = match state.rotation_boundary {
+            Some(boundary) => state
+                .records
+                .iter()
+                .filter(|record| record.seq >= boundary)
+                .collect(),
+            None => state.records.iter().collect(),
+        };
+        let epochs: Vec<&EpochMeta> = if rotated {
+            let mut epochs: Vec<&EpochMeta> = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for record in &active {
+                if seen.insert(record.epoch) {
+                    if let Some(meta) = state.epochs.iter().find(|meta| meta.epoch == record.epoch) {
+                        epochs.push(meta);
+                    }
+                }
+            }
+            if let Some(last) = state.epochs.last() {
+                if !seen.contains(&last.epoch) {
+                    epochs.push(last);
+                }
+            }
+            epochs
+        } else {
+            state.epochs.iter().collect()
+        };
+        let mut lines: Vec<String> = Vec::with_capacity(epochs.len() + active.len());
+        for meta in epochs {
             lines.push(encode_line(&epoch_line_json(meta))?);
         }
-        for record in &state.records {
+        for record in active {
             lines.push(encode_line(&record_line_json(record))?);
         }
         let mut scratch = path.as_os_str().to_os_string();
