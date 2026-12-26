@@ -1,7 +1,7 @@
 //! `rhizoma-cli` — the `rhiz`/`jai-ctx` command surface (FASE 4, T3).
 //!
-//! The library is the whole transport: [`parser`] turns `argv` into one
-//! validated invocation (std only, deterministic) and [`verbs`] runs the verb
+//! The library is the whole transport: `parser` turns `argv` into one
+//! validated invocation (std only, deterministic) and `verbs` runs the verb
 //! over the shipped crates. This crate owns the output contract and nothing
 //! else: one JSON document on stdout, exit code 0 on success, 1 on a runtime or
 //! validation refusal (`rhiz: ...` on stderr, empty stdout) and 2 on a usage

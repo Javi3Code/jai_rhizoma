@@ -3,7 +3,7 @@
 //! A pattern is a signal that recurs across at least `policy.min_pattern_support`
 //! distinct active records:
 //!
-//! * **entity pattern** — an indexed [`EntityKey`] present in the records;
+//! * **entity pattern** — an indexed `EntityKey` present in the records;
 //! * **tag pattern** — a tag slug present in the records.
 //!
 //! The claim text is a deterministic closed-format phrase naming the signal and

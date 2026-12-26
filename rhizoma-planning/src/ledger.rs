@@ -19,7 +19,7 @@
 //!   or negative observed cost.
 //!
 //! **Reads are fallible** (T5b): every port method returns
-//! [`PlanningResult`](crate::error::PlanningResult), so a host adapter over
+//! [`PlanningResult`], so a host adapter over
 //! real storage can propagate a transient storage failure
 //! ([`PlanningError::StorageFailure`]) through the port instead of the
 //! experience loop silently omitting weight adjustments.
@@ -51,7 +51,7 @@ pub struct LedgerEntry {
 ///
 /// The host implements this trait over its storage (a database, a file, a
 /// remote service); the crate itself never performs the I/O. Every method
-/// returns [`PlanningResult`](crate::error::PlanningResult): a read returns
+/// returns [`PlanningResult`]: a read returns
 /// `Option` — an absent record is not an error — but a storage failure is,
 /// and the adapter propagates it as [`PlanningError::StorageFailure`]
 /// instead of the caller silently missing records. Writes refuse loudly

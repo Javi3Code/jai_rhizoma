@@ -98,7 +98,7 @@ pub enum PlanningError {
         raw: String,
     },
 
-    /// The plan carries a version other than the supported [`PLAN_VERSION`].
+    /// The plan carries a version other than the supported [`crate::PLAN_VERSION`].
     #[error("unsupported plan version {version}: expected {expected}")]
     UnsupportedVersion {
         /// The version found on the plan.

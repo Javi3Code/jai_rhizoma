@@ -8,7 +8,7 @@
 //!   version histories and succession ordering.
 //! - [`change`]: deterministic succession vs contradiction vs late-correction
 //!   classification built on the domain `ConflictVerdict`.
-//! - [`decay`]: bounded exponential recency/forgetting factors.
+//! - [`mod@decay`]: bounded exponential recency/forgetting factors.
 
 #![forbid(unsafe_code)]
 

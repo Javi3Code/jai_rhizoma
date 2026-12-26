@@ -38,12 +38,12 @@ pub const FTS_META_TABLE: &str = "derived_fts_meta";
 const FTS_ID_MAP_TABLE: &str = "derived_fts_id_map";
 /// Generation stamp of the derived FTS5 layout.
 ///
-/// * Version 2 added [`FTS_ID_MAP_TABLE`].
+/// * Version 2 added `FTS_ID_MAP_TABLE`.
 /// * Version 3 declares `tokenchars '_'` so FTS5 keeps underscore identifiers
 ///   (`nan_api_key`) as one token, like [`crate::tokenize`]. An older layout is
 ///   migrated once by [`ensure_fts5_schema`]: the derived FTS5 table is
 ///   recreated under the new tokenizer with every stored projection re-inserted
-///   at its original `rowid` (so [`FTS_ID_MAP_TABLE`] and `verify_index` stay
+///   at its original `rowid` (so `FTS_ID_MAP_TABLE` and `verify_index` stay
 ///   valid) and `derived_fts_meta` records `rebuild_required = 'true'` until a
 ///   full [`rebuild_from`] clears it.
 ///
@@ -74,7 +74,7 @@ const FTS_SAVEPOINT: &str = "rhizoma_index_fts";
 /// Idempotent. Only `derived_fts_*` objects are created: the canonical schema
 /// stays owned by `rhizoma-storage` (ADR-003 rule 1). A pre-existing layout
 /// stamped with an older [`FTS_INDEX_VERSION`] is migrated once to the current
-/// tokenizer by [`migrate_layout_to_current_version`].
+/// tokenizer by `migrate_layout_to_current_version`.
 pub fn ensure_fts5_schema(conn: &Connection) -> IndexResult<()> {
     let had_fts_table = table_exists(conn, FTS_TABLE)?;
     let stored_version = read_stored_version(conn)?;

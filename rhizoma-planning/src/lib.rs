@@ -38,7 +38,7 @@
 //! refuses before any write or acceptance.
 //!
 //! **Scope of T3.** The memory→problem bridge ([`bridge::build_problem`]): a
-//! pure function turning prospective [`Intention`]s, the event-time window,
+//! pure function turning prospective `Intention`s, the event-time window,
 //! the `Precedes` ordering edges and the importance/feedback weight signals
 //! into a validated [`PlanningProblem`], with typed refusals (duplicate task
 //! id, unknown ordering task, malformed window) and `now` injected as data.

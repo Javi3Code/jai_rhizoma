@@ -2,7 +2,7 @@
 //! no prebuilt binary).
 //!
 //! Every fixture is a complete component that imports the `rhizoma:extension/host`
-//! interface of the world declared in [`crate::sandbox`] and exports `run`. They
+//! interface of the world declared in `crate::sandbox` and exports `run`. They
 //! are plain WAT text, compiled by the Wasmtime `wat` parser at test time, so the
 //! fixture is auditable line by line and nothing is fetched from the network.
 //!

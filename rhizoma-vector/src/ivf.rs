@@ -248,7 +248,7 @@ impl IvfIndex {
     /// Searches the `nprobe` cells nearest to the query.
     ///
     /// `nprobe >= n_cells()` scans every cell and therefore reproduces
-    /// [`exact_scan`] scores and ordering byte-for-byte. `nprobe == 0` or
+    /// [`crate::exact_scan`] scores and ordering byte-for-byte. `nprobe == 0` or
     /// `top_k == 0` yields an empty result after validating the query.
     pub fn search(
         &self,

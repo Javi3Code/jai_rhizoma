@@ -712,10 +712,10 @@ impl AppState {
     ///   (the `records.relations` edge data; the store has no separate edge
     ///   table). Edges whose endpoints are not in the export set (e.g. a
     ///   purged record) and self-loops are dropped: the viewer rejects both.
-    /// - `layer` is derived from the record kind taxonomy (see [`view_layer`]).
-    /// - `valence` comes from the record metadata (see [`view_valence`]).
+    /// - `layer` is derived from the record kind taxonomy (see `view_layer`).
+    /// - `valence` comes from the record metadata (see `view_valence`).
     /// - `state` maps the lifecycle status onto the viewer vocabulary
-    ///   (see [`view_state`]).
+    ///   (see `view_state`).
     /// - `superseded` records ARE exported: `is_active_record` only excludes
     ///   `Purged`, and the viewer distinguishes `State::Superseded` (its
     ///   status bar counts it), so the closing version stays visible with its

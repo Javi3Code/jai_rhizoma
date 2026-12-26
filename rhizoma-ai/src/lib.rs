@@ -31,7 +31,7 @@
 //! transport is an opt-in build choice outside this crate's default features.
 //!
 //! **The local-model tier (FASE 6).** The non-default `local-inference` feature
-//! adds [`local_inference`]: `ProviderKind::LocalInProcess`, formalised on the
+//! adds `local_inference`: `ProviderKind::LocalInProcess`, formalised on the
 //! local loopback proxy, consent-gated, CPU-first and keyless — still zero new
 //! crates, and the default build stays byte-identical without it.
 

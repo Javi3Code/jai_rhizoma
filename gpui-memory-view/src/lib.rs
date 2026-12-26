@@ -44,7 +44,7 @@
 //! | [`layout`] | deterministic layouts (columns 01, radial 02, swimlane×time 03), fit, radii, edge controls | no |
 //! | [`theme`] | `0xRRGGBB` tokens + kind/layer/state/edge mappings (observatory, cortex, graphite) | no |
 //! | [`state`] | pure interaction session: display states, filters, inspector, timeline | no |
-//! | crate root | live loader: [`parse_view_document`] (pure), [`fetch_view_document`] (`live` feature) | no |
+//! | crate root | live loader: [`parse_view_document`] (pure), `fetch_view_document` (`live` feature) | no |
 //! | [`view`] | the embeddable `MemoryView` GPUI entity (`ui` feature) | yes |
 //!
 //! ## Stated limits (T43)
@@ -66,7 +66,7 @@
 //!   and the populated/loading/no-match/empty states.
 //! - No network by default: the crate reads JSON from disk only. The
 //!   optional `live` feature adds the blocking HTTP loader
-//!   ([`fetch_view_document`]) for the Studio bridge — plain HTTP with
+//!   (`fetch_view_document`) for the Studio bridge — plain HTTP with
 //!   bounded connect/read timeouts and a capped response body; loopback
 //!   is the documented endpoint — while the pure modules
 //!   (model, layout, theme, state) stay network-free and build without
