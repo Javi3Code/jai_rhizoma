@@ -49,7 +49,7 @@ use crate::providers::{
 };
 use crate::query::{self, QueryFeatures};
 use crate::result::{SearchHit, SearchResult};
-use crate::telemetry::UsageEmission;
+use crate::telemetry::{QueryDetails, UsageEmission};
 use crate::tiering::{Tier, tiers};
 
 /// One retrieval request.
@@ -142,9 +142,11 @@ pub struct Retriever<'a> {
 impl Retriever<'_> {
     /// Runs one retrieval. Never returns an error: every failure path degrades
     /// with a closed reason. When the request carries a usage emission handle,
-    /// the search appends one best-effort usage record (query digest only,
-    /// per-stage latencies, derived outcome, caller-supplied instant and
-    /// scopes); every ledger refusal is swallowed and never fails the search.
+    /// the search appends one best-effort usage record (query digest, the
+    /// additive S5 query-mining details — query text, result count, empty
+    /// reason and candidate count — per-stage latencies, derived outcome,
+    /// caller-supplied instant and scopes); every ledger refusal is swallowed
+    /// and never fails the search.
     pub fn search(&self, request: &SearchRequest) -> SearchResult {
         let result = self.run(request);
         if let Some(usage) = request.usage.as_ref() {
@@ -161,12 +163,41 @@ impl Retriever<'_> {
                 .iter()
                 .map(|stage| (stage.stage.clone(), stage.duration_ms))
                 .collect();
-            usage.emit(
+            // The S5 miss-classification details, only what the engine knows:
+            // the query text, the result count, the abstain/empty reason and
+            // the candidate count from the candidates stage.
+            let empty_reason = if result.abstained {
+                result
+                    .abstain_reason
+                    .as_ref()
+                    .map(|reason| reason.as_str().to_string())
+            } else if result.results.is_empty() {
+                result
+                    .degraded_reasons
+                    .first()
+                    .map(|reason| reason.as_str().to_string())
+            } else {
+                None
+            };
+            let n_candidates = result
+                .plan_trace
+                .stages
+                .iter()
+                .find(|stage| stage.stage == "candidates")
+                .map(|stage| stage.candidates_out);
+            let details = QueryDetails {
+                query: Some(request.query.clone()),
+                n_results: Some(result.results.len()),
+                empty_reason,
+                n_candidates,
+            };
+            usage.emit_with_query_details(
                 RecordKind::Query,
                 outcome,
                 &request.query,
                 &latencies,
                 result.plan_trace.total_duration_ms,
+                Some(&details),
             );
         }
         result

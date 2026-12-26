@@ -659,3 +659,553 @@ fn usage_prune_refuses_a_storage_failure_cleanly() {
         "the failed rewrite left the original ledger intact: {text}"
     );
 }
+
+#[test]
+fn usage_report_skips_pruned_records() {
+    let sandbox = Sandbox::new("usage-report-pruned");
+    let t0 = 1_700_000_000_000_i64;
+    let pruned = serde_json::json!({
+        "type": "record",
+        "seq": 1,
+        "epoch": 0,
+        "run_id": "run-1",
+        "version": "2.0.0",
+        "started_at_ms": t0,
+        "kind": "query",
+        "outcome": "abstain",
+        "content_digest": "00",
+        "raw_payload": null,
+        "pruned": true,
+    })
+    .to_string();
+    let lines = [
+        epoch_line(0, "run-1", "2.0.0", t0),
+        record_line(0, 0, "run-1", "2.0.0", t0, "query", "ok", Some("payload-a")),
+        pruned,
+    ];
+    let ledger = sandbox
+        .write("pruned-ledger.jsonl", &(lines.join("\n") + "\n"))
+        .display()
+        .to_string();
+    let run = rhiz_run(
+        &sandbox,
+        &["usage", "report", "--ledger", &ledger, "--enabled"],
+    );
+    let report = run.expect_ok();
+    let epochs = report["epochs"].as_array().expect("epochs array");
+    assert_eq!(epochs.len(), 1);
+    assert_eq!(
+        epochs[0]["total"], 1,
+        "the pruned record is skipped by the report aggregates"
+    );
+    assert_eq!(epochs[0]["counts_by_outcome"]["ok"], 1);
+    assert!(
+        epochs[0]["counts_by_outcome"].get("abstain").is_none(),
+        "the pruned record's outcome is skipped"
+    );
+    let versions = report["versions"].as_array().expect("versions array");
+    assert_eq!(versions[0]["records"], 1);
+}
+
+// ---------------------------------------------------------------------------
+// Query mining (S5) and tombstone prune filters (S7): the `queries` readout
+// over a fixture ledger and the `prune` tombstone pass with preview/--yes.
+// ---------------------------------------------------------------------------
+
+/// One record line carrying the additive S5 mining payload fields.
+fn mining_record_line(
+    seq: u64,
+    epoch: u64,
+    run_id: &str,
+    version: &str,
+    started_at_ms: i64,
+    kind: &str,
+    outcome: &str,
+    payload: serde_json::Value,
+    test: bool,
+    pruned: bool,
+) -> String {
+    let mut value = serde_json::json!({
+        "type": "record",
+        "seq": seq,
+        "epoch": epoch,
+        "run_id": run_id,
+        "version": version,
+        "started_at_ms": started_at_ms,
+        "kind": kind,
+        "outcome": outcome,
+        "content_digest": "00",
+        "raw_payload": payload.to_string(),
+        "pruned": pruned,
+    });
+    if test {
+        value["test"] = serde_json::json!(true);
+    }
+    value.to_string()
+}
+
+fn mining_payload(query: &str, n_results: u64, n_candidates: u64) -> serde_json::Value {
+    serde_json::json!({
+        "now_ms": 1_700_000_000_000_i64,
+        "total_ms": 1.0,
+        "stage_latency_ms": {},
+        "query": query,
+        "n_results": n_results,
+        "n_candidates": n_candidates,
+    })
+}
+
+/// A six-record fixture: two live queries, one test-tagged query, one zero-
+/// result query, one ingest (never mined) and one pruned query (never mined).
+fn mining_fixture_ledger(sandbox: &Sandbox) -> String {
+    let t0 = 1_700_000_000_000_i64;
+    let lines = [
+        epoch_line(0, "run-1", "2.0.0", t0),
+        mining_record_line(
+            0,
+            0,
+            "run-1",
+            "2.0.0",
+            t0,
+            "query",
+            "ok",
+            mining_payload("alpha", 2, 5),
+            false,
+            false,
+        ),
+        {
+            let mut payload = mining_payload("beta", 0, 3);
+            payload["empty_reason"] = serde_json::json!("low_lexical_signal");
+            mining_record_line(
+                1,
+                0,
+                "run-1",
+                "2.0.0",
+                t0,
+                "query",
+                "abstain",
+                payload,
+                false,
+                false,
+            )
+        },
+        mining_record_line(
+            2,
+            0,
+            "run-1",
+            "2.0.0",
+            t0,
+            "query",
+            "ok",
+            mining_payload("gamma", 1, 4),
+            true,
+            false,
+        ),
+        mining_record_line(
+            3,
+            0,
+            "run-1",
+            "2.0.0",
+            t0,
+            "query",
+            "ok",
+            mining_payload("delta", 0, 6),
+            false,
+            false,
+        ),
+        mining_record_line(
+            4,
+            0,
+            "run-1",
+            "2.0.0",
+            t0,
+            "ingest",
+            "ok",
+            serde_json::Value::Null,
+            false,
+            false,
+        ),
+        mining_record_line(
+            5,
+            0,
+            "run-1",
+            "2.0.0",
+            t0,
+            "query",
+            "ok",
+            mining_payload("epsilon", 9, 9),
+            false,
+            true,
+        ),
+    ];
+    sandbox
+        .write("mining-ledger.jsonl", &(lines.join("\n") + "\n"))
+        .display()
+        .to_string()
+}
+
+fn mined_seqs(report: &serde_json::Value) -> Vec<u64> {
+    report["queries"]
+        .as_array()
+        .expect("queries array")
+        .iter()
+        .map(|row| row["seq"].as_u64().expect("seq"))
+        .collect()
+}
+
+#[test]
+fn usage_queries_mines_queries_with_sort_top_and_test_filters() {
+    let sandbox = Sandbox::new("usage-queries");
+    let ledger = mining_fixture_ledger(&sandbox);
+    let base = ["usage", "queries", "--ledger", &ledger, "--enabled"];
+
+    // Default: live, untagged query rows in append order; the test record,
+    // the pruned record and the ingest record are excluded.
+    let run = rhiz_run(&sandbox, &base);
+    let report = run.expect_ok();
+    assert_eq!(report["command"], "usage");
+    assert_eq!(report["operation"], "queries");
+    assert_eq!(report["schema"], "rhizoma-usage-ledger/1");
+    assert_eq!(report["count"], 3);
+    assert_eq!(mined_seqs(&report), vec![0, 1, 3]);
+    let rows = report["queries"].as_array().unwrap();
+    assert_eq!(rows[0]["query"], "alpha");
+    assert_eq!(rows[0]["outcome"], "ok");
+    assert_eq!(rows[0]["n_results"], 2);
+    assert_eq!(rows[0]["n_candidates"], 5);
+    assert_eq!(rows[0]["epoch"], 0);
+    assert_eq!(rows[0]["started_at_ms"], 1_700_000_000_000_i64);
+    assert_eq!(rows[0]["test"], false);
+    assert!(
+        rows[0]["empty_reason"].is_null(),
+        "an ok query carries a null empty_reason"
+    );
+    assert_eq!(rows[1]["query"], "beta");
+    assert_eq!(rows[1]["outcome"], "abstain");
+    assert_eq!(rows[1]["empty_reason"], "low_lexical_signal");
+    assert_eq!(rows[1]["n_results"], 0);
+
+    // `--sort empty`: empties (abstain or zero results) first.
+    let run = rhiz_run(&sandbox, &[base[0], base[1], base[2], base[3], base[4], "--sort", "empty"]);
+    let report = run.expect_ok();
+    assert_eq!(mined_seqs(&report), vec![1, 3, 0]);
+
+    // `--top N` limits after the sort.
+    let run = rhiz_run(
+        &sandbox,
+        &[base[0], base[1], base[2], base[3], base[4], "--sort", "empty", "--top", "2"],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["count"], 2);
+    assert_eq!(mined_seqs(&report), vec![1, 3]);
+
+    // `--include-test` adds the test record; `--test` keeps only it.
+    let run = rhiz_run(
+        &sandbox,
+        &[base[0], base[1], base[2], base[3], base[4], "--include-test"],
+    );
+    let report = run.expect_ok();
+    assert_eq!(mined_seqs(&report), vec![0, 1, 2, 3]);
+    let run = rhiz_run(
+        &sandbox,
+        &[base[0], base[1], base[2], base[3], base[4], "--test"],
+    );
+    let report = run.expect_ok();
+    assert_eq!(mined_seqs(&report), vec![2]);
+
+    // Refusals: a bad sort value, a zero top and the unapproved ledger.
+    let run = rhiz_run(
+        &sandbox,
+        &[base[0], base[1], base[2], base[3], base[4], "--sort", "bogus"],
+    );
+    let stderr = run.expect_usage();
+    assert!(
+        stderr.contains("--sort must be"),
+        "a bad sort value is a usage refusal: {stderr}"
+    );
+    let run = rhiz_run(
+        &sandbox,
+        &[base[0], base[1], base[2], base[3], base[4], "--top", "0"],
+    );
+    let stderr = run.expect_usage();
+    assert!(
+        stderr.contains("--top must be within"),
+        "a zero top is a usage refusal: {stderr}"
+    );
+    let run = rhiz_run(&sandbox, &["usage", "queries", "--ledger", &ledger]);
+    let stderr = run.expect_error();
+    assert!(
+        stderr.contains("usage ledger is not enabled"),
+        "queries refuses the unapproved ledger with the T1 typed error: {stderr}"
+    );
+}
+
+/// Seeds a three-record ledger through the real T1 writing API: two live
+/// queries with mining payloads and one test-tagged query, all in one epoch
+/// starting 2023-11-15 (1_700_000_000_000 ms).
+fn tombstone_seed_ledger(sandbox: &Sandbox) -> String {
+    let path = sandbox.path("tombstone-ledger.jsonl");
+    let config = LedgerConfig::new(path.clone()).with_enabled(true);
+    let ledger = UsageLedger::new(config).expect("the seeded ledger opens");
+    ledger
+        .open_epoch("run-1", "2.0.0", 1_700_000_000_000)
+        .expect("the epoch opens");
+    ledger
+        .record(
+            RecordKind::Query,
+            RecordOutcome::Ok,
+            "q-alpha",
+            Some(&mining_payload("alpha", 2, 5).to_string()),
+        )
+        .expect("the query records");
+    ledger
+        .record_with_test(
+            RecordKind::Query,
+            RecordOutcome::Abstain,
+            "q-beta",
+            Some(&mining_payload("beta", 0, 3).to_string()),
+            true,
+        )
+        .expect("the test query records");
+    ledger
+        .record(
+            RecordKind::Query,
+            RecordOutcome::Ok,
+            "q-gamma",
+            Some(&mining_payload("gamma", 1, 4).to_string()),
+        )
+        .expect("the query records");
+    drop(ledger);
+    path.display().to_string()
+}
+
+#[test]
+fn usage_prune_tombstones_with_or_filters_preview_by_default_and_yes_applies() {
+    let sandbox = Sandbox::new("usage-prune-tombstone");
+    let ledger = tombstone_seed_ledger(&sandbox);
+    let before = fs::read_to_string(&ledger).expect("the seeded ledger exists");
+
+    // Preview: the matching seq is reported with a count and nothing is written.
+    let run = rhiz_run(
+        &sandbox,
+        &["usage", "prune", "--ledger", &ledger, "--enabled", "--test"],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["operation"], "prune");
+    assert_eq!(report["preview"], true);
+    assert_eq!(report["tombstoned"], 1);
+    assert_eq!(report["tombstone_seqs"], serde_json::json!([1]));
+    assert_eq!(report["pruned"], 0, "the preview strips nothing");
+    assert_eq!(
+        fs::read_to_string(&ledger).expect("the ledger file"),
+        before,
+        "the preview writes nothing"
+    );
+
+    // `--yes` applies: the test record is tombstoned, every line survives and
+    // the seq/epoch integrity holds.
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "prune",
+            "--ledger",
+            &ledger,
+            "--enabled",
+            "--test",
+            "--yes",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["preview"], false);
+    assert_eq!(report["tombstoned"], 1);
+    assert_eq!(report["records"], 3);
+    assert_eq!(report["epochs"], 1);
+    let text = fs::read_to_string(&ledger).expect("the ledger file");
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4, "one epoch line plus three record lines");
+    let seqs: Vec<u64> = lines
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .map(|line| line["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![0, 1, 2], "no line is ever deleted");
+    assert!(
+        text.contains("\"type\":\"epoch\"") && text.contains("run-1"),
+        "the epoch metadata survives: {text}"
+    );
+    let tombstoned: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "record" && line["pruned"] == true)
+        .collect();
+    assert_eq!(tombstoned.len(), 1);
+    assert_eq!(tombstoned[0]["seq"], 1);
+    assert!(
+        tombstoned[0]["raw_payload"].is_string(),
+        "tombstoning flips the flag and never strips the payload"
+    );
+
+    // OR-combination: the query substring OR the test tag.
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "prune",
+            "--ledger",
+            &ledger,
+            "--enabled",
+            "--query",
+            "gamma",
+            "--yes",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["tombstoned"], 1, "the gamma record is tombstoned");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "prune",
+            "--ledger",
+            &ledger,
+            "--enabled",
+            "--query",
+            "alpha",
+            "--test",
+            "--yes",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(
+        report["tombstoned"], 1,
+        "alpha is the only live record left matching either filter"
+    );
+
+    // The before filter tombstones by epoch start instant; a date before the
+    // epoch tombstones nothing.
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "prune",
+            "--ledger",
+            &ledger,
+            "--enabled",
+            "--before",
+            "2024-01-01",
+            "--yes",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["tombstoned"], 0, "every record is already tombstoned");
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "prune",
+            "--ledger",
+            &ledger,
+            "--enabled",
+            "--before",
+            "2023-01-01",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["preview"], true);
+    assert_eq!(report["tombstoned"], 0);
+
+    // A malformed date is a usage refusal, and a malformed ledger line refuses
+    // loudly with the file preserved byte-identical.
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "prune",
+            "--ledger",
+            &ledger,
+            "--enabled",
+            "--before",
+            "2023-13-45",
+        ],
+    );
+    let stderr = run.expect_usage();
+    assert!(
+        stderr.contains("--before must be a UTC date"),
+        "a malformed date is a usage refusal: {stderr}"
+    );
+
+    let broken = sandbox
+        .write("broken-ledger.jsonl", "not a ledger line at all\n")
+        .display()
+        .to_string();
+    let run = rhiz_run(
+        &sandbox,
+        &["usage", "prune", "--ledger", &broken, "--enabled", "--test"],
+    );
+    let stderr = run.expect_error();
+    assert!(
+        stderr.contains("encoding failure"),
+        "a malformed ledger line is a clean runtime refusal: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&broken).unwrap(),
+        "not a ledger line at all\n",
+        "the malformed line is preserved untouched"
+    );
+
+    // A blank --query is a usage refusal.
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "prune",
+            "--ledger",
+            &ledger,
+            "--enabled",
+            "--query",
+            "   ",
+        ],
+    );
+    let stderr = run.expect_usage();
+    assert!(
+        stderr.contains("--query must be a non-empty substring"),
+        "a blank query substring is a usage refusal: {stderr}"
+    );
+}
+
+#[test]
+fn usage_prune_without_filters_keeps_the_before_seq_behavior_unchanged() {
+    let sandbox = Sandbox::new("usage-prune-seq-unchanged");
+    let ledger = tombstone_seed_ledger(&sandbox);
+    // No tombstone filter: the pass applies immediately, exactly as before,
+    // and tombstones nothing.
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "prune",
+            "--ledger",
+            &ledger,
+            "--enabled",
+            "--before-seq",
+            "2",
+        ],
+    );
+    let report = run.expect_ok();
+    assert_eq!(report["preview"], false);
+    assert_eq!(report["pruned"], 2, "the payloads below the boundary strip");
+    assert_eq!(report["tombstoned"], 0);
+    let text = fs::read_to_string(&ledger).expect("the ledger file");
+    assert!(
+        text.contains("\"pruned\":true"),
+        "the stripped records carry the pruned flag: {text}"
+    );
+    assert!(
+        text.contains("gamma"),
+        "the payload at/above the boundary survives: {text}"
+    );
+}

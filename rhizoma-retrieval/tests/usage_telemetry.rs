@@ -1,9 +1,9 @@
 //! Usage emission seam (usage-telemetry T3, specs S3 and S6): when the caller
 //! hands a search a [`UsageEmission`] handle, each search appends one
-//! best-effort usage record (kind `query`, derived outcome, query digest only,
-//! per-stage latencies, caller-supplied instant and scopes). An absent handle
-//! keeps emission inert; every ledger refusal is swallowed and never fails the
-//! search.
+//! best-effort usage record (kind `query`, derived outcome, query digest, the
+//! additive S5 query-mining fields, per-stage latencies, caller-supplied
+//! instant and scopes). An absent handle keeps emission inert; every ledger
+//! refusal is swallowed and never fails the search.
 
 mod common;
 
@@ -111,7 +111,7 @@ fn keyword_retriever<'a>(
 }
 
 #[test]
-fn an_enabled_ledger_receives_one_query_record_per_search_with_digest_and_no_raw_text() {
+fn an_enabled_ledger_receives_one_query_record_per_search_with_digest_and_the_additive_query_field() {
     let _guard = env_guard();
     let scratch = Scratch::new("enabled");
     let path = scratch.path("ledger.jsonl");
@@ -142,13 +142,15 @@ fn an_enabled_ledger_receives_one_query_record_per_search_with_digest_and_no_raw
     assert_eq!(entry.content_digest(), digest_hex(query));
 
     // The raw payload carries the caller-supplied instant, the per-stage
-    // latencies and the scopes — never the query text.
+    // latencies and the scopes; per S5 the query text rides additively in the
+    // payload (truncated to 200 chars) while the digest still pins the content.
     let payload: serde_json::Value =
         serde_json::from_str(entry.raw_payload().expect("the payload must be present"))
             .expect("the raw payload must be JSON");
     assert_eq!(payload["now_ms"], serde_json::json!(2_000));
     assert_eq!(payload["agent_scope"], serde_json::json!("agent-1"));
     assert_eq!(payload["workspace_scope"], serde_json::json!("ws-1"));
+    assert_eq!(payload["query"], serde_json::json!(query));
     let latencies = payload["stage_latency_ms"]
         .as_object()
         .expect("stage latencies must be an object");
@@ -156,12 +158,12 @@ fn an_enabled_ledger_receives_one_query_record_per_search_with_digest_and_no_raw
     assert!(latencies.contains_key("candidates"));
     assert!(latencies.contains_key("select"));
 
-    // The ledger file: the epoch line plus the record line; the query text is
-    // nowhere in the file and the digest is.
+    // The ledger file: the epoch line plus the record line; the additive S5
+    // query field carries the query text and the digest is stored.
     let text = fs::read_to_string(&path).expect("the ledger file must exist");
     assert!(
-        !text.contains(query),
-        "raw query text must never reach the file"
+        text.contains(query),
+        "the additive query field carries the query text: {text}"
     );
     assert!(
         text.contains(&digest_hex(query)),
@@ -520,4 +522,117 @@ fn the_sha256_digest_matches_the_canonical_vectors() {
         sha256_digest_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Query-text threading and miss classification (T2, S5): the search query
+// text rides additively in the raw payload (truncated to 200 chars) together
+// with the result count, the abstain/empty reason and the candidate count, so
+// a miss classifies into corpus gap / candidate generation / ranking.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_search_threads_the_query_text_and_miss_classification_into_the_payload() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("threading-ok");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+    let records = pool();
+    let selector = RulePlanSelector::new();
+    let clock = FixedClock::new(ts(1_000));
+    let retriever = keyword_retriever(&selector, &records, &clock, Capabilities::full());
+    let query = "el servidor reinicia la cache";
+    let request = SearchRequest::new(query)
+        .with_strategy(Strategy::LexicalOnly)
+        .with_usage(emission);
+    let result = retriever.search(&request);
+    assert!(!result.results.is_empty());
+
+    let payload: serde_json::Value =
+        serde_json::from_str(ledger.records()[0].raw_payload().expect("payload"))
+            .expect("the payload must be JSON");
+    assert_eq!(payload["query"], serde_json::json!(query));
+    assert_eq!(
+        payload["n_results"],
+        serde_json::json!(result.results.len())
+    );
+    assert_eq!(payload["n_candidates"], serde_json::json!(1));
+    assert!(
+        payload.get("empty_reason").is_none(),
+        "an ok search carries no empty reason"
+    );
+}
+
+#[test]
+fn an_abstaining_search_carries_the_empty_reason_and_zero_counts() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("threading-abstain");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+    let records = RecordSet::new(vec![]);
+    let selector = RulePlanSelector::new();
+    let clock = FixedClock::new(ts(1_000));
+    let retriever = keyword_retriever(&selector, &records, &clock, Capabilities::keyword_only());
+    let request = SearchRequest::new("consulta sin candidatos").with_usage(emission);
+    let result = retriever.search(&request);
+    assert!(result.abstained);
+
+    let payload: serde_json::Value =
+        serde_json::from_str(ledger.records()[0].raw_payload().expect("payload"))
+            .expect("the payload must be JSON");
+    assert_eq!(payload["query"], serde_json::json!("consulta sin candidatos"));
+    assert_eq!(payload["n_results"], serde_json::json!(0));
+    assert_eq!(payload["n_candidates"], serde_json::json!(0));
+    assert_eq!(
+        payload["empty_reason"],
+        serde_json::json!("low_lexical_signal")
+    );
+}
+
+#[test]
+fn the_query_text_is_truncated_to_two_hundred_chars() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("threading-truncate");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+    let records = RecordSet::new(vec![]);
+    let selector = RulePlanSelector::new();
+    let clock = FixedClock::new(ts(1_000));
+    let retriever = keyword_retriever(&selector, &records, &clock, Capabilities::keyword_only());
+    let query = "x".repeat(250);
+    let request = SearchRequest::new(&query).with_usage(emission);
+    let _ = retriever.search(&request);
+
+    let payload: serde_json::Value =
+        serde_json::from_str(ledger.records()[0].raw_payload().expect("payload"))
+            .expect("the payload must be JSON");
+    let stored = payload["query"].as_str().expect("the query field");
+    assert_eq!(
+        stored.chars().count(),
+        200,
+        "the query text truncates at 200 chars (the Python contract)"
+    );
+    assert_eq!(stored, "x".repeat(200));
+}
+
+#[test]
+fn an_emit_without_query_details_keeps_the_exact_old_payload_shape() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("threading-old-shape");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q1", &[], 1.0));
+    let payload: serde_json::Value =
+        serde_json::from_str(ledger.records()[0].raw_payload().expect("payload"))
+            .expect("the payload must be JSON");
+    for key in ["query", "n_results", "empty_reason", "n_candidates"] {
+        assert!(
+            payload.get(key).is_none(),
+            "an emission without query details must not carry {key}"
+        );
+    }
 }

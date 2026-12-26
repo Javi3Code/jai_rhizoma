@@ -806,3 +806,380 @@ fn a_failed_rewrite_leaves_the_in_memory_state_unchanged() {
     assert!(!ledger.records()[0].pruned());
     assert!(fs::read_to_string(&path).unwrap().contains("alpha"));
 }
+
+// ---------------------------------------------------------------------------
+// Query mining and tombstone pruning (T2, S5/S7): the additive query-mining
+// payload fields read with None defaults, the pure query-mining pass over
+// records, and the OR-combined tombstone filters that flip `pruned` without
+// ever deleting a line.
+// ---------------------------------------------------------------------------
+
+use rhizoma_observability::ledger::{
+    QueryMineOptions, QueryPayload, TombstoneFilter, mine_queries,
+};
+
+/// One raw payload carrying the additive S5 query-mining fields.
+fn query_payload_json(
+    query: &str,
+    n_results: Option<u64>,
+    empty_reason: Option<&str>,
+    n_candidates: Option<u64>,
+) -> String {
+    let mut payload = serde_json::json!({
+        "now_ms": 2_000_i64,
+        "total_ms": 1.0,
+        "stage_latency_ms": {},
+    });
+    payload["query"] = serde_json::json!(query);
+    if let Some(count) = n_results {
+        payload["n_results"] = serde_json::json!(count);
+    }
+    if let Some(reason) = empty_reason {
+        payload["empty_reason"] = serde_json::json!(reason);
+    }
+    if let Some(count) = n_candidates {
+        payload["n_candidates"] = serde_json::json!(count);
+    }
+    payload.to_string()
+}
+
+/// One hand-written record line with the additive mining payload, so a mined
+/// fixture can carry pruned and test-tagged records without the writing API.
+fn mined_record_line(
+    seq: u64,
+    epoch: u64,
+    started_at_ms: i64,
+    kind: &str,
+    outcome: &str,
+    payload: Option<String>,
+    test: bool,
+    pruned: bool,
+) -> String {
+    let mut value = serde_json::json!({
+        "type": "record",
+        "seq": seq,
+        "epoch": epoch,
+        "run_id": "run-a",
+        "version": "1.0.0",
+        "started_at_ms": started_at_ms,
+        "kind": kind,
+        "outcome": outcome,
+        "content_digest": "00",
+        "raw_payload": payload,
+        "pruned": pruned,
+    });
+    if test {
+        value["test"] = serde_json::json!(true);
+    }
+    value.to_string()
+}
+
+#[test]
+fn query_payload_reads_the_additive_mining_fields_with_none_defaults() {
+    let scratch = Scratch::new("query-payload");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q1",
+            Some(&query_payload_json(
+                "el servidor reinicia la cache",
+                Some(3),
+                Some("low_lexical_signal"),
+                Some(12),
+            )),
+        )
+        .unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q2",
+            Some(&query_payload_json("solo query", None, None, None)),
+        )
+        .unwrap();
+    // An old record without the fields, and a payload that is not JSON: both
+    // read as the all-None default.
+    ledger.record(Query, RO::Ok, "q3", None).unwrap();
+    ledger.record(Query, RO::Ok, "q4", Some("not json at all")).unwrap();
+
+    let records = ledger.records();
+    let full = records[0].query_payload();
+    assert_eq!(
+        full.query.as_deref(),
+        Some("el servidor reinicia la cache")
+    );
+    assert_eq!(full.n_results, Some(3));
+    assert_eq!(full.empty_reason.as_deref(), Some("low_lexical_signal"));
+    assert_eq!(full.n_candidates, Some(12));
+
+    let partial = records[1].query_payload();
+    assert_eq!(partial.query.as_deref(), Some("solo query"));
+    assert_eq!(partial.n_results, None);
+    assert_eq!(partial.empty_reason, None);
+    assert_eq!(partial.n_candidates, None);
+
+    assert_eq!(records[2].query_payload(), QueryPayload::default());
+    assert_eq!(records[3].query_payload(), QueryPayload::default());
+}
+
+#[test]
+fn mine_queries_sorts_empties_first_limits_top_and_filters_test_and_pruned() {
+    let scratch = Scratch::new("mine");
+    let path = scratch.path("ledger.jsonl");
+    let epoch = r#"{"type":"epoch","epoch":0,"run_id":"run-a","version":"1.0.0","started_at_ms":1000}"#;
+    let lines = [
+        epoch.to_string(),
+        mined_record_line(
+            0,
+            0,
+            1_000,
+            "query",
+            "ok",
+            Some(query_payload_json("alpha", Some(2), None, Some(5))),
+            false,
+            false,
+        ),
+        mined_record_line(
+            1,
+            0,
+            1_000,
+            "query",
+            "abstain",
+            Some(query_payload_json(
+                "beta",
+                Some(0),
+                Some("low_lexical_signal"),
+                Some(3),
+            )),
+            false,
+            false,
+        ),
+        mined_record_line(
+            2,
+            0,
+            1_000,
+            "query",
+            "ok",
+            Some(query_payload_json("gamma", Some(1), None, Some(4))),
+            true,
+            false,
+        ),
+        mined_record_line(
+            3,
+            0,
+            1_000,
+            "query",
+            "ok",
+            Some(query_payload_json("delta", Some(0), None, Some(6))),
+            false,
+            false,
+        ),
+        // Not a query: never mined.
+        mined_record_line(4, 0, 1_000, "ingest", "ok", None, false, false),
+        // Pruned: excluded from every mining pass.
+        mined_record_line(
+            5,
+            0,
+            1_000,
+            "query",
+            "ok",
+            Some(query_payload_json("epsilon", Some(9), None, Some(9))),
+            false,
+            true,
+        ),
+    ];
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    let snapshot = read_ledger(&path).expect("the mined fixture must parse");
+
+    // Default: live, untagged query records in append order; test records and
+    // pruned records excluded, non-query kinds excluded.
+    let rows = mine_queries(snapshot.records(), &QueryMineOptions::default());
+    let seqs: Vec<u64> = rows.iter().map(|row| row.seq()).collect();
+    assert_eq!(seqs, vec![0, 1, 3]);
+    assert_eq!(rows[0].query().as_deref(), Some("alpha"));
+    assert_eq!(rows[0].outcome(), RO::Ok);
+    assert_eq!(rows[0].n_results(), Some(2));
+    assert_eq!(rows[0].n_candidates(), Some(5));
+    assert_eq!(rows[0].empty_reason(), None);
+    assert!(!rows[0].is_test());
+    assert_eq!(rows[0].epoch(), 0);
+    assert_eq!(rows[0].started_at_ms(), 1_000);
+    assert_eq!(rows[1].query().as_deref(), Some("beta"));
+    assert_eq!(rows[1].outcome(), RO::Abstain);
+    assert_eq!(rows[1].empty_reason().as_deref(), Some("low_lexical_signal"));
+
+    // `--sort empty`: empties (abstain or zero results) first, then the rest.
+    let sorted = mine_queries(
+        snapshot.records(),
+        &QueryMineOptions {
+            sort_empty_first: true,
+            ..QueryMineOptions::default()
+        },
+    );
+    let seqs: Vec<u64> = sorted.iter().map(|row| row.seq()).collect();
+    assert_eq!(seqs, vec![1, 3, 0]);
+
+    // `--top N` limits after the sort.
+    let top = mine_queries(
+        snapshot.records(),
+        &QueryMineOptions {
+            sort_empty_first: true,
+            top: Some(2),
+            ..QueryMineOptions::default()
+        },
+    );
+    let seqs: Vec<u64> = top.iter().map(|row| row.seq()).collect();
+    assert_eq!(seqs, vec![1, 3]);
+
+    // `--include-test` adds the test-tagged record; `--test` keeps only it.
+    let included = mine_queries(
+        snapshot.records(),
+        &QueryMineOptions {
+            include_test: true,
+            ..QueryMineOptions::default()
+        },
+    );
+    let seqs: Vec<u64> = included.iter().map(|row| row.seq()).collect();
+    assert_eq!(seqs, vec![0, 1, 2, 3]);
+    assert!(included[2].is_test());
+    let only = mine_queries(
+        snapshot.records(),
+        &QueryMineOptions {
+            test_only: true,
+            ..QueryMineOptions::default()
+        },
+    );
+    let seqs: Vec<u64> = only.iter().map(|row| row.seq()).collect();
+    assert_eq!(seqs, vec![2]);
+}
+
+#[test]
+fn tombstone_filters_or_combine_flip_pruned_and_preserve_line_and_seq_integrity() {
+    let scratch = Scratch::new("tombstone");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-alpha",
+            Some(&query_payload_json("alpha", Some(2), None, Some(5))),
+        )
+        .unwrap();
+    ledger
+        .record_with_test(
+            Query,
+            RO::Ok,
+            "q-beta",
+            Some(&query_payload_json(
+                "beta",
+                Some(0),
+                Some("low_lexical_signal"),
+                Some(3),
+            )),
+            true,
+        )
+        .unwrap();
+    ledger.open_epoch("run-b", "1.1.0", 5_000).unwrap();
+    ledger
+        .record(
+            Query,
+            RO::Ok,
+            "q-gamma",
+            Some(&query_payload_json("gamma", Some(1), None, Some(4))),
+        )
+        .unwrap();
+
+    // The preview reports the matching seqs and writes nothing.
+    let before = fs::read_to_string(&path).unwrap();
+    let filter = TombstoneFilter {
+        test: true,
+        ..TombstoneFilter::default()
+    };
+    assert_eq!(ledger.tombstone_candidates(&filter), vec![1]);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        before,
+        "the preview never writes"
+    );
+    assert!(!ledger.records()[1].pruned());
+
+    // OR-combination: the test tag OR the query substring "gamma".
+    let filter = TombstoneFilter {
+        test: true,
+        query_substring: Some("gamma".to_string()),
+        ..TombstoneFilter::default()
+    };
+    let report = ledger.tombstone(&filter).unwrap();
+    assert_eq!(report.tombstoned(), 2);
+    assert_eq!(report.records(), 3);
+    assert_eq!(report.epochs(), 2);
+    let records = ledger.records();
+    assert!(!records[0].pruned(), "the unmatched record stays live");
+    assert!(records[1].pruned());
+    assert!(records[2].pruned());
+    assert!(
+        records[1].raw_payload().is_some(),
+        "tombstoning flips the flag and never strips the payload"
+    );
+
+    // seq/epoch integrity: every line survives, in order, with its original
+    // seq, and both epoch lines are untouched.
+    let lines = file_lines(&path);
+    assert_eq!(lines.len(), 5, "two epoch lines plus three record lines");
+    let seqs: Vec<u64> = lines
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .map(|line| line["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![0, 1, 2]);
+    let epochs: Vec<u64> = lines
+        .iter()
+        .filter(|line| line["type"] == "epoch")
+        .map(|line| line["epoch"].as_u64().unwrap())
+        .collect();
+    assert_eq!(epochs, vec![0, 1]);
+
+    // The before filter tombstones by epoch start instant; already-pruned
+    // records are not recounted (idempotent): only seq 0 (started 1000) is
+    // newly flipped, seq 2 (started 5000) does not match.
+    let filter = TombstoneFilter {
+        before_started_at_ms: Some(3_000),
+        ..TombstoneFilter::default()
+    };
+    let report = ledger.tombstone(&filter).unwrap();
+    assert_eq!(report.tombstoned(), 1);
+    assert!(ledger.records()[0].pruned());
+
+    // An empty filter tombstones nothing, and a repeated filter is idempotent.
+    assert_eq!(
+        ledger.tombstone(&TombstoneFilter::default()).unwrap().tombstoned(),
+        0
+    );
+    let filter = TombstoneFilter {
+        test: true,
+        ..TombstoneFilter::default()
+    };
+    assert_eq!(ledger.tombstone(&filter).unwrap().tombstoned(), 0);
+}
+
+#[test]
+fn tombstone_refuses_a_malformed_ledger_line_and_preserves_the_file() {
+    let scratch = Scratch::new("tombstone-malformed");
+    let path = scratch.path("ledger.jsonl");
+    fs::write(&path, "not a ledger line at all\n").unwrap();
+    let error = UsageLedger::new(LedgerConfig::new(&path).with_enabled(true))
+        .expect_err("a malformed line must refuse the ledger open");
+    assert!(matches!(error, LedgerError::Encoding(_)));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "not a ledger line at all\n",
+        "the malformed line is preserved untouched: the tombstone pass never \
+         rewrites a file it cannot fully parse"
+    );
+}

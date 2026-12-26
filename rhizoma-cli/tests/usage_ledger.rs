@@ -127,8 +127,8 @@ fn search_with_the_ledger_setting_on_records_one_query_record() {
     assert_eq!(records[0]["kind"], "query");
     let text = fs::read_to_string(&ledger).expect("ledger text");
     assert!(
-        !text.contains("zero dependency wheel"),
-        "no raw query text in the ledger file"
+        text.contains("zero dependency wheel"),
+        "the additive S5 query field carries the query text: {text}"
     );
 }
 
@@ -164,7 +164,10 @@ fn batch_search_records_one_record_per_query() {
     assert_eq!(records.len(), 2, "one record per query");
     assert!(records.iter().all(|record| record["kind"] == "query"));
     let text = fs::read_to_string(&ledger).expect("ledger text");
-    assert!(!text.contains("zero dependency wheel"));
+    assert!(
+        text.contains("zero dependency wheel"),
+        "the additive S5 query field carries the query text: {text}"
+    );
 }
 
 #[test]

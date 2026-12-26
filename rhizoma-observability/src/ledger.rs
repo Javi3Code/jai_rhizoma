@@ -302,6 +302,34 @@ impl LedgerRecord {
     pub fn is_test(&self) -> bool {
         self.test
     }
+
+    /// The additive query-mining fields (S5) of this record's raw payload,
+    /// with `None` defaults for anything absent or unparseable.
+    pub fn query_payload(&self) -> QueryPayload {
+        let mut out = QueryPayload::default();
+        let Some(raw) = self.raw_payload.as_deref() else {
+            return out;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return out;
+        };
+        let Some(object) = value.as_object() else {
+            return out;
+        };
+        out.query = object
+            .get("query")
+            .and_then(|field| field.as_str())
+            .map(str::to_owned);
+        out.n_results = object.get("n_results").and_then(|field| field.as_u64());
+        out.empty_reason = object
+            .get("empty_reason")
+            .and_then(|field| field.as_str())
+            .map(str::to_owned);
+        out.n_candidates = object
+            .get("n_candidates")
+            .and_then(|field| field.as_u64());
+        out
+    }
 }
 
 /// Per-epoch aggregates: counts by kind and outcome. Computed from records,
@@ -379,6 +407,204 @@ impl PruneReport {
     }
 }
 
+/// Report of one tombstone pass (S7): how many records had their `pruned`
+/// flag flipped, plus the retained totals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TombstoneReport {
+    tombstoned: u64,
+    records: u64,
+    epochs: u64,
+}
+
+impl TombstoneReport {
+    /// Number of records this pass tombstoned.
+    pub fn tombstoned(&self) -> u64 {
+        self.tombstoned
+    }
+
+    /// Number of records retained after the pass.
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// Number of epochs retained after the pass.
+    pub fn epochs(&self) -> u64 {
+        self.epochs
+    }
+}
+
+/// Report of one combined prune pass: raw payloads stripped below the seq
+/// boundary (the unchanged T1 behavior) plus records tombstoned by the S7
+/// filters, in one atomic rewrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneTombstoneReport {
+    pruned: u64,
+    tombstoned: u64,
+    records: u64,
+    epochs: u64,
+}
+
+impl PruneTombstoneReport {
+    /// Number of raw payloads removed by this pass.
+    pub fn pruned(&self) -> u64 {
+        self.pruned
+    }
+
+    /// Number of records tombstoned by this pass.
+    pub fn tombstoned(&self) -> u64 {
+        self.tombstoned
+    }
+
+    /// Number of records retained after the pass.
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// Number of epochs retained after the pass.
+    pub fn epochs(&self) -> u64 {
+        self.epochs
+    }
+}
+
+/// The additive query-mining fields (S5) a usage record's raw payload may
+/// carry. Every field is optional: records written before the fields existed,
+/// payloads without them and payloads that are not JSON all read as the
+/// all-`None` default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryPayload {
+    /// The query text (truncated to 200 chars at emission).
+    pub query: Option<String>,
+    /// The number of results the search returned.
+    pub n_results: Option<u64>,
+    /// The abstain/empty reason, when the search abstained or came back empty.
+    pub empty_reason: Option<String>,
+    /// The candidate count the search saw, when known.
+    pub n_candidates: Option<u64>,
+}
+
+/// One mined query row (S5): the outcome, counts and reason a reviewer needs
+/// to classify a miss into corpus gap / candidate generation / ranking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryEntry {
+    seq: u64,
+    epoch: u64,
+    started_at_ms: i64,
+    outcome: RecordOutcome,
+    test: bool,
+    query: Option<String>,
+    n_results: Option<u64>,
+    empty_reason: Option<String>,
+    n_candidates: Option<u64>,
+}
+
+impl QueryEntry {
+    /// Append-order sequence number of the source record.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Epoch index of the source record.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Start instant of the source record's epoch, in milliseconds.
+    pub fn started_at_ms(&self) -> i64 {
+        self.started_at_ms
+    }
+
+    /// Closed record outcome of the source record.
+    pub fn outcome(&self) -> RecordOutcome {
+        self.outcome
+    }
+
+    /// Whether the source record was tagged as a test-mode event.
+    pub fn is_test(&self) -> bool {
+        self.test
+    }
+
+    /// The query text, when the payload carries it.
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
+    /// The result count, when the payload carries it.
+    pub fn n_results(&self) -> Option<u64> {
+        self.n_results
+    }
+
+    /// The abstain/empty reason, when the payload carries it.
+    pub fn empty_reason(&self) -> Option<&str> {
+        self.empty_reason.as_deref()
+    }
+
+    /// The candidate count, when the payload carries it.
+    pub fn n_candidates(&self) -> Option<u64> {
+        self.n_candidates
+    }
+
+    /// An empty query: it abstained or returned zero results.
+    fn is_empty(&self) -> bool {
+        self.outcome == RecordOutcome::Abstain || self.n_results == Some(0)
+    }
+}
+
+/// How the query-mining pass orders and filters records (S5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryMineOptions {
+    /// Put empty queries (abstain outcome or zero results) first.
+    pub sort_empty_first: bool,
+    /// Keep at most this many rows after the sort (`None` keeps all).
+    pub top: Option<usize>,
+    /// Include test-tagged records (the default excludes them).
+    pub include_test: bool,
+    /// Keep only test-tagged records.
+    pub test_only: bool,
+}
+
+/// The OR-combined tombstone filters of `usage prune` (S7): a record matches
+/// when ANY of the supplied filters matches it; a filter that was not supplied
+/// never matches. Matching never deletes a line — a match flips the record's
+/// `pruned` flag.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TombstoneFilter {
+    /// Tombstone test-tagged records.
+    pub test: bool,
+    /// Tombstone records whose payload query text contains this substring.
+    pub query_substring: Option<String>,
+    /// Tombstone records whose epoch started before this instant (ms).
+    pub before_started_at_ms: Option<i64>,
+}
+
+impl TombstoneFilter {
+    /// Whether no filter was supplied (matches nothing).
+    pub fn is_empty(&self) -> bool {
+        !self.test && self.query_substring.is_none() && self.before_started_at_ms.is_none()
+    }
+
+    /// Whether this record matches any supplied filter.
+    pub fn matches(&self, record: &LedgerRecord) -> bool {
+        if self.test && record.is_test() {
+            return true;
+        }
+        if let Some(substring) = &self.query_substring {
+            if record
+                .query_payload()
+                .query
+                .is_some_and(|query| query.contains(substring.as_str()))
+            {
+                return true;
+            }
+        }
+        if let Some(before) = self.before_started_at_ms {
+            if record.started_at_ms() < before {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Snapshot of a persisted ledger, read back from its JSON Lines file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerSnapshot {
@@ -413,6 +639,71 @@ impl LedgerSnapshot {
     pub fn aggregates(&self) -> &[EpochAggregate] {
         &self.aggregates
     }
+
+    /// The records that were not pruned or tombstoned, in append order: the
+    /// record set every analysis consumer (report, bench, query mining) works
+    /// over. Tombstones only remove records; an unpruned ledger reads back
+    /// unchanged.
+    pub fn unpruned_records(&self) -> Vec<LedgerRecord> {
+        self.records
+            .iter()
+            .filter(|record| !record.pruned())
+            .cloned()
+            .collect()
+    }
+}
+
+/// Per-epoch aggregates over an explicit record set (e.g. the unpruned
+/// records only): the same computation [`read_ledger`] runs over the whole
+/// ledger.
+pub fn aggregates_over(epochs: &[EpochMeta], records: &[LedgerRecord]) -> Vec<EpochAggregate> {
+    build_aggregates(epochs, records)
+}
+
+/// Mine query rows from ledger records (S5): query-kind records only, pruned
+/// records excluded, the test tag filtered per the options, ordered by append
+/// sequence (or empty-first when asked) and limited by `top`. Pure and
+/// deterministic.
+pub fn mine_queries(records: &[LedgerRecord], options: &QueryMineOptions) -> Vec<QueryEntry> {
+    let mut rows: Vec<QueryEntry> = records
+        .iter()
+        .filter(|record| record.kind() == RecordKind::Query && !record.pruned())
+        .filter(|record| {
+            if options.test_only {
+                record.is_test()
+            } else {
+                options.include_test || !record.is_test()
+            }
+        })
+        .map(|record| {
+            let payload = record.query_payload();
+            QueryEntry {
+                seq: record.seq(),
+                epoch: record.epoch(),
+                started_at_ms: record.started_at_ms(),
+                outcome: record.outcome(),
+                test: record.is_test(),
+                query: payload.query,
+                n_results: payload.n_results,
+                empty_reason: payload.empty_reason,
+                n_candidates: payload.n_candidates,
+            }
+        })
+        .collect();
+    if options.sort_empty_first {
+        rows.sort_by(|left, right| {
+            right
+                .is_empty()
+                .cmp(&left.is_empty())
+                .then_with(|| left.seq.cmp(&right.seq))
+        });
+    } else {
+        rows.sort_by_key(|row| row.seq);
+    }
+    if let Some(top) = options.top {
+        rows.truncate(top);
+    }
+    rows
 }
 
 /// Reads the persisted ledger at `path`.
@@ -756,6 +1047,90 @@ impl UsageLedger {
         state.records = candidate.records;
         Ok(PruneReport {
             pruned,
+            records: state.records.len() as u64,
+            epochs: state.epochs.len() as u64,
+        })
+    }
+
+    /// The seqs the tombstone filter would flip (S7 preview): live records
+    /// matching any supplied filter, in append order. Reads only — nothing is
+    /// written.
+    pub fn tombstone_candidates(&self, filter: &TombstoneFilter) -> Vec<u64> {
+        self.lock()
+            .records
+            .iter()
+            .filter(|record| !record.pruned() && filter.matches(record))
+            .map(LedgerRecord::seq)
+            .collect()
+    }
+
+    /// Tombstone pass (S7): flips `pruned` on every live record matching the
+    /// filter and supersedes the file atomically through the same rewrite the
+    /// retention pass uses. No line is ever deleted, so seq and epoch
+    /// integrity is preserved. Idempotent: records already pruned are never
+    /// recounted, and a pass that flips nothing writes nothing.
+    pub fn tombstone(&self, filter: &TombstoneFilter) -> LedgerResult<TombstoneReport> {
+        self.config.require_enabled()?;
+        let mut state = self.lock();
+        let mut candidate = state.clone();
+        let mut tombstoned = 0u64;
+        for record in &mut candidate.records {
+            if !record.pruned && filter.matches(record) {
+                record.pruned = true;
+                tombstoned += 1;
+            }
+        }
+        if tombstoned > 0 {
+            self.rewrite_file(&candidate)?;
+        }
+        state.records = candidate.records;
+        Ok(TombstoneReport {
+            tombstoned,
+            records: state.records.len() as u64,
+            epochs: state.epochs.len() as u64,
+        })
+    }
+
+    /// Combined prune pass: strips the raw payloads of records below
+    /// `before_seq` (the unchanged T1 behavior) AND tombstones the records
+    /// matching the S7 filter, in ONE atomic rewrite. The filter matches
+    /// against the payloads as they stand before the strip, so a query
+    /// substring still matches a record the boundary would strip.
+    pub fn prune_with_tombstones(
+        &self,
+        before_seq: u64,
+        filter: &TombstoneFilter,
+    ) -> LedgerResult<PruneTombstoneReport> {
+        self.config.require_enabled()?;
+        let mut state = self.lock();
+        let mut candidate = state.clone();
+        let matched: Vec<bool> = candidate
+            .records
+            .iter()
+            .map(|record| filter.matches(record))
+            .collect();
+        let mut pruned = 0u64;
+        for record in &mut candidate.records {
+            if record.seq < before_seq && record.raw_payload.is_some() {
+                record.raw_payload = None;
+                record.pruned = true;
+                pruned += 1;
+            }
+        }
+        let mut tombstoned = 0u64;
+        for (record, matched) in candidate.records.iter_mut().zip(matched) {
+            if matched && !record.pruned {
+                record.pruned = true;
+                tombstoned += 1;
+            }
+        }
+        if pruned > 0 || tombstoned > 0 {
+            self.rewrite_file(&candidate)?;
+        }
+        state.records = candidate.records;
+        Ok(PruneTombstoneReport {
+            pruned,
+            tombstoned,
             records: state.records.len() as u64,
             epochs: state.epochs.len() as u64,
         })

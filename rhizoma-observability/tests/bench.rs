@@ -371,3 +371,62 @@ fn target_resolution_is_epoch_index_first_then_version() {
         "sides are trimmed like every other option value"
     );
 }
+
+#[test]
+fn bench_summaries_skip_pruned_records() {
+    let scratch = Scratch::new("pruned-skip");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let t0 = 1_700_000_000_000_i64;
+    ledger.open_epoch("run-a", "2.0.0", t0).unwrap();
+    let live = serde_json::json!({
+        "now_ms": t0,
+        "total_ms": 10.0,
+        "stage_latency_ms": {"fetch": 10.0},
+        "query": "live query",
+    })
+    .to_string();
+    let doomed = serde_json::json!({
+        "now_ms": t0,
+        "total_ms": 90.0,
+        "stage_latency_ms": {"fetch": 90.0},
+        "query": "doomed query",
+    })
+    .to_string();
+    ledger.record(Query, Ok, "q-live", Some(&live)).unwrap();
+    ledger.record(Query, Ok, "q-doomed", Some(&doomed)).unwrap();
+    // Tombstone the second record through the S7 filter pass.
+    let report = ledger
+        .tombstone(&rhizoma_observability::ledger::TombstoneFilter {
+            query_substring: Some("doomed".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(report.tombstoned(), 1);
+
+    let snapshot = read_ledger(&path).expect("the ledger must read back");
+    let epochs = rhizoma_observability::bench::benchmark_epochs(&snapshot);
+    assert_eq!(epochs.len(), 1);
+    assert_eq!(
+        epochs[0].records(),
+        1,
+        "the pruned record is skipped by the epoch summary"
+    );
+    assert_eq!(epochs[0].counts_by_outcome()[&RecordOutcome::Ok], 1);
+    let fetch = &epochs[0].stage_latency()["fetch"];
+    assert_eq!(fetch.samples(), 1);
+    assert_eq!(fetch.max(), 10.0, "the pruned record's latency is skipped");
+
+    let versions = rhizoma_observability::bench::benchmark_versions(&snapshot);
+    assert_eq!(versions[0].records(), 1);
+
+    let epoch_target =
+        rhizoma_observability::bench::bench_target(&snapshot, &BenchTarget::Epoch(0)).unwrap();
+    assert_eq!(epoch_target.records(), 1);
+    let version_target = rhizoma_observability::bench::bench_target(
+        &snapshot,
+        &BenchTarget::Version("2.0.0".to_string()),
+    )
+    .unwrap();
+    assert_eq!(version_target.records(), 1);
+}

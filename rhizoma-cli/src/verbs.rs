@@ -38,13 +38,16 @@
 //!   recorded epochs with run_id, version and record counts), `bench` (the
 //!   T4 benchmark harness: per-epoch and per-version latency percentiles of
 //!   the recorded records, optionally a before/after comparison of two
-//!   versions or epochs with `--compare BEFORE AFTER`) and `prune` — all
-//!   read-only views over `read_ledger` except `prune`, which removes old raw
-//!   payloads through the T1 ledger API — the file is loaded on open and the
-//!   state only changes after the rewrite succeeds — all gated by the explicit
-//!   `--enabled` opt-in approval, with a clean non-zero exit for a missing
-//!   path, a missing or malformed ledger file, a storage failure and the
-//!   unapproved ledger — never a panic.
+//!   versions or epochs with `--compare BEFORE AFTER`), `queries` (the S5
+//!   query-mining readout: mined query rows with outcome, counts and empty
+//!   reason) and `prune` — all read-only views over `read_ledger` except
+//!   `prune`, which strips old raw payloads and tombstones records matching
+//!   the OR-combined S7 filters (`--test`, `--query`, `--before`, preview by
+//!   default, `--yes` applies) through the T1 ledger API — the file is loaded
+//!   on open and the state only changes after the rewrite succeeds — all
+//!   gated by the explicit `--enabled` opt-in approval, with a clean non-zero
+//!   exit for a missing path, a missing or malformed ledger file, a storage
+//!   failure and the unapproved ledger — never a panic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -63,6 +66,9 @@ use rhizoma_domain::{
     MemoryStatus, MetamemoryBody, ProceduralBody, ProcessEnv, ProspectiveBody, RelationKind,
     RelationalBody, RhizomaSettings, Scope, SemanticBody, SourceRef, SystemClock, TemporalBody,
     TemporalState, Timestamp, WorkingBody, resolve_settings,
+};
+use rhizoma_observability::ledger::{
+    QueryMineOptions, TombstoneFilter, aggregates_over, mine_queries,
 };
 use rhizoma_observability::{
     BenchComparison, BenchTarget, EpochAggregate, EpochBenchmark, LEDGER_DISCLOSURE,
@@ -3521,8 +3527,11 @@ fn usage_versions_json(aggregates: &[EpochAggregate]) -> Value {
 fn usage_report(path: &Path) -> Result<Value, CliError> {
     require_ledger_file(path)?;
     let snapshot = read_ledger(path).map_err(runtime)?;
-    let epochs: Vec<Value> = snapshot
-        .aggregates()
+    // Pruned (tombstoned) records are skipped by every analysis consumer; an
+    // unpruned ledger aggregates exactly as before.
+    let unpruned = snapshot.unpruned_records();
+    let aggregates = aggregates_over(snapshot.epochs(), &unpruned);
+    let epochs: Vec<Value> = aggregates
         .iter()
         .map(|aggregate| {
             json!({
@@ -3543,7 +3552,7 @@ fn usage_report(path: &Path) -> Result<Value, CliError> {
         "path": path.display().to_string(),
         "ledger_present": true,
         "epochs": epochs,
-        "versions": usage_versions_json(snapshot.aggregates()),
+        "versions": usage_versions_json(&aggregates),
         "disclosure": LEDGER_DISCLOSURE,
     }))
 }
@@ -3798,10 +3807,13 @@ fn usage_epochs(path: &Path) -> Result<Value, CliError> {
 }
 
 /// The prune pass: open the ledger through the T1 API — which loads and
-/// validates the persisted file — prune the raw payloads below the explicit
-/// boundary and report what the T1 pass kept. The default boundary 0 prunes
-/// nothing: no record has `seq < 0`, so a prune without an explicit boundary
-/// never removes anything.
+/// validates the persisted file — and run the combined pass: strip the raw
+/// payloads below the explicit `--before-seq` boundary (the unchanged T1
+/// behavior) and tombstone the records matching the OR-combined S7 filters
+/// (`--test`, `--query`, `--before`). The filters preview by default — the
+/// matching seqs are reported with a count and nothing is written — and
+/// `--yes` applies. The default boundary 0 strips nothing: no record has
+/// `seq < 0`, so a prune without an explicit boundary never removes anything.
 fn usage_prune(
     config: &LedgerConfig,
     path: &Path,
@@ -3810,24 +3822,205 @@ fn usage_prune(
     let before_seq = invocation
         .bounded_int("before-seq", 0, i64::MAX)?
         .unwrap_or(0) as u64;
+    let filter = tombstone_filter(invocation)?;
     require_ledger_file(path)?;
     let ledger = UsageLedger::new(config.clone()).map_err(runtime)?;
-    let report = ledger.prune_raw_payloads(before_seq).map_err(runtime)?;
+    let preview = !filter.is_empty() && !invocation.flag("yes");
+    if preview {
+        let seqs = ledger.tombstone_candidates(&filter);
+        return Ok(json!({
+            "command": "usage",
+            "operation": "prune",
+            "path": path.display().to_string(),
+            "before_seq": before_seq,
+            "preview": true,
+            "pruned": 0,
+            "tombstoned": seqs.len(),
+            "tombstone_seqs": seqs,
+            "records": ledger.records().len(),
+            "epochs": ledger.epochs().len(),
+            "disclosure": LEDGER_DISCLOSURE,
+        }));
+    }
+    let report = ledger
+        .prune_with_tombstones(before_seq, &filter)
+        .map_err(runtime)?;
     Ok(json!({
         "command": "usage",
         "operation": "prune",
         "path": path.display().to_string(),
         "before_seq": before_seq,
+        "preview": false,
         "pruned": report.pruned(),
+        "tombstoned": report.tombstoned(),
         "records": report.records(),
         "epochs": report.epochs(),
         "disclosure": LEDGER_DISCLOSURE,
     }))
 }
 
+/// The OR-combined S7 tombstone filters from the invocation: `--test`
+/// (test-tagged records), `--query <substring>` (payload query text) and
+/// `--before <date>` (epoch start instant, a UTC date or instant).
+fn tombstone_filter(invocation: &Invocation) -> Result<TombstoneFilter, CliError> {
+    let query_substring = match invocation.value("query") {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage("--query must be a non-empty substring"));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let before_started_at_ms = match invocation.value("before") {
+        None => None,
+        Some(raw) => Some(parse_utc_instant(raw).ok_or_else(|| {
+            CliError::usage(format!(
+                "--before must be a UTC date (YYYY-MM-DD) or instant (YYYY-MM-DDTHH:MM:SSZ), \
+                 got {raw:?}"
+            ))
+        })?),
+    };
+    Ok(TombstoneFilter {
+        test: invocation.flag("test"),
+        query_substring,
+        before_started_at_ms,
+    })
+}
+
+/// Parse a UTC date or instant into epoch milliseconds: `YYYY-MM-DD` (UTC
+/// midnight) or `YYYY-MM-DDTHH:MM:SSZ`. Strict: any other shape is refused.
+fn parse_utc_instant(raw: &str) -> Option<i64> {
+    let (date, time) = match raw.split_once('T') {
+        Some((date, time)) => (date, Some(time)),
+        None => (raw, None),
+    };
+    let date_parts: Vec<&str> = date.split('-').collect();
+    if date_parts.len() != 3
+        || !date_parts
+            .iter()
+            .all(|part| part.len() == 4 || part.len() == 2)
+        || !date_parts
+            .iter()
+            .all(|part| part.chars().all(|character| character.is_ascii_digit()))
+    {
+        return None;
+    }
+    let year: i64 = date_parts[0].parse().ok()?;
+    let month: u32 = date_parts[1].parse().ok()?;
+    let day: u32 = date_parts[2].parse().ok()?;
+    if date_parts[0].len() != 4 || !(1000..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day < 1 || day > days_in_month[(month - 1) as usize] {
+        return None;
+    }
+    let mut millis = days_from_civil(year, month, day) * 86_400_000;
+    if let Some(time) = time {
+        let time = time.strip_suffix('Z').unwrap_or(time);
+        let time_parts: Vec<&str> = time.split(':').collect();
+        if time_parts.len() != 3
+            || !time_parts
+                .iter()
+                .all(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let hour: u32 = time_parts[0].parse().ok()?;
+        let minute: u32 = time_parts[1].parse().ok()?;
+        let second: u32 = time_parts[2].parse().ok()?;
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        millis += hour as i64 * 3_600_000 + minute as i64 * 60_000 + second as i64 * 1_000;
+    }
+    Some(millis)
+}
+
+/// Days from the Unix epoch to a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`), std-only.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = (year - era * 400) as u64;
+    let month_of_era = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let day_of_year = (153 * month_of_era + 2) / 5 + day as u64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era as i64 - 719_468
+}
+
+/// The query-mining readout (S5): mined query rows carrying the outcome, the
+/// result and candidate counts and the empty reason, so a reviewer can
+/// classify a miss into corpus gap / candidate generation / ranking. Pruned
+/// records are excluded; `--sort empty` puts empties first, `--top N` limits,
+/// and the `test` tag is filtered with `--include-test` / `--test`.
+fn usage_queries(path: &Path, invocation: &Invocation) -> Result<Value, CliError> {
+    require_ledger_file(path)?;
+    let snapshot = read_ledger(path).map_err(runtime)?;
+    let sort_empty_first = match invocation.value("sort").map(str::trim) {
+        None => false,
+        Some("empty") => true,
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "--sort must be \"empty\", got {other:?}"
+            )));
+        }
+    };
+    let top = invocation.bounded_int("top", 1, i64::MAX)?;
+    let options = QueryMineOptions {
+        sort_empty_first,
+        top: top.map(|top| top as usize),
+        include_test: invocation.flag("include-test"),
+        test_only: invocation.flag("test"),
+    };
+    let rows = mine_queries(snapshot.records(), &options);
+    let queries: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "seq": row.seq(),
+                "epoch": row.epoch(),
+                "started_at_ms": row.started_at_ms(),
+                "outcome": row.outcome().as_str(),
+                "test": row.is_test(),
+                "query": row.query(),
+                "n_results": row.n_results(),
+                "empty_reason": row.empty_reason(),
+                "n_candidates": row.n_candidates(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "command": "usage",
+        "operation": "queries",
+        "schema": snapshot.schema(),
+        "path": path.display().to_string(),
+        "ledger_present": true,
+        "count": queries.len(),
+        "queries": queries,
+        "disclosure": LEDGER_DISCLOSURE,
+    }))
+}
+
 fn cmd_usage(invocation: &Invocation) -> Result<Outcome, CliError> {
     let operation = invocation.operation().ok_or_else(|| {
-        CliError::usage("usage requires an operation: report | epochs | bench | prune")
+        CliError::usage("usage requires an operation: report | epochs | bench | prune | queries")
     })?;
     let path = usage_ledger_path(invocation, operation)?;
     let config = usage_ledger_config(invocation, &path)?;
@@ -3836,6 +4029,7 @@ fn cmd_usage(invocation: &Invocation) -> Result<Outcome, CliError> {
         "epochs" => usage_epochs(&path)?,
         "bench" => usage_bench(&path, invocation)?,
         "prune" => usage_prune(&config, &path, invocation)?,
+        "queries" => usage_queries(&path, invocation)?,
         other => {
             return Err(CliError::usage(format!(
                 "unknown usage operation {other:?}"

@@ -828,6 +828,34 @@ const USAGE_COMPARE_OPT: OptSpec = pair(
     "compare",
     "the two sides of a before/after comparison (BEFORE AFTER, exactly two values): each side is a version string or a non-negative epoch index — an index naming a recorded epoch resolves first, then the exact version; the delta is after minus before",
 );
+const USAGE_SORT_OPT: OptSpec = value(
+    "sort",
+    "order the mined queries: \"empty\" puts empty queries (abstain outcome or zero results) first; the default is append order",
+);
+const USAGE_TOP_OPT: OptSpec = value(
+    "top",
+    "keep at most N mined query rows after the sort (integer >= 1)",
+);
+const USAGE_INCLUDE_TEST_OPT: OptSpec = flag(
+    "include-test",
+    "include test-tagged records in the mined queries (the default excludes them)",
+);
+const USAGE_TEST_OPT: OptSpec = flag(
+    "test",
+    "restrict to test-tagged records: prune tombstones them, queries keeps only them",
+);
+const USAGE_QUERY_OPT: OptSpec = value(
+    "query",
+    "prune: tombstone the records whose payload query text contains this non-empty substring",
+);
+const USAGE_BEFORE_OPT: OptSpec = value(
+    "before",
+    "prune: tombstone the records whose epoch started before this UTC date (YYYY-MM-DD) or instant (YYYY-MM-DDTHH:MM:SSZ)",
+);
+const USAGE_YES_OPT: OptSpec = flag(
+    "yes",
+    "apply the tombstone filters instead of previewing them (preview is the default whenever a filter is present; --before-seq alone keeps applying immediately)",
+);
 
 const USAGE_SUBS: &[SubSpec] = &[
     SubSpec {
@@ -856,8 +884,31 @@ const USAGE_SUBS: &[SubSpec] = &[
     },
     SubSpec {
         name: "prune",
-        summary: "remove the raw payloads below an explicit seq boundary, keeping every aggregate and epoch metadata (write; opt-in gated)",
-        opts: &[USAGE_LEDGER_OPT, USAGE_ENABLED_OPT, USAGE_BEFORE_SEQ_OPT],
+        summary: "strip the raw payloads below an explicit seq boundary and tombstone the records matching the OR-combined filters (--test, --query, --before; preview by default, --yes applies), keeping every aggregate and epoch metadata (write; opt-in gated)",
+        opts: &[
+            USAGE_LEDGER_OPT,
+            USAGE_ENABLED_OPT,
+            USAGE_BEFORE_SEQ_OPT,
+            USAGE_TEST_OPT,
+            USAGE_QUERY_OPT,
+            USAGE_BEFORE_OPT,
+            USAGE_YES_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "queries",
+        summary: "the query-mining readout: mined query rows with outcome, result and candidate counts and the empty reason, so a miss classifies into corpus gap / candidate generation / ranking (read-only)",
+        opts: &[
+            USAGE_LEDGER_OPT,
+            USAGE_ENABLED_OPT,
+            USAGE_SORT_OPT,
+            USAGE_TOP_OPT,
+            USAGE_INCLUDE_TEST_OPT,
+            USAGE_TEST_OPT,
+        ],
         positionals: "",
         min_pos: 0,
         max_pos: 0,
@@ -1030,7 +1081,7 @@ pub const VERB_SPECS: &[VerbSpec] = &[
     },
     VerbSpec {
         name: "usage",
-        summary: "the opt-in durable usage ledger readout: per-epoch and per-version aggregates (report), the recorded epochs (epochs) and the benchmark percentiles with a before/after comparison (bench)",
+        summary: "the opt-in durable usage ledger readout: per-epoch and per-version aggregates (report), the recorded epochs (epochs), the benchmark percentiles with a before/after comparison (bench), the query-mining readout (queries) and the payload-strip/tombstone prune (prune)",
         opts: NO_OPTS,
         subs: USAGE_SUBS,
         positionals: "",
@@ -1191,7 +1242,7 @@ fn describe_opt(opt: &OptSpec) -> String {
 }
 
 /// The audited exit-code/credential epilog.
-const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger surface: report (the per-epoch and\n  per-version aggregates), epochs (the recorded epochs with run_id, version and record counts),\n  bench (the benchmark harness: per-epoch and per-version latency percentiles of the recorded\n  records — p50, p95 and max of every stage latency stored in the records — plus a before/after\n  comparison of two versions or epochs with --compare BEFORE AFTER, whose delta is after minus\n  before) and prune (remove the raw payloads of the records with seq < --before-seq, default 0 which\n  prunes nothing; aggregates and epoch metadata always survive) over the JSON Lines ledger at\n  --ledger PATH. Every operation is gated by the explicit --enabled opt-in approval; a missing\n  path, a missing or malformed ledger file and the unapproved ledger each refuse loudly (exit\n  2 for usage, exit 1 for runtime) and never panic.\n";
+const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger surface: report (the per-epoch and\n  per-version aggregates), epochs (the recorded epochs with run_id, version and record counts),\n  bench (the benchmark harness: per-epoch and per-version latency percentiles of the recorded\n  records — p50, p95 and max of every stage latency stored in the records — plus a before/after\n  comparison of two versions or epochs with --compare BEFORE AFTER, whose delta is after minus\n  before), queries (the query-mining readout: mined query rows with outcome, result and candidate\n  counts and the empty reason — --sort empty puts empties first, --top N limits, and the test tag\n  is filtered with --include-test / --test) and prune (remove the raw payloads of the records with\n  seq < --before-seq, default 0 which prunes nothing, and tombstone the records matching the\n  OR-combined filters --test, --query SUBSTRING and --before DATE — preview by default, --yes\n  applies; aggregates and epoch metadata always survive) over the JSON Lines ledger at\n  --ledger PATH. Every operation is gated by the explicit --enabled opt-in approval; a missing\n  path, a missing or malformed ledger file and the unapproved ledger each refuse loudly (exit\n  2 for usage, exit 1 for runtime) and never panic.\n";
 
 /// Parses `argv` (without the program name) into a validated invocation or help.
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
