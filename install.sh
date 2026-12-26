@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # HELP_BEGIN
-# Install the Rhizoma Rust distribution: the `rhiz` CLI and its audited legacy
-# alias `jai-ctx`. Rust-first, idempotent and offline-capable. This installer
-# replaces the Python-era coming-started suite installer: it builds the Rust
-# workspace (or reuses an existing release build), installs the two binaries
-# into the prefix atomically, and never reads, writes or prints settings,
-# credentials or user memory.
+# Install the Rhizoma Rust distribution: the `rhiz` CLI, its audited legacy
+# alias `jai-ctx` and the `rhizoma-mcp` stdio MCP server. Rust-first,
+# idempotent and offline-capable. This installer replaces the Python-era
+# coming-started suite installer: it builds the Rust workspace (or reuses an
+# existing release build), installs the binaries into the prefix atomically,
+# and never reads, writes or prints settings, credentials or user memory.
 #
 # Usage:
 #   ./install.sh                     reproducible build: `cargo build --release
 #                                    --offline` against the committed Cargo.lock,
-#                                    then install `rhiz`/`jai-ctx` atomically
+#                                    then install `rhiz`/`jai-ctx`/`rhizoma-mcp`
+#                                    atomically
 #   ./install.sh --allow-online-fetch
 #                                    one-time `cargo build --release` (no
 #                                    --offline) to populate the cargo cache on
@@ -48,7 +49,7 @@
 #      with a clear error pointing at docs/deployment/README.md
 #      (section "Offline install") and names `--allow-online-fetch` as the
 #      one-time cache-population path. `--no-build` skips the build entirely.
-#   2. per binary (rhiz, jai-ctx):
+#   2. per binary (rhiz, jai-ctx, rhizoma-mcp):
 #      - a file already identical to the release binary is left unchanged and
 #        recorded in the manifest (idempotent: a second run changes nothing);
 #      - a Python-era shim (a POSIX sh launcher carrying the ownership marker
@@ -92,9 +93,12 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# The two binaries of `rhizoma-cli`: the product CLI and its audited legacy
-# alias, both built from the same crate.
-BINARIES="rhiz jai-ctx"
+# The binaries of the Rust distribution: the product CLI and its audited
+# legacy alias (both built from `rhizoma-cli`) plus the stdio MCP server
+# (`rhizoma-mcp`). All three are installed by default into the prefix; the
+# only opt-in component is the host extension sync (--extensions), which is
+# the only step that writes outside the prefix.
+BINARIES="rhiz jai-ctx rhizoma-mcp"
 # The ownership marker of the Python-era shims: a file carrying this line was
 # written by the Python installer and is backed up, never clobbered silently.
 SHIM_MARKER_PREFIX='# rhizoma-launcher:'
@@ -228,16 +232,29 @@ file_kind() {
   fi
 }
 
-package_version() {
-  # The Rust distribution version shipped by this checkout (rhizoma-cli).
-  if [ -f "$REPO_ROOT/rhizoma-cli/Cargo.toml" ]; then
+cargo_toml_version() {
+  # The version string of one crate's Cargo.toml, or "unknown".
+  if [ -f "$1" ]; then
     local v
     v="$(sed -n '/^\[package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
-      "$REPO_ROOT/rhizoma-cli/Cargo.toml" | head -1)"
+      "$1" | head -1)"
     printf '%s' "${v:-unknown}"
   else
     printf 'unknown'
   fi
+}
+
+package_version() {
+  # The Rust distribution version shipped by this checkout (rhizoma-cli).
+  cargo_toml_version "$REPO_ROOT/rhizoma-cli/Cargo.toml"
+}
+
+binary_version() {
+  # The version of the crate that builds a given binary name.
+  case "$1" in
+    rhizoma-mcp) cargo_toml_version "$REPO_ROOT/rhizoma-mcp/Cargo.toml" ;;
+    *) cargo_toml_version "$REPO_ROOT/rhizoma-cli/Cargo.toml" ;;
+  esac
 }
 
 python_suite_version() {
@@ -834,7 +851,7 @@ install_binary() {
 }
 
 do_install() {
-  say "installer  : Rust distribution (rhiz + jai-ctx)"
+  say "installer  : Rust distribution (rhiz + jai-ctx + rhizoma-mcp)"
   say "repository : $REPO_ROOT"
   say "prefix     : $PREFIX"
   say "release dir: $RELEASE_DIR"
@@ -844,7 +861,7 @@ do_install() {
   build_release
 
   # The binaries must exist before anything in the prefix is touched.
-  local name src dst kind action entry mpath msha mbackup h version backup
+  local name src dst kind action entry mpath msha mbackup h bversion backup
   local missing=""
   for name in $BINARIES; do
     [ -f "$RELEASE_DIR/$name" ] || missing="$missing $name"
@@ -884,10 +901,10 @@ do_install() {
   fi
 
   say "install: $PREFIX"
-  version="$(package_version)"
   for name in $BINARIES; do
     src="$RELEASE_DIR/$name"
     dst="$PREFIX/$name"
+    bversion="$(binary_version "$name")"
     action="$(plan_action "$name")"
     entry="$(manifest_entry "$name")"
     mbackup="-"
@@ -898,14 +915,14 @@ do_install() {
     case "$action" in
       create)
         if [ "$DRY" = 1 ]; then
-          say "  would create $dst (Rust binary $name, version $version, from $src)"
+          say "  would create $dst (Rust binary $name, version $bversion, from $src)"
         else
           if ! install_binary "$src" "$dst"; then
             echo "error: could not install $dst from $src" >&2
             exit 1
           fi
-          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$version" "$mbackup"
-          say "  created $dst (Rust binary $name, version $version, from $src)"
+          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$bversion" "$mbackup"
+          say "  created $dst (Rust binary $name, version $bversion, from $src)"
         fi
         created=$((created + 1))
         ;;
@@ -913,7 +930,7 @@ do_install() {
         kind="$(file_kind "$dst")"
         if [ "$DRY" = 1 ]; then
           say "  would back up the existing $kind $dst into $BACKUP_ROOT/<timestamp>/$name"
-          say "  would update $dst -> Rust binary $name (version $version)"
+          say "  would update $dst -> Rust binary $name (version $bversion)"
         else
           if ! backup="$(backup_existing "$name" "$dst")"; then
             echo "error: could not back up $dst before replacing it; nothing was changed" >&2
@@ -923,9 +940,9 @@ do_install() {
             echo "error: could not install $dst from $src" >&2
             exit 1
           fi
-          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$version" "$backup"
+          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$bversion" "$backup"
           say "  backed-up $dst -> $backup"
-          say "  updated $dst (Rust binary $name, version $version; the previous $kind is kept in the backup)"
+          say "  updated $dst (Rust binary $name, version $bversion; the previous $kind is kept in the backup)"
         fi
         backed_up=$((backed_up + 1))
         updated=$((updated + 1))
@@ -933,9 +950,9 @@ do_install() {
       unchanged)
         kind="$(file_kind "$dst")"
         if [ "$DRY" = 1 ]; then
-          say "  would keep $dst (unchanged: already the Rust binary $name, version $version)"
+          say "  would keep $dst (unchanged: already the Rust binary $name, version $bversion)"
         else
-          say "  unchanged $dst (Rust binary $name, version $version)"
+          say "  unchanged $dst (Rust binary $name, version $bversion)"
         fi
         unchanged=$((unchanged + 1))
         if [ "$kind" = "file" ]; then
@@ -946,33 +963,33 @@ do_install() {
         # Adopt into the manifest when the record is missing, stale or moved,
         # keeping any shim backup already recorded for this name.
         if [ -z "$entry" ] || [ "$(mfield "$entry" 3)" != "$dst" ] \
-          || [ "$(mfield "$entry" 4)" != "$h" ] || [ "$(mfield "$entry" 5)" != "$version" ]; then
+          || [ "$(mfield "$entry" 4)" != "$h" ] || [ "$(mfield "$entry" 5)" != "$bversion" ]; then
           if [ "$DRY" != 1 ]; then
-            manifest_put "$name" "$dst" "$h" "$version" "$mbackup"
+            manifest_put "$name" "$dst" "$h" "$bversion" "$mbackup"
           fi
         fi
         ;;
       chmod)
         if [ "$DRY" = 1 ]; then
-          say "  would make $dst executable (unchanged content: Rust binary $name, version $version)"
+          say "  would make $dst executable (unchanged content: Rust binary $name, version $bversion)"
         else
           chmod 755 "$dst"
           h="$(file_hash "$dst")"
-          manifest_put "$name" "$dst" "$h" "$version" "$mbackup"
-          say "  updated $dst (made executable; Rust binary $name, version $version)"
+          manifest_put "$name" "$dst" "$h" "$bversion" "$mbackup"
+          say "  updated $dst (made executable; Rust binary $name, version $bversion)"
         fi
         updated=$((updated + 1))
         ;;
       update-own)
         if [ "$DRY" = 1 ]; then
-          say "  would update $dst (previous Rust binary of this installer -> version $version)"
+          say "  would update $dst (previous Rust binary of this installer -> version $bversion)"
         else
           if ! install_binary "$src" "$dst"; then
             echo "error: could not install $dst from $src" >&2
             exit 1
           fi
-          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$version" "$mbackup"
-          say "  updated $dst (Rust binary $name, version $version)"
+          manifest_put "$name" "$dst" "$(file_hash "$dst")" "$bversion" "$mbackup"
+          say "  updated $dst (Rust binary $name, version $bversion)"
         fi
         updated=$((updated + 1))
         ;;
@@ -993,16 +1010,17 @@ do_install() {
   fi
   if [ "$EXT" = 1 ]; then
     say ""
-    say "done. The Rust binaries are installed in $PREFIX and the extension is synced to:"
+    say "done. The Rust binaries (rhiz, jai-ctx, rhizoma-mcp) are installed in $PREFIX"
+    say "and the extension is synced to:"
     say "  - $HOME/.pi/agent/extensions/rhizoma"
     say "  - $HOME/.gentle-shell/agent/extensions/rhizoma"
     say "User settings ($HOME/.pi/agent/*.json), agent skills, the Engram DB and Gaia"
     say "state were neither read nor modified by this installer."
-    say "rhizoma-mcp is not installed by this installer: place target/release/rhizoma-mcp"
-    say "on PATH (for example ~/.local/bin/rhizoma-mcp) or set mcpBinary in settings."
+    say "The extension finds rhizoma-mcp on PATH ($PREFIX/rhizoma-mcp); set mcpBinary"
+    say "in settings to point it at another binary if needed."
   else
     say ""
-    say "done. The Rust binaries are installed in $PREFIX."
+    say "done. The Rust binaries (rhiz, jai-ctx, rhizoma-mcp) are installed in $PREFIX."
     say "The Python system is untouched and still available: settings, Pi/Gentle Shell"
     say "extensions, agent skills, the Engram DB, Gaia state and $REPO_ROOT/src were"
     say "neither read nor modified by this installer."
@@ -1232,7 +1250,7 @@ do_check() {
           desc="kind=rust-binary (installed by this installer)"
         elif [ "$build_h" != "absent" ] && [ "$build_h" = "$h" ]; then
           rust=$((rust + 1))
-          version="$rv"
+          version="$(binary_version "$name")"
           desc="kind=rust-binary (matches the current release build)"
         else
           foreign=$((foreign + 1))
