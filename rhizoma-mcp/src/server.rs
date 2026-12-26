@@ -2,8 +2,10 @@
 //!
 //! One line in, at most one line out. The server composes the canonical store
 //! once with the bounded candidate-pool cache under the retrieval providers
-//! (no network, no listener, no daemon), and every request is a translation
-//! into a service-layer or pure-engine call (ADR-003 rule 4).
+//! (no listener, no daemon; the semantic providers, when the resolved settings
+//! configure a loopback endpoint, are the only outbound calls), and every
+//! request is a translation into a service-layer or pure-engine call
+//! (ADR-003 rule 4).
 //!
 //! **Stdout hygiene.** Only JSON-RPC response documents are written to stdout;
 //! diagnostics are recorded through the redacting observer handle and a
@@ -15,8 +17,10 @@ use std::sync::Arc;
 
 use rhizoma_domain::{Clock, RhizomaSettings, SystemClock};
 use rhizoma_observability::{NoopSink, ObservabilityConfig, ObserverHandle};
-use rhizoma_retrieval::{Capabilities, RecordProvider};
-use rhizoma_server::{AppParts, AppState, RetrievalProviders, ServerConfig, StoreRecordProvider};
+use rhizoma_retrieval::RecordProvider;
+use rhizoma_server::{
+    AppParts, AppState, ServerConfig, StoreRecordProvider, compose_retrieval_providers,
+};
 use rhizoma_storage::{Store, StoreConfig};
 use serde_json::{Map, Value};
 
@@ -45,9 +49,17 @@ impl McpServer {
     /// Composes the MCP process over the canonical store named by `config`.
     ///
     /// The composition mirrors the server's own defaults (system clock when
-    /// none is injected, the store path as the resolved local-store path,
-    /// no-op observer sink, the keyword-floor capability snapshot) and injects
-    /// the bounded candidate-pool cache under the retrieval providers.
+    /// none is injected, the store path as the resolved local-store path, no-op
+    /// observer sink) and injects the bounded candidate-pool cache under the
+    /// retrieval providers. The providers themselves are composed through the
+    /// canonical seam ([`compose_retrieval_providers`]) over the resolved
+    /// settings, exactly as the server's own open path does: a configured
+    /// embed endpoint engages the semantic providers (subject to the
+    /// construction-boundary local-only guard, which degrades to the keyword
+    /// floor), and an unconfigured one keeps the audited keyword floor. Only
+    /// the record provider is swapped for the cached one, so the MCP
+    /// candidate-pool cache sits under whichever provider set the settings
+    /// configured.
     ///
     /// # Errors
     ///
@@ -74,14 +86,8 @@ impl McpServer {
             Arc::new(StoreRecordProvider::new(Arc::clone(&store))),
             cache.clone(),
         ));
-        let providers = RetrievalProviders {
-            records,
-            embedder: None,
-            reranker: None,
-            vectors: None,
-            graph: None,
-            capabilities: Capabilities::keyword_only(),
-        };
+        let mut providers = compose_retrieval_providers(Arc::clone(&store), &resolved);
+        providers.records = records;
         let state = AppState::compose(AppParts {
             store,
             settings: resolved.clone(),
