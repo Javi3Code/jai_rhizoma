@@ -52,8 +52,9 @@ impl LatencySummary {
     }
 
     /// Builds the summary from unsorted samples; an empty sample set has no
-    /// summary.
-    fn from_values(values: &[f64]) -> Option<Self> {
+    /// summary. Public so every consumer (bench, compact) shares the one
+    /// nearest-rank formula instead of duplicating it.
+    pub fn from_values(values: &[f64]) -> Option<Self> {
         if values.is_empty() {
             return None;
         }

@@ -856,6 +856,14 @@ const USAGE_YES_OPT: OptSpec = flag(
     "yes",
     "apply the tombstone filters instead of previewing them (preview is the default whenever a filter is present; --before-seq alone keeps applying immediately)",
 );
+const USAGE_COMPACT_OUT_OPT: OptSpec = value(
+    "out",
+    "write the compact archive to this path instead of the default <ledger-dir>/<ledger-stem>.compact-<YYYYMMDDTHHMMSSZ>.json",
+);
+const USAGE_KEEP_DAYS_OPT: OptSpec = value(
+    "keep-days",
+    "purge compact archives older than N days (non-negative integer): archives are derived data, regenerable from the ledger, and only files matching the compact archive naming pattern in the ledger's directory are purged — never the ledger itself or its rotation siblings",
+);
 
 const USAGE_SUBS: &[SubSpec] = &[
     SubSpec {
@@ -909,6 +917,27 @@ const USAGE_SUBS: &[SubSpec] = &[
             USAGE_INCLUDE_TEST_OPT,
             USAGE_TEST_OPT,
         ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "compact",
+        summary: "aggregate the ledger per (UTC day × record kind) into a JSON archive: per-day record counts, per-outcome counts, empty/degraded rates and nearest-rank p50/p95 of total_ms, pruned records excluded; --keep-days N purges older compact archives (write; the ledger and its rotation siblings are never touched)",
+        opts: &[
+            USAGE_LEDGER_OPT,
+            USAGE_ENABLED_OPT,
+            USAGE_COMPACT_OUT_OPT,
+            USAGE_KEEP_DAYS_OPT,
+        ],
+        positionals: "",
+        min_pos: 0,
+        max_pos: 0,
+    },
+    SubSpec {
+        name: "paths",
+        summary: "resolve the ledger path and report read-only JSON: active path, exists, size bytes, the rotation bound, dated rotation siblings newest first, the effective NAN_TELEMETRY_MODE / NAN_TELEMETRY_SAMPLE values and the unpruned record count (read-only; never writes)",
+        opts: &[USAGE_LEDGER_OPT, USAGE_ENABLED_OPT],
         positionals: "",
         min_pos: 0,
         max_pos: 0,
@@ -1081,7 +1110,7 @@ pub const VERB_SPECS: &[VerbSpec] = &[
     },
     VerbSpec {
         name: "usage",
-        summary: "the opt-in durable usage ledger readout: per-epoch and per-version aggregates (report), the recorded epochs (epochs), the benchmark percentiles with a before/after comparison (bench), the query-mining readout (queries) and the payload-strip/tombstone prune (prune)",
+        summary: "the opt-in durable usage ledger readout: per-epoch and per-version aggregates (report), the recorded epochs (epochs), the benchmark percentiles with a before/after comparison (bench), the query-mining readout (queries), the per-day compact archive with a keep-days purge (compact), the ledger path/rotation/telemetry-env readout (paths) and the payload-strip/tombstone prune (prune)",
         opts: NO_OPTS,
         subs: USAGE_SUBS,
         positionals: "",
@@ -1242,7 +1271,7 @@ fn describe_opt(opt: &OptSpec) -> String {
 }
 
 /// The audited exit-code/credential epilog.
-const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger surface: report (the per-epoch and\n  per-version aggregates), epochs (the recorded epochs with run_id, version and record counts),\n  bench (the benchmark harness: per-epoch and per-version latency percentiles of the recorded\n  records — p50, p95 and max of every stage latency stored in the records — plus a before/after\n  comparison of two versions or epochs with --compare BEFORE AFTER, whose delta is after minus\n  before), queries (the query-mining readout: mined query rows with outcome, result and candidate\n  counts and the empty reason — --sort empty puts empties first, --top N limits, and the test tag\n  is filtered with --include-test / --test) and prune (remove the raw payloads of the records with\n  seq < --before-seq, default 0 which prunes nothing, and tombstone the records matching the\n  OR-combined filters --test, --query SUBSTRING and --before DATE — preview by default, --yes\n  applies; aggregates and epoch metadata always survive) over the JSON Lines ledger at\n  --ledger PATH. Every operation is gated by the explicit --enabled opt-in approval; a missing\n  path, a missing or malformed ledger file and the unapproved ledger each refuse loudly (exit\n  2 for usage, exit 1 for runtime) and never panic.\n";
+const EPILOG: &str = "EXIT CODES\n  0  success -- one JSON document on stdout (search --batch: one JSONL line per request)\n  1  runtime or validation error -- \"rhiz: ...\" on stderr, empty stdout\n  2  usage error (unknown option, rejected option combination or arity)\n\nNOTES\n  The CLI never prints a credential: settings values that carry user info are redacted and\n  the secret filter refuses a write that matches a credential shape without echoing it.\n  The local-only guard (RHIZOMA_LOCAL_ONLY=1) refuses a non-loopback endpoint.\n  Nothing is sent to an external service: the retrieval floor is keyword-only, with no key\n  and no network, and the studio binds loopback only.\n  rhiz gaia is the opt-in memory caretaker: provision (approve and write the settings keys),\n  run, review, cure, reorder, purge, restore, expire, status, trace and cron (prints a\n  crontab-compatible line and never installs it). Every writing operation is gated by the\n  gaiaEnabled / RHIZOMA_GAIA_ENABLED opt-in approval; status, trace and cron are read-only\n  and never gate, and provision is the act of approving itself.\n  rhiz agents | workspaces | shares are the local multi-agent surface (FASE 7 T3): agents\n  register/list, workspaces create/add-member/assign/list and shares grant/revoke/list/\n  transfer/audit. Isolation is enforced at the storage query layer and every refusal reports\n  the closed `scope denied: agent <id> may not <action>` message with exit code 1.\n  rhiz migrate-rust is the additive FASE 9 migration pipeline: --stage probe never writes; every\n  import takes a backup bundle into ~/.local/share/rhizoma2/ before the first write unless\n  --no-backup is explicit.\n  rhiz usage is the opt-in durable usage ledger surface: report (the per-epoch and\n  per-version aggregates), epochs (the recorded epochs with run_id, version and record counts),\n  bench (the benchmark harness: per-epoch and per-version latency percentiles of the recorded\n  records — p50, p95 and max of every stage latency stored in the records — plus a before/after\n  comparison of two versions or epochs with --compare BEFORE AFTER, whose delta is after minus\n  before), queries (the query-mining readout: mined query rows with outcome, result and candidate\n  counts and the empty reason — --sort empty puts empties first, --top N limits, and the test tag\n  is filtered with --include-test / --test), compact (aggregate the ledger per UTC day × record kind into a JSON archive — per-day record counts, per-outcome counts, empty/degraded rates and nearest-rank p50/p95 of total_ms, pruned records excluded; --keep-days N purges compact archives older than N days, never the ledger itself or its rotation siblings), paths (read-only resolution: active path, exists, size bytes, the rotation bound and dated siblings newest first, the effective NAN_TELEMETRY_MODE / NAN_TELEMETRY_SAMPLE values and the unpruned record count — never writes) and prune (remove the raw payloads of the records with\n  seq < --before-seq, default 0 which prunes nothing, and tombstone the records matching the\n  OR-combined filters --test, --query SUBSTRING and --before DATE — preview by default, --yes\n  applies; aggregates and epoch metadata always survive) over the JSON Lines ledger at\n  --ledger PATH. Every operation is gated by the explicit --enabled opt-in approval; a missing\n  path, a missing or malformed ledger file and the unapproved ledger each refuse loudly (exit\n  2 for usage, exit 1 for runtime) and never panic.\n";
 
 /// Parses `argv` (without the program name) into a validated invocation or help.
 pub fn parse(argv: &[String]) -> Result<Parsed, CliError> {
