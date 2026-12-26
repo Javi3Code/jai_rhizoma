@@ -20,9 +20,12 @@
 //! the embedding snippet (available with the `ui` feature) and
 //! `src/bin/memory-view-demo.rs` for a standalone host:
 //! `cargo run --bin memory-view-demo [--fixture path/to/graph.json |
-//! --url http://127.0.0.1:PORT/api/export/view]` (the `--url` live
-//! loader needs the `live` feature; with neither flag the demo falls
+//! --url http://127.0.0.1:PORT/api/export/view | --ledger path/to/ledger.jsonl]`
+//! (the `--url` live loader needs the `live` feature; the three sources
+//! are pairwise mutually exclusive; with none of them the demo falls
 //! back to the seeded fixture in `fixtures/sample-graph.json`).
+//! `--ledger` mounts the telemetry view ([`telemetry_view`]) over the
+//! `rhizoma-usage-ledger/1` JSONL ledger instead of the memory view.
 //!
 //! ## JSON schema (`rhizoma-view/1`)
 //!
@@ -44,8 +47,10 @@
 //! | [`layout`] | deterministic layouts (columns 01, radial 02, swimlane×time 03), fit, radii, edge controls | no |
 //! | [`theme`] | `0xRRGGBB` tokens + kind/layer/state/edge mappings (observatory, cortex, graphite) | no |
 //! | [`state`] | pure interaction session: display states, filters, inspector, timeline | no |
+//! | [`telemetry`] | usage-ledger data contract: parse, aggregates, decision-gate verdict | no |
 //! | crate root | live loader: [`parse_view_document`] (pure), `fetch_view_document` (`live` feature) | no |
 //! | [`view`] | the embeddable `MemoryView` GPUI entity (`ui` feature) | yes |
+//! | [`telemetry_view`] | the embeddable `TelemetryView` GPUI entity (`ui` feature) | yes |
 //!
 //! ## Stated limits (T43)
 //!
@@ -78,8 +83,11 @@
 pub mod layout;
 pub mod model;
 pub mod state;
+pub mod telemetry;
 pub mod theme;
 
+#[cfg(feature = "ui")]
+pub mod telemetry_view;
 #[cfg(feature = "ui")]
 pub mod view;
 
@@ -100,8 +108,14 @@ pub use model::{
 pub use state::{
     DisplayState, EdgeDirection, InspectorData, MonthCell, RelatedEdge, Timeline, ViewSession,
 };
+pub use telemetry::{
+    EpochMeta, LEDGER_SCHEMA_ID, RawPayload, RecordKind, RecordOutcome, TelemetryError,
+    TelemetryModel, TelemetryRecord, TelemetrySummary, TelemetryVerdict,
+};
 pub use theme::{NodePaint, Palette};
 
+#[cfg(feature = "ui")]
+pub use telemetry_view::TelemetryView;
 #[cfg(feature = "ui")]
 pub use view::{Camera, MemoryView};
 
@@ -176,9 +190,31 @@ impl std::error::Error for UsageError {}
 /// a usage error, never a silent precedence. Feature-independent: pure
 /// validation, no I/O.
 pub fn validate_source_flags(url: Option<&str>, fixture: Option<&str>) -> Result<(), UsageError> {
+    validate_source_flags_with_ledger(url, fixture, None)
+}
+
+/// [`validate_source_flags`] with the demo's `--ledger` source (the
+/// telemetry view's JSONL ledger): all three sources are pairwise
+/// mutually exclusive — naming two is a usage error, never a silent
+/// precedence. Feature-independent: pure validation, no I/O.
+pub fn validate_source_flags_with_ledger(
+    url: Option<&str>,
+    fixture: Option<&str>,
+    ledger: Option<&str>,
+) -> Result<(), UsageError> {
     if url.is_some() && fixture.is_some() {
         return Err(UsageError::new(
             "--url and --fixture are mutually exclusive: name the live endpoint or the fixture file, not both",
+        ));
+    }
+    if ledger.is_some() && fixture.is_some() {
+        return Err(UsageError::new(
+            "--ledger and --fixture are mutually exclusive: name the usage ledger or the fixture file, not both",
+        ));
+    }
+    if ledger.is_some() && url.is_some() {
+        return Err(UsageError::new(
+            "--ledger and --url are mutually exclusive: name the usage ledger or the live endpoint, not both",
         ));
     }
     Ok(())
