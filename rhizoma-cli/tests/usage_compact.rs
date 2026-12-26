@@ -402,3 +402,73 @@ fn usage_parser_accepts_the_new_subcommands_and_rejects_unknown_flags() {
     let stderr = bad_days.expect_usage();
     assert!(stderr.contains("--keep-days must be an integer"), "{stderr}");
 }
+// ---------------------------------------------------------------------------
+// Missing coverage (T8 item 12): `usage paths` on a malformed ledger is a
+// strict refusal that never touches the file, and `usage compact --out`
+// validation refuses an empty path and a path whose parent does not exist —
+// both before any archive is written and with the ledger byte-identical.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn usage_paths_refuses_a_malformed_ledger_and_leaves_the_file_byte_identical() {
+    let sandbox = Sandbox::new("usage-paths-malformed");
+    let ledger = sandbox
+        .write("broken-ledger.jsonl", "not json at all\n")
+        .display()
+        .to_string();
+    let before = fs::read(&ledger).expect("the malformed ledger bytes");
+
+    let run = run_env(
+        &sandbox,
+        &["usage", "paths", "--ledger", &ledger, "--enabled"],
+        &[],
+    );
+    let stderr = run.expect_error();
+    assert!(
+        stderr.contains("encoding") || stderr.contains("line"),
+        "the malformed refusal names the encoding failure: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&ledger).expect("the malformed ledger bytes"),
+        before,
+        "a malformed ledger is a strict refusal: the file is never touched"
+    );
+}
+
+#[test]
+fn usage_compact_out_validation_refuses_empty_and_missing_parent_paths() {
+    let sandbox = Sandbox::new("usage-compact-out");
+    let ledger = fixture_ledger(&sandbox);
+    let ledger_before = fs::read(&ledger).expect("the ledger bytes");
+
+    // An empty --out is a usage refusal before any write.
+    let run = compact_run(&sandbox, &ledger, &["--out", ""]);
+    let stderr = run.expect_usage();
+    assert!(
+        stderr.contains("--out must be a non-empty path"),
+        "the empty --out is a usage refusal: {stderr}"
+    );
+
+    // A --out whose parent does not exist refuses before any archive lands:
+    // the missing parent is never created and no archive appears.
+    let missing_parent = sandbox.path("no-such-dir");
+    let missing = missing_parent.join("archive.json");
+    let run = compact_run(&sandbox, &ledger, &["--out", &missing.display().to_string()]);
+    let stderr = run.expect_error();
+    assert!(
+        stderr.contains("storage") || stderr.contains("No such file"),
+        "the missing-parent --out is a storage refusal: {stderr}"
+    );
+    assert!(!missing.exists(), "no archive is written into a missing parent");
+    assert!(
+        !missing_parent.exists(),
+        "the missing parent directory is never created"
+    );
+
+    // Both refusals leave the ledger byte-identical.
+    assert_eq!(
+        fs::read(&ledger).expect("the ledger bytes"),
+        ledger_before,
+        "the refusals never touch the ledger"
+    );
+}

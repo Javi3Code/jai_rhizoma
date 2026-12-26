@@ -6,9 +6,17 @@
 //! [`LedgerError::Disabled`] and writes nothing. Instants arrive as data —
 //! the caller passes them; no system clock is ever read. Content derived from
 //! a query or a record is stored only as a fixed-width [`crate::metrics::digest_hex`]
-//! digest; raw payloads are redacted through [`crate::redact`] before storage.
-//! Retention pruning removes old *raw payload* fields only: aggregates and
-//! epoch metadata always survive.
+//! digest; raw payloads are redacted through [`crate::redact`] before
+//! storage, and the query text riding in a payload passes the emission-side
+//! secret redaction of `rhizoma-retrieval`'s telemetry seam before it is
+//! persisted. Retention pruning removes old *raw payload* fields and
+//! tombstones records matching the filter flags: aggregates and epoch
+//! metadata always survive. Rotated dated siblings are the exception: a
+//! sibling keeps its pre-rotation payloads and is never reached by prune or
+//! tombstone, so it survives until it is deleted manually (T7 review 7a).
+//! Every tombstone flip appends an additive `tombstone_audit` line (the seq
+//! and the instant it flipped) so the irreversible pass leaves an audit
+//! trail of WHAT and WHEN (T8 item 2).
 //!
 //! Size-based rotation (S8) moves an oversized live file to a dated sibling
 //! `<path>.<UTCstamp>.jsonl`, reserving the sibling name with `O_EXCL` before
@@ -48,9 +56,11 @@ pub const DEFAULT_MAX_BYTES: u64 = 1_048_576;
 /// Plain-language disclosure repeated by the ledger and its reader.
 pub const LEDGER_DISCLOSURE: &str = "durable usage ledger: append-only epoch-stamped records; \
 query and record content is stored only as fixed-width digests, raw payloads are redacted and \
-bounded, pruning strips raw payloads below the seq boundary and tombstones records matching the \
-filter flags — tombstoned records are excluded from every aggregate — and aggregates and epoch \
-metadata always survive, and the ledger is local-only with no network path";
+bounded (the persisted query text passes secret-shaped-token redaction at emission), pruning \
+strips raw payloads below the seq boundary and tombstones records matching the filter flags — \
+tombstoned records are excluded from every aggregate and every flip is recorded as a tombstone \
+audit line — and aggregates and epoch metadata always survive, and the ledger is local-only \
+with no network path";
 
 /// Closed vocabulary of usage record kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -426,6 +436,30 @@ pub struct TombstoneReport {
     epochs: u64,
 }
 
+/// One tombstone audit entry (T8 item 2): the seq a tombstone pass flipped
+/// and the instant (epoch milliseconds) it flipped it. Tombstoning is
+/// irreversible by design, so the ledger records WHAT was tombstoned and
+/// WHEN as an additive `tombstone_audit` line; the schema stays
+/// `rhizoma-usage-ledger/1` and a reader that ignores unknown kinds keeps
+/// working.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TombstoneAudit {
+    seq: u64,
+    tombstoned_at_ms: i64,
+}
+
+impl TombstoneAudit {
+    /// The seq of the tombstoned record.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The instant (epoch milliseconds) the record was tombstoned.
+    pub fn tombstoned_at_ms(&self) -> i64 {
+        self.tombstoned_at_ms
+    }
+}
+
 impl TombstoneReport {
     /// Number of records this pass tombstoned.
     pub fn tombstoned(&self) -> u64 {
@@ -615,6 +649,31 @@ impl TombstoneFilter {
     }
 }
 
+/// The two skip tests of the retention passes (T2 advisory, T8 item 7),
+/// single-homed here. "Handled" means two different things to the two
+/// passes, and each pass skips exactly the state it owns:
+///
+/// - The STRIP pass ([`UsageLedger::prune_raw_payloads`] and the strip part
+///   of [`UsageLedger::prune_with_tombstones`]) removes raw payloads, so its
+///   skip test is the payload itself: a record whose raw payload is already
+///   gone has nothing left to strip. A tombstoned record below the boundary
+///   keeps being stripped — tombstoning flips the flag and never strips, so
+///   the strip pass is what removes a tombstoned record's payload (the
+///   pre-T8 retention the privacy-motivated tombstone must not weaken).
+/// - The TOMBSTONE FLIP pass ([`UsageLedger::tombstone`] and the tombstone
+///   part of [`UsageLedger::prune_with_tombstones`]) flips the `pruned`
+///   flag, so its skip test is the flag itself: a record an earlier pass
+///   already pruned or tombstoned is never re-flipped or recounted.
+///
+/// Neither predicate is duplicated inline anywhere else.
+fn retention_strip_target(record: &LedgerRecord, matched: bool) -> bool {
+    matched && record.raw_payload.is_some()
+}
+
+fn retention_flip_target(record: &LedgerRecord, matched: bool) -> bool {
+    matched && !record.pruned
+}
+
 /// Snapshot of a persisted ledger, read back from its JSON Lines file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerSnapshot {
@@ -622,6 +681,7 @@ pub struct LedgerSnapshot {
     epochs: Vec<EpochMeta>,
     records: Vec<LedgerRecord>,
     aggregates: Vec<EpochAggregate>,
+    tombstone_audits: Vec<TombstoneAudit>,
 }
 
 impl LedgerSnapshot {
@@ -648,6 +708,14 @@ impl LedgerSnapshot {
     /// Per-epoch aggregates of the read ledger, counts by kind and outcome.
     pub fn aggregates(&self) -> &[EpochAggregate] {
         &self.aggregates
+    }
+
+    /// The tombstone audit entries of the read ledger, in append order
+    /// (T8 item 2): one entry per tombstoned seq, with the instant it was
+    /// flipped. A ledger written before the audit kind existed reads as an
+    /// empty list.
+    pub fn tombstone_audits(&self) -> &[TombstoneAudit] {
+        &self.tombstone_audits
     }
 
     /// The records that were not pruned or tombstoned, in append order: the
@@ -732,6 +800,7 @@ pub fn read_ledger(path: &Path) -> LedgerResult<LedgerSnapshot> {
                 epochs: Vec::new(),
                 records: Vec::new(),
                 aggregates: Vec::new(),
+                tombstone_audits: Vec::new(),
             });
         }
         Err(error) => {
@@ -740,6 +809,7 @@ pub fn read_ledger(path: &Path) -> LedgerResult<LedgerSnapshot> {
     };
     let mut epochs: Vec<EpochMeta> = Vec::new();
     let mut records: Vec<LedgerRecord> = Vec::new();
+    let mut tombstone_audits: Vec<TombstoneAudit> = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
@@ -760,6 +830,15 @@ pub fn read_ledger(path: &Path) -> LedgerResult<LedgerSnapshot> {
                 })?;
                 records.push(record);
             }
+            // The additive audit kind (T8 item 2): a reader that ignores
+            // unknown kinds keeps working; this reader knows the kind and
+            // exposes the entries.
+            Some("tombstone_audit") => {
+                let audit: TombstoneAudit = serde_json::from_value(value).map_err(|error| {
+                    LedgerError::Encoding(format!("line {}: {error}", index + 1))
+                })?;
+                tombstone_audits.push(audit);
+            }
             other => {
                 return Err(LedgerError::Encoding(format!(
                     "line {} carries unknown ledger type {other:?}; expected epoch or record",
@@ -774,6 +853,7 @@ pub fn read_ledger(path: &Path) -> LedgerResult<LedgerSnapshot> {
         epochs,
         records,
         aggregates,
+        tombstone_audits,
     })
 }
 
@@ -834,6 +914,26 @@ fn record_line_json(record: &LedgerRecord) -> serde_json::Value {
     value
 }
 
+/// The additive `tombstone_audit` line (T8 item 2): one per tombstoned seq,
+/// recording WHAT was tombstoned and WHEN.
+fn tombstone_audit_line_json(audit: &TombstoneAudit) -> serde_json::Value {
+    serde_json::json!({
+        "type": "tombstone_audit",
+        "seq": audit.seq,
+        "tombstoned_at_ms": audit.tombstoned_at_ms,
+    })
+}
+
+/// The current epoch milliseconds for an audit timestamp: the one clock read
+/// on the retention path, the same precedent as the rotation stamp (the
+/// ledger's record instants always arrive as caller-supplied data).
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn encode_line(value: &serde_json::Value) -> LedgerResult<String> {
     let mut line =
         serde_json::to_string(value).map_err(|error| LedgerError::Encoding(error.to_string()))?;
@@ -856,6 +956,15 @@ struct LedgerState {
     /// name reservation or the rename failed and the write still landed in
     /// the active file. In-memory state, never persisted.
     rotation_failures: u64,
+    /// Failed post-rename epoch-header re-emissions since construction (T8
+    /// item 3): the rotation itself succeeded but the fresh file could not
+    /// carry the open epoch header. In-memory state, never persisted.
+    epoch_reemit_failures: u64,
+    /// The tombstone audit entries (T8 item 2), in append order: one per
+    /// tombstoned seq. Persisted as additive `tombstone_audit` lines and
+    /// re-emitted by every rewrite, so the audit history survives rotations
+    /// and reopens.
+    tombstone_audits: Vec<TombstoneAudit>,
 }
 
 /// Durable usage ledger: append-only, epoch-stamped, digest-only records.
@@ -884,6 +993,7 @@ impl UsageLedger {
                 }
                 state.epochs = snapshot.epochs;
                 state.records = snapshot.records;
+                state.tombstone_audits = snapshot.tombstone_audits;
             }
         }
         Ok(Self {
@@ -1048,6 +1158,21 @@ impl UsageLedger {
         self.lock().rotation_failures
     }
 
+    /// Number of failed post-rename epoch-header re-emissions since
+    /// construction (T8 item 3): the rotation succeeded but the fresh file
+    /// could not carry the open epoch header, so the live file is not
+    /// self-describing until the next rewrite. In-memory state; a fresh
+    /// ledger reports 0 and a successful re-emit never increments it.
+    pub fn epoch_reemit_failures(&self) -> u64 {
+        self.lock().epoch_reemit_failures
+    }
+
+    /// The tombstone audit entries (T8 item 2), in append order: one entry
+    /// per tombstoned seq, with the instant it was flipped.
+    pub fn tombstone_audits(&self) -> Vec<TombstoneAudit> {
+        self.lock().tombstone_audits.clone()
+    }
+
     /// Per-epoch aggregates: counts by kind and outcome. Always available,
     /// including for epochs with zero records.
     pub fn aggregates(&self) -> Vec<EpochAggregate> {
@@ -1057,14 +1182,17 @@ impl UsageLedger {
 
     /// Retention pruning: removes the raw payload field of every record with
     /// `seq < before_seq` and supersedes the file. Aggregates, epoch metadata
-    /// and records themselves always survive; the pass is idempotent.
+    /// and records themselves always survive; the pass is idempotent and
+    /// skips only already-stripped records — a tombstoned record below the
+    /// boundary keeps being stripped (the strip/tombstone skip-test split,
+    /// `retention_strip_target`).
     pub fn prune_raw_payloads(&self, before_seq: u64) -> LedgerResult<PruneReport> {
         self.config.require_enabled()?;
         let mut state = self.lock();
         let mut candidate = state.clone();
         let mut pruned = 0u64;
         for record in &mut candidate.records {
-            if record.seq < before_seq && record.raw_payload.is_some() {
+            if retention_strip_target(record, record.seq < before_seq) {
                 record.raw_payload = None;
                 record.pruned = true;
                 pruned += 1;
@@ -1095,22 +1223,31 @@ impl UsageLedger {
     /// filter and supersedes the file atomically through the same rewrite the
     /// retention pass uses. No line is ever deleted, so seq and epoch
     /// integrity is preserved. Idempotent: records already pruned are never
-    /// recounted, and a pass that flips nothing writes nothing.
+    /// recounted, and a pass that flips nothing writes nothing. Every flip
+    /// appends one `tombstone_audit` line (T8 item 2) recording the seq and
+    /// the instant it flipped, so the irreversible pass leaves an audit
+    /// trail of WHAT and WHEN.
     pub fn tombstone(&self, filter: &TombstoneFilter) -> LedgerResult<TombstoneReport> {
         self.config.require_enabled()?;
         let mut state = self.lock();
         let mut candidate = state.clone();
         let mut tombstoned = 0u64;
+        let audit_ms = now_epoch_ms();
         for record in &mut candidate.records {
-            if !record.pruned && filter.matches(record) {
+            if retention_flip_target(record, filter.matches(record)) {
                 record.pruned = true;
                 tombstoned += 1;
+                candidate.tombstone_audits.push(TombstoneAudit {
+                    seq: record.seq,
+                    tombstoned_at_ms: audit_ms,
+                });
             }
         }
         if tombstoned > 0 {
             self.rewrite_file(&candidate)?;
         }
         state.records = candidate.records;
+        state.tombstone_audits = candidate.tombstone_audits;
         Ok(TombstoneReport {
             tombstoned,
             records: state.records.len() as u64,
@@ -1122,7 +1259,11 @@ impl UsageLedger {
     /// `before_seq` (the unchanged T1 behavior) AND tombstones the records
     /// matching the S7 filter, in ONE atomic rewrite. The filter matches
     /// against the payloads as they stand before the strip, so a query
-    /// substring still matches a record the boundary would strip.
+    /// substring still matches a record the boundary would strip. The strip
+    /// part skips only already-stripped records (a tombstoned record below
+    /// the boundary is stripped too); the tombstone part skips already-
+    /// flipped records. Every tombstone flip appends one `tombstone_audit`
+    /// line (T8 item 2).
     pub fn prune_with_tombstones(
         &self,
         before_seq: u64,
@@ -1138,23 +1279,29 @@ impl UsageLedger {
             .collect();
         let mut pruned = 0u64;
         for record in &mut candidate.records {
-            if record.seq < before_seq && record.raw_payload.is_some() {
+            if retention_strip_target(record, record.seq < before_seq) {
                 record.raw_payload = None;
                 record.pruned = true;
                 pruned += 1;
             }
         }
         let mut tombstoned = 0u64;
+        let audit_ms = now_epoch_ms();
         for (record, matched) in candidate.records.iter_mut().zip(matched) {
-            if matched && !record.pruned {
+            if retention_flip_target(record, matched) {
                 record.pruned = true;
                 tombstoned += 1;
+                candidate.tombstone_audits.push(TombstoneAudit {
+                    seq: record.seq,
+                    tombstoned_at_ms: audit_ms,
+                });
             }
         }
         if pruned > 0 || tombstoned > 0 {
             self.rewrite_file(&candidate)?;
         }
         state.records = candidate.records;
+        state.tombstone_audits = candidate.tombstone_audits;
         Ok(PruneTombstoneReport {
             pruned,
             tombstoned,
@@ -1253,16 +1400,41 @@ impl UsageLedger {
         // and a reopen continues the epoch counter instead of colliding with
         // the sibling's epoch 0 (T7 hardening, R4). Both are best-effort:
         // the triggering append creates the fresh file and lands the record
-        // either way.
-        if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(path) {
-            let _ = file.set_permissions(permissions);
-            if let Some(meta) = state.epochs.last() {
-                if let Ok(line) = encode_line(&epoch_line_json(meta)) {
-                    let _ = file.write_all(line.as_bytes());
-                }
-            }
-        }
+        // either way. A failed re-emit is counted in `epoch_reemit_failures`
+        // (T8 item 3) so the degraded state stays observable.
+        Self::reemit_epoch_header(state, path, &permissions);
         Ok(())
+    }
+
+    /// Re-emits the open epoch header into the fresh post-rotation file
+    /// (T7 hardening, R4): the live file stays self-describing and a reopen
+    /// continues the epoch counter instead of colliding with the sibling's
+    /// epoch 0. Best-effort — the triggering append creates the fresh file
+    /// and lands the record either way — but every failure of the re-emit
+    /// itself (the open or the write) is counted in `epoch_reemit_failures`
+    /// (T8 item 3), so the degraded state (a live file that is not
+    /// self-describing until the next rewrite) is observable instead of
+    /// silent. The permission restore stays best-effort and uncounted: a
+    /// header that landed with the wrong permissions is not a missing
+    /// header.
+    fn reemit_epoch_header(state: &mut LedgerState, path: &Path, permissions: &fs::Permissions) {
+        let result = (|| -> LedgerResult<()> {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
+            let _ = file.set_permissions(permissions.clone());
+            if let Some(meta) = state.epochs.last() {
+                let line = encode_line(&epoch_line_json(meta))?;
+                file.write_all(line.as_bytes())
+                    .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            state.epoch_reemit_failures += 1;
+        }
     }
 
     fn rewrite_file(&self, state: &LedgerState) -> LedgerResult<()> {
@@ -1302,12 +1474,19 @@ impl UsageLedger {
         } else {
             state.epochs.iter().collect()
         };
-        let mut lines: Vec<String> = Vec::with_capacity(epochs.len() + active.len());
+        let mut lines: Vec<String> =
+            Vec::with_capacity(epochs.len() + active.len() + state.tombstone_audits.len());
         for meta in epochs {
             lines.push(encode_line(&epoch_line_json(meta))?);
         }
         for record in active {
             lines.push(encode_line(&record_line_json(record))?);
+        }
+        // The audit history (T8 item 2) survives every rewrite: the audit
+        // lines are re-emitted after the records, so a tombstone audit is
+        // never lost to a later prune or rotation-aware rewrite.
+        for audit in &state.tombstone_audits {
+            lines.push(encode_line(&tombstone_audit_line_json(audit))?);
         }
         let mut scratch = path.as_os_str().to_os_string();
         scratch.push(".tmp");
@@ -1358,36 +1537,71 @@ fn rotated_path(path: &Path, stamp: &str, suffix: Option<u32>) -> PathBuf {
     }
 }
 
-/// The UTC stamp `YYYYMMDDTHHMMSSZ` of `moment` (the Python rotation stamp).
+/// The UTC stamp `YYYYMMDDTHHMMSSZ` of `moment` (the Python rotation stamp):
+/// the calendar math lives in the shared [`crate::dates`] module (T8 item 9).
 fn utc_stamp(moment: SystemTime) -> String {
     let secs = moment
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
-    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
-    let hour = secs % 86_400 / 3_600;
-    let minute = secs % 3_600 / 60;
-    let second = secs % 60;
-    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+    crate::dates::utc_stamp_secs(secs as i64)
 }
 
-/// Days since the Unix epoch to a proleptic Gregorian `(year, month, day)`
-/// (Howard Hinnant's `civil_from_days`), std-only.
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = (z - era * 146_097) as u64; // [0, 146096]
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era as i64 + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u32;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    } as u32;
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month, day)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T8 item 3: the post-rename epoch-header re-emit is best-effort, but
+    /// every failure of the re-emit itself is counted in
+    /// `epoch_reemit_failures` so the degraded state is observable. A path
+    /// that cannot be opened (a directory) forces the failure without any
+    /// OS-level trickery; the same helper on a real path re-emits the header
+    /// and never increments. Limitation: the increment path is pinned here
+    /// at the helper level — an end-to-end rotation whose re-emit fails
+    /// cannot be forced without OS-level fault injection, because a failed
+    /// rename (the only other reachable failure) aborts before the re-emit.
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_epoch_header_reemit_counts_the_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "rhizoma-ledger-reemit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("the clock is after the epoch")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("the scratch directory must be creatable");
+        let mut state = LedgerState::default();
+        state.epochs.push(EpochMeta {
+            epoch: 0,
+            run_id: "run-a".to_owned(),
+            version: "1.0.0".to_owned(),
+            started_at_ms: 1_000,
+        });
+        let permissions = fs::Permissions::from_mode(0o644);
+
+        // A directory cannot be opened for append: the re-emit fails and
+        // the counter increments.
+        UsageLedger::reemit_epoch_header(&mut state, &dir, &permissions);
+        assert_eq!(
+            state.epoch_reemit_failures, 1,
+            "a failed re-emit must increment the counter"
+        );
+
+        // A real path re-emits the open epoch header and never increments.
+        let path = dir.join("ledger.jsonl");
+        UsageLedger::reemit_epoch_header(&mut state, &path, &permissions);
+        assert_eq!(
+            state.epoch_reemit_failures, 1,
+            "a successful re-emit must never increment the counter"
+        );
+        let text = fs::read_to_string(&path).expect("the fresh file must exist");
+        assert!(
+            text.contains("\"type\":\"epoch\"") && text.contains("run-a"),
+            "the open epoch header was re-emitted: {text}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

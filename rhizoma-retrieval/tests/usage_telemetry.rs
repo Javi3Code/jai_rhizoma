@@ -15,7 +15,10 @@ use std::sync::{Mutex, MutexGuard};
 
 use rhizoma_domain::{FixedClock, MemoryKind};
 use rhizoma_observability::{LedgerConfig, RecordKind, RecordOutcome, UsageLedger, digest_hex};
-use rhizoma_retrieval::telemetry::{event_sampling_key, is_test_mode, sample_decision, sha256_digest_hex};
+use rhizoma_retrieval::telemetry::{
+    QueryDetails, event_sampling_key, is_test_mode, redact_query_secrets, sample_decision,
+    sha256_digest_hex,
+};
 use rhizoma_retrieval::{
     Capabilities, RecordSet, Retriever, RulePlanSelector, SearchRequest, Strategy, UsageEmission,
 };
@@ -691,4 +694,212 @@ fn an_emit_without_query_details_keeps_the_exact_old_payload_shape() {
             "an emission without query details must not carry {key}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Conservative secret redaction of the persisted query text (T8 item 1):
+// high-confidence secret-shaped tokens are replaced with `[REDACTED]` before
+// the query rides in the payload; everything else stays verbatim (query
+// mining depends on the text) and the 200-char truncation applies after
+// redaction.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn secret_shaped_tokens_are_redacted_from_the_persisted_query_text() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("redact-emission");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+    let query = "how to auth with sk-abc123456789xyz and ghp_aaaabbbbccccddddeeee \
+                 plus xoxb-123456789012-345678901234-abcd and AKIAIOSFODNN7EXAMPLE \
+                 and Bearer eyJhbGciOiJIUzI1NiJ9-secret and api_key=supersecretvalue99";
+    assert!(emission.emit_with_query_details(
+        RecordKind::Query,
+        RecordOutcome::Ok,
+        "q-secret",
+        &[],
+        1.0,
+        Some(&QueryDetails {
+            query: Some(query.to_string()),
+            ..QueryDetails::default()
+        }),
+    ));
+    let payload: serde_json::Value =
+        serde_json::from_str(ledger.records()[0].raw_payload().expect("payload"))
+            .expect("the payload must be JSON");
+    let stored = payload["query"].as_str().expect("the query field");
+    for secret in [
+        "sk-abc123456789xyz",
+        "ghp_aaaabbbbccccddddeeee",
+        "xoxb-123456789012-345678901234-abcd",
+        "AKIAIOSFODNN7EXAMPLE",
+        "eyJhbGciOiJIUzI1NiJ9-secret",
+        "supersecretvalue99",
+    ] {
+        assert!(
+            !stored.contains(secret),
+            "the persisted query must not carry the secret {secret:?}: {stored}"
+        );
+    }
+    assert!(
+        stored.contains("[REDACTED]"),
+        "every matched span becomes [REDACTED]: {stored}"
+    );
+    // The benign framing around each secret stays verbatim: mining depends
+    // on the query text.
+    assert!(
+        stored.starts_with("how to auth with "),
+        "the benign text around the secrets stays verbatim: {stored}"
+    );
+    assert!(
+        stored.contains(" and ") && stored.contains(" plus "),
+        "the benign connective text stays verbatim: {stored}"
+    );
+}
+
+#[test]
+fn redact_query_secrets_covers_every_pattern_and_leaves_benign_text_verbatim() {
+    // Provider-prefixed keys: sk-, ghp_, gho_, xox[baprs]-, AKIA.
+    assert_eq!(
+        redact_query_secrets("use sk-abc123456789xyz for auth"),
+        "use [REDACTED] for auth"
+    );
+    assert_eq!(
+        redact_query_secrets("token ghp_aaaabbbbccccddddeeee here"),
+        "token [REDACTED] here"
+    );
+    assert_eq!(
+        redact_query_secrets("token gho_aaaabbbbccccddddeeee here"),
+        "token [REDACTED] here"
+    );
+    for prefix in ["xoxb", "xoxp", "xoxa", "xoxr", "xoxs"] {
+        assert_eq!(
+            redact_query_secrets(&format!("slack {prefix}-123456789012-abcdef done")),
+            "slack [REDACTED] done",
+            "the {prefix} token family must redact"
+        );
+    }
+    assert_eq!(
+        redact_query_secrets("aws AKIAIOSFODNN7EXAMPLE key"),
+        "aws [REDACTED] key"
+    );
+    // Bearer tokens: the word and the separator stay, the token goes.
+    assert_eq!(
+        redact_query_secrets("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.sig done"),
+        "Authorization: Bearer [REDACTED] done"
+    );
+    // key=value pairs whose key carries a secret token (case-insensitive).
+    assert_eq!(
+        redact_query_secrets("api_key=supersecretvalue99 end"),
+        "api_key=[REDACTED] end"
+    );
+    assert_eq!(
+        redact_query_secrets("password=hunter2two end"),
+        "password=[REDACTED] end"
+    );
+    assert_eq!(
+        redact_query_secrets("token=abc123456 end"),
+        "token=[REDACTED] end"
+    );
+    assert_eq!(
+        redact_query_secrets("client_secret=xyz987 end"),
+        "client_secret=[REDACTED] end"
+    );
+    assert_eq!(
+        redact_query_secrets("APIKEY=abc123456 end"),
+        "APIKEY=[REDACTED] end"
+    );
+    // Benign queries stay byte-identical: mining depends on the text.
+    for benign in [
+        "how do I configure the widget?",
+        "el servidor reinicia la cache",
+        "sk-",
+        "sk-abc",
+        "The AKIA of the matter",
+        "monkey=banana",
+        "Bearer of the rings",
+        "the bearer of bad news",
+        "token=",
+        "what is a gho_ thing",
+        "a token of appreciation",
+    ] {
+        assert_eq!(
+            redact_query_secrets(benign),
+            benign,
+            "the benign query {benign:?} must stay verbatim"
+        );
+    }
+}
+
+#[test]
+fn redaction_applies_before_the_two_hundred_char_truncation() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("redact-truncate");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+    // A secret early in a long query: redaction replaces it, then the
+    // 200-char truncation applies to the redacted text. The filler uses
+    // non-hex chars so the ledger's own pre-existing blob redaction layer
+    // (a separate concern) never fires on it.
+    let query = format!("sk-abc123456789xyz {}", "x".repeat(250));
+    assert!(emission.emit_with_query_details(
+        RecordKind::Query,
+        RecordOutcome::Ok,
+        "q-long",
+        &[],
+        1.0,
+        Some(&QueryDetails {
+            query: Some(query),
+            ..QueryDetails::default()
+        }),
+    ));
+    let payload: serde_json::Value =
+        serde_json::from_str(ledger.records()[0].raw_payload().expect("payload"))
+            .expect("the payload must be JSON");
+    let stored = payload["query"].as_str().expect("the query field");
+    assert_eq!(
+        stored.chars().count(),
+        200,
+        "the truncation still applies after redaction"
+    );
+    assert_eq!(
+        stored, format!("[REDACTED] {}", "x".repeat(189)),
+        "the redacted text truncates at 200 chars"
+    );
+    // A secret mid-query whose tail is truncated: the secret is still fully
+    // redacted (redaction runs on the full text, before truncation).
+    let scratch2 = Scratch::new("redact-truncate-mid");
+    let path2 = scratch2.path("ledger.jsonl");
+    let ledger2 = enabled_ledger(&path2);
+    let emission2 = UsageEmission::new(Arc::clone(&ledger2), 2_000);
+    // The secret is space-separated: a prefix glued inside a word
+    // (`task-skill-...`) is deliberately not treated as a secret
+    // (conservative posture, T8 item 1).
+    let query2 = format!("{} sk-abc123456789xyz {}", "x".repeat(150), "z".repeat(100));
+    assert!(emission2.emit_with_query_details(
+        RecordKind::Query,
+        RecordOutcome::Ok,
+        "q-mid",
+        &[],
+        1.0,
+        Some(&QueryDetails {
+            query: Some(query2),
+            ..QueryDetails::default()
+        }),
+    ));
+    let payload2: serde_json::Value =
+        serde_json::from_str(ledger2.records()[0].raw_payload().expect("payload"))
+            .expect("the payload must be JSON");
+    let stored2 = payload2["query"].as_str().expect("the query field");
+    assert_eq!(
+        stored2,
+        format!("{} [REDACTED] {}", "x".repeat(150), "z".repeat(38)),
+        "a mid-query secret is fully redacted before truncation"
+    );
+    assert!(
+        !stored2.contains("sk-"),
+        "no raw secret survives truncation: {stored2}"
+    );
 }

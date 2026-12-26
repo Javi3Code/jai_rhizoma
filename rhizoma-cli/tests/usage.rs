@@ -1027,7 +1027,29 @@ fn usage_prune_tombstones_with_or_filters_preview_by_default_and_yes_applies() {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines.len(), 4, "one epoch line plus three record lines");
+    assert_eq!(
+        lines.iter().filter(|line| line["type"] == "epoch").count(),
+        1,
+        "the epoch line survives"
+    );
+    assert_eq!(
+        lines.iter().filter(|line| line["type"] == "record").count(),
+        3,
+        "the three record lines survive"
+    );
+    // The irreversible tombstone leaves an audit trail (T8 item 2): one
+    // additive `tombstone_audit` line for the one flipped seq.
+    let audits: Vec<&serde_json::Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "tombstone_audit")
+        .collect();
+    assert_eq!(audits.len(), 1, "one audit record per tombstoned seq");
+    assert_eq!(audits[0]["seq"], 1, "the audit names the flipped seq");
+    assert!(
+        audits[0]["tombstoned_at_ms"].as_i64().is_some(),
+        "the audit carries the instant: {}",
+        audits[0]
+    );
     let seqs: Vec<u64> = lines
         .iter()
         .filter(|line| line["type"] == "record")
@@ -1207,5 +1229,72 @@ fn usage_prune_without_filters_keeps_the_before_seq_behavior_unchanged() {
     assert!(
         text.contains("gamma"),
         "the payload at/above the boundary survives: {text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Strict UTC instant acceptance for the prune `--before` filter (T8 item 5):
+// the instant form requires the trailing `Z`; UTC offsets and a missing `Z`
+// are refused. The date form (`YYYY-MM-DD`, UTC midnight) stays accepted.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn usage_prune_before_filter_requires_the_strict_utc_instant_form() {
+    let sandbox = Sandbox::new("usage-prune-before-strict");
+    let ledger = seeded_ledger(&sandbox);
+    let ledger_before = fs::read(&ledger).expect("ledger bytes");
+
+    // Accepted forms: the UTC date and the full instant with the trailing Z.
+    for accepted in ["2023-11-14", "2023-11-14T22:13:20Z"] {
+        let run = rhiz_run(
+            &sandbox,
+            &[
+                "usage",
+                "prune",
+                "--ledger",
+                &ledger,
+                "--enabled",
+                "--before",
+                accepted,
+            ],
+        );
+        let report = run.expect_ok();
+        assert_eq!(
+            report["preview"], true,
+            "the accepted --before {accepted:?} previews (a filter is present)"
+        );
+    }
+
+    // Rejected forms: a missing Z, UTC offsets and a lowercase z.
+    for rejected in [
+        "2023-11-14T22:13:20",
+        "2023-11-14T22:13:20+01:00",
+        "2023-11-14T22:13:20-05:00",
+        "2023-11-14T22:13:20z",
+    ] {
+        let run = rhiz_run(
+            &sandbox,
+            &[
+                "usage",
+                "prune",
+                "--ledger",
+                &ledger,
+                "--enabled",
+                "--before",
+                rejected,
+            ],
+        );
+        let stderr = run.expect_usage();
+        assert!(
+            stderr.contains("--before must be a UTC date"),
+            "the rejected --before {rejected:?} is a usage refusal: {stderr}"
+        );
+    }
+
+    // The refusals never touch the ledger.
+    assert_eq!(
+        fs::read(&ledger).expect("ledger bytes"),
+        ledger_before,
+        "a refused --before leaves the ledger byte-identical"
     );
 }

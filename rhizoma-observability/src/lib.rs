@@ -10,12 +10,14 @@
 pub mod bench;
 pub mod compact;
 pub mod config;
+mod dates;
 pub mod doctor;
 pub mod event;
 pub mod ledger;
 pub mod metrics;
 pub mod redact;
 pub mod sinks;
+pub mod telemetry_env;
 pub mod trace;
 
 pub use bench::{
@@ -36,7 +38,7 @@ pub use event::{Event, EventSink, Level, Observer};
 pub use ledger::{
     DEFAULT_MAX_RAW_PAYLOAD_BYTES, EpochAggregate, EpochMeta, LEDGER_DISCLOSURE, LEDGER_SCHEMA_ID,
     LedgerConfig, LedgerError, LedgerRecord, LedgerResult, LedgerSnapshot, PruneReport, RecordKind,
-    RecordOutcome, UsageLedger, read_ledger,
+    RecordOutcome, TombstoneAudit, UsageLedger, read_ledger,
 };
 pub use metrics::{
     DEFAULT_MAX_METRICS, METRICS_DISCLOSURE, METRICS_SCHEMA_ID, MetricsExport, MetricsRegistry,

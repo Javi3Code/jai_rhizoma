@@ -12,10 +12,10 @@
 //! are the only clock-derived values, and both arrive as injected `now_ms`
 //! data from the caller.
 //!
-//! The UTC date helpers mirror the private `civil_from_days` / `utc_stamp`
-//! pair in [`crate::ledger`]; the ledger module is outside this task's edit
-//! surface, so they are carried here rather than shared — a follow-up can
-//! consolidate them into one date module.
+//! The UTC date helpers live in the shared [`crate::dates`] module (T8 item
+//! 9), the same std-only calendar math and stamp formatting
+//! [`crate::ledger`] uses for its rotation stamps — one implementation,
+//! pinned by the ledger and compact suites.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -142,15 +142,21 @@ fn total_ms_of(record: &LedgerRecord) -> Option<f64> {
 }
 
 /// The per (UTC day × record kind) aggregates of the unpruned records, in
-/// ascending day order. Pruned (tombstoned) records are excluded.
+/// ascending day order. Pruned (tombstoned) records are excluded. Single
+/// pass over the input records (T8 item 8): the day tallies absorb every
+/// record exactly once, in append order, so the output is identical to the
+/// multi-pass shape it replaced (pinned by the golden archive fixture).
 #[must_use]
 pub fn compact_days(snapshot: &LedgerSnapshot) -> Vec<CompactDay> {
     let mut by_day: BTreeMap<String, DayTally> = BTreeMap::new();
-    for record in snapshot.unpruned_records() {
+    for record in snapshot.records() {
+        if record.pruned() {
+            continue;
+        }
         by_day
-            .entry(utc_day(record.started_at_ms()))
+            .entry(crate::dates::utc_day(record.started_at_ms()))
             .or_default()
-            .absorb(&record);
+            .absorb(record);
     }
     by_day
         .into_iter()
@@ -166,7 +172,7 @@ pub fn default_archive_path(ledger_path: &Path, now_ms: i64) -> PathBuf {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "ledger".to_owned());
-    let name = format!("{stem}.compact-{}.json", utc_stamp_ms(now_ms));
+    let name = format!("{stem}.compact-{}.json", crate::dates::utc_stamp_ms(now_ms));
     match ledger_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
@@ -278,23 +284,6 @@ pub fn purge_compact_archives(
     Ok(purged)
 }
 
-/// The UTC day `YYYY-MM-DD` of an epoch-millisecond instant.
-fn utc_day(millis: i64) -> String {
-    let (year, month, day) = civil_from_days(millis.div_euclid(86_400_000));
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// The UTC stamp `YYYYMMDDTHHMMSSZ` of an epoch-millisecond instant (the
-/// rotation stamp shape).
-fn utc_stamp_ms(millis: i64) -> String {
-    let secs = millis.div_euclid(1_000);
-    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
-    let hour = secs.rem_euclid(86_400) / 3_600;
-    let minute = secs.rem_euclid(3_600) / 60;
-    let second = secs.rem_euclid(60);
-    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
-}
-
 /// Parses a `YYYYMMDDTHHMMSSZ` stamp into epoch milliseconds; `None` for any
 /// other shape (the purge only matches well-formed stamps).
 fn stamp_to_ms(stamp: &str) -> Option<i64> {
@@ -302,6 +291,11 @@ fn stamp_to_ms(stamp: &str) -> Option<i64> {
     if bytes.len() != 16 || bytes[8] != b'T' || bytes[15] != b'Z' {
         return None;
     }
+    // The fixed-width digit guard: the stamp is exactly 16 characters with
+    // its fields at fixed offsets (YYYYMMDD T HHMMSS Z), so every field
+    // position must hold ASCII digits. The guard rejects any non-digit byte
+    // at a field position, which keeps a malformed sibling name from ever
+    // parsing into a bogus instant — and therefore from ever being purged.
     let digits = |range: std::ops::Range<usize>| -> Option<i64> {
         stamp[range.clone()]
             .parse()
@@ -317,45 +311,8 @@ fn stamp_to_ms(stamp: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || !(0..=23).contains(&hour) || minute > 59 || second > 59 {
         return None;
     }
-    let days = days_from_civil(year, month as u32, day as u32)?;
+    let days = crate::dates::days_from_civil(year, month as u32, day as u32)?;
     Some(days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000)
-}
-
-/// Days since the Unix epoch to a proleptic Gregorian `(year, month, day)`
-/// (Howard Hinnant's `civil_from_days`), std-only. Mirrors the private
-/// helper in [`crate::ledger`].
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = (z - era * 146_097) as u64; // [0, 146096]
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era as i64 + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u32;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    } as u32;
-    let year = if month <= 2 { year + 1 } else { year };
-    (year, month, day)
-}
-
-/// Days from the Unix epoch to a proleptic Gregorian date (Howard Hinnant's
-/// `days_from_civil`), std-only; `None` for an out-of-range month or day.
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if month < 1 || month > 12 || day < 1 || day > 31 {
-        return None;
-    }
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = (year - era * 400) as u64;
-    let month_of_era = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let day_of_year = (153 * month_of_era + 2) / 5 + day as u64 - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era as i64 - 719_468)
 }
 
 /// The current epoch milliseconds (the only clock read of the module, used

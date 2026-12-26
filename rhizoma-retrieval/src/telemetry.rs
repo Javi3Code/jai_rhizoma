@@ -13,9 +13,14 @@
 //! contract the search query text rides additively in the payload (truncated
 //! to [`MAX_QUERY_CHARS`] chars) together with the result count, the
 //! abstain/empty reason and the candidate count; record text is never kept.
-//! Every ledger refusal (disabled opt-in, no open epoch, storage
-//! failure, encoding failure) is swallowed: telemetry never fails a search or
-//! a context assembly.
+//! Before the query text is persisted it passes through
+//! [`redact_query_secrets`]: high-confidence secret-shaped tokens (`sk-...`,
+//! `ghp_...`, `gho_...`, `xox[baprs]-...`, `AKIA...`, `Bearer <token>` and
+//! `key=value` pairs whose key carries a secret token) are replaced with
+//! `[REDACTED]`; everything else stays verbatim, because query mining
+//! depends on the text. Every ledger refusal (disabled opt-in, no open
+//! epoch, storage failure, encoding failure) is swallowed: telemetry never
+//! fails a search or a context assembly.
 //!
 //! Test-mode tagging and deterministic sampling (T1, S8) carry over the
 //! retired Python telemetry contract: `NAN_TELEMETRY_MODE=test` tags records
@@ -30,23 +35,34 @@ use std::sync::Arc;
 
 use rhizoma_observability::{RecordKind, RecordOutcome, UsageLedger};
 
-/// Environment variable marking a test-mode process (the Python
-/// `TEST_MODE_ENV` contract): when its value is `test` (trimmed,
-/// case-insensitive), every emitted record is tagged as test.
-pub const TEST_MODE_ENV: &str = "NAN_TELEMETRY_MODE";
-
-/// Environment variable carrying the deterministic sample rate (the Python
-/// `SAMPLE_ENV` contract): a float in `[0, 1]`; unset, blank or invalid means
-/// 1.0 (keep every event).
-pub const SAMPLE_ENV: &str = "NAN_TELEMETRY_SAMPLE";
+// The telemetry environment contract strings and their effective readings
+// live in the shared `rhizoma-observability` telemetry-env module (T8 item
+// 10): the emission side and the CLI readout call the same helpers, so the
+// rule can never drift between them. The names are re-exported here to keep
+// the retrieval-side public API stable.
+pub use rhizoma_observability::telemetry_env::{SAMPLE_ENV, TEST_MODE_ENV};
 
 /// The sample rate used when the environment carries none: keep everything.
 const DEFAULT_SAMPLE_RATE: f64 = 1.0;
 
 /// The bound on the query text stored in a usage payload, in chars (the
 /// Python telemetry contract): a longer query is truncated to this many
-/// chars.
+/// chars. Redaction runs before the truncation.
 pub const MAX_QUERY_CHARS: usize = 200;
+
+/// The replacement text for every redacted secret-shaped span.
+const QUERY_REDACTED: &str = "[REDACTED]";
+
+/// Minimum suffix length after a provider prefix (`sk-`, `ghp_`, `gho_`,
+/// `xox[baprs]-`) for the token to count as high-confidence.
+const MIN_PROVIDER_SUFFIX: usize = 8;
+
+/// Minimum token length after a `Bearer` scheme word.
+const MIN_BEARER_TOKEN: usize = 8;
+
+/// Minimum suffix length after the `AKIA` prefix (AWS access key ids carry
+/// exactly 16 uppercase alphanumeric characters after it).
+const MIN_AKIA_SUFFIX: usize = 16;
 
 /// The additive query-mining details (S5) one emitted usage record carries:
 /// the query text, the result count, the abstain/empty reason and the
@@ -54,7 +70,9 @@ pub const MAX_QUERY_CHARS: usize = 200;
 /// written, so an emission without details keeps the exact old payload shape.
 #[derive(Debug, Clone, Default)]
 pub struct QueryDetails {
-    /// The query text (truncated to [`MAX_QUERY_CHARS`] chars at emission).
+    /// The query text (secret-shaped tokens redacted by
+    /// [`redact_query_secrets`], then truncated to [`MAX_QUERY_CHARS`] chars
+    /// at emission).
     pub query: Option<String>,
     /// The number of results the search returned.
     pub n_results: Option<usize>,
@@ -260,7 +278,13 @@ impl UsageEmission {
         if let Some(details) = details {
             if let Some(query) = &details.query {
                 out.push_str(",\"query\":\"");
-                out.push_str(&json_escape(&truncate_chars(query, MAX_QUERY_CHARS)));
+                // Redaction first (T8 item 1): secret-shaped tokens never
+                // reach the persisted payload, then the 200-char truncation
+                // applies to the redacted text.
+                out.push_str(&json_escape(&truncate_chars(
+                    &redact_query_secrets(query),
+                    MAX_QUERY_CHARS,
+                )));
                 out.push('"');
             }
             if let Some(n_results) = details.n_results {
@@ -284,21 +308,19 @@ impl UsageEmission {
 
 /// True when events should be tagged `test` (the Python `is_test_mode`
 /// contract): `NAN_TELEMETRY_MODE=test`, trimmed and case-insensitive. Read
-/// at call time, never cached: the value is a per-process property.
+/// at call time, never cached: the value is a per-process property. The
+/// rule itself is the shared `rhizoma-observability` telemetry-env helper
+/// (T8 item 10).
 pub fn is_test_mode() -> bool {
-    std::env::var(TEST_MODE_ENV)
-        .map(|value| value.trim().to_ascii_lowercase() == "test")
-        .unwrap_or(false)
+    rhizoma_observability::telemetry_env::is_test_mode()
 }
 
 /// The effective sample rate from `NAN_TELEMETRY_SAMPLE`: unset, blank,
 /// invalid or out-of-range means 1.0 (keep every event), exactly the Python
-/// `_sample_rate` rule.
+/// `_sample_rate` rule. The rule itself is the shared
+/// `rhizoma-observability` telemetry-env helper (T8 item 10).
 pub fn sample_rate_from_env() -> f64 {
-    match std::env::var(SAMPLE_ENV) {
-        Ok(raw) => normalize_rate(raw.trim().parse::<f64>().unwrap_or(DEFAULT_SAMPLE_RATE)),
-        Err(_) => DEFAULT_SAMPLE_RATE,
-    }
+    rhizoma_observability::telemetry_env::sample_rate_from_env()
 }
 
 /// Deterministic hash sampling for one event key (the Python
@@ -465,6 +487,234 @@ fn sanitize_latency(latency_ms: f64) -> f64 {
 /// safe truncation, never a byte slice.
 fn truncate_chars(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
+}
+
+/// Conservative secret redaction of the query text (T8 item 1): every
+/// high-confidence secret-shaped token is replaced with `[REDACTED]` before
+/// the query is persisted; everything else stays byte-verbatim, because query
+/// mining depends on the text. The matched patterns:
+///
+/// - provider-prefixed keys: `sk-...`, `ghp_...`, `gho_...`,
+///   `xox[baprs]-...` (each with a suffix of at least
+///   [`MIN_PROVIDER_SUFFIX`] chars) and `AKIA...` (at least
+///   [`MIN_AKIA_SUFFIX`] uppercase alphanumeric characters);
+/// - `Bearer <token>` (case-insensitive scheme word, a token of at least
+///   [`MIN_BEARER_TOKEN`] chars — the scheme word and separator stay);
+/// - `key=value` pairs whose key carries a secret token (`secret`, `token`,
+///   `password`, `apikey`, case-insensitive, underscores ignored) — the key
+///   and `=` stay, the value goes (quoted values included).
+///
+/// Std-only and deterministic: a single left-to-right pass, no regex.
+pub fn redact_query_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        if let Some(end) = try_bearer_secret(input, cursor, &mut out) {
+            cursor = end;
+            continue;
+        }
+        if let Some(end) = try_provider_secret(input, cursor, &mut out) {
+            cursor = end;
+            continue;
+        }
+        if let Some(end) = try_secret_pair(input, cursor, &mut out) {
+            cursor = end;
+            continue;
+        }
+        let character = input[cursor..].chars().next().expect("valid char boundary");
+        out.push(character);
+        cursor += character.len_utf8();
+    }
+    out
+}
+
+/// True when `prefix` matches `bytes` at `at`.
+fn starts_with(bytes: &[u8], at: usize, prefix: &[u8]) -> bool {
+    bytes.get(at..at + prefix.len()).is_some_and(|slice| slice == prefix)
+}
+
+/// The end of the run of bytes accepted by `accept` starting at `start`.
+fn run_end(bytes: &[u8], start: usize, accept: impl Fn(u8) -> bool) -> usize {
+    let mut end = start;
+    while end < bytes.len() && accept(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
+/// A byte that may not follow a secret prefix inside a larger word: a
+/// prefix glued to a word (`mysk-...`, `myAKIA...`) is not a secret.
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// Bytes that may form a bearer token (the JWT/base64url alphabet plus the
+/// `=` padding).
+fn is_bearer_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+}
+
+/// Redacts a `Bearer <token>` span at `at`: the scheme word (any case) and
+/// the separator stay verbatim, the token becomes `[REDACTED]`. A token
+/// shorter than [`MIN_BEARER_TOKEN`] chars is prose ("the bearer of bad
+/// news"), not a credential, and stays untouched.
+fn try_bearer_secret(input: &str, at: usize, out: &mut String) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if at > 0 && bytes[at - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    if !starts_with_ignore_case(bytes, at, b"bearer") {
+        return None;
+    }
+    let mut cursor = at + 6;
+    let separator_start = cursor;
+    while cursor < bytes.len() && (bytes[cursor] == b' ' || bytes[cursor] == b'\t') {
+        cursor += 1;
+    }
+    if cursor == separator_start {
+        return None;
+    }
+    let token_start = cursor;
+    let token_end = run_end(bytes, token_start, is_bearer_token_byte);
+    if token_end - token_start < MIN_BEARER_TOKEN {
+        return None;
+    }
+    out.push_str(&input[at..token_start]);
+    out.push_str(QUERY_REDACTED);
+    Some(token_end)
+}
+
+/// Case-insensitive `starts_with` for the ASCII scheme word.
+fn starts_with_ignore_case(bytes: &[u8], at: usize, word: &[u8]) -> bool {
+    bytes
+        .get(at..at + word.len())
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(word))
+}
+
+/// Redacts a provider-prefixed key at `at` (`sk-`, `ghp_`, `gho_`,
+/// `xox[baprs]-`, `AKIA`). The prefix must start at a word boundary and the
+/// suffix must be long enough to be high-confidence; the whole span becomes
+/// `[REDACTED]`.
+fn try_provider_secret(input: &str, at: usize, out: &mut String) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if at > 0 && is_word_byte(bytes[at - 1]) {
+        return None;
+    }
+    if starts_with(bytes, at, b"sk-") {
+        let end = run_end(bytes, at + 3, |byte| is_word_byte(byte));
+        return redact_span(end, at + 3, MIN_PROVIDER_SUFFIX, out);
+    }
+    if starts_with(bytes, at, b"ghp_") || starts_with(bytes, at, b"gho_") {
+        let end = run_end(bytes, at + 4, |byte| byte.is_ascii_alphanumeric());
+        return redact_span(end, at + 4, MIN_PROVIDER_SUFFIX, out);
+    }
+    if starts_with(bytes, at, b"xox")
+        && bytes
+            .get(at + 3)
+            .is_some_and(|byte| matches!(byte, b'b' | b'a' | b'p' | b'r' | b's'))
+        && bytes.get(at + 4) == Some(&b'-')
+    {
+        let end = run_end(bytes, at + 5, |byte| byte.is_ascii_alphanumeric() || byte == b'-');
+        return redact_span(end, at + 5, MIN_PROVIDER_SUFFIX, out);
+    }
+    if starts_with(bytes, at, b"AKIA") {
+        let end = run_end(bytes, at + 4, |byte| {
+            byte.is_ascii_uppercase() || byte.is_ascii_digit()
+        });
+        return redact_span(end, at + 4, MIN_AKIA_SUFFIX, out);
+    }
+    None
+}
+
+/// Emits `[REDACTED]` for the span ending at `end` when the suffix
+/// `suffix_start..end` is at least `minimum` chars long; `None` otherwise
+/// (the caller then advances one character and the span stays verbatim).
+fn redact_span(
+    end: usize,
+    suffix_start: usize,
+    minimum: usize,
+    out: &mut String,
+) -> Option<usize> {
+    if end - suffix_start < minimum {
+        return None;
+    }
+    out.push_str(QUERY_REDACTED);
+    Some(end)
+}
+
+/// Bytes that end an unquoted `key=value` value.
+fn is_pair_value_delimiter(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b';' | b',' | b'&' | b'"' | b'\'' | b'(' | b')' | b'{' | b'}'
+        )
+}
+
+/// True when the pair key carries a secret token: `secret`, `token`,
+/// `password` or `apikey`, case-insensitive, underscores ignored (so
+/// `api_key`, `APIKEY` and `client_secret` all match).
+fn key_is_secret_key(key: &str) -> bool {
+    let compact: String = key
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|character| *character != '_')
+        .collect();
+    ["secret", "token", "password", "apikey"]
+        .iter()
+        .any(|token| compact.contains(*token))
+}
+
+/// Redacts a `key=value` pair at `at` when the key carries a secret token:
+/// the key and `=` stay verbatim, the value becomes `[REDACTED]` (a quoted
+/// value keeps its quotes). Std-only single pass.
+fn try_secret_pair(input: &str, at: usize, out: &mut String) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') {
+        return None;
+    }
+    if !bytes
+        .get(at)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        return None;
+    }
+    let key_end = run_end(bytes, at, |byte| {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    });
+    if bytes.get(key_end) != Some(&b'=') {
+        return None;
+    }
+    let key = &input[at..key_end];
+    if !key_is_secret_key(key) {
+        return None;
+    }
+    let value_start = key_end + 1;
+    if value_start >= bytes.len() {
+        return None;
+    }
+    let first = bytes[value_start];
+    if first == b'"' || first == b'\'' {
+        let mut end = value_start + 1;
+        while end < bytes.len() && bytes[end] != first {
+            end += 1;
+        }
+        if end >= bytes.len() || end == value_start + 1 {
+            return None;
+        }
+        out.push_str(&input[at..value_start + 1]);
+        out.push_str(QUERY_REDACTED);
+        out.push(first as char);
+        return Some(end + 1);
+    }
+    let value_end = run_end(bytes, value_start, |byte| !is_pair_value_delimiter(byte));
+    if value_end == value_start {
+        return None;
+    }
+    out.push_str(&input[at..value_start]);
+    out.push_str(QUERY_REDACTED);
+    Some(value_end)
 }
 
 /// Minimal JSON string escaping for the scope and stage text.
