@@ -1278,90 +1278,217 @@ fn the_rotation_boundary_is_exact_at_one_mebibyte() {
     assert_eq!(fresh[1]["seq"], 1);
 }
 
-#[test]
-fn same_second_rotations_take_numeric_suffixes_and_lose_nothing() {
+/// The UTC stamp `YYYYMMDDTHHMMSSZ` of now, computed test-side. The product
+/// keeps its own std-only implementation; duplicating the calendar math here
+/// keeps the probe independent of it (the product's stamp shape is pinned by
+/// `assert_dated_sibling_shape`).
+fn now_utc_stamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the system clock must be past the epoch")
+        .as_secs();
+    let (year, month, day) = test_civil_from_days((secs / 86_400) as i64);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        secs % 86_400 / 3_600,
+        secs % 3_600 / 60,
+        secs % 60
+    )
+}
+
+/// Days since the Unix epoch to a proleptic Gregorian `(year, month, day)`
+/// (Howard Hinnant's `civil_from_days`), the test-side copy of the product's
+/// stamp math.
+fn test_civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u32;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+/// The dated sibling name `<path>.<stamp>.jsonl`, the test-side copy of the
+/// product's sibling naming.
+fn rotated_sibling_path(path: &Path, stamp: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .expect("the ledger path has a file name")
+        .to_string_lossy()
+        .into_owned();
+    let sibling = format!("{name}.{stamp}.jsonl");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(sibling),
+        _ => PathBuf::from(sibling),
+    }
+}
+
+/// The outcome of one same-second probe attempt: the rotation collided with
+/// the pre-created sibling (the assertion-bearing path) or the UTC second
+/// rolled over between pre-creation and rotation (retry).
+enum SameSecondProbe {
+    Collision,
+    Straddle,
+}
+
+/// One attempt of the same-second probe: pre-create an empty sibling at the
+/// current UTC stamp so the rotation's `O_EXCL` reservation is guaranteed to
+/// collide while the second holds, trigger the rotation, and assert the
+/// numeric-suffix behavior and the no-loss invariant. Returns `Straddle`
+/// when the rotation's stamp differs from the pre-computed one (the second
+/// rolled over): the orphan pre-created file is removed and the caller
+/// retries. The scratch directory drops with the helper either way.
+fn run_same_second_probe() -> SameSecondProbe {
     let scratch = Scratch::new("rotate-same-second");
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
     ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
 
-    // First rotation: the plain dated name.
+    // Pre-create an empty sibling at the current UTC stamp: the rotation's
+    // reservation is guaranteed to collide with it while the second holds,
+    // so the numeric suffix kicks in without wall-clock luck.
+    let stamp = now_utc_stamp();
+    let pre_created = rotated_sibling_path(&path, &stamp);
+    fs::write(&pre_created, b"").expect("the pre-created sibling must be writable");
+
+    // Trigger the rotation.
     ledger.record(Query, RO::Ok, "q2", None).unwrap();
+
     let sibs = siblings(&path);
-    assert_eq!(sibs.len(), 1, "the first rotation takes the plain dated name");
-    let first_name = sibs[0]
+    let suffixed: Vec<&PathBuf> = sibs
+        .iter()
+        .filter(|sib| {
+            sib.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".2.jsonl"))
+        })
+        .collect();
+    if suffixed.is_empty() {
+        // Straddle: the rotation's stamp differs from the pre-computed one
+        // (the second rolled over), so it took a plain name and the
+        // pre-created file is an orphan. Remove the orphan explicitly so the
+        // retry starts clean (the scratch drops with the helper regardless).
+        let _ = fs::remove_file(&pre_created);
+        return SameSecondProbe::Straddle;
+    }
+
+    // The rotation landed in the pre-computed second: the collision forced
+    // the numeric suffix instead of overwriting the sibling.
+    assert_eq!(
+        sibs.len(),
+        2,
+        "the pre-created sibling and the rotated sibling must both exist, got {sibs:?}"
+    );
+    let rotated = suffixed[0];
+    let rotated_name = rotated
         .file_name()
         .unwrap()
         .to_string_lossy()
         .into_owned();
+    // Distinct names: one plain (the pre-created one), one suffixed.
+    let plain: Vec<&PathBuf> = sibs.iter().filter(|sib| *sib != rotated).collect();
+    assert_eq!(
+        plain.len(),
+        1,
+        "exactly one sibling must keep the plain dated name, got {sibs:?}"
+    );
+    let plain_name = plain[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(
+        rotated_name, plain_name,
+        "the siblings must carry distinct names, got {rotated_name} / {plain_name}"
+    );
     assert!(
-        !first_name.contains(".2.jsonl"),
-        "the first same-second rotation must not carry a numeric suffix, got {first_name}"
+        !plain_name.ends_with(".2.jsonl"),
+        "the pre-created sibling keeps the plain dated name, got {plain_name}"
     );
 
-    // Second rotation within the same second: the numeric suffix kicks in
-    // instead of overwriting the first sibling.
-    ledger.record(Query, RO::Ok, "q3", Some(&big_payload())).unwrap();
-    ledger.record(Query, RO::Ok, "q4", None).unwrap();
-    let sibs = siblings(&path);
-    assert_eq!(
-        sibs.len(),
-        2,
-        "the second same-second rotation must take a numeric suffix, got {sibs:?}"
-    );
-    let names: Vec<String> = sibs
-        .iter()
-        .map(|sib| sib.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
-    // Exactly one sibling carries the numeric suffix; the other keeps the
-    // plain dated name. (Sort order is not assumed: `.2.jsonl` sorts before
-    // `.jsonl` because '2' < 'j'.)
-    let suffixed: Vec<&String> = names.iter().filter(|name| name.ends_with(".2.jsonl")).collect();
-    assert_eq!(
-        suffixed.len(),
-        1,
-        "exactly one sibling must carry the numeric suffix 2, got {names:?}"
-    );
-    assert_eq!(
-        names.len() - suffixed.len(),
-        1,
-        "exactly one sibling must keep the plain dated name, got {names:?}"
-    );
-    // Both siblings share the same UTC stamp: the rotations happened in the
-    // same second, so the suffix is what keeps them distinct.
+    // The rotated sibling carries the pre-computed stamp: the collision
+    // happened within the same second, so the suffix is what keeps the two
+    // siblings distinct.
     let stamp_of = |name: &str| {
-        let rest = name.strip_prefix("ledger.jsonl.").expect("sibling prefix");
+        let rest = name
+            .strip_prefix("ledger.jsonl.")
+            .expect("sibling prefix");
         rest[..16].to_owned()
     };
+    let rotated_stamp = stamp_of(&rotated_name);
     assert_eq!(
-        stamp_of(&names[0]),
-        stamp_of(&names[1]),
-        "both rotations must carry the same UTC stamp, got {names:?}"
+        rotated_stamp, stamp,
+        "the rotation must land in the pre-computed second, got {rotated_name} vs {stamp}"
     );
-    // The suffixed stamp is a well-formed UTC stamp, and the plain sibling
-    // keeps the exact dated shape.
-    let stamp = stamp_of(suffixed[0]);
     assert!(
-        stamp[..8].chars().all(|c| c.is_ascii_digit())
-            && &stamp[8..9] == "T"
-            && stamp[9..15].chars().all(|c| c.is_ascii_digit())
-            && stamp.ends_with('Z'),
-        "the suffixed sibling stamp must be YYYYMMDDTHHMMSSZ, got {stamp}"
+        rotated_stamp[..8].chars().all(|c| c.is_ascii_digit())
+            && &rotated_stamp[8..9] == "T"
+            && rotated_stamp[9..15].chars().all(|c| c.is_ascii_digit())
+            && rotated_stamp.ends_with('Z'),
+        "the suffixed sibling stamp must be YYYYMMDDTHHMMSSZ, got {rotated_stamp}"
     );
-    let plain: Vec<&String> = names.iter().filter(|name| !name.ends_with(".2.jsonl")).collect();
-    assert_dated_sibling_shape(Path::new(plain[0]));
 
-    // No record is lost across the two same-second rotations.
-    let mut record_seqs: Vec<u64> = Vec::new();
-    for file in std::iter::once(&path).chain(sibs.iter()) {
-        for line in file_lines(file) {
-            if line["type"] == "record" {
-                record_seqs.push(line["seq"].as_u64().expect("record seq"));
-            }
+    // No record is lost across the collision: q1 (seq 0) is in the rotated
+    // sibling, q2 (seq 1) in the fresh file, and the pre-created empty
+    // sibling holds no records.
+    let rotated_seqs: Vec<u64> = file_lines(rotated)
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .map(|line| line["seq"].as_u64().expect("record seq"))
+        .collect();
+    assert_eq!(
+        rotated_seqs,
+        vec![0],
+        "the rotated sibling must hold the pre-rotation record"
+    );
+    assert_eq!(
+        file_lines(&pre_created).len(),
+        0,
+        "the pre-created sibling must stay empty"
+    );
+    let fresh = file_lines(&path);
+    assert_eq!(
+        fresh.len(),
+        2,
+        "the fresh file must hold the epoch header and the post-rotation record"
+    );
+    assert_eq!(fresh[0]["type"], "epoch");
+    assert_eq!(fresh[1]["type"], "record");
+    assert_eq!(fresh[1]["seq"], 1);
+
+    // The in-memory view is untouched by the rotation.
+    assert_eq!(ledger.records().len(), 2);
+
+    SameSecondProbe::Collision
+}
+
+#[test]
+fn same_second_rotations_take_numeric_suffixes_and_lose_nothing() {
+    // The probe pre-creates a same-second sibling so the rotation's `O_EXCL`
+    // reservation is guaranteed to collide; a UTC-second straddle between
+    // pre-creation and rotation is retried (bounded), never asserted on.
+    // The plain dated name a first rotation takes is pinned by
+    // `rotation_moves_an_oversized_ledger_to_a_dated_sibling_and_starts_a_fresh_file`.
+    for _attempt in 1..=20u32 {
+        if matches!(run_same_second_probe(), SameSecondProbe::Collision) {
+            return;
         }
     }
-    record_seqs.sort_unstable();
-    assert_eq!(record_seqs, vec![0, 1, 2, 3], "rotation must lose no record");
+    panic!(
+        "the same-second probe straddled a UTC second boundary on all 20 attempts; \
+         this is a timing artifact of the probe, not a product failure"
+    );
 }
 
 #[test]
