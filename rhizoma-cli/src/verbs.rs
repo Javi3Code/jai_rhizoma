@@ -40,14 +40,19 @@
 //!   the recorded records, optionally a before/after comparison of two
 //!   versions or epochs with `--compare BEFORE AFTER`), `queries` (the S5
 //!   query-mining readout: mined query rows with outcome, counts and empty
-//!   reason) and `prune` — all read-only views over `read_ledger` except
-//!   `prune`, which strips old raw payloads and tombstones records matching
-//!   the OR-combined S7 filters (`--test`, `--query`, `--before`, preview by
-//!   default, `--yes` applies) through the T1 ledger API — the file is loaded
-//!   on open and the state only changes after the rewrite succeeds — all
-//!   gated by the explicit `--enabled` opt-in approval, with a clean non-zero
-//!   exit for a missing path, a missing or malformed ledger file, a storage
-//!   failure and the unapproved ledger — never a panic.
+//!   reason), `compact` (the S6 per-UTC-day × record-kind aggregation
+//!   archive with the `--keep-days` purge) and `paths` (the S6 read-only
+//!   ledger path / rotation / telemetry-env readout) and `prune` — all
+//!   read-only views over `read_ledger` except `prune`, which strips old raw
+//!   payloads and tombstones records matching the OR-combined S7 filters
+//!   (`--test`, `--query`, `--before`, preview by default, `--yes` applies)
+//!   through the T1 ledger API — the file is loaded on open and the state
+//!   only changes after the rewrite succeeds — and except `compact`, which
+//!   writes only the derived archive (the ledger and its rotation siblings
+//!   are never touched) — all gated by the explicit `--enabled` opt-in
+//!   approval, with a clean non-zero exit for a missing path, a missing or
+//!   malformed ledger file, a storage failure and the unapproved ledger —
+//!   never a panic.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -67,8 +72,12 @@ use rhizoma_domain::{
     RelationalBody, RhizomaSettings, Scope, SemanticBody, SourceRef, SystemClock, TemporalBody,
     TemporalState, Timestamp, WorkingBody, resolve_settings,
 };
+use rhizoma_observability::compact::{
+    compact_days, default_archive_path, purge_compact_archives, write_compact_archive,
+};
 use rhizoma_observability::ledger::{
-    QueryMineOptions, TombstoneFilter, aggregates_over, mine_queries,
+    DEFAULT_MAX_BYTES, LEDGER_SCHEMA_ID, QueryMineOptions, TombstoneFilter, aggregates_over,
+    mine_queries,
 };
 use rhizoma_observability::{
     BenchComparison, BenchTarget, EpochAggregate, EpochBenchmark, LEDGER_DISCLOSURE,
@@ -4018,9 +4027,222 @@ fn usage_queries(path: &Path, invocation: &Invocation) -> Result<Value, CliError
     }))
 }
 
+/// The compact aggregation (T3, S6): aggregate the unpruned ledger records
+/// per (UTC day × record kind) — per-day record counts, per-outcome counts,
+/// empty (abstain) and degraded rates and the nearest-rank p50/p95 of
+/// `total_ms` — and archive them as one JSON document at `--out` or the
+/// default `<ledger-dir>/<ledger-stem>.compact-<YYYYMMDDTHHMMSSZ>.json`.
+/// Pruned (tombstoned) records are excluded through `unpruned_records()`;
+/// a malformed ledger is a loud refusal before any archive is written.
+/// `--keep-days N` purges compact archives older than N days — derived data
+/// only: the ledger itself and its rotation siblings are never touched.
+fn usage_compact(path: &Path, invocation: &Invocation) -> Result<Value, CliError> {
+    // Validate every option before any write: a bad --keep-days or --out
+    // refuses without touching the disk.
+    let keep_days = invocation.bounded_int("keep-days", 0, i64::MAX)?;
+    let out_override = match invocation.value("out") {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage("--out must be a non-empty path"));
+            }
+            Some(expand_tilde(trimmed))
+        }
+    };
+    require_ledger_file(path)?;
+    // Read first: a malformed ledger refuses before anything is written.
+    let snapshot = read_ledger(path).map_err(runtime)?;
+    let now_ms = rhizoma_observability::compact::now_ms();
+    let out = match out_override {
+        None => default_archive_path(path, now_ms),
+        Some(out) => out,
+    };
+    write_compact_archive(&snapshot, path, &out).map_err(runtime)?;
+    let purged = match keep_days {
+        Some(keep_days) => purge_compact_archives(path, keep_days, now_ms).map_err(runtime)?,
+        None => Vec::new(),
+    };
+    let days = compact_days(&snapshot);
+    let records: u64 = days.iter().map(|day| day.records()).sum();
+    Ok(json!({
+        "command": "usage",
+        "operation": "compact",
+        "schema": snapshot.schema(),
+        "path": path.display().to_string(),
+        "archive": out.display().to_string(),
+        "days": days.len(),
+        "records": records,
+        "keep_days": keep_days,
+        "purged": purged
+            .iter()
+            .map(|purged| purged.display().to_string())
+            .collect::<Vec<_>>(),
+        "disclosure": LEDGER_DISCLOSURE,
+    }))
+}
+
+/// The telemetry environment contract strings (the retired Python tool's
+/// contract, carried verbatim): `NAN_TELEMETRY_MODE` tags records as test and
+/// `NAN_TELEMETRY_SAMPLE` keeps a deterministic share of events. Read here
+/// for the readout only — the emission side lives in the retrieval telemetry.
+const NAN_TELEMETRY_MODE_ENV: &str = "NAN_TELEMETRY_MODE";
+const NAN_TELEMETRY_SAMPLE_ENV: &str = "NAN_TELEMETRY_SAMPLE";
+
+/// The raw `NAN_TELEMETRY_MODE` value and its effective test-mode reading
+/// (trimmed, case-insensitive `test`; unset means off), mirroring the
+/// emission-side rule.
+fn telemetry_mode_env() -> (Option<String>, bool) {
+    match std::env::var(NAN_TELEMETRY_MODE_ENV) {
+        Ok(raw) => {
+            let test_mode = raw.trim().to_ascii_lowercase() == "test";
+            (Some(raw), test_mode)
+        }
+        Err(_) => (None, false),
+    }
+}
+
+/// The raw `NAN_TELEMETRY_SAMPLE` value and its effective sample rate:
+/// unset, blank, invalid or out-of-range means 1.0 (keep every event),
+/// exactly the emission-side `_sample_rate` rule.
+fn telemetry_sample_env() -> (Option<String>, f64) {
+    match std::env::var(NAN_TELEMETRY_SAMPLE_ENV) {
+        Ok(raw) => {
+            let rate = raw.trim().parse::<f64>().unwrap_or(1.0);
+            let rate = if !rate.is_finite() || rate < 0.0 || rate > 1.0 {
+                1.0
+            } else {
+                rate
+            };
+            (Some(raw), rate)
+        }
+        Err(_) => (None, 1.0),
+    }
+}
+
+/// Whether `stamp` is a `YYYYMMDDTHHMMSSZ` UTC stamp (16 characters).
+fn is_utc_stamp(stamp: &str) -> bool {
+    let bytes = stamp.as_bytes();
+    bytes.len() == 16
+        && bytes[8] == b'T'
+        && bytes[15] == b'Z'
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            0..=7 | 9..=14 => byte.is_ascii_digit(),
+            _ => true,
+        })
+}
+
+/// The dated rotation siblings of the ledger (`<stem>.<stamp>.jsonl` and
+/// `<stem>.<stamp>.<n>.jsonl`), newest first, each with its file name, stamp
+/// and size. Read-only: compact archives (`.json`), the ledger itself and
+/// every other file never match.
+fn rotation_siblings(ledger_path: &Path) -> Vec<Value> {
+    let Some(dir) = ledger_path.parent() else {
+        return Vec::new();
+    };
+    let Some(stem) = ledger_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let prefix = format!("{stem}.");
+    let mut siblings: Vec<(String, String, u32, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        let Some(rest) = rest.strip_suffix(".jsonl") else {
+            continue;
+        };
+        let (stamp, suffix) = match rest.split_once('.') {
+            Some((stamp, suffix)) => (stamp, suffix.parse::<u32>().ok()),
+            None => (rest, None),
+        };
+        if !is_utc_stamp(stamp) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let stamp = stamp.to_owned();
+        siblings.push((name, stamp, suffix.unwrap_or(1), metadata.len()));
+    }
+    siblings.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| right.2.cmp(&left.2)));
+    siblings
+        .into_iter()
+        .map(|(name, stamp, _suffix, size)| {
+            json!({
+                "file": name,
+                "stamp": stamp,
+                "size_bytes": size,
+            })
+        })
+        .collect()
+}
+
+/// The ledger path readout (T3, S6): resolve the ledger path exactly like
+/// every other usage verb and report, read-only, the active path, whether it
+/// exists, its size, the rotation bound (`DEFAULT_MAX_BYTES`), the dated
+/// rotation siblings newest first, the effective `NAN_TELEMETRY_MODE` /
+/// `NAN_TELEMETRY_SAMPLE` values and the unpruned record count. Never
+/// writes: a missing ledger reports `exists: false` rather than refusing.
+fn usage_paths(path: &Path) -> Result<Value, CliError> {
+    let exists = path.is_file();
+    let size_bytes = if exists {
+        fs::metadata(path).map_err(runtime)?.len()
+    } else {
+        0
+    };
+    // A missing ledger reads as an empty snapshot; a malformed one is a loud
+    // refusal like every other readout.
+    let records = if exists {
+        read_ledger(path).map_err(runtime)?.unpruned_records().len() as u64
+    } else {
+        0
+    };
+    let (mode_raw, test_mode) = telemetry_mode_env();
+    let (sample_raw, sample_rate) = telemetry_sample_env();
+    Ok(json!({
+        "command": "usage",
+        "operation": "paths",
+        "schema": LEDGER_SCHEMA_ID,
+        "path": path.display().to_string(),
+        "exists": exists,
+        "size_bytes": size_bytes,
+        "max_bytes": DEFAULT_MAX_BYTES,
+        "rotation": {
+            "siblings": rotation_siblings(path),
+        },
+        "telemetry_env": {
+            "mode": {
+                "env": NAN_TELEMETRY_MODE_ENV,
+                "raw": mode_raw,
+                "test_mode": test_mode,
+            },
+            "sample": {
+                "env": NAN_TELEMETRY_SAMPLE_ENV,
+                "raw": sample_raw,
+                "rate": sample_rate,
+            },
+        },
+        "records": records,
+        "disclosure": LEDGER_DISCLOSURE,
+    }))
+}
+
 fn cmd_usage(invocation: &Invocation) -> Result<Outcome, CliError> {
     let operation = invocation.operation().ok_or_else(|| {
-        CliError::usage("usage requires an operation: report | epochs | bench | prune | queries")
+        CliError::usage(
+            "usage requires an operation: report | epochs | bench | prune | queries | compact | paths",
+        )
     })?;
     let path = usage_ledger_path(invocation, operation)?;
     let config = usage_ledger_config(invocation, &path)?;
@@ -4030,6 +4252,8 @@ fn cmd_usage(invocation: &Invocation) -> Result<Outcome, CliError> {
         "bench" => usage_bench(&path, invocation)?,
         "prune" => usage_prune(&config, &path, invocation)?,
         "queries" => usage_queries(&path, invocation)?,
+        "compact" => usage_compact(&path, invocation)?,
+        "paths" => usage_paths(&path)?,
         other => {
             return Err(CliError::usage(format!(
                 "unknown usage operation {other:?}"

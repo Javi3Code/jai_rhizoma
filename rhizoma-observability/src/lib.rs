@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bench;
+pub mod compact;
 pub mod config;
 pub mod doctor;
 pub mod event;
@@ -21,6 +22,10 @@ pub use bench::{
     BenchComparison, BenchDelta, BenchGroup, BenchGroupKind, BenchTarget, CountDelta,
     EpochBenchmark, LatencySummary, StageLatencyDelta, VersionBenchmark, bench_target,
     benchmark_epochs, benchmark_versions, compare_bench_groups, resolve_bench_target,
+};
+pub use compact::{
+    COMPACT_SCHEMA_ID, CompactDay, compact_days, default_archive_path, now_ms, purge_compact_archives,
+    write_compact_archive,
 };
 pub use config::{
     DEFAULT_MAX_FIELD_BYTES, DEFAULT_MAX_MESSAGE_BYTES, MAX_BOUND_BYTES, ObservabilityConfig,
