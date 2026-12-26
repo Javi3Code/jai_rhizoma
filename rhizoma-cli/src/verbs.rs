@@ -3439,11 +3439,15 @@ fn usage_ledger_path(invocation: &Invocation, operation: &str) -> Result<PathBuf
     Ok(expand_tilde(trimmed))
 }
 
-/// The ledger config for this invocation: enabled only when the caller asked
-/// for it (`--enabled`), and refused loudly — with the T1 typed error — while
-/// it was not.
+/// The ledger config for this invocation: enabled when the host configuration
+/// approves the opt-in — the resolved `ledger*` settings keys with the
+/// `RHIZOMA_LEDGER_*` environment heads on top, the same resolution as the
+/// search/context path — OR the caller passes `--enabled` as an additional
+/// approval; refused loudly — with the T1 typed error — while neither does.
 fn usage_ledger_config(invocation: &Invocation, path: &Path) -> Result<LedgerConfig, CliError> {
-    let config = LedgerConfig::new(path.to_path_buf()).with_enabled(invocation.flag("enabled"));
+    let host = usage_ledger_settings()?;
+    let enabled = host.enabled || invocation.flag("enabled");
+    let config = LedgerConfig::new(path.to_path_buf()).with_enabled(enabled);
     config.require_enabled().map_err(runtime)?;
     config.validate().map_err(runtime)?;
     Ok(config)
