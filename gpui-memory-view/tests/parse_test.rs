@@ -110,8 +110,11 @@ fn load_error_displays_the_reason() {
 /// exit 2 — never a silent precedence); either alone, or neither, is fine.
 #[test]
 fn validate_source_flags_rejects_url_and_fixture_together() {
-    let err = validate_source_flags(Some("http://127.0.0.1:1/api/export/view"), Some("graph.json"))
-        .expect_err("both sources named is a usage error");
+    let err = validate_source_flags(
+        Some("http://127.0.0.1:1/api/export/view"),
+        Some("graph.json"),
+    )
+    .expect_err("both sources named is a usage error");
     assert!(
         err.message.contains("mutually exclusive"),
         "unexpected message: {err}"
@@ -144,6 +147,46 @@ fn is_loopback_url_pins_the_documented_endpoints() {
         "http:///x",
         "not a url",
         "",
+    ] {
+        assert!(!is_loopback_url(url), "expected non-loopback: {url}");
+    }
+}
+/// P8: strict loopback parse — a hostname that merely starts with `127.`
+/// (a lookalike such as `127.0.0.1.evil.com`) is not loopback.
+#[test]
+fn is_loopback_url_rejects_hostname_lookalikes() {
+    for url in [
+        "http://127.0.0.1.evil.com/x",
+        "http://127.0.0.1.evil.com:8080/api/export/view",
+        "http://127.11.0.1.example.org/",
+        "http://user:pass@127.0.0.1.evil.com/",
+    ] {
+        assert!(!is_loopback_url(url), "expected non-loopback: {url}");
+    }
+}
+
+/// P8 preserve: the strict parse keeps every documented loopback form
+/// (`localhost` case-insensitive, IPv4 127.0.0.0/8, IPv6 `::1`) and the
+/// authority parsing rules (userinfo, port, bracketed literals).
+#[test]
+fn is_loopback_url_strict_parse_keeps_documented_loopback_forms() {
+    for url in [
+        "http://127.0.0.1:8080/x",
+        "http://127.255.255.255/x",
+        "http://127.1.2.3/x",
+        "http://localhost/x",
+        "http://LOCALHOST:80/x",
+        "http://[::1]:80/x",
+        "http://[0:0:0:0:0:0:0:1]/x",
+        "http://user:pass@127.0.0.1/x",
+    ] {
+        assert!(is_loopback_url(url), "expected loopback: {url}");
+    }
+    for url in [
+        "http://127.0.0.1.evil.com/x",
+        "http://0.0.0.0/x",
+        "http://[::ffff:127.0.0.1]/x",
+        "http://127.0.0.1./x",
     ] {
         assert!(!is_loopback_url(url), "expected non-loopback: {url}");
     }

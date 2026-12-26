@@ -22,7 +22,7 @@
 //!
 //! Interactions (GPUI-NOTES §5): click-select (hit radius `r + 12`),
 //! drag-pan, wheel-zoom about the cursor clamped to 0.6×–2.4×, hover halo
-//! + tooltip, filter rail (layers, kinds, states, salience minimum),
+//! and tooltip, filter rail (layers, kinds, states, salience minimum),
 //! case-insensitive search with Enter-to-focus, inspector with incident
 //! edge navigation, timeline strip, layout/theme switchers, compact rail
 //! toggle, arrow-key node cycling on the focused canvas, and the
@@ -38,7 +38,9 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
-use crate::layout::{self, Band, KindBand, LayoutMode, Point as LayoutPoint, Viewport};
+use crate::layout::{
+    self, Band, KindBand, LayoutCache, LayoutMode, Point as LayoutPoint, Viewport,
+};
 use crate::model::{Kind, Layer, MemoryGraphModel, Node, State};
 use crate::state::{DisplayState, ViewSession};
 use crate::theme::{self, Palette};
@@ -103,13 +105,14 @@ fn to_screen(
 }
 
 /// Everything the paint layer and hit-testing need for one frame.
-struct ScreenGeometry {
+struct ScreenGeometry<'a> {
     /// Node centres, canvas-local.
     positions: HashMap<String, Point<Pixels>>,
     /// Node radii in screen px.
     radii: HashMap<String, f32>,
-    /// Design-space positions (for edge control points).
-    design: HashMap<String, LayoutPoint>,
+    /// Design-space positions (for edge control points), borrowed from the
+    /// layout cache.
+    design: &'a HashMap<String, LayoutPoint>,
     transform: layout::Transform,
     camera: Camera,
     viewport: Viewport,
@@ -117,14 +120,15 @@ struct ScreenGeometry {
     inset_scale: f32,
 }
 
-fn screen_geometry(
+fn screen_geometry<'a>(
+    cache: &'a mut LayoutCache,
     model: &MemoryGraphModel,
     mode: LayoutMode,
     viewport: Viewport,
     camera: Camera,
-) -> ScreenGeometry {
+) -> ScreenGeometry<'a> {
     let transform = layout::fit_transform(mode, viewport);
-    let design = layout::layout_design(model, mode);
+    let design = cache.design(model, mode);
     let mut positions = HashMap::with_capacity(design.len());
     let mut radii = HashMap::with_capacity(design.len());
     for node in model.nodes() {
@@ -167,8 +171,20 @@ fn circle_path(center: Point<Pixels>, radius: f32) -> PathBuilder {
     let r = px(radius);
     let mut pb = PathBuilder::fill();
     pb.move_to(point(center.x + r, center.y));
-    pb.arc_to(point(r, r), px(0.0), false, true, point(center.x - r, center.y));
-    pb.arc_to(point(r, r), px(0.0), false, true, point(center.x + r, center.y));
+    pb.arc_to(
+        point(r, r),
+        px(0.0),
+        false,
+        true,
+        point(center.x - r, center.y),
+    );
+    pb.arc_to(
+        point(r, r),
+        px(0.0),
+        false,
+        true,
+        point(center.x + r, center.y),
+    );
     pb
 }
 
@@ -176,8 +192,20 @@ fn circle_path(center: Point<Pixels>, radius: f32) -> PathBuilder {
 fn circle_into(pb: &mut PathBuilder, center: Point<Pixels>, radius: f32) {
     let r = px(radius);
     pb.move_to(point(center.x + r, center.y));
-    pb.arc_to(point(r, r), px(0.0), false, true, point(center.x - r, center.y));
-    pb.arc_to(point(r, r), px(0.0), false, true, point(center.x + r, center.y));
+    pb.arc_to(
+        point(r, r),
+        px(0.0),
+        false,
+        true,
+        point(center.x - r, center.y),
+    );
+    pb.arc_to(
+        point(r, r),
+        px(0.0),
+        false,
+        true,
+        point(center.x + r, center.y),
+    );
 }
 
 /// Shape one line of canvas text with the window text system.
@@ -203,23 +231,11 @@ fn paint_line(
     window: &mut Window,
     app: &mut App,
 ) {
-    let _ = line.paint(
-        origin,
-        px(size * 1.35),
-        TextAlign::Left,
-        None,
-        window,
-        app,
-    );
+    let _ = line.paint(origin, px(size * 1.35), TextAlign::Left, None, window, app);
 }
 
 /// A rounded panel quad (tooltip / callout / halo backdrop).
-fn panel_quad(
-    bounds: Bounds<Pixels>,
-    radius: f32,
-    fill: Hsla,
-    border: Hsla,
-) -> PaintQuad {
+fn panel_quad(bounds: Bounds<Pixels>, radius: f32, fill: Hsla, border: Hsla) -> PaintQuad {
     quad(
         bounds,
         Corners::all(px(radius)),
@@ -238,6 +254,7 @@ fn panel_quad(
 fn draw_graph(
     window: &mut Window,
     app: &mut App,
+    cache: &mut LayoutCache,
     model: &MemoryGraphModel,
     visible_nodes: &[&Node],
     visible_edges: &[&crate::model::Edge],
@@ -249,7 +266,7 @@ fn draw_graph(
     palette: Palette,
     origin: Point<Pixels>,
 ) {
-    let mut geom = screen_geometry(model, mode, viewport, camera);
+    let mut geom = screen_geometry(cache, model, mode, viewport, camera);
     for p in geom.positions.values_mut() {
         *p = point(p.x + origin.x, p.y + origin.y);
     }
@@ -258,7 +275,10 @@ fn draw_graph(
     window.paint_quad(fill(
         Bounds::from_corners(
             point(px(0.0) + origin.x, px(0.0) + origin.y),
-            point(px(viewport.width) + origin.x, px(viewport.height) + origin.y),
+            point(
+                px(viewport.width) + origin.x,
+                px(viewport.height) + origin.y,
+            ),
         ),
         col(palette.background, 1.0),
     ));
@@ -284,7 +304,11 @@ fn draw_graph(
                     x, y, w, h, radius, ..
                 }) = layout::layer_band(mode, layer)
                 {
-                    let alpha = if visible_layers.contains(&layer) { 0.35 } else { 0.12 };
+                    let alpha = if visible_layers.contains(&layer) {
+                        0.35
+                    } else {
+                        0.12
+                    };
                     let band_quad = quad(
                         Bounds::from_corners(
                             point(px(x) + origin.x, px(y) + origin.y),
@@ -306,7 +330,11 @@ fn draw_graph(
                     x, y, w, h, radius, ..
                 }) = layout::kind_band(mode, kind)
                 {
-                    let alpha = if visible_kinds.contains(&kind) { 0.9 } else { 0.3 };
+                    let alpha = if visible_kinds.contains(&kind) {
+                        0.9
+                    } else {
+                        0.3
+                    };
                     let band_quad = quad(
                         Bounds::from_corners(
                             point(px(x) + origin.x, px(y) + origin.y),
@@ -381,11 +409,7 @@ fn draw_graph(
                 None,
             )
         } else if open {
-            (
-                palette.edge_open_stroke(),
-                palette.edge_width_open(),
-                None,
-            )
+            (palette.edge_open_stroke(), palette.edge_width_open(), None)
         } else {
             (
                 palette.edge_closed_stroke(),
@@ -441,19 +465,37 @@ fn draw_graph(
             let label = if open {
                 format!("{} · vigente", edge.rel)
             } else {
-                format!("{} · cerrada {}", edge.rel, edge.invalid_at.as_deref().unwrap_or("?"))
+                format!(
+                    "{} · cerrada {}",
+                    edge.rel,
+                    edge.invalid_at.as_deref().unwrap_or("?")
+                )
             };
             let line = shape(window, &label, 9.0, col(palette.ink2, 1.0));
             let w = f32::from(line.width()) + 8.0;
             let h = 14.0;
             let halo = Bounds::from_corners(
-                point(px(f32::from(ctrl.x) - w / 2.0) + origin.x, px(f32::from(ctrl.y) - h / 2.0) + origin.y),
-                point(px(f32::from(ctrl.x) + w / 2.0) + origin.x, px(f32::from(ctrl.y) + h / 2.0) + origin.y),
+                point(
+                    px(f32::from(ctrl.x) - w / 2.0) + origin.x,
+                    px(f32::from(ctrl.y) - h / 2.0) + origin.y,
+                ),
+                point(
+                    px(f32::from(ctrl.x) + w / 2.0) + origin.x,
+                    px(f32::from(ctrl.y) + h / 2.0) + origin.y,
+                ),
             );
-            window.paint_quad(panel_quad(halo, 4.0, col(palette.background, 0.92), col(palette.line, 0.6)));
+            window.paint_quad(panel_quad(
+                halo,
+                4.0,
+                col(palette.background, 0.92),
+                col(palette.line, 0.6),
+            ));
             paint_line(
                 &line,
-                point(px(f32::from(ctrl.x) - w / 2.0 + 4.0) + origin.x, px(f32::from(ctrl.y) - h / 2.0 + 1.0) + origin.y),
+                point(
+                    px(f32::from(ctrl.x) - w / 2.0 + 4.0) + origin.x,
+                    px(f32::from(ctrl.y) - h / 2.0 + 1.0) + origin.y,
+                ),
                 9.0,
                 window,
                 app,
@@ -586,7 +628,12 @@ fn draw_graph(
                     point(px(x) + origin.x, px(y) + origin.y),
                     point(px(x + w) + origin.x, px(y + h) + origin.y),
                 );
-                window.paint_quad(panel_quad(panel, 6.0, col(palette.panel, 0.95), col(palette.accent, 0.8)));
+                window.paint_quad(panel_quad(
+                    panel,
+                    6.0,
+                    col(palette.panel, 0.95),
+                    col(palette.accent, 0.8),
+                ));
                 paint_line(
                     &line,
                     point(px(x + 8.0) + origin.x, px(y + 4.0) + origin.y),
@@ -644,10 +691,39 @@ fn draw_graph(
                     point(px(x) + origin.x, px(y) + origin.y),
                     point(px(x + w) + origin.x, px(y + h) + origin.y),
                 );
-                window.paint_quad(panel_quad(panel, 8.0, col(palette.panel, 0.95), col(palette.line, 1.0)));
-                paint_line(&l1, point(px(x + 8.0) + origin.x, px(y + 6.0) + origin.y), 10.5, window, app);
-                paint_line(&l2, point(px(x + 8.0) + origin.x, px(y + 6.0 + TOOLTIP_LINE) + origin.y), 9.0, window, app);
-                paint_line(&l3, point(px(x + 8.0) + origin.x, px(y + 6.0 + TOOLTIP_LINE * 2.0) + origin.y), 9.0, window, app);
+                window.paint_quad(panel_quad(
+                    panel,
+                    8.0,
+                    col(palette.panel, 0.95),
+                    col(palette.line, 1.0),
+                ));
+                paint_line(
+                    &l1,
+                    point(px(x + 8.0) + origin.x, px(y + 6.0) + origin.y),
+                    10.5,
+                    window,
+                    app,
+                );
+                paint_line(
+                    &l2,
+                    point(
+                        px(x + 8.0) + origin.x,
+                        px(y + 6.0 + TOOLTIP_LINE) + origin.y,
+                    ),
+                    9.0,
+                    window,
+                    app,
+                );
+                paint_line(
+                    &l3,
+                    point(
+                        px(x + 8.0) + origin.x,
+                        px(y + 6.0 + TOOLTIP_LINE * 2.0) + origin.y,
+                    ),
+                    9.0,
+                    window,
+                    app,
+                );
             }
         }
     }
@@ -670,6 +746,10 @@ pub struct MemoryView {
     search_active: bool,
     /// Whether the canvas was clicked last (arrow keys cycle selection).
     canvas_active: bool,
+    /// Deterministic layout cache: design-space positions are computed
+    /// once per `(corpus identity, layout)` and reused while the corpus is
+    /// unchanged (P11).
+    layout_cache: Rc<RefCell<LayoutCache>>,
     /// Kept alive for as long as the view lives.
     _keystrokes: Option<Subscription>,
 }
@@ -690,6 +770,7 @@ impl MemoryView {
             search_focus,
             search_active: false,
             canvas_active: false,
+            layout_cache: Rc::new(RefCell::new(LayoutCache::new())),
             _keystrokes: None,
         };
         this._keystrokes = Some(cx.observe_keystrokes(|this, event, _window, cx| {
@@ -794,7 +875,14 @@ impl MemoryView {
         let bounds = self.bounds_cell.borrow();
         let bounds = bounds.as_ref()?;
         let viewport = Self::viewport_from_bounds(*bounds);
-        let geom = screen_geometry(self.session.model(), self.session.layout_mode(), viewport, self.camera);
+        let mut cache = self.layout_cache.borrow_mut();
+        let geom = screen_geometry(
+            &mut cache,
+            self.session.model(),
+            self.session.layout_mode(),
+            viewport,
+            self.camera,
+        );
         let mut best: Option<(String, f32)> = None;
         for node in self.session.visible_nodes() {
             let Some(&p) = geom.positions.get(&node.id) else {
@@ -880,7 +968,8 @@ impl MemoryView {
         // + pan = vc  ⇒  pan = −(base − vc)·zoom.
         if let Some(bounds) = *self.bounds_cell.borrow() {
             let viewport = Self::viewport_from_bounds(bounds);
-            let design = layout::layout_design(self.session.model(), self.session.layout_mode());
+            let mut cache = self.layout_cache.borrow_mut();
+            let design = cache.design(self.session.model(), self.session.layout_mode());
             if let Some(&p) = design.get(&best_id) {
                 let t = layout::fit_transform(self.session.layout_mode(), viewport);
                 let base = t.apply(p);
@@ -924,6 +1013,7 @@ impl Render for MemoryView {
         let mode = self.session.layout_mode();
         let camera = self.camera;
         let bounds_cell = self.bounds_cell.clone();
+        let layout_cache = self.layout_cache.clone();
         let search_focus = self.search_focus.clone();
         let compact = self.compact;
         let counts = self.session.model().status_counts();
@@ -951,9 +1041,11 @@ impl Render for MemoryView {
                 let viewport = Self::viewport_from_bounds(bounds);
                 let visible_nodes = session_snapshot.visible_nodes();
                 let visible_edges = session_snapshot.visible_edges();
+                let mut cache = layout_cache.borrow_mut();
                 draw_graph(
                     window,
                     app,
+                    &mut cache,
                     session_snapshot.model(),
                     &visible_nodes,
                     &visible_edges,
@@ -1012,15 +1104,9 @@ impl Render for MemoryView {
                                     .rounded_full()
                                     .bg(col(palette.panel2, 1.0))
                             }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(col(palette.muted, 1.0))
-                                    .child(format!(
-                                        "{} memorias · {} relaciones",
-                                        counts.nodes, counts.edges
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(col(palette.muted, 1.0)).child(
+                                format!("{} memorias · {} relaciones", counts.nodes, counts.edges),
+                            )),
                     )
                     .into_any_element(),
             ),
@@ -1254,14 +1340,12 @@ impl Render for MemoryView {
                                 col(palette.line, 1.0)
                             })
                             .bg(col(palette.panel2, 1.0))
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, window, cx| {
-                                    this.search_active = true;
-                                    this.canvas_active = false;
-                                    window.focus(&this.search_focus, cx);
-                                    cx.notify();
-                                },
-                            ))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.search_active = true;
+                                this.canvas_active = false;
+                                window.focus(&this.search_focus, cx);
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .text_xs()
@@ -1286,7 +1370,9 @@ impl Render for MemoryView {
                             .text_color(col(palette.ink2, 1.0))
                             .child(format!(
                                 "{} de {} memorias · {} aristas",
-                                visible_counts.nodes, visible_counts.total_nodes, visible_counts.edges
+                                visible_counts.nodes,
+                                visible_counts.total_nodes,
+                                visible_counts.edges
                             )),
                     )
                     .child(
@@ -1397,16 +1483,18 @@ impl Render for MemoryView {
             .child(div().flex_1())
             .child(layout_switcher)
             .child(theme_switcher)
-            .child(chip(
-                "compacta".to_string(),
-                self.compact,
-                palette,
-                cx.listener(|this, _: &ClickEvent, _w, cx| {
-                    this.toggle_compact();
-                    cx.notify();
-                }),
-            )
-            .into_any_element());
+            .child(
+                chip(
+                    "compacta".to_string(),
+                    self.compact,
+                    palette,
+                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                        this.toggle_compact();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+            );
 
         let mode_label = match mode {
             LayoutMode::LayerColumns => "columnas por capa",
@@ -1442,47 +1530,47 @@ impl Render for MemoryView {
             );
 
         // --- timeline strip (GPUI-NOTES §5) --------------------------------
-        let timeline_strip = div()
-            .flex()
-            .items_end()
-            .gap_1()
-            .px_3()
-            .py_1()
-            .h(px(TIMELINE_HEIGHT))
-            .bg(col(palette.panel, 0.95))
-            .border_t_1()
-            .border_color(col(palette.line, 1.0))
-            .children(timeline.months.iter().map(|cell| {
-                let max = timeline.months.iter().map(|c| c.count).max().unwrap_or(1).max(1);
-                let bar_h = (cell.count as f32 / max as f32) * 24.0;
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
-                    .flex_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(bar_h.max(1.0)))
-                            .rounded_sm()
-                            .bg(if cell.closed {
+        let timeline_strip =
+            div()
+                .flex()
+                .items_end()
+                .gap_1()
+                .px_3()
+                .py_1()
+                .h(px(TIMELINE_HEIGHT))
+                .bg(col(palette.panel, 0.95))
+                .border_t_1()
+                .border_color(col(palette.line, 1.0))
+                .children(timeline.months.iter().map(|cell| {
+                    let max = timeline
+                        .months
+                        .iter()
+                        .map(|c| c.count)
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                    let bar_h = (cell.count as f32 / max as f32) * 24.0;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .flex_1()
+                        .child(div().w_full().h(px(bar_h.max(1.0))).rounded_sm().bg(
+                            if cell.closed {
                                 col(palette.warn, 0.8)
                             } else {
                                 col(palette.accent, 0.75)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(col(palette.muted, 1.0))
-                            .child(if cell.closed {
+                            },
+                        ))
+                        .child(div().text_xs().text_color(col(palette.muted, 1.0)).child(
+                            if cell.closed {
                                 format!("{} ×", cell.label)
                             } else {
                                 cell.label.clone()
-                            }),
-                    )
-            }));
+                            },
+                        ))
+                }));
 
         div()
             .id("rhizoma-view")
@@ -1496,69 +1584,70 @@ impl Render for MemoryView {
                     .flex_1()
                     .flex()
                     .overflow_hidden()
-                    .children(rail.into_iter())
+                    .children(rail)
                     .child(
                         div()
                             .id("rhizoma-view-canvas")
                             .flex_1()
                             .relative()
                             .overflow_hidden()
-                            .on_click(cx.listener(
-                                |this, event: &ClickEvent, _window, cx| {
-                                    // A drag that moved is a pan, not a selection.
-                                    if this.drag_moved > CLICK_SLOP {
-                                        return;
-                                    }
-                                    this.canvas_active = true;
-                                    this.search_active = false;
-                                    let position = match event {
-                                        ClickEvent::Mouse(mouse) => mouse.down.position,
-                                        _ => return,
-                                    };
-                                    let Some(bounds) = *this.bounds_cell.borrow() else {
-                                        return;
-                                    };
-                                    let local = point(
-                                        position.x - bounds.origin.x,
-                                        position.y - bounds.origin.y,
-                                    );
-                                    let next = this.hit_test(local);
-                                    if this.session.select(next) {
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                            .on_scroll(cx.listener(
-                                |this, event: &ScrollEvent, _window, cx| {
-                                    let dy = match event.delta {
-                                        ScrollDelta::Pixels(p) => f32::from(p.y),
-                                        ScrollDelta::Lines(p) => p.y,
-                                    };
-                                    if dy == 0.0 {
-                                        return;
-                                    }
-                                    let factor = if dy < 0.0 { 1.1 } else { 1.0 / 1.1 };
-                                    let new_zoom = (this.camera.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
-                                    if (new_zoom - this.camera.zoom).abs() < 1e-6 {
-                                        return;
-                                    }
-                                    let Some(bounds) = *this.bounds_cell.borrow() else {
-                                        return;
-                                    };
-                                    // Keep the layout point under the cursor fixed.
-                                    let viewport = Self::viewport_from_bounds(bounds);
-                                    let local_x = f32::from(event.position.x) - f32::from(bounds.origin.x);
-                                    let local_y = f32::from(event.position.y) - f32::from(bounds.origin.y);
-                                    let vcx = viewport.width / 2.0;
-                                    let vcy = viewport.height / 2.0;
-                                    let base_x = (local_x - vcx - this.camera.pan_x) / this.camera.zoom + vcx;
-                                    let base_y = (local_y - vcy - this.camera.pan_y) / this.camera.zoom + vcy;
-                                    this.camera.pan_x = local_x - vcx - (base_x - vcx) * new_zoom;
-                                    this.camera.pan_y = local_y - vcy - (base_y - vcy) * new_zoom;
-                                    this.camera.zoom = new_zoom;
+                            .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
+                                // A drag that moved is a pan, not a selection.
+                                if this.drag_moved > CLICK_SLOP {
+                                    return;
+                                }
+                                this.canvas_active = true;
+                                this.search_active = false;
+                                let position = match event {
+                                    ClickEvent::Mouse(mouse) => mouse.down.position,
+                                    _ => return,
+                                };
+                                let Some(bounds) = *this.bounds_cell.borrow() else {
+                                    return;
+                                };
+                                let local = point(
+                                    position.x - bounds.origin.x,
+                                    position.y - bounds.origin.y,
+                                );
+                                let next = this.hit_test(local);
+                                if this.session.select(next) {
                                     cx.notify();
-                                },
-                            ))
+                                }
+                            }))
+                            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                                let dy = match event.delta {
+                                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                                    ScrollDelta::Lines(p) => p.y,
+                                };
+                                if dy == 0.0 {
+                                    return;
+                                }
+                                let factor = if dy < 0.0 { 1.1 } else { 1.0 / 1.1 };
+                                let new_zoom =
+                                    (this.camera.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+                                if (new_zoom - this.camera.zoom).abs() < 1e-6 {
+                                    return;
+                                }
+                                let Some(bounds) = *this.bounds_cell.borrow() else {
+                                    return;
+                                };
+                                // Keep the layout point under the cursor fixed.
+                                let viewport = Self::viewport_from_bounds(bounds);
+                                let local_x =
+                                    f32::from(event.position.x) - f32::from(bounds.origin.x);
+                                let local_y =
+                                    f32::from(event.position.y) - f32::from(bounds.origin.y);
+                                let vcx = viewport.width / 2.0;
+                                let vcy = viewport.height / 2.0;
+                                let base_x =
+                                    (local_x - vcx - this.camera.pan_x) / this.camera.zoom + vcx;
+                                let base_y =
+                                    (local_y - vcy - this.camera.pan_y) / this.camera.zoom + vcy;
+                                this.camera.pan_x = local_x - vcx - (base_x - vcx) * new_zoom;
+                                this.camera.pan_y = local_y - vcy - (base_y - vcy) * new_zoom;
+                                this.camera.zoom = new_zoom;
+                                cx.notify();
+                            }))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, _window, _cx| {
@@ -1566,31 +1655,35 @@ impl Render for MemoryView {
                                     this.drag_moved = 0.0;
                                 }),
                             )
-                            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-                                if event.pressed_button == Some(MouseButton::Left) {
-                                    if let Some(last) = this.drag_last {
-                                        let dx = f32::from(event.position.x) - f32::from(last.x);
-                                        let dy = f32::from(event.position.y) - f32::from(last.y);
-                                        this.drag_moved += (dx * dx + dy * dy).sqrt();
-                                        this.camera.pan_x += dx;
-                                        this.camera.pan_y += dy;
-                                        this.drag_last = Some(event.position);
-                                        cx.notify();
+                            .on_mouse_move(cx.listener(
+                                |this, event: &MouseMoveEvent, _window, cx| {
+                                    if event.pressed_button == Some(MouseButton::Left) {
+                                        if let Some(last) = this.drag_last {
+                                            let dx =
+                                                f32::from(event.position.x) - f32::from(last.x);
+                                            let dy =
+                                                f32::from(event.position.y) - f32::from(last.y);
+                                            this.drag_moved += (dx * dx + dy * dy).sqrt();
+                                            this.camera.pan_x += dx;
+                                            this.camera.pan_y += dy;
+                                            this.drag_last = Some(event.position);
+                                            cx.notify();
+                                        }
+                                    } else {
+                                        let Some(bounds) = *this.bounds_cell.borrow() else {
+                                            return;
+                                        };
+                                        let local = point(
+                                            event.position.x - bounds.origin.x,
+                                            event.position.y - bounds.origin.y,
+                                        );
+                                        let next = this.hit_test(local);
+                                        if this.session.hover(next) {
+                                            cx.notify();
+                                        }
                                     }
-                                } else {
-                                    let Some(bounds) = *this.bounds_cell.borrow() else {
-                                        return;
-                                    };
-                                    let local = point(
-                                        event.position.x - bounds.origin.x,
-                                        event.position.y - bounds.origin.y,
-                                    );
-                                    let next = this.hit_test(local);
-                                    if this.session.hover(next) {
-                                        cx.notify();
-                                    }
-                                }
-                            }))
+                                },
+                            ))
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, _event: &MouseUpEvent, _window, _cx| {
@@ -1598,7 +1691,7 @@ impl Render for MemoryView {
                                 }),
                             )
                             .child(canvas_el)
-                            .children(overlay.into_iter()),
+                            .children(overlay),
                     )
                     .child(inspector),
             )
@@ -1834,7 +1927,10 @@ fn inspector_panel(
                         crate::state::EdgeDirection::Incoming => "←",
                     };
                     let window = if related.edge.invalid_at.is_some() {
-                        format!("cerrada {}", related.edge.invalid_at.as_deref().unwrap_or("?"))
+                        format!(
+                            "cerrada {}",
+                            related.edge.invalid_at.as_deref().unwrap_or("?")
+                        )
                     } else {
                         "vigente".to_string()
                     };
@@ -1869,7 +1965,11 @@ fn metric_bar(label: &str, value: f32, domain: (f32, f32), palette: Palette) -> 
     let (lo, hi) = domain;
     let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
     let color = if label == "valencia" {
-        if value >= 0.0 { palette.ok } else { palette.warn }
+        if value >= 0.0 {
+            palette.ok
+        } else {
+            palette.warn
+        }
     } else {
         palette.accent
     };

@@ -162,10 +162,18 @@ fn timeline_is_deterministic_and_data_driven() {
     assert_eq!(total, 16);
     assert!(!t.months.iter().any(|c| c.label.is_empty()));
 
-    let nov = t.months.iter().find(|c| c.year == 2026 && c.month == 11).unwrap();
+    let nov = t
+        .months
+        .iter()
+        .find(|c| c.year == 2026 && c.month == 11)
+        .unwrap();
     assert_eq!(nov.count, 9);
     assert!(!nov.closed);
-    let dic = t.months.iter().find(|c| c.year == 2026 && c.month == 12).unwrap();
+    let dic = t
+        .months
+        .iter()
+        .find(|c| c.year == 2026 && c.month == 12)
+        .unwrap();
     assert_eq!(dic.count, 6);
     // dic 2026 holds the closed windows (invalid_at 2026-12-02).
     assert!(dic.closed);

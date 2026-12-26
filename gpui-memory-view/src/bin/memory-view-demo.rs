@@ -77,16 +77,16 @@ fn parse_args() -> Args {
                             "radial" => LayoutMode::RadialRings,
                             "swimlanes" => LayoutMode::SwimlaneTime,
                             other => {
-                                eprintln!("error: unknown layout {other} (columns|radial|swimlanes)");
+                                eprintln!(
+                                    "error: unknown layout {other} (columns|radial|swimlanes)"
+                                );
                                 std::process::exit(2);
                             }
                         };
                     }
                     "--theme" => {
                         args.palette = Palette::by_name(&value).unwrap_or_else(|| {
-                            eprintln!(
-                                "error: unknown theme {value} (observatory|cortex|graphite)"
-                            );
+                            eprintln!("error: unknown theme {value} (observatory|cortex|graphite)");
                             std::process::exit(2);
                         });
                     }
@@ -198,10 +198,7 @@ fn main() {
 
         gpui_kit::open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::centered(
-                    size(px(1180.), px(760.)),
-                    cx,
-                )),
+                window_bounds: Some(WindowBounds::centered(size(px(1180.), px(760.)), cx)),
                 window_min_size: Some(size(px(720.), px(480.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Memory Brain — demo".into()),

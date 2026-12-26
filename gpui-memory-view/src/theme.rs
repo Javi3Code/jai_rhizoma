@@ -56,7 +56,11 @@ pub struct NodePaint {
 
 /// `0xRRGGBB` → (r, g, b).
 pub const fn hex_to_rgb8(hex: u32) -> (u8, u8, u8) {
-    (((hex >> 16) & 0xff) as u8, ((hex >> 8) & 0xff) as u8, (hex & 0xff) as u8)
+    (
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+    )
 }
 
 /// The full token set of one visual direction (GPUI-NOTES §2.1).
@@ -240,11 +244,7 @@ impl Palette {
 
     /// Dash pattern for an edge: `None` solid, `Some([3, 4])` closed.
     pub fn edge_dash(self, open: bool) -> Option<[f32; 2]> {
-        if open {
-            None
-        } else {
-            Some([3.0, 4.0])
-        }
+        if open { None } else { Some([3.0, 4.0]) }
     }
 
     /// Edge incident to the selection: accent, 1.7–1.8 px (§3).

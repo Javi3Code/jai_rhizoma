@@ -136,12 +136,8 @@ fn oversized_body_is_an_honest_error() {
     assert!(err.message.contains("64"), "unexpected message: {err}");
     // The same bytes under the cap load fine.
     let under_url = serve("HTTP/1.1 200 OK", &big);
-    let doc = fetch_view_document_with_limits(
-        &under_url,
-        HTTP_CONNECT_TIMEOUT,
-        HTTP_READ_TIMEOUT,
-        200,
-    )
-    .expect("a 200-byte body under a 200-byte cap loads");
+    let doc =
+        fetch_view_document_with_limits(&under_url, HTTP_CONNECT_TIMEOUT, HTTP_READ_TIMEOUT, 200)
+            .expect("a 200-byte body under a 200-byte cap loads");
     assert_eq!(doc.len(), 200);
 }

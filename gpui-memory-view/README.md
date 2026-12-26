@@ -102,7 +102,7 @@ Ordering is deterministic: nodes by `(layer, kind order, salience desc, id asc)`
 | --- | --- |
 | `LayerColumns` | X = layer L0→L5, Y = salience desc (id asc tie-break) |
 | `RadialRings` | radius = layer ring, angle = kind order then id |
-| `SwimlaneTime` | row = kind, X = record date (`created`, anchored 2026-09-01, clamped 0–110 days), vertical slot `i mod 3` |
+| `SwimlaneTime` | row = kind, X = record date (`created`, anchored at the corpus minimum `created`, clamped 0–110 days), vertical slot `i mod 3` |
 
 ## Interactions
 
@@ -113,12 +113,13 @@ Search box: click it to focus, then type (backspace, Enter, Escape). Canvas: cli
 ## Stated limits
 
 - Canvas text uses the **system font** throughout; no bundled fonts. Shaped lines are not cached across frames beyond the window text system's own per-frame cache.
-- Layouts are computed per paint at demo scale; caching per `(dataset, layout, viewport)` is a later optimization.
+- Layout positions are cached per `(corpus identity, layout)` and reused while the corpus is unchanged; a cache miss computes exactly what a fresh layout would.
+- Rendered pixels are unverified: macOS Screen Recording permission blocks screenshots, so canvas output is verified by geometry tests, not by pixels.
 - Keyboard: click-to-focus search + arrow-key cycling ship; a full roving tabindex over nodes does not.
 - Edge labels paint for edges incident to the selection only.
 - The timeline window starts at the earliest `created` month of the corpus; records whose `created` prefix does not parse as `YYYY-MM` contribute to no cell.
 - No network at runtime; the crate reads JSON from disk only.
-- The Python exporter that produces this schema is `src/memory_view_export.py` in the parent repository.
+- The exporters that produce this schema are the `export-view` verb of `rhizoma-cli` and `rhizoma-server::studio::export_view`, served at `GET /api/export/view`.
 
 ## Verification
 

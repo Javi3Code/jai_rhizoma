@@ -64,7 +64,12 @@ fn fixture_loads_with_design_corpus_shape() {
         m.edges()
             .iter()
             .filter(|e| e.verdict.is_some())
-            .map(|e| (e.id.as_str(), e.verdict.as_deref(), e.from.as_str(), e.to.as_str()))
+            .map(|e| (
+                e.id.as_str(),
+                e.verdict.as_deref(),
+                e.from.as_str(),
+                e.to.as_str()
+            ))
             .collect::<Vec<_>>(),
         vec![("e03", Some("temporal_change"), "mem_0417", "mem_0296")]
     );
@@ -98,7 +103,14 @@ fn deterministic_ordering() {
     let keyed: Vec<(&str, &str, &str, &str)> = m
         .edges()
         .iter()
-        .map(|e| (e.from.as_str(), e.to.as_str(), e.rel.as_str(), e.id.as_str()))
+        .map(|e| {
+            (
+                e.from.as_str(),
+                e.to.as_str(),
+                e.rel.as_str(),
+                e.id.as_str(),
+            )
+        })
         .collect();
     let mut keyed_sorted = keyed.clone();
     keyed_sorted.sort();
@@ -136,9 +148,7 @@ fn invalid(json: &str) -> bool {
 #[test]
 fn schema_id_accepts_canonical_and_legacy_and_rejects_unknown() {
     let node = r#"{"id":"mem_1","kind":"semantic","layer":"L0","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2026-01-01","created":"2026-01-01"}"#;
-    let graph = |schema: &str| {
-        format!(r#"{{"schema":"{schema}","nodes":[{node}],"edges":[]}}"#)
-    };
+    let graph = |schema: &str| format!(r#"{{"schema":"{schema}","nodes":[{node}],"edges":[]}}"#);
 
     assert!(
         MemoryGraphModel::from_json_str(&graph("rhizoma-view/1")).is_ok(),
@@ -191,24 +201,18 @@ fn validation_rejects_bad_graphs() {
     // Out-of-range metrics.
     assert!(invalid(&graph(&node("mem_1", 1.2), "")), "salience > 1");
     assert!(invalid(&graph(&node("mem_1", -0.1), "")), "salience < 0");
-    assert!(invalid(
-        &graph(
-            r#"{"id":"mem_1","kind":"semantic","layer":"L0","state":"current","title":"t","content":"c","salience":0.5,"valence":-1.5,"confidence":0.9,"valid_from":"2026-01-01","created":"2026-01-01"}"#,
-            ""
-        ),
-    ));
-    assert!(invalid(
-        &graph(
-            r#"{"id":"mem_1","kind":"semantic","layer":"L0","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":1.4,"valid_from":"2026-01-01","created":"2026-01-01"}"#,
-            ""
-        ),
-    ));
-    assert!(invalid(
-        &graph(
-            r#"{"id":"mem_1","kind":"semantic","layer":"L0","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"trust":2.0,"valid_from":"2026-01-01","created":"2026-01-01"}"#,
-            ""
-        ),
-    ));
+    assert!(invalid(&graph(
+        r#"{"id":"mem_1","kind":"semantic","layer":"L0","state":"current","title":"t","content":"c","salience":0.5,"valence":-1.5,"confidence":0.9,"valid_from":"2026-01-01","created":"2026-01-01"}"#,
+        ""
+    ),));
+    assert!(invalid(&graph(
+        r#"{"id":"mem_1","kind":"semantic","layer":"L0","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":1.4,"valid_from":"2026-01-01","created":"2026-01-01"}"#,
+        ""
+    ),));
+    assert!(invalid(&graph(
+        r#"{"id":"mem_1","kind":"semantic","layer":"L0","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"trust":2.0,"valid_from":"2026-01-01","created":"2026-01-01"}"#,
+        ""
+    ),));
     // Edge weight out of range.
     assert!(invalid(&graph(
         &two_nodes,
@@ -248,11 +252,7 @@ fn filter_by_layer_kind_state_and_salience() {
         min_salience: Some(0.8),
         ..Default::default()
     };
-    let ids: Vec<&str> = f
-        .visible_nodes(&m)
-        .iter()
-        .map(|n| n.id.as_str())
-        .collect();
+    let ids: Vec<&str> = f.visible_nodes(&m).iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids, vec!["mem_0417"]);
 
     // Empty filter sets mean "all".
@@ -341,11 +341,7 @@ fn scope_filter_matches_exactly_on_given_keys() {
         }),
         ..Default::default()
     };
-    let ids: Vec<&str> = f
-        .visible_nodes(&m)
-        .iter()
-        .map(|n| n.id.as_str())
-        .collect();
+    let ids: Vec<&str> = f.visible_nodes(&m).iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids, vec!["mem_0304"]);
 
     let f = Filter {
@@ -369,7 +365,10 @@ fn selection_and_hover_state() {
 
     assert!(ix.select(Some("mem_0417".into())));
     assert_eq!(ix.selected.as_deref(), Some("mem_0417"));
-    assert!(!ix.select(Some("mem_0417".into())), "same selection is not a change");
+    assert!(
+        !ix.select(Some("mem_0417".into())),
+        "same selection is not a change"
+    );
 
     assert!(ix.hover(Some("mem_0296".into())));
     assert_eq!(ix.hovered.as_deref(), Some("mem_0296"));
@@ -425,7 +424,10 @@ fn filter_toggle_helpers_report_changes() {
     assert!(f.set_query(Some("MEM_0417".into())));
     assert!(f.is_active());
     assert_eq!(f.visible_nodes(&m).len(), 1);
-    assert!(!f.set_query(Some("mem_0417".into())), "case-folded query is unchanged");
+    assert!(
+        !f.set_query(Some("mem_0417".into())),
+        "case-folded query is unchanged"
+    );
     f.set_query(None);
     assert!(f.query.is_none());
 
