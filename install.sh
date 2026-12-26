@@ -19,7 +19,10 @@
 #                                    ./install.sh works offline again
 #   ./install.sh --no-build          install the binaries already present in
 #                                    target/release (default: $REPO/target/release,
-#                                    or $CARGO_TARGET_DIR/release when set)
+#                                    or $CARGO_TARGET_DIR/release when set); when
+#                                    that build predates rhizoma-mcp, rhiz and
+#                                    jai-ctx are installed and rhizoma-mcp is
+#                                    skipped with a warning instead of failing
 #   ./install.sh --prefix <dir>      install into <dir> (default ~/.local/bin)
 #   ./install.sh --dry-run           show what would change, touch nothing
 #   ./install.sh --extensions        opt-in: after the binaries, sync the Rust-era
@@ -232,16 +235,52 @@ file_kind() {
   fi
 }
 
-cargo_toml_version() {
-  # The version string of one crate's Cargo.toml, or "unknown".
-  if [ -f "$1" ]; then
+prefix_on_path() {
+  # True when $PREFIX is one of the directories on PATH. The extension
+  # (pi/rhizoma/index.ts resolveMcpBinary) resolves the bare name
+  # "rhizoma-mcp" through the PATH directories first, so this is what makes
+  # the completion summary's "finds rhizoma-mcp on PATH" claim true; when it
+  # is false the completion summary must carry explicit remediation instead.
+  case ":$PATH:" in
+    *":$PREFIX:"*) return 0 ;;
+  esac
+  return 1
+}
+
+workspace_version() {
+  # The version the workspace root declares for its members
+  # ([workspace.package] version in the root Cargo.toml); empty when the root
+  # Cargo.toml is absent or declares none.
+  if [ -f "$REPO_ROOT/Cargo.toml" ]; then
     local v
+    v="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+      "$REPO_ROOT/Cargo.toml" | head -1)"
+    printf '%s' "$v"
+  fi
+}
+
+cargo_toml_version() {
+  # The version string of one crate's Cargo.toml. A crate that declares no
+  # literal version (version.workspace = true) or whose Cargo.toml is absent
+  # falls back to the workspace version; when neither resolves, warn loudly
+  # instead of silently recording "unknown" in the manifest.
+  local v=""
+  if [ -f "$1" ]; then
     v="$(sed -n '/^\[package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
       "$1" | head -1)"
-    printf '%s' "${v:-unknown}"
-  else
-    printf 'unknown'
   fi
+  if [ -n "$v" ]; then
+    printf '%s' "$v"
+    return 0
+  fi
+  v="$(workspace_version)"
+  if [ -n "$v" ]; then
+    echo "warning: $1 has no literal [package] version (absent or workspace-inherited) — using the workspace version $v" >&2
+    printf '%s' "$v"
+    return 0
+  fi
+  echo "warning: no version resolvable for $1: no literal [package] version and no [workspace.package] version in $REPO_ROOT/Cargo.toml — recording it as unknown" >&2
+  printf 'unknown'
 }
 
 package_version() {
@@ -863,12 +902,35 @@ do_install() {
   # The binaries must exist before anything in the prefix is touched.
   local name src dst kind action entry mpath msha mbackup h bversion backup
   local missing=""
+  # The binaries this run installs: all of them, unless the rhizoma-mcp skip
+  # below narrows the set.
+  local install_list="$BINARIES"
+  local SKIP_MCP=0
   for name in $BINARIES; do
     [ -f "$RELEASE_DIR/$name" ] || missing="$missing $name"
   done
   if [ -n "$missing" ]; then
     if [ "$DRY" = 1 ] && [ "$NO_BUILD" = 0 ]; then
       say "  note: release binaries not built yet:$missing (the build step would produce them)"
+    elif [ "$NO_BUILD" = 1 ] && [ "${missing# }" = "rhizoma-mcp" ]; then
+      # A release build that predates rhizoma-mcp must not block the
+      # pre-existing binaries: under --no-build the gate stays all-or-nothing
+      # for rhiz/jai-ctx, but a missing rhizoma-mcp alone is skipped with a
+      # clear warning and recorded in the summary. Nothing stale is ever
+      # installed in its place.
+      SKIP_MCP=1
+      skipped=$((skipped + 1))
+      say "  warning: rhizoma-mcp is missing from $RELEASE_DIR — skipping it under"
+      say "  --no-build (the existing release build predates it); rhiz and jai-ctx"
+      say "  are installed as usual. Any rhizoma-mcp already in the prefix is left"
+      say "  untouched; rebuild without --no-build to install a fresh one."
+      local keep=""
+      for name in $BINARIES; do
+        if [ "$name" != "rhizoma-mcp" ]; then
+          keep="$keep $name"
+        fi
+      done
+      install_list="${keep# }"
     else
       echo "error: release binary missing:$missing in $RELEASE_DIR" >&2
       echo "  Build them first: cargo build --release --offline (or ./install.sh without --no-build)." >&2
@@ -880,7 +942,7 @@ do_install() {
   # Pre-flight: classify every destination before changing anything, so a
   # conflict leaves the whole prefix byte-identical.
   local conflict_list=""
-  for name in $BINARIES; do
+  for name in $install_list; do
     action="$(plan_action "$name")"
     if [ "$action" = "conflict" ]; then
       conflict_list="$conflict_list $name"
@@ -901,7 +963,7 @@ do_install() {
   fi
 
   say "install: $PREFIX"
-  for name in $BINARIES; do
+  for name in $install_list; do
     src="$RELEASE_DIR/$name"
     dst="$PREFIX/$name"
     bversion="$(binary_version "$name")"
@@ -1008,19 +1070,39 @@ do_install() {
   if [ "$conflicts" -gt 0 ] || [ "$failures" -gt 0 ]; then
     exit 1
   fi
+  local done_binaries="rhiz, jai-ctx, rhizoma-mcp"
+  if [ "$SKIP_MCP" = 1 ]; then
+    done_binaries="rhiz, jai-ctx"
+  fi
   if [ "$EXT" = 1 ]; then
     say ""
-    say "done. The Rust binaries (rhiz, jai-ctx, rhizoma-mcp) are installed in $PREFIX"
+    say "done. The Rust binaries ($done_binaries) are installed in $PREFIX"
     say "and the extension is synced to:"
     say "  - $HOME/.pi/agent/extensions/rhizoma"
     say "  - $HOME/.gentle-shell/agent/extensions/rhizoma"
     say "User settings ($HOME/.pi/agent/*.json), agent skills, the Engram DB and Gaia"
     say "state were neither read nor modified by this installer."
-    say "The extension finds rhizoma-mcp on PATH ($PREFIX/rhizoma-mcp); set mcpBinary"
-    say "in settings to point it at another binary if needed."
+    if [ "$SKIP_MCP" = 1 ]; then
+      say "rhizoma-mcp was skipped (missing from $RELEASE_DIR under --no-build): the"
+      say "extension cannot launch it until you rebuild without --no-build and re-run"
+      say "this installer."
+    elif prefix_on_path; then
+      say "The extension finds rhizoma-mcp on PATH ($PREFIX/rhizoma-mcp); set mcpBinary"
+      say "in settings to point it at another binary if needed."
+    else
+      say "note: $PREFIX is not on your PATH — the extension resolves the bare name"
+      say "rhizoma-mcp through the PATH directories (then ~/.local/bin and, when"
+      say "repoRoot is set, the repo's target dirs), so it may not find the copy"
+      say "installed here. Either add $PREFIX to your PATH or set mcpBinary (or"
+      say "RHIZOMA_MCP_BINARY) in settings to $PREFIX/rhizoma-mcp."
+    fi
   else
     say ""
-    say "done. The Rust binaries (rhiz, jai-ctx, rhizoma-mcp) are installed in $PREFIX."
+    say "done. The Rust binaries ($done_binaries) are installed in $PREFIX."
+    if [ "$SKIP_MCP" = 1 ]; then
+      say "rhizoma-mcp was skipped (missing from $RELEASE_DIR under --no-build);"
+      say "rebuild without --no-build to install it."
+    fi
     say "The Python system is untouched and still available: settings, Pi/Gentle Shell"
     say "extensions, agent skills, the Engram DB, Gaia state and $REPO_ROOT/src were"
     say "neither read nor modified by this installer."
