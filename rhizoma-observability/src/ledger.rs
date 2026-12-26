@@ -39,8 +39,9 @@ pub const DEFAULT_MAX_BYTES: u64 = 1_048_576;
 /// Plain-language disclosure repeated by the ledger and its reader.
 pub const LEDGER_DISCLOSURE: &str = "durable usage ledger: append-only epoch-stamped records; \
 query and record content is stored only as fixed-width digests, raw payloads are redacted and \
-bounded, pruning removes raw payload fields only and never aggregates or epoch metadata, and \
-the ledger is local-only with no network path";
+bounded, pruning strips raw payloads below the seq boundary and tombstones records matching the \
+filter flags — tombstoned records are excluded from every aggregate — and aggregates and epoch \
+metadata always survive, and the ledger is local-only with no network path";
 
 /// Closed vocabulary of usage record kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
