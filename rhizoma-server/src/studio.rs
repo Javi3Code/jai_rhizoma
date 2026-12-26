@@ -706,6 +706,20 @@ impl AppState {
 
     /// The validated `rhizoma-view/1` export document built from the stored
     /// records (the additive store-row seam of the audited exporter).
+    ///
+    /// Parity notes (T3/P1), all additive within `rhizoma-view/1`:
+    /// - `edges` carries the real stored relations of the exported records
+    ///   (the `records.relations` edge data; the store has no separate edge
+    ///   table). Edges whose endpoints are not in the export set (e.g. a
+    ///   purged record) and self-loops are dropped: the viewer rejects both.
+    /// - `layer` is derived from the record kind taxonomy (see [`view_layer`]).
+    /// - `valence` comes from the record metadata (see [`view_valence`]).
+    /// - `state` maps the lifecycle status onto the viewer vocabulary
+    ///   (see [`view_state`]).
+    /// - `superseded` records ARE exported: `is_active_record` only excludes
+    ///   `Purged`, and the viewer distinguishes `State::Superseded` (its
+    ///   status bar counts it), so the closing version stays visible with its
+    ///   own `invalid_at` window.
     pub fn export_view(&self) -> Result<Value, ServerError> {
         let records = self.store().list(&RecordQuery::default())?;
         let mut nodes: Vec<Value> = records
@@ -723,19 +737,16 @@ impl AppState {
                             .and_then(|range| range.start)
                     })
                     .unwrap_or(record.bi_temporal.record_time);
-                let state = match record.status {
-                    MemoryStatus::Active => "current",
-                    _ => "superseded",
-                };
+                let state = view_state(record.status);
                 let mut node = json!({
                     "id": record.id,
                     "kind": view_kind(record.kind),
-                    "layer": "L2",
+                    "layer": view_layer(record.kind),
                     "state": state,
                     "title": display_title(&record.content),
                     "content": record.content,
                     "salience": record.importance,
-                    "valence": 0.0,
+                    "valence": view_valence(record),
                     "confidence": record.confidence,
                     "valid_from": iso8601_utc(valid_from.millis()),
                     "created": iso8601_utc(record.created_at.millis()),
@@ -748,10 +759,15 @@ impl AppState {
                 node
             })
             .collect();
-        // Canonical node order: layer, kind, salience desc, id asc.
+        // Canonical node order: layer, kind, salience desc, id asc — the same
+        // order the viewer model applies, so the document arrives pre-sorted.
         nodes.sort_by(|left, right| {
-            kind_order(left["kind"].as_str().unwrap_or("semantic"))
-                .cmp(&kind_order(right["kind"].as_str().unwrap_or("semantic")))
+            layer_order(left["layer"].as_str().unwrap_or("L2"))
+                .cmp(&layer_order(right["layer"].as_str().unwrap_or("L2")))
+                .then_with(|| {
+                    kind_order(left["kind"].as_str().unwrap_or("semantic"))
+                        .cmp(&kind_order(right["kind"].as_str().unwrap_or("semantic")))
+                })
                 .then_with(|| {
                     right["salience"]
                         .as_f64()
@@ -765,10 +781,11 @@ impl AppState {
                         .cmp(right["id"].as_str().unwrap_or(""))
                 })
         });
+        let edges = export_edges(&records, &nodes);
         Ok(json!({
             "schema": VIEW_SCHEMA_ID,
             "nodes": nodes,
-            "edges": [],
+            "edges": edges,
         }))
     }
 
@@ -912,6 +929,116 @@ fn view_kind(kind: MemoryKind) -> &'static str {
         MemoryKind::Relational => "relational",
         _ => "semantic",
     }
+}
+
+/// The exported node state for one lifecycle status. The viewer vocabulary is
+/// `current | superseded | flagged`:
+/// - `Quarantined` is the store's parked-for-human-review state (the domain
+///   vocabulary: "isolated pending review; reversible"), which is the viewer's
+///   `flagged` state.
+/// - `Superseded` and `Merged` both close the record's own validity window;
+///   the viewer has no merged state, so both render as `superseded`.
+/// - `Purged` never reaches the export (`is_active_record` filters it out).
+fn view_state(status: MemoryStatus) -> &'static str {
+    match status {
+        MemoryStatus::Active => "current",
+        MemoryStatus::Quarantined => "flagged",
+        MemoryStatus::Superseded | MemoryStatus::Merged | MemoryStatus::Purged => "superseded",
+    }
+}
+
+/// The exported layer for one record kind. The store carries no per-record
+/// layer column, so the layer is derived from the kind taxonomy semantics
+/// that exist in the store (ADR-004 A–H) against the viewer's layer
+/// vocabulary (L0 working · L1 short_term · L2 long_term · L3 knowledge ·
+/// L4 episodic · L5 relational). Kinds without a layer counterpart
+/// (procedural, temporal, prospective, metamemory) keep the documented
+/// default `L2` (long_term).
+fn view_layer(kind: MemoryKind) -> &'static str {
+    match kind {
+        MemoryKind::Working => "L0",
+        MemoryKind::Semantic => "L3",
+        MemoryKind::Episodic => "L4",
+        MemoryKind::Relational => "L5",
+        MemoryKind::Procedural
+        | MemoryKind::Temporal
+        | MemoryKind::Prospective
+        | MemoryKind::Metamemory => "L2",
+    }
+}
+
+/// The layer sort key: `L0`..`L5` in index order, unknown layers last.
+fn layer_order(layer: &str) -> usize {
+    layer
+        .strip_prefix('L')
+        .and_then(|digit| digit.parse::<usize>().ok())
+        .unwrap_or(usize::MAX)
+}
+
+/// The exported valence for one record. The store carries valence only in the
+/// record metadata under `"valence"` (the import transform writes it there,
+/// coerced to `[-1, 1]`); records without that source export `0.0`. The value
+/// is clamped to `[-1, 1]` so a stray metadata value can never make the whole
+/// document fail the viewer's range validation.
+fn view_valence(record: &MemoryRecord) -> f64 {
+    record
+        .metadata
+        .get("valence")
+        .and_then(Value::as_f64)
+        .map(|value| value.clamp(-1.0, 1.0))
+        .unwrap_or(0.0)
+}
+
+/// The exported edges: the real stored relations of the exported records,
+/// shaped for the viewer's `Edge` contract (`id`, `from`, `to`, `rel`,
+/// `weight`, `valid_from`). A `Relation` carries no validity window of its
+/// own, so the edge window opens at the owning record's creation instant —
+/// the only honest timestamp the edge data has. Edges whose endpoints are not
+/// in the export set and self-loops are dropped (the viewer rejects both).
+/// Edge ids are deterministic: `{from}->{to}:{rel}` with a `#n` suffix for
+/// duplicates, assigned in the deterministic store order.
+fn export_edges(records: &[MemoryRecord], nodes: &[Value]) -> Vec<Value> {
+    let exported: BTreeSet<&str> = nodes
+        .iter()
+        .filter_map(|node| node["id"].as_str())
+        .collect();
+    let mut edges: Vec<Value> = Vec::new();
+    let mut edge_ids: BTreeSet<String> = BTreeSet::new();
+    for record in records {
+        if !is_active_record(record) {
+            continue;
+        }
+        let valid_from = iso8601_utc(record.created_at.millis());
+        for relation in &record.relations {
+            let from = relation.from.as_str();
+            let to = relation.to.as_str();
+            if from == to || !exported.contains(from) || !exported.contains(to) {
+                continue;
+            }
+            let rel = relation.kind.as_str();
+            let mut id = format!("{from}->{to}:{rel}");
+            if !edge_ids.insert(id.clone()) {
+                let mut suffix = 1;
+                loop {
+                    let candidate = format!("{id}#{suffix}");
+                    if edge_ids.insert(candidate.clone()) {
+                        id = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            edges.push(json!({
+                "id": id,
+                "from": from,
+                "to": to,
+                "rel": rel,
+                "weight": relation.weight,
+                "valid_from": valid_from,
+            }));
+        }
+    }
+    edges
 }
 
 fn kind_order(kind: &str) -> usize {
