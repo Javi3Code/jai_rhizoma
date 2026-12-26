@@ -10,8 +10,8 @@
 ///
 /// The FASE 7 T2 sync tables and the FASE 7 T3 multi-agent tables are
 /// **additive and version-neutral**: they are created with
-/// `CREATE TABLE IF NOT EXISTS` on every open through [`ADDITIVE_SYNC_DDL`]
-/// and [`ADDITIVE_MULTI_AGENT_DDL`] without bumping `PRAGMA user_version`, so no
+/// `CREATE TABLE IF NOT EXISTS` on every open through `ADDITIVE_SYNC_DDL`
+/// and `ADDITIVE_MULTI_AGENT_DDL` without bumping `PRAGMA user_version`, so no
 /// schema v breaking change is introduced and every schema v1 database keeps
 /// its exact `meta`, `records` and `record_history` definition and rows.
 /// Reverting the additive tables (`DROP TABLE oplog; DROP TABLE conflicts;` or

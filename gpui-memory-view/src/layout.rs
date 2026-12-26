@@ -148,7 +148,7 @@ pub fn fit_transform(mode: LayoutMode, viewport: Viewport) -> Transform {
 
 /// Node radius encoding (GPUI-NOTES §3): salience drives the radius;
 /// `salience ≥ 0.85` additionally gets the inner ring
-/// (see [`theme::high_salience_threshold`]).
+/// (see [`crate::theme::high_salience_threshold`]).
 pub fn node_radius(mode: LayoutMode, salience: f32) -> f32 {
     match mode {
         LayoutMode::LayerColumns => 8.0 + salience * 11.0,

@@ -24,7 +24,7 @@
 //!
 //! **Build weight.** Default build: `rhizoma-domain`, `rhizoma-observability`,
 //! `serde`, `serde_json` and `thiserror` only — no Wasmtime, no ML runtime. The
-//! Wasmtime component sandbox ([`sandbox`]) is compiled behind the non-default
+//! Wasmtime component sandbox (`sandbox`) is compiled behind the non-default
 //! `sandbox` feature; the workspace policy (`rhizoma-domain/tests/workspace_dag.rs`)
 //! refuses any default-enabled heavy dependency.
 

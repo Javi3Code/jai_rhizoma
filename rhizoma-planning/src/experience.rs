@@ -2,8 +2,8 @@
 //! NEXT problem's constraints from the recorded history.
 //!
 //! S9's cycle is `… BEST SOLUTION / EXECUTION / REAL OUTCOME / RHIZOMA /
-//! NUEVA EXPERIENCIA`: once a [`PlanOutcome`] is recorded through the
-//! [`PlanLedger`](crate::ledger::PlanLedger) boundary, the memory surface
+//! NUEVA EXPERIENCIA`: once a [`crate::PlanOutcome`] is recorded through the
+//! [`PlanLedger`] boundary, the memory surface
 //! yields different weights the next time [`build_problem`](crate::bridge::build_problem)
 //! runs over it. The solver never learns from its errors by magic — the
 //! ledger supplies the memory that carries the experience into the next
