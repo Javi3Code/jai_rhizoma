@@ -50,7 +50,9 @@ fn fixture_snapshot(scratch: &Scratch) -> rhizoma_observability::LedgerSnapshot 
     let path = scratch.path("usage-ledger.jsonl");
     let ledger = UsageLedger::new(LedgerConfig::new(&path).with_enabled(true))
         .expect("an enabled ledger with a path must construct");
-    ledger.open_epoch("run-1", "2.0.0", DAY_ONE_MS).expect("epoch 0");
+    ledger
+        .open_epoch("run-1", "2.0.0", DAY_ONE_MS)
+        .expect("epoch 0");
     ledger
         .record(
             RecordKind::Ingest,
@@ -91,7 +93,9 @@ fn fixture_snapshot(scratch: &Scratch) -> rhizoma_observability::LedgerSnapshot 
             Some(r#"{"query":"tombstone-me","total_ms":70.0}"#),
         )
         .expect("record e");
-    ledger.open_epoch("run-2", "2.1.0", DAY_TWO_MS).expect("epoch 1");
+    ledger
+        .open_epoch("run-2", "2.1.0", DAY_TWO_MS)
+        .expect("epoch 1");
     ledger
         .record(
             RecordKind::Query,
@@ -110,7 +114,11 @@ fn fixture_snapshot(scratch: &Scratch) -> rhizoma_observability::LedgerSnapshot 
             before_started_at_ms: None,
         })
         .expect("tombstone pass");
-    assert_eq!(tombstoned.tombstoned(), 1, "exactly the system record is tombstoned");
+    assert_eq!(
+        tombstoned.tombstoned(),
+        1,
+        "exactly the system record is tombstoned"
+    );
     read_ledger(&path).expect("the fixture ledger reads back")
 }
 
@@ -136,9 +144,17 @@ fn compact_days_aggregates_per_utc_day_and_record_kind() {
     expected_outcomes.insert(RecordOutcome::Abstain, 1);
     expected_outcomes.insert(RecordOutcome::Degraded, 1);
     assert_eq!(day_one.counts_by_outcome(), &expected_outcomes);
-    assert!((day_one.empty_rate() - 0.25).abs() < 1e-12, "1 abstain of 4");
-    assert!((day_one.degraded_rate() - 0.25).abs() < 1e-12, "1 degraded of 4");
-    let total = day_one.total_ms().expect("day one carries total_ms samples");
+    assert!(
+        (day_one.empty_rate() - 0.25).abs() < 1e-12,
+        "1 abstain of 4"
+    );
+    assert!(
+        (day_one.degraded_rate() - 0.25).abs() < 1e-12,
+        "1 degraded of 4"
+    );
+    let total = day_one
+        .total_ms()
+        .expect("day one carries total_ms samples");
     assert_eq!(total.samples(), 4);
     // Nearest-rank over [10, 30, 50, 100]: p50 rank 2 -> 30, p95 rank 4 -> 100.
     assert!((total.p50() - 30.0).abs() < 1e-12);
@@ -147,7 +163,10 @@ fn compact_days_aggregates_per_utc_day_and_record_kind() {
     // Day two: two live records, both ok, one sample.
     let day_two = &days[1];
     assert_eq!(day_two.records(), 2);
-    assert_eq!(day_two.counts_by_outcome().get(&RecordOutcome::Ok), Some(&2));
+    assert_eq!(
+        day_two.counts_by_outcome().get(&RecordOutcome::Ok),
+        Some(&2)
+    );
     assert_eq!(day_two.empty_rate(), 0.0);
     assert_eq!(day_two.degraded_rate(), 0.0);
     let total = day_two.total_ms().expect("day two carries one sample");
@@ -166,7 +185,11 @@ fn compact_days_exclude_pruned_records() {
     // kind, and its sample never reaches the percentiles.
     assert_eq!(day_one.counts_by_kind().get(&RecordKind::System), None);
     let total = day_one.total_ms().expect("samples");
-    assert_eq!(total.samples(), 4, "the tombstoned record contributes no sample");
+    assert_eq!(
+        total.samples(),
+        4,
+        "the tombstoned record contributes no sample"
+    );
     assert!((total.p95() - 100.0).abs() < 1e-12);
 }
 
@@ -192,7 +215,10 @@ fn write_compact_archive_writes_the_json_document() {
         .expect("the archive writes");
     let document: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&out).expect("the archive exists")).unwrap();
-    assert_eq!(document["schema"], rhizoma_observability::compact::COMPACT_SCHEMA_ID);
+    assert_eq!(
+        document["schema"],
+        rhizoma_observability::compact::COMPACT_SCHEMA_ID
+    );
     assert_eq!(document["ledger"], ledger_path.display().to_string());
     assert_eq!(document["disclosure"], LEDGER_DISCLOSURE);
     let days = document["days"].as_array().expect("days array");
@@ -233,8 +259,15 @@ fn purge_removes_only_compact_archives_older_than_the_keep_window() {
         DAY_ONE_MS,
     )
     .expect("the purge runs");
-    assert_eq!(purged, vec![scratch.path(old_archive)], "only the old archive");
-    assert!(!scratch.path(old_archive).exists(), "the old archive is gone");
+    assert_eq!(
+        purged,
+        vec![scratch.path(old_archive)],
+        "only the old archive"
+    );
+    assert!(
+        !scratch.path(old_archive).exists(),
+        "the old archive is gone"
+    );
     for name in [
         ledger_name,
         recent_archive,

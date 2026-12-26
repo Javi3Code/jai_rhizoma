@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rhizoma_observability::{LedgerConfig, RecordKind, RecordOutcome, UsageLedger};
-use rhizoma_retrieval::telemetry::{QueryDetails, redact_query_secrets};
 use rhizoma_retrieval::UsageEmission;
+use rhizoma_retrieval::telemetry::{QueryDetails, redact_query_secrets};
 
 struct Scratch(PathBuf);
 
@@ -74,7 +74,9 @@ fn persisted_query(path: &std::path::Path, ledger: &Arc<UsageLedger>, query: &st
         .find(|line| line.contains("\"type\":\"record\""))
         .expect("a record line must exist");
     let value: serde_json::Value = serde_json::from_str(line).expect("the record line is JSON");
-    let raw = value["raw_payload"].as_str().expect("the record carries a payload");
+    let raw = value["raw_payload"]
+        .as_str()
+        .expect("the record carries a payload");
     let payload: serde_json::Value = serde_json::from_str(raw)
         .unwrap_or_else(|error| panic!("the payload is JSON ({error}): {raw}"));
     payload["query"]
@@ -108,7 +110,11 @@ fn verifier_each_advertised_pattern_is_redacted_in_the_persisted_query_field() {
     );
 
     // gho_ provider key.
-    let stored = persisted_query(&path, &ledger, "gho_16C7e42F292c6912E7710c838349A73445d12e30");
+    let stored = persisted_query(
+        &path,
+        &ledger,
+        "gho_16C7e42F292c6912E7710c838349A73445d12e30",
+    );
     assert!(
         !stored.contains("gho_16C7e42F292c6912E7710c838349A73445d12e30")
             && stored.contains("[REDACTED]"),
@@ -174,9 +180,9 @@ fn verifier_benign_and_boundary_inputs_stay_verbatim_in_the_persisted_query() {
 
     for benign in [
         "how do i restart the nginx server?",
-        "sk-abc",                    // suffix < 8 chars: not high-confidence
-        "mysk-abcdef123456",         // glued to a word: not a secret
-        "myAKIAIOSFODNN7EXAMPLE",    // glued prefix: not a secret
+        "sk-abc",                 // suffix < 8 chars: not high-confidence
+        "mysk-abcdef123456",      // glued to a word: not a secret
+        "myAKIAIOSFODNN7EXAMPLE", // glued prefix: not a secret
         // NOTE: "the bearer of bad news" and "Bearer abc" are NOT in this
         // list: the PRE-EXISTING payload redactor (redact.rs try_bearer,
         // no minimum token length) redacts any `bearer <token>` regardless
@@ -193,25 +199,46 @@ fn verifier_benign_and_boundary_inputs_stay_verbatim_in_the_persisted_query() {
         "secretary notes about lunch",
     ] {
         let stored = persisted_query(&path, &ledger, benign);
-        assert_eq!(stored, benign, "benign query persisted verbatim: {benign:?}");
+        assert_eq!(
+            stored, benign,
+            "benign query persisted verbatim: {benign:?}"
+        );
     }
 
     // T8 redactor boundaries at the pure-function level (the persisted
     // field additionally passes the PRE-EXISTING payload redactor, which
     // redacts e.g. AKIA + 8-char suffixes and long alphanumeric blobs:
     // defense in depth, observed, not a T8 defect).
-    assert_eq!(redact_query_secrets("AKIAIOSFODNN7EXAMPL"), "AKIAIOSFODNN7EXAMPL",
-        "15-char AKIA suffix stays below the T8 minimum");
-    assert_eq!(redact_query_secrets("AKIAIOSFODNN7EXAMPLE"), "[REDACTED]",
-        "16-char AKIA suffix redacted");
-    assert_eq!(redact_query_secrets("sk-abcdefg"), "sk-abcdefg",
-        "7-char sk- suffix stays");
-    assert_eq!(redact_query_secrets("sk-abcdefgh"), "[REDACTED]",
-        "8-char sk- suffix redacted");
-    assert_eq!(redact_query_secrets("Bearer abcdefg"), "Bearer abcdefg",
-        "7-char bearer token stays");
-    assert_eq!(redact_query_secrets("Bearer abcdefgh"), "Bearer [REDACTED]",
-        "8-char bearer token redacted");
+    assert_eq!(
+        redact_query_secrets("AKIAIOSFODNN7EXAMPL"),
+        "AKIAIOSFODNN7EXAMPL",
+        "15-char AKIA suffix stays below the T8 minimum"
+    );
+    assert_eq!(
+        redact_query_secrets("AKIAIOSFODNN7EXAMPLE"),
+        "[REDACTED]",
+        "16-char AKIA suffix redacted"
+    );
+    assert_eq!(
+        redact_query_secrets("sk-abcdefg"),
+        "sk-abcdefg",
+        "7-char sk- suffix stays"
+    );
+    assert_eq!(
+        redact_query_secrets("sk-abcdefgh"),
+        "[REDACTED]",
+        "8-char sk- suffix redacted"
+    );
+    assert_eq!(
+        redact_query_secrets("Bearer abcdefg"),
+        "Bearer abcdefg",
+        "7-char bearer token stays"
+    );
+    assert_eq!(
+        redact_query_secrets("Bearer abcdefgh"),
+        "Bearer [REDACTED]",
+        "8-char bearer token redacted"
+    );
 }
 
 #[test]

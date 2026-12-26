@@ -349,9 +349,7 @@ impl LedgerRecord {
             .get("empty_reason")
             .and_then(|field| field.as_str())
             .map(str::to_owned);
-        out.n_candidates = object
-            .get("n_candidates")
-            .and_then(|field| field.as_u64());
+        out.n_candidates = object.get("n_candidates").and_then(|field| field.as_u64());
         out
     }
 }
@@ -1380,14 +1378,21 @@ impl UsageLedger {
         let mut suffix: Option<u32> = None;
         let rotated = loop {
             let candidate = rotated_path(path, &stamp, suffix);
-            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
                 Ok(_reserved) => break candidate,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     suffix = Some(suffix.map_or(2, |n| n + 1));
                 }
                 Err(error) => {
                     state.rotation_failures += 1;
-                    return Err(LedgerError::Storage(format!("{}: {error}", candidate.display())));
+                    return Err(LedgerError::Storage(format!(
+                        "{}: {error}",
+                        candidate.display()
+                    )));
                 }
             }
         };
@@ -1435,8 +1440,9 @@ impl UsageLedger {
             let _ = file.set_permissions(permissions.clone());
             if let Some(meta) = state.epochs.last() {
                 let line = encode_line(&epoch_line_json(meta))?;
-                file.write_all(line.as_bytes())
-                    .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
+                file.write_all(line.as_bytes()).map_err(|error| {
+                    LedgerError::Storage(format!("{}: {error}", path.display()))
+                })?;
             }
             Ok(())
         })();
@@ -1468,7 +1474,8 @@ impl UsageLedger {
             let mut seen = std::collections::BTreeSet::new();
             for record in &active {
                 if seen.insert(record.epoch) {
-                    if let Some(meta) = state.epochs.iter().find(|meta| meta.epoch == record.epoch) {
+                    if let Some(meta) = state.epochs.iter().find(|meta| meta.epoch == record.epoch)
+                    {
                         epochs.push(meta);
                     }
                 }

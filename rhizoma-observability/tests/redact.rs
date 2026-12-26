@@ -178,14 +178,14 @@ fn json_escaped_quoted_secret_values_are_redacted_and_the_document_stays_parseab
     // The JSON-escaped quoted secret under a secret key: the value goes and
     // the surrounding JSON stays valid.
     let out = redact(r#"{"query":"call api_key=\"my secret value\" now"}"#);
-    assert_eq!(
-        out,
-        r#"{"query":"call api_key=\"[REDACTED]\" now"}"#
-    );
+    assert_eq!(out, r#"{"query":"call api_key=\"[REDACTED]\" now"}"#);
     let parsed: serde_json::Value =
         serde_json::from_str(&out).expect("the redacted document must stay valid JSON");
     let query = parsed["query"].as_str().expect("the query field");
-    assert!(!query.contains("my secret value"), "the secret is gone: {out}");
+    assert!(
+        !query.contains("my secret value"),
+        "the secret is gone: {out}"
+    );
     assert!(query.contains(REDACTED), "the value is redacted: {out}");
 
     // A secret-shaped value under a non-secret key is redacted too (the
@@ -199,8 +199,7 @@ fn json_escaped_quoted_secret_values_are_redacted_and_the_document_stays_parseab
     // Benign quoted text under a non-secret key stays verbatim.
     let benign = redact(r#"{"query":"note=\"plain words\" ok"}"#);
     assert_eq!(
-        benign,
-        r#"{"query":"note=\"plain words\" ok"}"#,
+        benign, r#"{"query":"note=\"plain words\" ok"}"#,
         "benign quoted text stays verbatim"
     );
 }

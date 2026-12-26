@@ -128,15 +128,7 @@ fn fixture_ledger(sandbox: &Sandbox) -> String {
             false,
         ),
         record_line(
-            6,
-            1,
-            "run-2",
-            "2.1.0",
-            DAY_TWO_MS,
-            "ingest",
-            "ok",
-            None,
-            false,
+            6, 1, "run-2", "2.1.0", DAY_TWO_MS, "ingest", "ok", None, false,
         ),
     ];
     sandbox
@@ -200,7 +192,11 @@ fn usage_compact_writes_the_per_day_archive() {
     assert_eq!(days[0]["records"], 4);
     assert_eq!(days[0]["counts_by_kind"]["ingest"], 1);
     assert_eq!(days[0]["counts_by_kind"]["query"], 3);
-    assert_eq!(days[0]["counts_by_kind"].get("system"), None, "pruned excluded");
+    assert_eq!(
+        days[0]["counts_by_kind"].get("system"),
+        None,
+        "pruned excluded"
+    );
     assert_eq!(days[0]["counts_by_outcome"]["ok"], 2);
     assert_eq!(days[0]["counts_by_outcome"]["abstain"], 1);
     assert_eq!(days[0]["counts_by_outcome"]["degraded"], 1);
@@ -220,7 +216,10 @@ fn usage_compact_default_archive_is_the_dated_sibling() {
     let ledger = fixture_ledger(&sandbox);
     let run = compact_run(&sandbox, &ledger, &[]);
     let report = run.expect_ok();
-    let archive = report["archive"].as_str().expect("archive path").to_string();
+    let archive = report["archive"]
+        .as_str()
+        .expect("archive path")
+        .to_string();
     let name = PathBuf::from(&archive)
         .file_name()
         .expect("a file name")
@@ -230,12 +229,21 @@ fn usage_compact_default_archive_is_the_dated_sibling() {
         .strip_prefix("usage-ledger.compact-")
         .and_then(|rest| rest.strip_suffix(".json"))
         .expect("the default archive naming pattern");
-    assert_eq!(stamp.len(), 16, "the stamp is YYYYMMDDTHHMMSSZ, got {stamp:?}");
+    assert_eq!(
+        stamp.len(),
+        16,
+        "the stamp is YYYYMMDDTHHMMSSZ, got {stamp:?}"
+    );
     assert!(
-        stamp.chars().all(|c| c.is_ascii_digit() || c == 'T' || c == 'Z'),
+        stamp
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == 'T' || c == 'Z'),
         "the stamp carries only digits and the T/Z separators, got {stamp:?}"
     );
-    assert!(PathBuf::from(&archive).is_file(), "the archive exists on disk");
+    assert!(
+        PathBuf::from(&archive).is_file(),
+        "the archive exists on disk"
+    );
     assert_eq!(
         PathBuf::from(&archive).parent().unwrap(),
         PathBuf::from(&ledger).parent().unwrap(),
@@ -267,12 +275,19 @@ fn usage_compact_keep_days_purges_only_compact_archives() {
     let run = compact_run(&sandbox, &ledger, &["--keep-days", "5"]);
     let report = run.expect_ok();
     assert_eq!(report["purged"].as_array().expect("purged array").len(), 1);
-    assert!(!old_archive.exists(), "the archive older than 5 days is purged");
+    assert!(
+        !old_archive.exists(),
+        "the archive older than 5 days is purged"
+    );
     assert!(recent_archive.exists(), "the recent archive survives");
     for decoy in [&sibling, &non_stamp, &other_stem, &bad_stamp] {
         assert!(decoy.exists(), "{decoy:?} must survive the purge");
     }
-    assert_eq!(fs::read(&ledger).expect("ledger bytes"), ledger_before, "the ledger is never touched");
+    assert_eq!(
+        fs::read(&ledger).expect("ledger bytes"),
+        ledger_before,
+        "the ledger is never touched"
+    );
 }
 
 #[test]
@@ -308,7 +323,10 @@ fn usage_paths_reports_resolution_rotation_and_env_read_only() {
     let run = run_env(
         &sandbox,
         &["usage", "paths", "--ledger", &ledger, "--enabled"],
-        &[("NAN_TELEMETRY_MODE", "test"), ("NAN_TELEMETRY_SAMPLE", "0.5")],
+        &[
+            ("NAN_TELEMETRY_MODE", "test"),
+            ("NAN_TELEMETRY_SAMPLE", "0.5"),
+        ],
     );
     let report = run.expect_ok();
     assert_eq!(report["command"], "usage");
@@ -319,7 +337,10 @@ fn usage_paths_reports_resolution_rotation_and_env_read_only() {
         report["size_bytes"].as_u64().expect("size"),
         ledger_before.len() as u64
     );
-    assert_eq!(report["max_bytes"].as_u64().expect("max"), DEFAULT_MAX_BYTES);
+    assert_eq!(
+        report["max_bytes"].as_u64().expect("max"),
+        DEFAULT_MAX_BYTES
+    );
     let siblings = report["rotation"]["siblings"]
         .as_array()
         .expect("rotation siblings");
@@ -346,13 +367,22 @@ fn usage_paths_reports_resolution_rotation_and_env_read_only() {
 fn usage_paths_tolerates_a_missing_ledger() {
     let sandbox = Sandbox::new("usage-paths-missing");
     let absent = sandbox.path("absent-ledger.jsonl").display().to_string();
-    let run = rhiz_run(&sandbox, &["usage", "paths", "--ledger", &absent, "--enabled"]);
+    let run = rhiz_run(
+        &sandbox,
+        &["usage", "paths", "--ledger", &absent, "--enabled"],
+    );
     let report = run.expect_ok();
     assert_eq!(report["path"], absent);
     assert_eq!(report["exists"], false);
     assert_eq!(report["size_bytes"], 0);
     assert_eq!(report["records"], 0);
-    assert_eq!(report["rotation"]["siblings"].as_array().expect("siblings").len(), 0);
+    assert_eq!(
+        report["rotation"]["siblings"]
+            .as_array()
+            .expect("siblings")
+            .len(),
+        0
+    );
 }
 
 #[test]
@@ -361,11 +391,20 @@ fn usage_paths_reports_the_default_telemetry_env() {
     let ledger = fixture_ledger(&sandbox);
     // The hermetic harness strips every NAN_* variable: unset means the
     // Python contract defaults — not test mode, keep every event.
-    let run = rhiz_run(&sandbox, &["usage", "paths", "--ledger", &ledger, "--enabled"]);
+    let run = rhiz_run(
+        &sandbox,
+        &["usage", "paths", "--ledger", &ledger, "--enabled"],
+    );
     let report = run.expect_ok();
-    assert_eq!(report["telemetry_env"]["mode"]["raw"], serde_json::Value::Null);
+    assert_eq!(
+        report["telemetry_env"]["mode"]["raw"],
+        serde_json::Value::Null
+    );
     assert_eq!(report["telemetry_env"]["mode"]["test_mode"], false);
-    assert_eq!(report["telemetry_env"]["sample"]["raw"], serde_json::Value::Null);
+    assert_eq!(
+        report["telemetry_env"]["sample"]["raw"],
+        serde_json::Value::Null
+    );
     assert!((report["telemetry_env"]["sample"]["rate"].as_f64().unwrap() - 1.0).abs() < 1e-12);
 }
 
@@ -381,10 +420,16 @@ fn usage_parser_accepts_the_new_subcommands_and_rejects_unknown_flags() {
     assert!(help.stdout.contains("paths"), "the help lists paths");
 
     // Unknown flags on the new subcommands are usage refusals.
-    let unknown = rhiz_run(&sandbox, &["usage", "compact", "--ledger", &ledger, "--nope"]);
+    let unknown = rhiz_run(
+        &sandbox,
+        &["usage", "compact", "--ledger", &ledger, "--nope"],
+    );
     let stderr = unknown.expect_usage();
     assert!(stderr.contains("unknown option --nope"), "{stderr}");
-    let wrong_verb = rhiz_run(&sandbox, &["usage", "paths", "--ledger", &ledger, "--out", "x"]);
+    let wrong_verb = rhiz_run(
+        &sandbox,
+        &["usage", "paths", "--ledger", &ledger, "--out", "x"],
+    );
     let stderr = wrong_verb.expect_usage();
     assert!(stderr.contains("unknown option --out"), "{stderr}");
     let bad_days = rhiz_run(
@@ -400,7 +445,10 @@ fn usage_parser_accepts_the_new_subcommands_and_rejects_unknown_flags() {
         ],
     );
     let stderr = bad_days.expect_usage();
-    assert!(stderr.contains("--keep-days must be an integer"), "{stderr}");
+    assert!(
+        stderr.contains("--keep-days must be an integer"),
+        "{stderr}"
+    );
 }
 // ---------------------------------------------------------------------------
 // Missing coverage (T8 item 12): `usage paths` on a malformed ledger is a
@@ -453,13 +501,20 @@ fn usage_compact_out_validation_refuses_empty_and_missing_parent_paths() {
     // the missing parent is never created and no archive appears.
     let missing_parent = sandbox.path("no-such-dir");
     let missing = missing_parent.join("archive.json");
-    let run = compact_run(&sandbox, &ledger, &["--out", &missing.display().to_string()]);
+    let run = compact_run(
+        &sandbox,
+        &ledger,
+        &["--out", &missing.display().to_string()],
+    );
     let stderr = run.expect_error();
     assert!(
         stderr.contains("storage") || stderr.contains("No such file"),
         "the missing-parent --out is a storage refusal: {stderr}"
     );
-    assert!(!missing.exists(), "no archive is written into a missing parent");
+    assert!(
+        !missing.exists(),
+        "no archive is written into a missing parent"
+    );
     assert!(
         !missing_parent.exists(),
         "the missing parent directory is never created"

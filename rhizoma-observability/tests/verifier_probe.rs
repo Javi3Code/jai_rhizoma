@@ -80,7 +80,10 @@ fn verifier_tombstone_audit_one_line_per_flip_survives_rewrite_rotation_reopen()
     add_records(&ledger, &["alpha", "beta", "gamma"]);
 
     // No audit lines before any tombstone.
-    assert!(audit_lines(&path).is_empty(), "a fresh ledger has no audits");
+    assert!(
+        audit_lines(&path).is_empty(),
+        "a fresh ledger has no audits"
+    );
 
     // One tombstone pass flipping seq 1 -> exactly one audit line.
     let report = ledger
@@ -134,11 +137,7 @@ fn verifier_tombstone_audit_one_line_per_flip_survives_rewrite_rotation_reopen()
     // Survives a rewrite: prune_raw_payloads rewrites the file and the
     // audit line is re-emitted.
     ledger.prune_raw_payloads(3).expect("prune");
-    assert_eq!(
-        audit_lines(&path).len(),
-        1,
-        "the audit survives a rewrite"
-    );
+    assert_eq!(audit_lines(&path).len(), 1, "the audit survives a rewrite");
 
     // Survives a reopen: a fresh ledger reads the audit back.
     let reopened = enabled_ledger(&path);
@@ -235,7 +234,10 @@ fn verifier_tombstone_audit_one_line_per_flip_survives_rewrite_rotation_reopen()
         .iter()
         .map(|line| line["type"].as_str().unwrap_or("?").to_string())
         .collect();
-    let audit_pos = types.iter().position(|t| t == "tombstone_audit").expect("audit");
+    let audit_pos = types
+        .iter()
+        .position(|t| t == "tombstone_audit")
+        .expect("audit");
     let last_record_pos = types.iter().rposition(|t| t == "record").expect("record");
     assert!(
         audit_pos < last_record_pos,
@@ -246,7 +248,10 @@ fn verifier_tombstone_audit_one_line_per_flip_survives_rewrite_rotation_reopen()
         .iter()
         .map(|line| line["type"].as_str().unwrap_or("?").to_string())
         .collect();
-    let audit_pos = types.iter().rposition(|t| t == "tombstone_audit").expect("audit");
+    let audit_pos = types
+        .iter()
+        .rposition(|t| t == "tombstone_audit")
+        .expect("audit");
     let last_record_pos = types.iter().rposition(|t| t == "record").expect("record");
     assert!(
         audit_pos > last_record_pos,
@@ -267,12 +272,19 @@ fn verifier_retention_semantics_strip_tombstone_idempotence() {
         query_substring: Some("beta".to_string()),
         ..TombstoneFilter::default()
     };
-    assert_eq!(ledger.tombstone(&filter).expect("tombstone").tombstoned(), 1);
+    assert_eq!(
+        ledger.tombstone(&filter).expect("tombstone").tombstoned(),
+        1
+    );
 
     // Prune below seq 2: the TOMBSTONED record's payload IS stripped
     // (the pre-T8 retention the tombstone must not weaken).
     let report = ledger.prune_raw_payloads(2).expect("prune");
-    assert!(report.pruned() >= 1, "the strip pass ran: {}", report.pruned());
+    assert!(
+        report.pruned() >= 1,
+        "the strip pass ran: {}",
+        report.pruned()
+    );
     let records: Vec<LedgerRecord> = file_lines(&path)
         .into_iter()
         .filter(|line| line["type"] == "record")
@@ -288,13 +300,25 @@ fn verifier_retention_semantics_strip_tombstone_idempotence() {
     let before = fs::read_to_string(&path).expect("read");
     let second = ledger.prune_raw_payloads(2).expect("prune again");
     assert_eq!(second.pruned(), 0, "the second prune strips nothing");
-    assert_eq!(fs::read_to_string(&path).expect("read"), before, "no rewrite");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read"),
+        before,
+        "no rewrite"
+    );
 
     // Tombstone twice: the second pass is a no-op, no new audit line.
     let second_tomb = ledger.tombstone(&filter).expect("tombstone again");
-    assert_eq!(second_tomb.tombstoned(), 0, "the second tombstone flips nothing");
+    assert_eq!(
+        second_tomb.tombstoned(),
+        0,
+        "the second tombstone flips nothing"
+    );
     assert_eq!(audit_lines(&path).len(), 1, "no duplicate audit line");
-    assert_eq!(fs::read_to_string(&path).expect("read"), before, "no rewrite");
+    assert_eq!(
+        fs::read_to_string(&path).expect("read"),
+        before,
+        "no rewrite"
+    );
 
     // A prune-stripped record is NOT re-tombstoned: seq 0 (alpha) was
     // stripped by the prune but never tombstoned; a filter matching it
@@ -315,7 +339,9 @@ fn verifier_retention_semantics_strip_tombstone_idempotence() {
     let audits = audit_lines(&path);
     assert_eq!(audits.len(), 2, "one new audit line for the single flip");
     assert!(
-        audits.iter().all(|line| line["seq"] != serde_json::json!(0)),
+        audits
+            .iter()
+            .all(|line| line["seq"] != serde_json::json!(0)),
         "a prune-stripped record is never re-tombstoned (no audit for seq 0)"
     );
 }

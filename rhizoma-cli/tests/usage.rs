@@ -777,16 +777,7 @@ fn mining_fixture_ledger(sandbox: &Sandbox) -> String {
             let mut payload = mining_payload("beta", 0, 3);
             payload["empty_reason"] = serde_json::json!("low_lexical_signal");
             mining_record_line(
-                1,
-                0,
-                "run-1",
-                "2.0.0",
-                t0,
-                "query",
-                "abstain",
-                payload,
-                false,
-                false,
+                1, 0, "run-1", "2.0.0", t0, "query", "abstain", payload, false, false,
             )
         },
         mining_record_line(
@@ -886,14 +877,21 @@ fn usage_queries_mines_queries_with_sort_top_and_test_filters() {
     assert_eq!(rows[1]["n_results"], 0);
 
     // `--sort empty`: empties (abstain or zero results) first.
-    let run = rhiz_run(&sandbox, &[base[0], base[1], base[2], base[3], base[4], "--sort", "empty"]);
+    let run = rhiz_run(
+        &sandbox,
+        &[
+            base[0], base[1], base[2], base[3], base[4], "--sort", "empty",
+        ],
+    );
     let report = run.expect_ok();
     assert_eq!(mined_seqs(&report), vec![1, 3, 0]);
 
     // `--top N` limits after the sort.
     let run = rhiz_run(
         &sandbox,
-        &[base[0], base[1], base[2], base[3], base[4], "--sort", "empty", "--top", "2"],
+        &[
+            base[0], base[1], base[2], base[3], base[4], "--sort", "empty", "--top", "2",
+        ],
     );
     let report = run.expect_ok();
     assert_eq!(report["count"], 2);
@@ -902,7 +900,14 @@ fn usage_queries_mines_queries_with_sort_top_and_test_filters() {
     // `--include-test` adds the test record; `--test` keeps only it.
     let run = rhiz_run(
         &sandbox,
-        &[base[0], base[1], base[2], base[3], base[4], "--include-test"],
+        &[
+            base[0],
+            base[1],
+            base[2],
+            base[3],
+            base[4],
+            "--include-test",
+        ],
     );
     let report = run.expect_ok();
     assert_eq!(mined_seqs(&report), vec![0, 1, 2, 3]);
@@ -916,7 +921,9 @@ fn usage_queries_mines_queries_with_sort_top_and_test_filters() {
     // Refusals: a bad sort value, a zero top and the unapproved ledger.
     let run = rhiz_run(
         &sandbox,
-        &[base[0], base[1], base[2], base[3], base[4], "--sort", "bogus"],
+        &[
+            base[0], base[1], base[2], base[3], base[4], "--sort", "bogus",
+        ],
     );
     let stderr = run.expect_usage();
     assert!(
@@ -1123,7 +1130,10 @@ fn usage_prune_tombstones_with_or_filters_preview_by_default_and_yes_applies() {
         ],
     );
     let report = run.expect_ok();
-    assert_eq!(report["tombstoned"], 0, "every record is already tombstoned");
+    assert_eq!(
+        report["tombstoned"], 0,
+        "every record is already tombstoned"
+    );
     let run = rhiz_run(
         &sandbox,
         &[

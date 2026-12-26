@@ -30,8 +30,8 @@
 //! configured rate applies per event, never a random draw and never whole
 //! runs. Both are read at emission time, never at construction.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rhizoma_observability::{RecordKind, RecordOutcome, UsageLedger};
 
@@ -536,7 +536,9 @@ pub fn redact_query_secrets(input: &str) -> String {
 
 /// True when `prefix` matches `bytes` at `at`.
 fn starts_with(bytes: &[u8], at: usize, prefix: &[u8]) -> bool {
-    bytes.get(at..at + prefix.len()).is_some_and(|slice| slice == prefix)
+    bytes
+        .get(at..at + prefix.len())
+        .is_some_and(|slice| slice == prefix)
 }
 
 /// The end of the run of bytes accepted by `accept` starting at `start`.
@@ -620,7 +622,9 @@ fn try_provider_secret(input: &str, at: usize, out: &mut String) -> Option<usize
             .is_some_and(|byte| matches!(byte, b'b' | b'a' | b'p' | b'r' | b's'))
         && bytes.get(at + 4) == Some(&b'-')
     {
-        let end = run_end(bytes, at + 5, |byte| byte.is_ascii_alphanumeric() || byte == b'-');
+        let end = run_end(bytes, at + 5, |byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-'
+        });
         return redact_span(end, at + 5, MIN_PROVIDER_SUFFIX, out);
     }
     if starts_with(bytes, at, b"AKIA") {
@@ -635,12 +639,7 @@ fn try_provider_secret(input: &str, at: usize, out: &mut String) -> Option<usize
 /// Emits `[REDACTED]` for the span ending at `end` when the suffix
 /// `suffix_start..end` is at least `minimum` chars long; `None` otherwise
 /// (the caller then advances one character and the span stays verbatim).
-fn redact_span(
-    end: usize,
-    suffix_start: usize,
-    minimum: usize,
-    out: &mut String,
-) -> Option<usize> {
+fn redact_span(end: usize, suffix_start: usize, minimum: usize, out: &mut String) -> Option<usize> {
     if end - suffix_start < minimum {
         return None;
     }

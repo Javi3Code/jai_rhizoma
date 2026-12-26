@@ -31,7 +31,9 @@ use common::{FailingRecords, candidate, ts};
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn env_guard() -> MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Env mutation under the lock: every telemetry env change happens while
@@ -114,7 +116,8 @@ fn keyword_retriever<'a>(
 }
 
 #[test]
-fn an_enabled_ledger_receives_one_query_record_per_search_with_digest_and_the_additive_query_field() {
+fn an_enabled_ledger_receives_one_query_record_per_search_with_digest_and_the_additive_query_field()
+{
     let _guard = env_guard();
     let scratch = Scratch::new("enabled");
     let path = scratch.path("ledger.jsonl");
@@ -377,7 +380,10 @@ fn test_mode_env_tags_emitted_records_and_absence_keeps_them_real() {
     assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q2", &[], 1.0));
     assert!(ledger.records()[1].is_test());
     set_env("NAN_TELEMETRY_MODE", " TEST ");
-    assert!(is_test_mode(), "the mode match must be trimmed and case-insensitive");
+    assert!(
+        is_test_mode(),
+        "the mode match must be trimmed and case-insensitive"
+    );
     assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q3", &[], 1.0));
     assert!(ledger.records()[2].is_test());
 
@@ -401,7 +407,10 @@ fn test_mode_env_tags_emitted_records_and_absence_keeps_them_real() {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert!(lines[1].get("test").is_none(), "untagged lines keep the old shape");
+    assert!(
+        lines[1].get("test").is_none(),
+        "untagged lines keep the old shape"
+    );
     assert_eq!(lines[2]["test"], serde_json::json!(true));
 }
 
@@ -419,7 +428,10 @@ fn sampling_env_zero_drops_every_event_and_one_keeps_every_event() {
         !emission.emit(RecordKind::Query, RecordOutcome::Ok, "q1", &[], 1.0),
         "a zero sample rate must drop the event"
     );
-    assert!(ledger.records().is_empty(), "a dropped event records nothing");
+    assert!(
+        ledger.records().is_empty(),
+        "a dropped event records nothing"
+    );
 
     // 1 keeps everything.
     set_env("NAN_TELEMETRY_SAMPLE", "1");
@@ -458,9 +470,18 @@ fn sample_decision_is_deterministic_and_monotonic_in_the_rate() {
     // Monotonicity: keys kept at 0.1 are kept at 0.5 and at 1.0, and a lower
     // rate keeps strictly fewer of a large key space.
     let keys: Vec<String> = (0..2_000).map(|index| format!("key-{index}")).collect();
-    let kept10: Vec<&String> = keys.iter().filter(|k| sample_decision(k, Some(1.0))).collect();
-    let kept05: Vec<&String> = keys.iter().filter(|k| sample_decision(k, Some(0.5))).collect();
-    let kept01: Vec<&String> = keys.iter().filter(|k| sample_decision(k, Some(0.1))).collect();
+    let kept10: Vec<&String> = keys
+        .iter()
+        .filter(|k| sample_decision(k, Some(1.0)))
+        .collect();
+    let kept05: Vec<&String> = keys
+        .iter()
+        .filter(|k| sample_decision(k, Some(0.5)))
+        .collect();
+    let kept01: Vec<&String> = keys
+        .iter()
+        .filter(|k| sample_decision(k, Some(0.1)))
+        .collect();
     assert_eq!(kept10.len(), keys.len());
     for key in &kept01 {
         assert!(kept05.contains(key), "0.1-kept keys must survive 0.5");
@@ -546,7 +567,13 @@ fn per_event_sampling_keeps_the_configured_rate_across_many_events() {
     let total = 2_000usize;
     let mut kept = 0usize;
     for index in 0..total {
-        if emission.emit(RecordKind::Query, RecordOutcome::Ok, &format!("q{index}"), &[], 1.0) {
+        if emission.emit(
+            RecordKind::Query,
+            RecordOutcome::Ok,
+            &format!("q{index}"),
+            &[],
+            1.0,
+        ) {
             kept += 1;
         }
     }
@@ -572,7 +599,13 @@ fn per_event_sampling_keeps_the_configured_rate_across_many_events() {
     set_env("NAN_TELEMETRY_SAMPLE", "0.1");
     let mut kept_repeat = 0usize;
     for index in 0..total {
-        if emission.emit(RecordKind::Query, RecordOutcome::Ok, &format!("q{index}"), &[], 1.0) {
+        if emission.emit(
+            RecordKind::Query,
+            RecordOutcome::Ok,
+            &format!("q{index}"),
+            &[],
+            1.0,
+        ) {
             kept_repeat += 1;
         }
     }
@@ -641,7 +674,10 @@ fn an_abstaining_search_carries_the_empty_reason_and_zero_counts() {
     let payload: serde_json::Value =
         serde_json::from_str(ledger.records()[0].raw_payload().expect("payload"))
             .expect("the payload must be JSON");
-    assert_eq!(payload["query"], serde_json::json!("consulta sin candidatos"));
+    assert_eq!(
+        payload["query"],
+        serde_json::json!("consulta sin candidatos")
+    );
     assert_eq!(payload["n_results"], serde_json::json!(0));
     assert_eq!(payload["n_candidates"], serde_json::json!(0));
     assert_eq!(
@@ -865,7 +901,8 @@ fn redaction_applies_before_the_two_hundred_char_truncation() {
         "the truncation still applies after redaction"
     );
     assert_eq!(
-        stored, format!("[REDACTED] {}", "x".repeat(189)),
+        stored,
+        format!("[REDACTED] {}", "x".repeat(189)),
         "the redacted text truncates at 200 chars"
     );
     // A secret mid-query whose tail is truncated: the secret is still fully
@@ -945,7 +982,10 @@ fn an_unquoted_pair_value_stops_at_the_first_delimiter() {
         "token=\"[REDACTED]\""
     );
     // The pre-existing delimiters keep working.
-    assert_eq!(redact_query_secrets("token=abc;def"), "token=[REDACTED];def");
+    assert_eq!(
+        redact_query_secrets("token=abc;def"),
+        "token=[REDACTED];def"
+    );
 }
 
 #[test]

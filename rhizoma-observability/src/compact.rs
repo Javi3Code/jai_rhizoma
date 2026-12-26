@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use crate::bench::LatencySummary;
 use crate::ledger::{
-    LEDGER_DISCLOSURE, LedgerError, LedgerResult, LedgerRecord, LedgerSnapshot, RecordKind,
+    LEDGER_DISCLOSURE, LedgerError, LedgerRecord, LedgerResult, LedgerSnapshot, RecordKind,
     RecordOutcome,
 };
 

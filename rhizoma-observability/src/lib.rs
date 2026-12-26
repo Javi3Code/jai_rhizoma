@@ -26,8 +26,8 @@ pub use bench::{
     benchmark_epochs, benchmark_versions, compare_bench_groups, resolve_bench_target,
 };
 pub use compact::{
-    COMPACT_SCHEMA_ID, CompactDay, compact_days, default_archive_path, now_ms, purge_compact_archives,
-    write_compact_archive,
+    COMPACT_SCHEMA_ID, CompactDay, compact_days, default_archive_path, now_ms,
+    purge_compact_archives, write_compact_archive,
 };
 pub use config::{
     DEFAULT_MAX_FIELD_BYTES, DEFAULT_MAX_MESSAGE_BYTES, MAX_BOUND_BYTES, ObservabilityConfig,

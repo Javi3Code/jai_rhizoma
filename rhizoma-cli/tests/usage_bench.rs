@@ -481,7 +481,10 @@ fn usage_bench_skips_pruned_records() {
     );
     let report = run.expect_ok();
     let epochs = report["epochs"].as_array().expect("epochs array");
-    assert_eq!(epochs[0]["records"], 1, "the pruned record is skipped by bench");
+    assert_eq!(
+        epochs[0]["records"], 1,
+        "the pruned record is skipped by bench"
+    );
     assert_eq!(epochs[0]["stage_latency_ms"]["fetch"]["samples"], 1);
     assert_eq!(epochs[0]["stage_latency_ms"]["fetch"]["max"], 10.0);
 }

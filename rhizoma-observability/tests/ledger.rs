@@ -606,15 +606,32 @@ fn assert_dated_sibling_shape(path: &Path) {
         .and_then(|name| name.to_str())
         .expect("the sibling name must be UTF-8");
     let prefix = "ledger.jsonl.";
-    assert!(name.starts_with(prefix), "sibling name {name} must start with {prefix}");
-    assert!(name.ends_with(".jsonl"), "sibling name {name} must end with .jsonl");
-    let stamp = &name[prefix.len()..name.len() - ".jsonl".len()];
-    assert_eq!(stamp.len(), 16, "the UTC stamp must be YYYYMMDDTHHMMSSZ, got {stamp}");
-    assert_eq!(&stamp[8..9], "T", "the UTC stamp must carry T, got {stamp}");
-    assert!(stamp.ends_with('Z'), "the UTC stamp must end with Z, got {stamp}");
     assert!(
-        stamp[..8].chars().all(|character| character.is_ascii_digit())
-            && stamp[9..15].chars().all(|character| character.is_ascii_digit()),
+        name.starts_with(prefix),
+        "sibling name {name} must start with {prefix}"
+    );
+    assert!(
+        name.ends_with(".jsonl"),
+        "sibling name {name} must end with .jsonl"
+    );
+    let stamp = &name[prefix.len()..name.len() - ".jsonl".len()];
+    assert_eq!(
+        stamp.len(),
+        16,
+        "the UTC stamp must be YYYYMMDDTHHMMSSZ, got {stamp}"
+    );
+    assert_eq!(&stamp[8..9], "T", "the UTC stamp must carry T, got {stamp}");
+    assert!(
+        stamp.ends_with('Z'),
+        "the UTC stamp must end with Z, got {stamp}"
+    );
+    assert!(
+        stamp[..8]
+            .chars()
+            .all(|character| character.is_ascii_digit())
+            && stamp[9..15]
+                .chars()
+                .all(|character| character.is_ascii_digit()),
         "the UTC stamp must be all digits around T and Z, got {stamp}"
     );
 }
@@ -637,7 +654,11 @@ fn rotation_moves_an_oversized_ledger_to_a_dated_sibling_and_starts_a_fresh_file
     ledger.record(Query, RO::Ok, "q2", None).unwrap();
 
     let sibs = siblings(&path);
-    assert_eq!(sibs.len(), 1, "exactly one dated sibling must exist, got {sibs:?}");
+    assert_eq!(
+        sibs.len(),
+        1,
+        "exactly one dated sibling must exist, got {sibs:?}"
+    );
     assert_dated_sibling_shape(&sibs[0]);
 
     // The sibling holds the pre-rotation history: the epoch line and q1.
@@ -677,7 +698,11 @@ fn a_ledger_below_the_rotation_bound_never_rotates() {
         siblings(&path).is_empty(),
         "a ledger below the bound must never rotate"
     );
-    assert_eq!(file_lines(&path).len(), 3, "every line stays in the active file");
+    assert_eq!(
+        file_lines(&path).len(),
+        3,
+        "every line stays in the active file"
+    );
 }
 
 #[test]
@@ -687,7 +712,9 @@ fn rotation_preserves_permissions_on_both_the_sibling_and_the_fresh_file() {
     let scratch = Scratch::new("rotate-perms");
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
-    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
     // Restrict the ledger before the rotating write: neither the rotated
     // sibling nor the fresh file may become world-readable.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -696,9 +723,15 @@ fn rotation_preserves_permissions_on_both_the_sibling_and_the_fresh_file() {
     let sibs = siblings(&path);
     assert_eq!(sibs.len(), 1);
     let sibling_mode = fs::metadata(&sibs[0]).unwrap().permissions().mode() & 0o777;
-    assert_eq!(sibling_mode, 0o600, "the rotated sibling must keep 0600, got {sibling_mode:o}");
+    assert_eq!(
+        sibling_mode, 0o600,
+        "the rotated sibling must keep 0600, got {sibling_mode:o}"
+    );
     let fresh_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(fresh_mode, 0o600, "the fresh ledger must keep 0600, got {fresh_mode:o}");
+    assert_eq!(
+        fresh_mode, 0o600,
+        "the fresh ledger must keep 0600, got {fresh_mode:o}"
+    );
 }
 
 #[test]
@@ -706,7 +739,9 @@ fn rotation_never_loses_a_record() {
     let scratch = Scratch::new("rotate-lossless");
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
-    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
     ledger.record(Query, RO::Ok, "q2", None).unwrap();
     ledger.record(Query, RO::Abstain, "q3", None).unwrap();
 
@@ -732,7 +767,9 @@ fn a_failed_rotation_leaves_the_active_file_intact_and_the_write_still_lands() {
     let scratch = Scratch::new("rotate-fail");
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
-    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
 
     // Make the directory read-only: the rename cannot happen. Rotation is
     // best-effort — the active file must stay intact and the write must land.
@@ -911,14 +948,13 @@ fn query_payload_reads_the_additive_mining_fields_with_none_defaults() {
     // An old record without the fields, and a payload that is not JSON: both
     // read as the all-None default.
     ledger.record(Query, RO::Ok, "q3", None).unwrap();
-    ledger.record(Query, RO::Ok, "q4", Some("not json at all")).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q4", Some("not json at all"))
+        .unwrap();
 
     let records = ledger.records();
     let full = records[0].query_payload();
-    assert_eq!(
-        full.query.as_deref(),
-        Some("el servidor reinicia la cache")
-    );
+    assert_eq!(full.query.as_deref(), Some("el servidor reinicia la cache"));
     assert_eq!(full.n_results, Some(3));
     assert_eq!(full.empty_reason.as_deref(), Some("low_lexical_signal"));
     assert_eq!(full.n_candidates, Some(12));
@@ -937,7 +973,8 @@ fn query_payload_reads_the_additive_mining_fields_with_none_defaults() {
 fn mine_queries_sorts_empties_first_limits_top_and_filters_test_and_pruned() {
     let scratch = Scratch::new("mine");
     let path = scratch.path("ledger.jsonl");
-    let epoch = r#"{"type":"epoch","epoch":0,"run_id":"run-a","version":"1.0.0","started_at_ms":1000}"#;
+    let epoch =
+        r#"{"type":"epoch","epoch":0,"run_id":"run-a","version":"1.0.0","started_at_ms":1000}"#;
     let lines = [
         epoch.to_string(),
         mined_record_line(
@@ -1017,7 +1054,10 @@ fn mine_queries_sorts_empties_first_limits_top_and_filters_test_and_pruned() {
     assert_eq!(rows[0].started_at_ms(), 1_000);
     assert_eq!(rows[1].query().as_deref(), Some("beta"));
     assert_eq!(rows[1].outcome(), RO::Abstain);
-    assert_eq!(rows[1].empty_reason().as_deref(), Some("low_lexical_signal"));
+    assert_eq!(
+        rows[1].empty_reason().as_deref(),
+        Some("low_lexical_signal")
+    );
 
     // `--sort empty`: empties (abstain or zero results) first, then the rest.
     let sorted = mine_queries(
@@ -1150,7 +1190,10 @@ fn tombstone_filters_or_combine_flip_pruned_and_preserve_line_and_seq_integrity(
         "both epoch lines survive"
     );
     assert_eq!(
-        lines.iter().filter(|line| line["type"] == "tombstone_audit").count(),
+        lines
+            .iter()
+            .filter(|line| line["type"] == "tombstone_audit")
+            .count(),
         2,
         "the first tombstone pass appended one audit per flipped seq"
     );
@@ -1180,7 +1223,10 @@ fn tombstone_filters_or_combine_flip_pruned_and_preserve_line_and_seq_integrity(
 
     // An empty filter tombstones nothing, and a repeated filter is idempotent.
     assert_eq!(
-        ledger.tombstone(&TombstoneFilter::default()).unwrap().tombstoned(),
+        ledger
+            .tombstone(&TombstoneFilter::default())
+            .unwrap()
+            .tombstoned(),
         0
     );
     let filter = TombstoneFilter {
@@ -1340,7 +1386,10 @@ fn record_line_len(seq: u64) -> u64 {
         "raw_payload": null,
         "pruned": false,
     });
-    serde_json::to_string(&value).expect("the record line must encode").len() as u64 + 1
+    serde_json::to_string(&value)
+        .expect("the record line must encode")
+        .len() as u64
+        + 1
 }
 
 /// Pads `path` with `0` JSON-number lines (2 bytes each) plus a final bare
@@ -1348,7 +1397,10 @@ fn record_line_len(seq: u64) -> u64 {
 fn pad_exact(path: &Path, target: u64) {
     use std::io::Write;
     let current = fs::metadata(path).expect("the ledger must exist").len();
-    assert!(target >= current, "the padding target must not shrink the file");
+    assert!(
+        target >= current,
+        "the padding target must not shrink the file"
+    );
     let mut remaining = target - current;
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -1372,7 +1424,10 @@ fn the_rotation_boundary_is_exact_at_one_mebibyte() {
     // Pad so the next record write lands the file at exactly 1 MiB - 1: a
     // file below the bound must not rotate on the next write.
     let next_record = record_line_len(1);
-    pad_exact(&path, rhizoma_observability::ledger::DEFAULT_MAX_BYTES - 1 - next_record);
+    pad_exact(
+        &path,
+        rhizoma_observability::ledger::DEFAULT_MAX_BYTES - 1 - next_record,
+    );
     ledger.record(Query, RO::Ok, "q1", None).unwrap();
     assert_eq!(
         fs::metadata(&path).unwrap().len(),
@@ -1478,7 +1533,9 @@ fn run_same_second_probe() -> SameSecondProbe {
     let scratch = Scratch::new("rotate-same-second");
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
-    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
 
     // Pre-create an empty sibling at the current UTC stamp: the rotation's
     // reservation is guaranteed to collide with it while the second holds,
@@ -1516,11 +1573,7 @@ fn run_same_second_probe() -> SameSecondProbe {
         "the pre-created sibling and the rotated sibling must both exist, got {sibs:?}"
     );
     let rotated = suffixed[0];
-    let rotated_name = rotated
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let rotated_name = rotated.file_name().unwrap().to_string_lossy().into_owned();
     // Distinct names: one plain (the pre-created one), one suffixed.
     let plain: Vec<&PathBuf> = sibs.iter().filter(|sib| *sib != rotated).collect();
     assert_eq!(
@@ -1528,11 +1581,7 @@ fn run_same_second_probe() -> SameSecondProbe {
         1,
         "exactly one sibling must keep the plain dated name, got {sibs:?}"
     );
-    let plain_name = plain[0]
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let plain_name = plain[0].file_name().unwrap().to_string_lossy().into_owned();
     assert_ne!(
         rotated_name, plain_name,
         "the siblings must carry distinct names, got {rotated_name} / {plain_name}"
@@ -1546,9 +1595,7 @@ fn run_same_second_probe() -> SameSecondProbe {
     // happened within the same second, so the suffix is what keeps the two
     // siblings distinct.
     let stamp_of = |name: &str| {
-        let rest = name
-            .strip_prefix("ledger.jsonl.")
-            .expect("sibling prefix");
+        let rest = name.strip_prefix("ledger.jsonl.").expect("sibling prefix");
         rest[..16].to_owned()
     };
     let rotated_stamp = stamp_of(&rotated_name);
@@ -1622,7 +1669,9 @@ fn a_post_rotation_rewrite_never_duplicates_the_rotated_prefix() {
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
     ledger.record(Query, RO::Ok, "q1", Some("alpha")).unwrap();
-    ledger.record(Query, RO::Ok, "q2", Some(&big_payload())).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q2", Some(&big_payload()))
+        .unwrap();
     // The next write rotates: the sibling keeps seqs 0 and 1. q3 carries the
     // additive JSON query payload so the tombstone filter below matches it.
     ledger
@@ -1649,11 +1698,25 @@ fn a_post_rotation_rewrite_never_duplicates_the_rotated_prefix() {
     // into the active file.
     let report = ledger.prune_raw_payloads(2).unwrap();
     assert_eq!(report.pruned(), 2);
-    assert_eq!(sibling_seqs(&path), vec![2], "the active file must keep only the post-rotation record");
-    assert_eq!(sibling_seqs(&sibs[0]), vec![0, 1], "the sibling keeps its own history untouched");
+    assert_eq!(
+        sibling_seqs(&path),
+        vec![2],
+        "the active file must keep only the post-rotation record"
+    );
+    assert_eq!(
+        sibling_seqs(&sibs[0]),
+        vec![0, 1],
+        "the sibling keeps its own history untouched"
+    );
     let text = fs::read_to_string(&path).unwrap();
-    assert!(!text.contains("alpha"), "the pruned payload must be gone from the active file");
-    assert!(text.contains("gamma"), "the retained payload must survive the rewrite");
+    assert!(
+        !text.contains("alpha"),
+        "the pruned payload must be gone from the active file"
+    );
+    assert!(
+        text.contains("gamma"),
+        "the retained payload must survive the rewrite"
+    );
     let sibling_text = fs::read_to_string(&sibs[0]).unwrap();
     assert!(
         sibling_text.contains("alpha"),
@@ -1680,13 +1743,18 @@ fn rotation_re_emits_the_open_epoch_header_and_reopening_continues_the_counter()
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
     ledger.open_epoch("run-b", "1.1.0", 2_000).unwrap(); // epoch 1
-    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
     // The next write rotates; the open epoch is epoch 1.
     ledger.record(Query, RO::Ok, "q2", None).unwrap();
 
     // The live file is self-describing: it carries the open epoch header.
     let fresh = file_lines(&path);
-    assert_eq!(fresh[0]["type"], "epoch", "the post-rotation live file must carry the epoch header");
+    assert_eq!(
+        fresh[0]["type"], "epoch",
+        "the post-rotation live file must carry the epoch header"
+    );
     assert_eq!(fresh[0]["epoch"], 1);
     assert_eq!(fresh[0]["run_id"], "run-b");
     assert_eq!(fresh[1]["type"], "record");
@@ -1712,8 +1780,14 @@ fn a_failed_rotation_increments_the_counter_and_the_write_still_lands() {
     let scratch = Scratch::new("rotate-fail-counter");
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
-    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
-    assert_eq!(ledger.rotation_failures(), 0, "a fresh ledger has no rotation failures");
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
+    assert_eq!(
+        ledger.rotation_failures(),
+        0,
+        "a fresh ledger has no rotation failures"
+    );
 
     // A read-only directory: the rotation cannot happen, but the write still
     // lands in the active file and the failure is counted.
@@ -1729,14 +1803,21 @@ fn a_failed_rotation_increments_the_counter_and_the_write_still_lands() {
     );
     let lines = file_lines(&path);
     assert_eq!(lines.len(), 4, "the active file must keep every line");
-    assert!(siblings(&path).is_empty(), "a failed rotation must not produce a sibling");
+    assert!(
+        siblings(&path).is_empty(),
+        "a failed rotation must not produce a sibling"
+    );
 
     // Once the directory is writable again, the rotation succeeds and the
     // counter stays put: it counts failures only. q4 is small so the fresh
     // file stays below the bound and q5 does not rotate a second time.
     ledger.record(Query, RO::Ok, "q4", None).unwrap();
     ledger.record(Query, RO::Ok, "q5", None).unwrap();
-    assert_eq!(ledger.rotation_failures(), 2, "a successful rotation must not increment the counter");
+    assert_eq!(
+        ledger.rotation_failures(),
+        2,
+        "a successful rotation must not increment the counter"
+    );
     assert_eq!(siblings(&path).len(), 1);
     let fresh = file_lines(&path);
     assert_eq!(
@@ -1754,7 +1835,9 @@ fn a_post_rotation_rewrite_keeps_the_open_epoch_header_even_without_new_records(
     let scratch = Scratch::new("rotate-rewrite-epoch");
     let path = scratch.path("ledger.jsonl");
     let ledger = oversized_ledger(&path);
-    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
     // The next write rotates; opening an epoch with no record after the
     // rotation leaves the active file without any post-rotation record.
     ledger.open_epoch("run-b", "1.1.0", 2_000).unwrap();
@@ -1855,7 +1938,11 @@ fn the_combined_prune_pass_interacts_the_strip_boundary_with_the_or_filters() {
     // tombstone loop then flips only seq 2 — seq 0 and seq 1 already carry
     // the pruned flag from the strip, so they are never recounted, and seq
     // 3 matches no filter.
-    assert_eq!(report.pruned(), 2, "seq 0 and seq 1 strip below the boundary");
+    assert_eq!(
+        report.pruned(),
+        2,
+        "seq 0 and seq 1 strip below the boundary"
+    );
     assert_eq!(report.tombstoned(), 1, "only seq 2 is newly tombstoned");
     assert_eq!(report.records(), 4);
     assert_eq!(report.epochs(), 4);
@@ -1891,7 +1978,13 @@ fn the_combined_prune_pass_interacts_the_strip_boundary_with_the_or_filters() {
     let lines = file_lines(&path);
     assert_eq!(lines.iter().filter(|l| l["type"] == "epoch").count(), 4);
     assert_eq!(lines.iter().filter(|l| l["type"] == "record").count(), 4);
-    assert_eq!(lines.iter().filter(|l| l["type"] == "tombstone_audit").count(), 1);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l["type"] == "tombstone_audit")
+            .count(),
+        1
+    );
 
     // A repeated pass is a no-op: nothing left to flip, nothing written.
     let before = fs::read_to_string(&path).unwrap();
@@ -1977,7 +2070,11 @@ fn a_tombstoned_record_below_the_prune_boundary_still_has_its_payload_stripped()
 
     // Tombstone twice: the second pass is a no-op as well.
     let tombstone_repeat = ledger.tombstone(&filter).unwrap();
-    assert_eq!(tombstone_repeat.tombstoned(), 0, "the second tombstone pass flips nothing");
+    assert_eq!(
+        tombstone_repeat.tombstoned(),
+        0,
+        "the second tombstone pass flips nothing"
+    );
 
     // A record stripped by prune is NOT re-tombstoned: the preview excludes
     // it (already handled), and the strip removed the query text the filter
@@ -1988,11 +2085,12 @@ fn a_tombstoned_record_below_the_prune_boundary_still_has_its_payload_stripped()
     );
     let broad = TombstoneFilter::default();
     assert!(
-        ledger.tombstone_candidates(&TombstoneFilter {
-            before_started_at_ms: Some(2_000),
-            ..broad
-        })
-        .is_empty(),
+        ledger
+            .tombstone_candidates(&TombstoneFilter {
+                before_started_at_ms: Some(2_000),
+                ..broad
+            })
+            .is_empty(),
         "stripped records are excluded from every tombstone filter"
     );
 }
@@ -2039,10 +2137,20 @@ fn the_physical_line_order_is_epochs_records_audits_and_appends_land_after_audit
     let ledger = enabled_ledger(&path);
     ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
     ledger
-        .record(Query, RO::Ok, "q1", Some(&query_payload_json("alpha", Some(1), None, None)))
+        .record(
+            Query,
+            RO::Ok,
+            "q1",
+            Some(&query_payload_json("alpha", Some(1), None, None)),
+        )
         .unwrap();
     ledger
-        .record(Query, RO::Ok, "q2", Some(&query_payload_json("beta", Some(1), None, None)))
+        .record(
+            Query,
+            RO::Ok,
+            "q2",
+            Some(&query_payload_json("beta", Some(1), None, None)),
+        )
         .unwrap();
 
     let types = |path: &Path| -> Vec<String> {
@@ -2109,8 +2217,8 @@ fn a_json_escaped_quoted_secret_is_redacted_and_the_payload_stays_valid_json() {
     let stored = snapshot.records()[0]
         .raw_payload()
         .expect("the payload survives");
-    let parsed: serde_json::Value = serde_json::from_str(stored)
-        .expect("the persisted payload must stay valid JSON");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stored).expect("the persisted payload must stay valid JSON");
     let query = parsed["query"].as_str().expect("the query field");
     assert!(
         !query.contains("my secret value"),
@@ -2133,8 +2241,7 @@ fn a_json_escaped_quoted_secret_is_redacted_and_the_payload_stays_valid_json() {
     let stored = snapshot.records()[1]
         .raw_payload()
         .expect("the payload survives");
-    let parsed: serde_json::Value =
-        serde_json::from_str(stored).expect("valid JSON");
+    let parsed: serde_json::Value = serde_json::from_str(stored).expect("valid JSON");
     assert_eq!(
         parsed["query"].as_str(),
         Some("she said \"hello world\" loudly"),
@@ -2160,8 +2267,8 @@ fn a_trailing_key_with_no_value_keeps_the_payload_valid_json() {
     let stored = snapshot.records()[0]
         .raw_payload()
         .expect("the payload survives");
-    let parsed: serde_json::Value = serde_json::from_str(stored)
-        .expect("the persisted payload must stay valid JSON");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stored).expect("the persisted payload must stay valid JSON");
     assert_eq!(
         parsed["query"].as_str(),
         Some("find token="),

@@ -1,8 +1,8 @@
 //! Independent verifier probes for T2/S5 (not part of the repo).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::path::PathBuf;
 
 use rhizoma_observability::{LedgerConfig, RecordKind, RecordOutcome, UsageLedger};
 use rhizoma_retrieval::telemetry::{QueryDetails, UsageEmission};
@@ -11,14 +11,18 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 fn scratch_ledger(label: &str) -> (PathBuf, Arc<UsageLedger>) {
     let dir = std::env::temp_dir().join(format!(
-        "probe-s5-{}-{}-{}", label, std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)
+        "probe-s5-{}-{}-{}",
+        label,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     let path = dir.join("ledger.jsonl");
-    let ledger = Arc::new(
-        UsageLedger::new(LedgerConfig::new(&path).with_enabled(true)).expect("ledger"),
-    );
-    ledger.open_epoch("run-probe", "0.0.0", 1_000).expect("epoch");
+    let ledger =
+        Arc::new(UsageLedger::new(LedgerConfig::new(&path).with_enabled(true)).expect("ledger"));
+    ledger
+        .open_epoch("run-probe", "0.0.0", 1_000)
+        .expect("epoch");
     (path, ledger)
 }
 
@@ -42,15 +46,26 @@ fn probe_query_truncation_is_char_safe_not_byte_cut() {
         n_candidates: Some(0),
     };
     assert!(emission.emit_with_query_details(
-        RecordKind::Query, RecordOutcome::Abstain, "content", &[], 1.0, Some(&details)
+        RecordKind::Query,
+        RecordOutcome::Abstain,
+        "content",
+        &[],
+        1.0,
+        Some(&details)
     ));
-    let stored = payload_of(&ledger)["query"].as_str().expect("query field").to_string();
+    let stored = payload_of(&ledger)["query"]
+        .as_str()
+        .expect("query field")
+        .to_string();
     let expected: String = query.chars().take(200).collect();
     assert_eq!(stored, expected, "stored query must be the first 200 chars");
     assert_eq!(stored.chars().count(), 200);
     // 150 'ñ' + 50 '🦉' = 200 chars: a byte-cut at 200 bytes would land
     // mid-'ñ' (300 bytes of 'ñ' alone), which this char-safe bound avoids.
-    assert!(stored.ends_with('🦉'), "truncation lands on a char boundary");
+    assert!(
+        stored.ends_with('🦉'),
+        "truncation lands on a char boundary"
+    );
 }
 
 /// S5: an emission without details keeps the byte-identical old payload shape.
@@ -63,11 +78,19 @@ fn probe_emit_without_details_is_byte_identical_old_shape() {
     let e2 = UsageEmission::new(Arc::clone(&l2), 2_000).with_agent_scope("a1");
     assert!(e1.emit(RecordKind::Query, RecordOutcome::Ok, "q", &latencies, 2.0));
     assert!(e2.emit_with_query_details(
-        RecordKind::Query, RecordOutcome::Ok, "q", &latencies, 2.0, None
+        RecordKind::Query,
+        RecordOutcome::Ok,
+        "q",
+        &latencies,
+        2.0,
+        None
     ));
     let raw1 = l1.records()[0].raw_payload().expect("payload").to_string();
     let raw2 = l2.records()[0].raw_payload().expect("payload").to_string();
-    assert_eq!(raw1, raw2, "emit() and emit_with_query_details(None) must be byte-identical");
+    assert_eq!(
+        raw1, raw2,
+        "emit() and emit_with_query_details(None) must be byte-identical"
+    );
     // The old shape, pinned literally (no mining keys at all).
     assert_eq!(
         raw1,
@@ -87,11 +110,19 @@ fn probe_additive_fields_present_only_with_details() {
         n_candidates: Some(42),
     };
     assert!(emission.emit_with_query_details(
-        RecordKind::Query, RecordOutcome::Ok, "q", &[], 1.0, Some(&details)
+        RecordKind::Query,
+        RecordOutcome::Ok,
+        "q",
+        &[],
+        1.0,
+        Some(&details)
     ));
     let payload = payload_of(&ledger);
     assert_eq!(payload["query"], serde_json::json!("hello \"world\"\n"));
     assert_eq!(payload["n_results"], serde_json::json!(7));
     assert_eq!(payload["n_candidates"], serde_json::json!(42));
-    assert!(payload.get("empty_reason").is_none(), "None field is not written");
+    assert!(
+        payload.get("empty_reason").is_none(),
+        "None field is not written"
+    );
 }
