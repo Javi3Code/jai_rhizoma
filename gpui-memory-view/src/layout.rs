@@ -37,7 +37,7 @@ pub struct Viewport {
     pub height: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum LayoutMode {
     /// 01 — layer columns (dark observatory theme).
     #[default]
@@ -69,9 +69,6 @@ pub const SWIMLANE_X_ORIGIN: f32 = 64.0;
 pub const SWIMLANE_X_SPAN: f32 = 556.0;
 /// Days after the anchor that clamp to the axis end.
 pub const SWIMLANE_MAX_DAYS: f32 = 110.0;
-/// The time axis anchor (GPUI-NOTES §4, 03): `x = 64 +
-/// clamp(days_since(anchor), 0, 110) / 110 × 556`.
-pub const SWIMLANE_TIME_ANCHOR: &str = "2026-09-01";
 /// Kind band geometry (03): `y = row − 62`, `x 8`, `648 × 124`, rx 7.
 pub const SWIMLANE_BAND_X: f32 = 8.0;
 pub const SWIMLANE_BAND_TOP_OFFSET: f32 = 62.0;
@@ -233,13 +230,30 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// X position of a record date on the swimlane time axis (GPUI-NOTES §4,
-/// 03): `64 + clamp(days_since(anchor), 0, 110) / 110 × 556`. An
-/// unparseable `created` sits at the axis origin.
-pub fn swimlane_x(created: &str) -> f32 {
-    match days_since_anchor(created, SWIMLANE_TIME_ANCHOR) {
-        Some(days) => SWIMLANE_X_ORIGIN
-            + (days as f32).clamp(0.0, SWIMLANE_MAX_DAYS) / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN,
+/// The time-axis anchor of the swimlane layout (03): the corpus minimum
+/// `created` date — the ISO `YYYY-MM-DD` prefix that parses as a civil
+/// day, derived the same way the timeline strip derives its earliest
+/// month. `None` when no node's `created` parses; every record then sits
+/// at the axis origin, the place an unparseable date sits.
+pub fn swimlane_anchor(model: &MemoryGraphModel) -> Option<&str> {
+    model
+        .nodes()
+        .iter()
+        .filter_map(|n| n.created.get(..10))
+        .filter(|prefix| parse_civil_day(prefix).is_some())
+        .min()
+}
+
+/// X position of a record date on the swimlane time axis relative to
+/// `anchor` (GPUI-NOTES §4, 03): `64 + clamp(days_since(anchor), 0, 110)
+/// / 110 × 556`. An unparseable `created`, or no anchor at all, sits at
+/// the axis origin.
+pub fn swimlane_x(created: &str, anchor: Option<&str>) -> f32 {
+    match anchor.and_then(|a| days_since_anchor(created, a)) {
+        Some(days) => {
+            SWIMLANE_X_ORIGIN
+                + (days as f32).clamp(0.0, SWIMLANE_MAX_DAYS) / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN
+        }
         None => SWIMLANE_X_ORIGIN,
     }
 }
@@ -307,7 +321,10 @@ pub fn edge_control(mode: LayoutMode, from: Point, to: Point, centre: Point) -> 
                 let magnitude = 22.0 + dy.abs() * 0.16;
                 if dy > 0.0 { magnitude } else { -magnitude }
             };
-            Point { x: mid.x, y: mid.y - bend }
+            Point {
+                x: mid.x,
+                y: mid.y - bend,
+            }
         }
     }
 }
@@ -320,8 +337,10 @@ pub fn layout_design(model: &MemoryGraphModel, mode: LayoutMode) -> HashMap<Stri
     let mut out = HashMap::with_capacity(model.nodes().len());
 
     // Swimlane layout (03) groups by kind, not by layer: row = kind,
-    // X = record date, vertical slot `i mod 3`.
+    // X = record date anchored at the corpus minimum `created`, vertical
+    // slot `i mod 3`.
     if mode == LayoutMode::SwimlaneTime {
+        let anchor = swimlane_anchor(model);
         let mut by_kind: [Vec<&Node>; 4] = Default::default();
         for n in model.nodes() {
             by_kind[n.kind.order()].push(n);
@@ -336,7 +355,13 @@ pub fn layout_design(model: &MemoryGraphModel, mode: LayoutMode) -> HashMap<Stri
             for (i, node) in sorted.iter().enumerate() {
                 let slot = (i as i32) % SWIMLANE_SLOTS;
                 let y = row + (slot - 1) as f32 * SWIMLANE_SLOT_OFFSET;
-                out.insert(node.id.clone(), Point { x: swimlane_x(&node.created), y });
+                out.insert(
+                    node.id.clone(),
+                    Point {
+                        x: swimlane_x(&node.created, anchor),
+                        y,
+                    },
+                );
             }
         }
         return out;
@@ -376,9 +401,7 @@ pub fn layout_design(model: &MemoryGraphModel, mode: LayoutMode) -> HashMap<Stri
             }
             LayoutMode::RadialRings => {
                 let mut sorted: Vec<&Node> = group.to_vec();
-                sorted.sort_by(|a, b| {
-                    a.kind.order().cmp(&b.kind.order()).then(a.id.cmp(&b.id))
-                });
+                sorted.sort_by(|a, b| a.kind.order().cmp(&b.kind.order()).then(a.id.cmp(&b.id)));
                 let ring = RING_RADIUS[layer_index];
                 let start = -90.0 + (layer_index as f32) * 17.0;
                 for (i, node) in sorted.iter().enumerate() {
@@ -423,4 +446,112 @@ pub fn compute_layout(
 /// Kind order helper re-exported for views that label rings/lanes.
 pub fn kind_order(kind: Kind) -> usize {
     kind.order()
+}
+
+/// FNV-1a (64-bit) offset basis and prime — the digest of
+/// [`corpus_identity`].
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn fnv1a_u64(hash: &mut u64, value: u64) {
+    for i in 0..8 {
+        fnv1a_bytes(hash, &[((value >> (i * 8)) & 0xff) as u8]);
+    }
+}
+
+/// A deterministic identity for a corpus: a 64-bit FNV-1a digest over the
+/// node fields the layouts read — id, kind, layer, salience and `created`
+/// — in the model's deterministic order, each string length-prefixed so no
+/// two corpora collide through field boundaries. Same corpus → same
+/// identity; a change in any layout-relevant field → a different identity.
+/// Fields the layouts never read (title, state, valence, …) do not move it.
+///
+/// A 64-bit digest can collide in principle; the digest covers every field
+/// [`layout_design`] reads, so a collision would require two corpora
+/// matching on all of them — the documented trade of caching by digest
+/// instead of by corpus copy.
+pub fn corpus_identity(model: &MemoryGraphModel) -> u64 {
+    let mut hash = FNV_OFFSET;
+    fnv1a_u64(&mut hash, model.nodes().len() as u64);
+    for node in model.nodes() {
+        fnv1a_u64(&mut hash, node.id.len() as u64);
+        fnv1a_bytes(&mut hash, node.id.as_bytes());
+        fnv1a_u64(&mut hash, node.kind.order() as u64);
+        fnv1a_u64(&mut hash, node.layer.index() as u64);
+        fnv1a_u64(&mut hash, node.salience.to_bits() as u64);
+        fnv1a_u64(&mut hash, node.created.len() as u64);
+        fnv1a_bytes(&mut hash, node.created.as_bytes());
+    }
+    hash
+}
+
+/// Cap on distinct `(corpus identity, layout)` entries; beyond it the
+/// cache starts over (bounded memory, deterministic).
+pub const LAYOUT_CACHE_MAX_ENTRIES: usize = 8;
+
+/// Deterministic cache of design-space positions keyed on
+/// `(corpus_identity(model), mode)`: an unchanged corpus reuses the
+/// computed positions instead of recomputing them per paint. A miss
+/// computes exactly what [`layout_design`] would, so the cache never
+/// changes a result.
+#[derive(Default)]
+pub struct LayoutCache {
+    entries: HashMap<(u64, LayoutMode), HashMap<String, Point>>,
+    hits: u64,
+    misses: u64,
+}
+
+impl LayoutCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Design-space positions for (model, mode): computed on the first
+    /// call for this corpus identity and mode, reused while both are
+    /// unchanged.
+    pub fn design(
+        &mut self,
+        model: &MemoryGraphModel,
+        mode: LayoutMode,
+    ) -> &HashMap<String, Point> {
+        let key = (corpus_identity(model), mode);
+        if self.entries.contains_key(&key) {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+            if self.entries.len() >= LAYOUT_CACHE_MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries
+            .entry(key)
+            .or_insert_with(|| layout_design(model, mode))
+    }
+
+    /// Cache hits (calls that reused a stored layout).
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Cache misses (calls that computed a layout).
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// Distinct `(corpus identity, layout)` entries held.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no entry is held.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }

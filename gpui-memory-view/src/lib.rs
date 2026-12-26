@@ -50,8 +50,9 @@
 //! ## Stated limits (T43)
 //!
 //! - Layouts 01 (layer columns), 02 (radial rings) and 03 (kind swimlanes
-//!   × record date) ship; positions are computed per paint at demo scale —
-//!   caching per `(dataset, layout, viewport)` is a later optimization.
+//!   × record date) ship; positions are cached per `(corpus identity,
+//!   layout)` and reused while the corpus is unchanged — a cache miss
+//!   computes exactly what a fresh layout would.
 //! - Canvas text (node id labels, edge labels, tooltips, selection
 //!   callout) is painted with the window text system
 //!   (`window.text_system().shape_line` + `ShapedLine::paint`); the
@@ -70,9 +71,9 @@
 //!   is the documented endpoint — while the pure modules
 //!   (model, layout, theme, state) stay network-free and build without
 //!   `ui` and without `live`.
-//! - The Python packaging surface (`pyproject.toml`, `tests/`) is untouched
-//!   by this crate; the exporter that produces this schema is T44
-//!   (`src/memory_view_export.py`).
+//! - The exporters that produce this schema are the `export-view` verb of
+//!   `rhizoma-cli` and `rhizoma-server::studio::export_view`, served at
+//!   `GET /api/export/view`.
 
 pub mod layout;
 pub mod model;
@@ -89,11 +90,12 @@ use std::io::Read;
 use std::time::Duration;
 
 pub use layout::{
-    Band, KindBand, LayoutMode, Point, Transform, Viewport, compute_layout, layout_design,
+    Band, KindBand, LayoutCache, LayoutMode, Point, Transform, Viewport, compute_layout,
+    corpus_identity, layout_design,
 };
 pub use model::{
-    Edge, Filter, Interaction, Kind, Layer, LEGACY_SCHEMA_ID, MemoryGraphModel, ModelError, Node,
-    Scope, SCHEMA_ID, State, StatusCounts, VisibleCounts,
+    Edge, Filter, Interaction, Kind, LEGACY_SCHEMA_ID, Layer, MemoryGraphModel, ModelError, Node,
+    SCHEMA_ID, Scope, State, StatusCounts, VisibleCounts,
 };
 pub use state::{
     DisplayState, EdgeDirection, InspectorData, MonthCell, RelatedEdge, Timeline, ViewSession,
@@ -183,19 +185,19 @@ pub fn validate_source_flags(url: Option<&str>, fixture: Option<&str>) -> Result
 }
 
 /// True when *url* is a plain-HTTP (`http://`) URL whose host is the local
-/// machine — `localhost`, any `127.0.0.0/8` address, or `::1`. Any other
-/// URL (remote host, another scheme, unparseable authority) is not
-/// loopback. The demo warns on non-loopback `http://` URLs: the `live`
-/// loader speaks plain HTTP (no TLS), and loopback is the documented
-/// endpoint.
+/// machine — `localhost` (case-insensitive), a valid IPv4 literal in
+/// `127.0.0.0/8`, or the IPv6 loopback `::1`. The host is parsed strictly:
+/// a hostname that merely starts with `127.` (a lookalike such as
+/// `127.0.0.1.evil.com`) is not loopback. Any other URL (remote host,
+/// another scheme, unparseable authority) is not loopback. The demo warns
+/// on non-loopback `http://` URLs: the `live` loader speaks plain HTTP (no
+/// TLS), and loopback is the documented endpoint.
 pub fn is_loopback_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
     // The authority runs to the first path/query/fragment delimiter.
-    let authority = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
-        .map_or(rest, |i| &rest[..i]);
+    let authority = rest.find(['/', '?', '#']).map_or(rest, |i| &rest[..i]);
     // Drop userinfo (`user:pass@`), then the port.
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = if let Some(rest) = host_port.strip_prefix('[') {
@@ -210,9 +212,12 @@ pub fn is_loopback_url(url: &str) -> bool {
             .to_ascii_lowercase()
     };
     host == "localhost"
-        || host == "::1"
-        || host == "0:0:0:0:0:0:0:1"
-        || host.starts_with("127.")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Bounded connect timeout for the live loader (review R3-001/R4-001): a

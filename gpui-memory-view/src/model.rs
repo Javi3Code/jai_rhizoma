@@ -175,9 +175,20 @@ impl Scope {
         let Some(node) = node_scope else {
             return false;
         };
-        self.project.as_deref().map(|p| node.project.as_deref() == Some(p)).unwrap_or(true)
-            && self.agent.as_deref().map(|a| node.agent.as_deref() == Some(a)).unwrap_or(true)
-            && self.user.as_deref().map(|u| node.user.as_deref() == Some(u)).unwrap_or(true)
+        self.project
+            .as_deref()
+            .map(|p| node.project.as_deref() == Some(p))
+            .unwrap_or(true)
+            && self
+                .agent
+                .as_deref()
+                .map(|a| node.agent.as_deref() == Some(a))
+                .unwrap_or(true)
+            && self
+                .user
+                .as_deref()
+                .map(|u| node.user.as_deref() == Some(u))
+                .unwrap_or(true)
             && self
                 .visibility
                 .as_deref()
@@ -348,16 +359,18 @@ impl MemoryGraphModel {
         });
 
         let mut edges = edges;
-        edges.sort_by(|a, b| {
-            (&a.from, &a.to, &a.rel, &a.id).cmp(&(&b.from, &b.to, &b.rel, &b.id))
-        });
+        edges.sort_by(|a, b| (&a.from, &a.to, &a.rel, &a.id).cmp(&(&b.from, &b.to, &b.rel, &b.id)));
 
         let index = nodes
             .iter()
             .enumerate()
             .map(|(i, n)| (n.id.clone(), i))
             .collect();
-        Ok(Self { nodes, edges, index })
+        Ok(Self {
+            nodes,
+            edges,
+            index,
+        })
     }
 
     pub fn nodes(&self) -> &[Node] {
@@ -457,7 +470,10 @@ fn validate(nodes: &[Node], edges: &[Edge]) -> Result<(), ModelError> {
             )));
         }
         if !node_ids.contains(&e.to) {
-            return Err(ModelError::new(format!("edge {}: unknown endpoint {}", e.id, e.to)));
+            return Err(ModelError::new(format!(
+                "edge {}: unknown endpoint {}",
+                e.id, e.to
+            )));
         }
         if e.from == e.to {
             return Err(ModelError::new(format!(

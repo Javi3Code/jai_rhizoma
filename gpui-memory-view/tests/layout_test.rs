@@ -28,14 +28,23 @@ fn layer_columns_design_geometry() {
 
     // L0 holds a single node: its column centre, y = 300.
     let p = pos["mem_0101"];
-    assert!(approx(p.x, 104.0) && approx(p.y, 300.0), "L0 single node: got {p:?}");
+    assert!(
+        approx(p.x, 104.0) && approx(p.y, 300.0),
+        "L0 single node: got {p:?}"
+    );
 
     // L1 holds two nodes sorted by salience desc, id asc:
     // mem_0103 (0.62) on top at y = 96, mem_0102 (0.48) at y = 506.
     let a = pos["mem_0103"];
     let b = pos["mem_0102"];
-    assert!(approx(a.x, 232.0) && approx(a.y, 96.0), "mem_0103: got {a:?}");
-    assert!(approx(b.x, 232.0) && approx(b.y, 506.0), "mem_0102: got {b:?}");
+    assert!(
+        approx(a.x, 232.0) && approx(a.y, 96.0),
+        "mem_0103: got {a:?}"
+    );
+    assert!(
+        approx(b.x, 232.0) && approx(b.y, 506.0),
+        "mem_0102: got {b:?}"
+    );
     assert!(a.y < b.y, "higher salience sits above");
 
     // Every column x matches the design constants.
@@ -85,21 +94,36 @@ fn radial_design_geometry() {
     // r = 58 + (0.5 - 0.55) * 6 = 57.7 → (412, 352 - 57.7).
     let p = pos["mem_0101"];
     assert!(approx(p.x, 412.0), "on the centre vertical: got {p:?}");
-    assert!(approx(p.y, 352.0 - 57.7), "ring 58 minus salience jitter: got {p:?}");
+    assert!(
+        approx(p.y, 352.0 - 57.7),
+        "ring 58 minus salience jitter: got {p:?}"
+    );
 
     // L1: kind order first (semantic mem_0103 before episodic mem_0102),
     // then id. i=0 → angle = -90° + 1*17° = -73°, r = 100 + (0.5-0.62)*6 = 99.28.
     let a = pos["mem_0103"];
     let rad = (-73.0_f32).to_radians();
-    assert!(approx(a.x, 412.0 + 99.28 * rad.cos()), "mem_0103 x: got {a:?}");
-    assert!(approx(a.y, 352.0 + 99.28 * rad.sin()), "mem_0103 y: got {a:?}");
+    assert!(
+        approx(a.x, 412.0 + 99.28 * rad.cos()),
+        "mem_0103 x: got {a:?}"
+    );
+    assert!(
+        approx(a.y, 352.0 + 99.28 * rad.sin()),
+        "mem_0103 y: got {a:?}"
+    );
 
     // i=1 → angle = -73° + 180°.
     let b = pos["mem_0102"];
     let rad2 = (-73.0_f32 + 180.0).to_radians();
     let r2 = 100.0 + (0.5 - 0.48) * 6.0;
-    assert!(approx(b.x, 412.0 + r2 * rad2.cos()), "mem_0102 x: got {b:?}");
-    assert!(approx(b.y, 352.0 + r2 * rad2.sin()), "mem_0102 y: got {b:?}");
+    assert!(
+        approx(b.x, 412.0 + r2 * rad2.cos()),
+        "mem_0102 x: got {b:?}"
+    );
+    assert!(
+        approx(b.y, 352.0 + r2 * rad2.sin()),
+        "mem_0102 y: got {b:?}"
+    );
 }
 
 #[test]
@@ -126,8 +150,22 @@ fn radial_tie_break_is_kind_then_id_ascending() {
 #[test]
 fn layouts_are_deterministic() {
     let m = model();
-    let a = compute_layout(&m, LayoutMode::LayerColumns, Viewport { width: 1200.0, height: 800.0 });
-    let b = compute_layout(&m, LayoutMode::LayerColumns, Viewport { width: 1200.0, height: 800.0 });
+    let a = compute_layout(
+        &m,
+        LayoutMode::LayerColumns,
+        Viewport {
+            width: 1200.0,
+            height: 800.0,
+        },
+    );
+    let b = compute_layout(
+        &m,
+        LayoutMode::LayerColumns,
+        Viewport {
+            width: 1200.0,
+            height: 800.0,
+        },
+    );
     assert_eq!(a, b, "same model + mode + viewport → identical positions");
 
     let r1 = layout_design(&m, LayoutMode::RadialRings);
@@ -140,35 +178,78 @@ fn layouts_are_deterministic() {
     rev.reverse();
     shuffled["nodes"] = serde_json::Value::Array(rev);
     let m2 = model_from(&shuffled.to_string());
-    let c = compute_layout(&m2, LayoutMode::LayerColumns, Viewport { width: 1200.0, height: 800.0 });
+    let c = compute_layout(
+        &m2,
+        LayoutMode::LayerColumns,
+        Viewport {
+            width: 1200.0,
+            height: 800.0,
+        },
+    );
     assert_eq!(a, c);
 }
 
 #[test]
 fn positions_fit_the_viewport() {
     let m = model();
-    let vp = Viewport { width: 1200.0, height: 800.0 };
+    let vp = Viewport {
+        width: 1200.0,
+        height: 800.0,
+    };
     let pos = compute_layout(&m, LayoutMode::LayerColumns, vp);
     assert_eq!(pos.len(), 16);
     for (id, p) in &pos {
-        assert!(p.x >= -0.01 && p.x <= vp.width + 0.01, "{id} x out of viewport: {p:?}");
-        assert!(p.y >= -0.01 && p.y <= vp.height + 0.01, "{id} y out of viewport: {p:?}");
+        assert!(
+            p.x >= -0.01 && p.x <= vp.width + 0.01,
+            "{id} x out of viewport: {p:?}"
+        );
+        assert!(
+            p.y >= -0.01 && p.y <= vp.height + 0.01,
+            "{id} y out of viewport: {p:?}"
+        );
     }
 
     // The fit is the uniform min-scale centred in the viewport.
     let t = fit_transform(LayoutMode::LayerColumns, vp);
     let scale = (1200.0f32 / 860.0).min(800.0 / 604.0);
-    assert!(approx(t.scale, scale), "scale = min(vw/W, vh/H): got {:?}", t.scale);
+    assert!(
+        approx(t.scale, scale),
+        "scale = min(vw/W, vh/H): got {:?}",
+        t.scale
+    );
     let design = layout_design(&m, LayoutMode::LayerColumns);
     for (id, dp) in &design {
         let tp = t.apply(*dp);
         let actual = pos[id];
-        assert!(approx(tp.x, actual.x) && approx(tp.y, actual.y), "fit mismatch for {id}");
+        assert!(
+            approx(tp.x, actual.x) && approx(tp.y, actual.y),
+            "fit mismatch for {id}"
+        );
     }
 
     // Degenerate viewport yields no positions.
-    assert!(compute_layout(&m, LayoutMode::LayerColumns, Viewport { width: 0.0, height: 800.0 }).is_empty());
-    assert!(compute_layout(&m, LayoutMode::RadialRings, Viewport { width: 800.0, height: 0.0 }).is_empty());
+    assert!(
+        compute_layout(
+            &m,
+            LayoutMode::LayerColumns,
+            Viewport {
+                width: 0.0,
+                height: 800.0
+            }
+        )
+        .is_empty()
+    );
+    assert!(
+        compute_layout(
+            &m,
+            LayoutMode::RadialRings,
+            Viewport {
+                width: 800.0,
+                height: 0.0
+            }
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -189,7 +270,10 @@ fn edge_controls_follow_the_design_rules() {
         Point { x: 100.0, y: 0.0 },
         Point { x: 0.0, y: 0.0 },
     );
-    assert!(approx(c.x, 50.0) && approx(c.y, -16.0), "forward: got {c:?}");
+    assert!(
+        approx(c.x, 50.0) && approx(c.y, -16.0),
+        "forward: got {c:?}"
+    );
 
     // Backward (dx ≤ -14): control below the midpoint.
     let c = edge_control(
@@ -198,7 +282,10 @@ fn edge_controls_follow_the_design_rules() {
         Point { x: 0.0, y: 0.0 },
         Point { x: 0.0, y: 0.0 },
     );
-    assert!(approx(c.x, 50.0) && approx(c.y, 60.0), "backward: got {c:?}");
+    assert!(
+        approx(c.x, 50.0) && approx(c.y, 60.0),
+        "backward: got {c:?}"
+    );
 
     // Same column: control to the right of the midpoint.
     let c = edge_control(
@@ -207,7 +294,10 @@ fn edge_controls_follow_the_design_rules() {
         Point { x: 50.0, y: 100.0 },
         Point { x: 0.0, y: 0.0 },
     );
-    assert!(approx(c.x, 104.0) && approx(c.y, 50.0), "same column: got {c:?}");
+    assert!(
+        approx(c.x, 104.0) && approx(c.y, 50.0),
+        "same column: got {c:?}"
+    );
 
     // Radial: control pulled 36% toward the centre.
     let centre = Point { x: 412.0, y: 352.0 };
@@ -217,7 +307,10 @@ fn edge_controls_follow_the_design_rules() {
         Point { x: 0.0, y: 0.0 },
         centre,
     );
-    assert!(approx(c.x, 412.0 * 0.36) && approx(c.y, 352.0 * 0.36), "radial: got {c:?}");
+    assert!(
+        approx(c.x, 412.0 * 0.36) && approx(c.y, 352.0 * 0.36),
+        "radial: got {c:?}"
+    );
 }
 
 #[test]
@@ -225,12 +318,17 @@ fn empty_model_and_layer_bands() {
     let empty = model_from(r#"{"nodes":[],"edges":[]}"#);
     assert!(layout_design(&empty, LayoutMode::LayerColumns).is_empty());
     assert!(layout_design(&empty, LayoutMode::RadialRings).is_empty());
-    assert!(compute_layout(
-        &empty,
-        LayoutMode::LayerColumns,
-        Viewport { width: 100.0, height: 100.0 }
-    )
-    .is_empty());
+    assert!(
+        compute_layout(
+            &empty,
+            LayoutMode::LayerColumns,
+            Viewport {
+                width: 100.0,
+                height: 100.0
+            }
+        )
+        .is_empty()
+    );
 
     // Layer band for the columns layout: x - 58, y 34, 116 × 540, rx 10.
     let band = layer_band(LayoutMode::LayerColumns, Layer::L2).expect("columns have bands");
@@ -246,8 +344,14 @@ fn empty_model_and_layer_bands() {
 #[test]
 fn compute_layout_covers_every_node_exactly_once() {
     let m = model();
-    let pos: HashMap<String, Point> =
-        compute_layout(&m, LayoutMode::RadialRings, Viewport { width: 900.0, height: 700.0 });
+    let pos: HashMap<String, Point> = compute_layout(
+        &m,
+        LayoutMode::RadialRings,
+        Viewport {
+            width: 900.0,
+            height: 700.0,
+        },
+    );
     let mut ids: Vec<&str> = pos.keys().map(|s| s.as_str()).collect();
     ids.sort();
     let mut expected: Vec<&str> = m.nodes().iter().map(|n| n.id.as_str()).collect();
@@ -268,6 +372,8 @@ fn swimlane_design_geometry() {
         Kind::Procedural => 440.0,
         Kind::Relational => 590.0,
     };
+    // The anchor is the corpus minimum `created` (the fixture's 2026-09-14).
+    let anchor = swimlane_anchor(&m).expect("fixture dates parse");
     for kind in Kind::ALL {
         let mut group: Vec<&Node> = m.nodes().iter().filter(|n| n.kind == kind).collect();
         group.sort_by(|a, b| a.created.cmp(&b.created).then(a.id.cmp(&b.id)));
@@ -281,18 +387,22 @@ fn swimlane_design_geometry() {
                 kind,
                 p
             );
-            let days = days_since_anchor(&n.created, SWIMLANE_TIME_ANCHOR)
-                .expect("fixture dates parse") as f32;
+            let days = days_since_anchor(&n.created, anchor).expect("fixture dates parse") as f32;
             let expected_x = SWIMLANE_X_ORIGIN
                 + days.clamp(0.0, SWIMLANE_MAX_DAYS) / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN;
-            assert!(approx(p.x, expected_x), "{}: x {:?} != {expected_x}", n.id, p);
+            assert!(
+                approx(p.x, expected_x),
+                "{}: x {:?} != {expected_x}",
+                n.id,
+                p
+            );
         }
     }
 
-    // mem_0101: the first semantic (created 2026-09-14, day 13 after the
-    // anchor), slot 0 → y = 140 − 34 = 106.
+    // mem_0101: the first semantic and the corpus minimum (created
+    // 2026-09-14 = the anchor), day 0 → x = 64; slot 0 → y = 140 − 34.
     let p = pos["mem_0101"];
-    assert!(approx(p.x, 64.0 + 13.0 / 110.0 * 556.0), "mem_0101 x: {p:?}");
+    assert!(approx(p.x, SWIMLANE_X_ORIGIN), "mem_0101 x: {p:?}");
     assert!(approx(p.y, 106.0), "mem_0101 y: {p:?}");
 }
 
@@ -309,18 +419,30 @@ fn swimlane_constants_and_helpers() {
     );
     assert!(approx(gridline_x(0.0), 64.0) && approx(gridline_x(110.0), 620.0));
 
-    // Days since the anchor (2026-09-01); the ISO prefix is what parses.
-    assert_eq!(days_since_anchor("2026-09-14T10:02:00Z", SWIMLANE_TIME_ANCHOR), Some(13));
-    assert_eq!(days_since_anchor("2026-12-12", SWIMLANE_TIME_ANCHOR), Some(102));
-    assert_eq!(days_since_anchor("2026-08-31", SWIMLANE_TIME_ANCHOR), Some(-1));
-    assert_eq!(days_since_anchor("nonsense", SWIMLANE_TIME_ANCHOR), None);
-    assert_eq!(days_since_anchor("", SWIMLANE_TIME_ANCHOR), None);
+    // Days since an explicit anchor (2026-09-01); the ISO prefix is what
+    // parses.
+    assert_eq!(
+        days_since_anchor("2026-09-14T10:02:00Z", "2026-09-01"),
+        Some(13)
+    );
+    assert_eq!(days_since_anchor("2026-12-12", "2026-09-01"), Some(102));
+    assert_eq!(days_since_anchor("2026-08-31", "2026-09-01"), Some(-1));
+    assert_eq!(days_since_anchor("nonsense", "2026-09-01"), None);
+    assert_eq!(days_since_anchor("", "2026-09-01"), None);
 
-    // x mapping clamps into [64, 620]; unparseable dates sit at the origin.
-    assert!(approx(swimlane_x("2026-09-14T10:02:00Z"), 64.0 + 13.0 / 110.0 * 556.0));
-    assert!(approx(swimlane_x("2030-01-01"), 620.0));
-    assert!(approx(swimlane_x("2026-01-01"), 64.0));
-    assert!(approx(swimlane_x("garbage"), 64.0));
+    // x mapping clamps into [64, 620] relative to the anchor; unparseable
+    // dates and a missing anchor sit at the origin.
+    assert!(approx(
+        swimlane_x("2026-09-14T10:02:00Z", Some("2026-09-01")),
+        64.0 + 13.0 / 110.0 * 556.0
+    ));
+    assert!(approx(swimlane_x("2030-01-01", Some("2026-09-01")), 620.0));
+    assert!(approx(swimlane_x("2026-01-01", Some("2026-09-01")), 64.0));
+    assert!(approx(swimlane_x("garbage", Some("2026-09-01")), 64.0));
+    assert!(approx(swimlane_x("2026-09-14", None), 64.0));
+
+    // The derived anchor is the corpus minimum `created`.
+    assert_eq!(swimlane_anchor(&model()), Some("2026-09-14"));
 
     // Kind bands: y = row − 62, x 8, 648 × 124, rx 7; other modes: none.
     let band = kind_band(LayoutMode::SwimlaneTime, Kind::Episodic).expect("swimlanes have bands");
@@ -336,7 +458,13 @@ fn swimlane_constants_and_helpers() {
     assert!(approx(node_radius(LayoutMode::SwimlaneTime, 0.5), 11.25));
 
     // Fit: 1:1 at the artboard size, centred otherwise.
-    let t = fit_transform(LayoutMode::SwimlaneTime, Viewport { width: 664.0, height: 758.0 });
+    let t = fit_transform(
+        LayoutMode::SwimlaneTime,
+        Viewport {
+            width: 664.0,
+            height: 758.0,
+        },
+    );
     assert!(approx(t.scale, 1.0) && approx(t.offset_x, 0.0) && approx(t.offset_y, 0.0));
 }
 
@@ -349,7 +477,10 @@ fn swimlane_edge_controls() {
         Point { x: 300.0, y: 200.0 },
         Point { x: 0.0, y: 0.0 },
     );
-    assert!(approx(c.x, 200.0) && approx(c.y, 150.0 - 38.0), "dy>0: got {c:?}");
+    assert!(
+        approx(c.x, 200.0) && approx(c.y, 150.0 - 38.0),
+        "dy>0: got {c:?}"
+    );
 
     let c = edge_control(
         LayoutMode::SwimlaneTime,
@@ -357,7 +488,10 @@ fn swimlane_edge_controls() {
         Point { x: 100.0, y: 100.0 },
         Point { x: 0.0, y: 0.0 },
     );
-    assert!(approx(c.x, 200.0) && approx(c.y, 150.0 + 38.0), "dy<0: got {c:?}");
+    assert!(
+        approx(c.x, 200.0) && approx(c.y, 150.0 + 38.0),
+        "dy<0: got {c:?}"
+    );
 
     let c = edge_control(
         LayoutMode::SwimlaneTime,
@@ -365,20 +499,32 @@ fn swimlane_edge_controls() {
         Point { x: 300.0, y: 100.0 },
         Point { x: 0.0, y: 0.0 },
     );
-    assert!(approx(c.x, 200.0) && approx(c.y, 100.0 - 30.0), "dy=0: got {c:?}");
+    assert!(
+        approx(c.x, 200.0) && approx(c.y, 100.0 - 30.0),
+        "dy=0: got {c:?}"
+    );
 }
 
 #[test]
 fn swimlane_layout_is_deterministic_and_fits() {
     let m = model();
-    let vp = Viewport { width: 1140.0, height: 700.0 };
+    let vp = Viewport {
+        width: 1140.0,
+        height: 700.0,
+    };
     let a = compute_layout(&m, LayoutMode::SwimlaneTime, vp);
     let b = compute_layout(&m, LayoutMode::SwimlaneTime, vp);
     assert_eq!(a, b, "same model + mode + viewport → identical positions");
     assert_eq!(a.len(), 16);
     for (id, p) in &a {
-        assert!(p.x >= -0.01 && p.x <= vp.width + 0.01, "{id} x out of viewport: {p:?}");
-        assert!(p.y >= -0.01 && p.y <= vp.height + 0.01, "{id} y out of viewport: {p:?}");
+        assert!(
+            p.x >= -0.01 && p.x <= vp.width + 0.01,
+            "{id} x out of viewport: {p:?}"
+        );
+        assert!(
+            p.y >= -0.01 && p.y <= vp.height + 0.01,
+            "{id} y out of viewport: {p:?}"
+        );
     }
 
     // Shuffling the input order does not move a node.
@@ -391,10 +537,85 @@ fn swimlane_layout_is_deterministic_and_fits() {
     assert_eq!(a, c);
 
     // Degenerate viewport yields no positions.
-    assert!(compute_layout(
-        &m,
-        LayoutMode::SwimlaneTime,
-        Viewport { width: 0.0, height: 100.0 }
-    )
-    .is_empty());
+    assert!(
+        compute_layout(
+            &m,
+            LayoutMode::SwimlaneTime,
+            Viewport {
+                width: 0.0,
+                height: 100.0
+            }
+        )
+        .is_empty()
+    );
+}
+
+// --- P4: the swimlane time axis anchors at the corpus minimum `created` ---
+
+/// The time axis anchors at the corpus minimum `created` date, not at a
+/// fixed constant: a corpus from 2024 must spread across the axis instead
+/// of clamping everything to the axis ends.
+#[test]
+fn swimlane_anchor_tracks_the_corpus_min_created() {
+    let m = model_from(
+        r#"{"nodes":[
+            {"id":"late","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-03-01","created":"2024-03-01T00:00:00Z"},
+            {"id":"min","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-01-05","created":"2024-01-05T08:00:00Z"},
+            {"id":"mid","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-02-29","created":"2024-02-29T00:00:00Z"}
+        ],"edges":[]}"#,
+    );
+    let pos = layout_design(&m, LayoutMode::SwimlaneTime);
+    // The corpus minimum (2024-01-05) sits at the axis origin (day 0) ...
+    assert!(
+        approx(pos["min"].x, SWIMLANE_X_ORIGIN),
+        "corpus min sits at day 0: got {:?}",
+        pos["min"]
+    );
+    // ... 55 days later (2024-02-29, leap year) sits mid-axis ...
+    let expected_mid = SWIMLANE_X_ORIGIN + 55.0 / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN;
+    assert!(
+        approx(pos["mid"].x, expected_mid),
+        "2024-02-29 is 55 days after 2024-01-05: got {:?}",
+        pos["mid"]
+    );
+    // ... and 56 days later (2024-03-01) one slot further.
+    let expected_late = SWIMLANE_X_ORIGIN + 56.0 / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN;
+    assert!(
+        approx(pos["late"].x, expected_late),
+        "2024-03-01 is 56 days after 2024-01-05: got {:?}",
+        pos["late"]
+    );
+}
+
+/// The clamp and the unparseable-date rule stay relative to the derived
+/// anchor: beyond 110 days from the corpus minimum the node sits at the
+/// axis end; an unparseable `created` sits at the origin.
+#[test]
+fn swimlane_clamp_and_unparseable_stay_relative_to_derived_anchor() {
+    let m = model_from(
+        r#"{"nodes":[
+            {"id":"min","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-01-05","created":"2024-01-05T00:00:00Z"},
+            {"id":"far","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-06-01","created":"2024-06-01T00:00:00Z"},
+            {"id":"garb","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-01-05","created":"garbage"}
+        ],"edges":[]}"#,
+    );
+    let pos = layout_design(&m, LayoutMode::SwimlaneTime);
+    // 2024-06-01 is 148 days after the corpus minimum (2024-01-05): clamped.
+    assert!(
+        approx(pos["far"].x, SWIMLANE_X_ORIGIN + SWIMLANE_X_SPAN),
+        "148 days clamps to the axis end: got {:?}",
+        pos["far"]
+    );
+    // The corpus minimum sits at the axis origin.
+    assert!(
+        approx(pos["min"].x, SWIMLANE_X_ORIGIN),
+        "corpus min sits at day 0: got {:?}",
+        pos["min"]
+    );
+    // An unparseable `created` sits at the axis origin.
+    assert!(
+        approx(pos["garb"].x, SWIMLANE_X_ORIGIN),
+        "unparseable created sits at the origin: got {:?}",
+        pos["garb"]
+    );
 }

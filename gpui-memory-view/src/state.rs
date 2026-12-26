@@ -318,7 +318,10 @@ impl ViewSession {
         let months = (0..12)
             .map(|i| {
                 let (year, month) = add_months(start, i);
-                let count = counts.iter().filter(|((y, m), _)| (*y, *m) == (year, month)).count();
+                let count = counts
+                    .iter()
+                    .filter(|((y, m), _)| (*y, *m) == (year, month))
+                    .count();
                 MonthCell {
                     label: format!("{} {y:02}", MONTH_NAMES[(month - 1) as usize], y = year),
                     year,
