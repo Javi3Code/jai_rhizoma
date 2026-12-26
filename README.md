@@ -59,7 +59,8 @@ cargo run -p rhizoma-mcp                         # stdio MCP server (stdin to st
 ```
 
 Two notes on the run commands: `rhizoma-cli` builds two bins (`rhiz` and the legacy alias
-`jai-ctx`) from one `main.rs`, so `cargo run` needs `--bin rhiz`; `rhizoma-server` is a library
+`jai-ctx`), both thin wrappers over the crate's library transport, so `cargo run` needs
+`--bin rhiz`; `rhizoma-server` is a library
 crate with no bin target — the server runs through the CLI's `studio` verb.
 
 The CLI verbs: `search`, `context`, `remember` (`--undo`), `migrate`, `migrate-rust`,
