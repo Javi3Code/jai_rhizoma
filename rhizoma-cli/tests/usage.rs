@@ -7,8 +7,9 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
-use common::{Sandbox, run as rhiz_run};
+use common::{Sandbox, run as rhiz_run, run_env};
 use rhizoma_observability::{
     LEDGER_DISCLOSURE, LedgerConfig, RecordKind, RecordOutcome, UsageLedger,
 };
@@ -189,6 +190,50 @@ fn usage_epochs_lists_the_recorded_epochs_with_their_counts() {
     assert_eq!(epochs[2]["run_id"], "run-3");
     assert_eq!(epochs[2]["version"], "2.2.0");
     assert_eq!(epochs[2]["records"], 0);
+}
+
+/// Writes one settings document at the sandbox home's documented settings
+/// path (`~/.pi/agent/rhizoma.json` with the hermetic HOME) and returns it.
+fn write_settings_document(sandbox: &Sandbox, document: &serde_json::Value) -> PathBuf {
+    sandbox.write("home/.pi/agent/rhizoma.json", &document.to_string())
+}
+
+#[test]
+fn usage_reads_honor_the_host_ledger_opt_in_without_the_flag() {
+    let sandbox = Sandbox::new("usage-host-opt-in");
+    let ledger = fixture_ledger(&sandbox);
+    write_settings_document(&sandbox, &serde_json::json!({ "ledgerEnabled": true }));
+
+    // The host configuration approves the opt-in: no --enabled needed.
+    let run = rhiz_run(&sandbox, &["usage", "report", "--ledger", &ledger]);
+    let report = run.expect_ok();
+    assert_eq!(report["command"], "usage");
+    assert_eq!(report["operation"], "report");
+    assert_eq!(report["ledger_present"], true);
+
+    // The environment head approves it too, with no settings document at all.
+    let bare = Sandbox::new("usage-env-opt-in");
+    let bare_ledger = fixture_ledger(&bare);
+    let env_run = run_env(
+        &bare,
+        &["usage", "report", "--ledger", &bare_ledger],
+        &[("RHIZOMA_LEDGER_ENABLED", "1")],
+    );
+    assert_eq!(env_run.expect_ok()["operation"], "report");
+}
+
+#[test]
+fn usage_refuses_when_neither_the_host_nor_the_flag_approves() {
+    let sandbox = Sandbox::new("usage-host-refusal");
+    let ledger = fixture_ledger(&sandbox);
+    write_settings_document(&sandbox, &serde_json::json!({ "ledgerEnabled": false }));
+
+    let run = rhiz_run(&sandbox, &["usage", "report", "--ledger", &ledger]);
+    let stderr = run.expect_error();
+    assert!(
+        stderr.contains("usage ledger is not enabled"),
+        "the report refuses loudly with the T1 typed disabled error: {stderr}"
+    );
 }
 
 #[test]
