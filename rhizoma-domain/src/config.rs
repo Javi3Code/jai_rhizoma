@@ -374,13 +374,17 @@ pub fn resolve_settings(
     let workspace = resolve_workspace_layer(fs, start_dir)?;
     let layers = [&workspace, &global];
 
+    // The home directory for tilde expansion of path-valued settings.
+    let home = fs.home_dir();
+
     let local_only = match env_bool(env, &LOCAL_ONLY_ENV_CHAIN)? {
         Some(value) => value,
         None => layer_bool(&layers, &["localOnly"])?.unwrap_or(true),
     };
     let local_store_path = match env_string(env, &[LOCAL_STORE_PATH_ENV]) {
-        Some(value) => Some(value),
-        None => layer_string(&layers, &["localStorePath"])?,
+        Some(value) => Some(expand_tilde(&value, home.as_deref()).to_string_lossy().into_owned()),
+        None => layer_string(&layers, &["localStorePath"])?
+            .map(|value| expand_tilde(&value, home.as_deref()).to_string_lossy().into_owned()),
     };
     let embed_base_url = match env_string(env, &EMBED_BASE_URL_ENV_CHAIN) {
         Some(value) => Some(value),
@@ -678,12 +682,14 @@ fn settings_override(env: &dyn Env, home: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn expand_tilde(value: &str, home: Option<&Path>) -> PathBuf {
-    if let Some(home) = home {
-        if value == "~" {
-            return home.to_path_buf();
-        }
-        if let Some(rest) = value.strip_prefix("~/") {
-            return home.join(rest);
+    if value == "~" {
+        return home
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(value));
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        if let Some(home) = home {
+            return home.join(rest.trim_start_matches('/'));
         }
     }
     PathBuf::from(value)
