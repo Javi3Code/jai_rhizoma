@@ -32,6 +32,15 @@ const EXPOSURES = ["direct", "codemode", "deferred", "hidden"] as const;
 
 type Exposure = (typeof EXPOSURES)[number];
 
+// The settings file also carries `ledgerEnabled` / `ledgerPath`, which this
+// extension deliberately does not read or forward: the `rhiz` CLI and
+// rhizoma-server usage ledger consume those keys directly from the settings
+// document (rhizoma-server `UsageLedgerSettings::from_document`, env heads
+// `RHIZOMA_LEDGER_ENABLED` / `RHIZOMA_LEDGER_PATH`), while the `rhizoma-mcp`
+// child resolver (rhizoma-domain `config.rs`) has no ledger keys. The
+// observability boundary is architectural, not a settings key: the child
+// builds `ObservabilityConfig::default()` (local_only=true, export_enabled=false).
+
 type Settings = {
   enabled: boolean;
   mcpBinary: string;
@@ -71,7 +80,16 @@ function settingsPath(): string {
   return BUNDLED_SETTINGS;
 }
 
-/** A credential-shaped *name* is refused wherever it appears in the file. */
+/**
+ * A credential-shaped *name* is refused wherever it appears in the file.
+ *
+ * Matching is case-insensitive: `apikey` is a substring test (it also catches
+ * `openaiApiKey`, `X-Api-Key`, ...), while the credential words are matched as
+ * whole words after camel/snake splitting. Whole-word matching keeps the guard
+ * conservative without false positives on legitimate schema names such as
+ * `keywordIndex` (word `keyword` != `key`). `private_key` / `privateKey` are
+ * caught by the `key` word.
+ */
 function credentialShapedKey(key: string): boolean {
   const squashed = key.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (squashed.includes("apikey")) return true;
@@ -81,7 +99,15 @@ function credentialShapedKey(key: string): boolean {
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
   return words.some(
-    (word) => word === "token" || word === "secret" || word === "password" || word === "passwd",
+    (word) =>
+      word === "token" ||
+      word === "secret" ||
+      word === "password" ||
+      word === "passwd" ||
+      word === "credential" ||
+      word === "auth" ||
+      word === "bearer" ||
+      word === "key",
   );
 }
 
@@ -217,14 +243,19 @@ function isExecutableFile(candidate: string): boolean {
   }
 }
 
-function resolveMcpBinary(settings: Settings): string {
+/**
+ * Resolve the `rhizoma-mcp` binary, or `null` when none is found.
+ *
+ * A missing binary never fails the extension load: `register()` degrades to
+ * a one-line log and registers nothing (P9). The `repoRoot` fallback checks
+ * `target/release` first, then `target/debug`.
+ */
+function resolveMcpBinary(settings: Settings): string | null {
   const configured = (process.env.RHIZOMA_MCP_BINARY || settings.mcpBinary).trim();
   if (configured.includes("/") || configured.startsWith("~")) {
     const candidate = expandTilde(configured);
     if (isExecutableFile(candidate)) return candidate;
-    throw new Error(
-      `rhizoma: MCP binary not found or not executable at ${candidate}. Install target/release/rhizoma-mcp (for example ~/.local/bin/rhizoma-mcp) or fix "mcpBinary" in the settings file.`,
-    );
+    return null;
   }
   const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
   const candidates = [
@@ -233,20 +264,59 @@ function resolveMcpBinary(settings: Settings): string {
   ];
   const repoRoot = settings.repoRoot || process.env.RHIZOMA_REPO_ROOT;
   if (repoRoot && repoRoot.trim() !== "") {
-    candidates.push(path.join(expandTilde(repoRoot.trim()), "target", "release", configured));
+    const root = expandTilde(repoRoot.trim());
+    candidates.push(path.join(root, "target", "release", configured));
+    candidates.push(path.join(root, "target", "debug", configured));
   }
   for (const candidate of candidates) {
     if (isExecutableFile(candidate)) return candidate;
   }
-  throw new Error(
-    `rhizoma: MCP binary "${configured}" not found on PATH or in ~/.local/bin. Build it with 'cargo build --release --offline' and install it as an executable (for example ~/.local/bin/rhizoma-mcp), or set "mcpBinary" (or RHIZOMA_MCP_BINARY) to its absolute path.`,
-  );
+  return null;
+}
+
+/**
+ * Allowlist for the environment handed to the `rhizoma-mcp` child.
+ *
+ * The child must never inherit the host's ambient secrets, so only the
+ * Rhizoma env family and minimal system basics are forwarded:
+ *
+ * - `RHIZOMA_*` / legacy `JAI_CTX_*` / legacy `NAN_*` — the resolver's env
+ *   head (rhizoma-domain `config.rs`: settings override, local-only, store
+ *   path, embed/rerank URL+model chains, mode, keyword/engram/ann/guardrail
+ *   knobs, model placement, gaia chain, `RHIZOMA_ENABLE_<TOOL>`,
+ *   `RHIZOMA_WIKI_DIR`; `rhizoma-mcp` main.rs: `RHIZOMA_WORKSPACE`).
+ * - `SMART_RETRIEVAL_SETTINGS` — legacy settings-path override the Rust
+ *   resolver reads (`config.rs` `SETTINGS_OVERRIDE_LEGACY_ENV`).
+ * - `HOME` (+ `USERPROFILE` on Windows) — default store path, tilde
+ *   expansion (`config.rs` `DiskFs::home_dir`, `wiki_form.rs`, gaia layout).
+ * - `PATH` — standard subprocess basic (binary resolution happens host-side,
+ *   but the child keeps a sane lookup path).
+ * - `LANG` / `LC_*` — locale basics.
+ * - `TMPDIR` — temp-dir basic (`std::env::temp_dir` on Unix).
+ *
+ * No TLS/CA vars are needed: the workspace ships no HTTP client in the MCP
+ * binary (`ureq` is optional and only in gpui-memory-view), so there is no
+ * certificate or proxy surface to forward.
+ */
+const CHILD_ENV_EXACT_KEYS = new Set([
+  "SMART_RETRIEVAL_SETTINGS",
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "LANG",
+  "TMPDIR",
+]);
+const CHILD_ENV_PREFIXES = ["RHIZOMA_", "JAI_CTX_", "NAN_", "LC_"];
+
+function isChildEnvKey(key: string): boolean {
+  if (CHILD_ENV_EXACT_KEYS.has(key)) return true;
+  return CHILD_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
 }
 
 function buildChildEnv(settings: Settings, file: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (typeof value === "string") env[key] = value;
+    if (typeof value === "string" && isChildEnvKey(key)) env[key] = value;
   }
   // Respect explicit environment overrides (the resolver's env head wins),
   // while making the bundled preset effective when no user file exists.
@@ -264,10 +334,27 @@ function buildChildEnv(settings: Settings, file: string): Record<string, string>
   setDefault("RHIZOMA_EMBED_MODEL", settings.embedModel);
   setDefault("RHIZOMA_RERANK_BASE_URL", settings.rerankBaseUrl);
   setDefault("RHIZOMA_RERANK_MODEL", settings.rerankModel);
-  if (settings.keywordIndex === true) setDefault("RHIZOMA_KEYWORD_INDEX", "1");
-  if (settings.engramBound === true) setDefault("RHIZOMA_ENGRAM_BOUND", "1");
-  if (settings.outputGuardrail === true) setDefault("RHIZOMA_OUTPUT_GUARDRAIL", "1");
-  if (settings.ann === true) setDefault("RHIZOMA_ANN", "1");
+  // Boolean knobs are two-way (P6): when the settings key is present (true
+  // or false) the emitted env value wins over any inherited `RHIZOMA_*`
+  // value; when absent, inheritance is untouched. The Rust resolver
+  // (rhizoma-domain `config.rs` `env_bool`) keeps the literal-`1` rule: only
+  // the exact string `"1"` turns a knob on, a blank value is absence, and
+  // every other non-empty value is a loud `InvalidLiteral` refusal — there
+  // is no env literal that means "off". So `false` emits a blank: the child
+  // reads it as absence and falls through to the settings layer, where the
+  // same file (passed via `RHIZOMA_SETTINGS`) carries the user's `false`
+  // and decides. Limitation: the workspace `.rhizoma.json` layer still
+  // outranks the global settings file in the resolver chain, so a workspace
+  // `true` would win over a global `false`; the env cannot express "off" to
+  // override that.
+  const setBool = (key: string, value: boolean | null): void => {
+    if (value === null) return;
+    env[key] = value ? "1" : "";
+  };
+  setBool("RHIZOMA_KEYWORD_INDEX", settings.keywordIndex);
+  setBool("RHIZOMA_ENGRAM_BOUND", settings.engramBound);
+  setBool("RHIZOMA_OUTPUT_GUARDRAIL", settings.outputGuardrail);
+  setBool("RHIZOMA_ANN", settings.ann);
   setDefault("RHIZOMA_MODEL_PLACEMENT", settings.modelPlacement);
   setDefault("RHIZOMA_MODE", settings.rhizomaMode);
   const workspace = settings.cwd ?? process.env.RHIZOMA_WORKSPACE ?? null;
@@ -287,6 +374,17 @@ export default function register(pi: {
   }
 
   const command = resolveMcpBinary(settings);
+  if (command === null) {
+    // Degrade instead of failing the extension load (P9): register nothing
+    // and point at the repo's install route.
+    const configured = (process.env.RHIZOMA_MCP_BINARY || settings.mcpBinary).trim();
+    console.info(
+      `rhizoma: MCP binary "${configured}" not found (PATH, ~/.local/bin, repoRoot target/release|target/debug); ` +
+        `build it with 'cargo build --release --offline' and place it on PATH (for example ~/.local/bin/rhizoma-mcp), ` +
+        `point "mcpBinary" (or RHIZOMA_MCP_BINARY) at it, or run ./install.sh --extensions. No MCP server registered.`,
+    );
+    return;
+  }
   const env = buildChildEnv(settings, file);
   const config: Record<string, unknown> = {
     command,
