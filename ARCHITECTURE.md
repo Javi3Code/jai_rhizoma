@@ -184,9 +184,10 @@ The `live` feature adds the demo's `--url` loader against `GET /api/export/view`
 - **G10 legacy retirement is `[pending]`**: the Python system remains installed until an
   explicit owner decision (G10 gate, `docs/migration/ROADMAP.md`, local-only;
   `docs/deployment/CUT_OVER.md`, local-only).
-- **Duplicate-build-target manifest warning**: `rhizoma-cli/src/main.rs` is present in both
-  the `rhiz` and `jai-ctx` bin targets, so cargo still warns about the duplicate build target
-  (`docs/benchmark.md` §52.5, local-only); `default-run = "rhiz"` is set in
+- **Duplicate-build-target manifest warning — resolved**: the transport now lives in
+  `rhizoma-cli/src/lib.rs` (`rhizoma_cli::run`); the `rhiz` and `jai-ctx` bins are thin wrappers
+  (`src/main.rs` and `src/bin/jai_ctx.rs`), so cargo no longer warns about the duplicate build
+  target (`docs/benchmark.md` §52.5, local-only); `default-run = "rhiz"` is set in
   `rhizoma-cli/Cargo.toml` to pin the default.
 
 ### Resolved since the previous revision

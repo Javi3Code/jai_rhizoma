@@ -4,7 +4,8 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-# Both bins share src/main.rs; `rhiz` is the default (`cargo run -p rhizoma-cli`).
+# Both bins are thin wrappers over the library transport (`rhizoma_cli::run`);
+# `rhiz` is the default (`cargo run -p rhizoma-cli`).
 default-run = "rhiz"
 
 [[bin]]
@@ -14,7 +15,7 @@ path = "src/main.rs"
 # Audited legacy alias: the same binary under its pre-rename name.
 [[bin]]
 name = "jai-ctx"
-path = "src/main.rs"
+path = "src/bin/jai_ctx.rs"
 
 [dependencies]
 rhizoma-domain = { path = "../rhizoma-domain" }
