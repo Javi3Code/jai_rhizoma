@@ -164,3 +164,54 @@ fn redaction_is_deterministic_and_does_not_over_redact_plain_text() {
     assert_eq!(first, second);
     assert_eq!(first, input);
 }
+
+// ---------------------------------------------------------------------------
+// T9 (the T8 verifier's pre-existing finding): the payload redactor must
+// understand JSON escaping. A persisted payload carries its string values
+// JSON-escaped, so a quoted secret arrives as `key=\"value\"` — the pair
+// scanner must redact it and keep the document parseable — and a trailing
+// `key=` must not let the scanner consume the JSON string terminator.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn json_escaped_quoted_secret_values_are_redacted_and_the_document_stays_parseable() {
+    // The JSON-escaped quoted secret under a secret key: the value goes and
+    // the surrounding JSON stays valid.
+    let out = redact(r#"{"query":"call api_key=\"my secret value\" now"}"#);
+    assert_eq!(
+        out,
+        r#"{"query":"call api_key=\"[REDACTED]\" now"}"#
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out).expect("the redacted document must stay valid JSON");
+    let query = parsed["query"].as_str().expect("the query field");
+    assert!(!query.contains("my secret value"), "the secret is gone: {out}");
+    assert!(query.contains(REDACTED), "the value is redacted: {out}");
+
+    // A secret-shaped value under a non-secret key is redacted too (the
+    // shape rule fires regardless of the key).
+    let shaped = redact(r#"{"note":"sk-abc123456789xyz"}"#);
+    assert!(
+        !shaped.contains("sk-abc123456789xyz"),
+        "the secret-shaped value is gone: {shaped}"
+    );
+
+    // Benign quoted text under a non-secret key stays verbatim.
+    let benign = redact(r#"{"query":"note=\"plain words\" ok"}"#);
+    assert_eq!(
+        benign,
+        r#"{"query":"note=\"plain words\" ok"}"#,
+        "benign quoted text stays verbatim"
+    );
+}
+
+#[test]
+fn a_trailing_key_with_no_value_leaves_the_text_untouched() {
+    // The `"` after `=` is the JSON string terminator, not a value quote:
+    // the scanner must not consume it (the pre-T9 corruption).
+    let out = redact(r#"{"query":"find token="}"#);
+    assert_eq!(out, r#"{"query":"find token="}"#);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&out).expect("the document must stay valid JSON");
+    assert_eq!(parsed["query"].as_str(), Some("find token="));
+}

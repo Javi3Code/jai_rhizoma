@@ -903,3 +903,42 @@ fn redaction_applies_before_the_two_hundred_char_truncation() {
         "no raw secret survives truncation: {stored2}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T9 redactor hardening (reviews R1-003 and R3-REDACT-PAIR-DELIM): an
+// unterminated quoted value must not let the pair escape redaction, and `=`
+// ends an unquoted pair value so the pair stops at the first delimiter.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_unterminated_quoted_secret_value_is_redacted_to_the_end_of_the_input() {
+    // R1-003: a missing closing quote must not let the pair escape
+    // redaction — the remainder of the input is the value and goes.
+    assert_eq!(redact_query_secrets("token=\"abc"), "token=\"[REDACTED]");
+    assert_eq!(redact_query_secrets("api_key='abc"), "api_key='[REDACTED]");
+    // The remainder runs to the end of the input, not to a delimiter.
+    assert_eq!(
+        redact_query_secrets("token=\"abc and more text"),
+        "token=\"[REDACTED]"
+    );
+    // Benign unterminated text stays untouched: the key gate blocks the
+    // pair before the quote branch ever runs.
+    assert_eq!(redact_query_secrets("note=\"abc"), "note=\"abc");
+    assert_eq!(redact_query_secrets("she said \"hello"), "she said \"hello");
+    // A terminated empty quoted value still carries nothing to redact.
+    assert_eq!(redact_query_secrets("token=\"\""), "token=\"\"");
+}
+
+#[test]
+fn an_unquoted_pair_value_stops_at_the_first_delimiter() {
+    // R3-REDACT-PAIR-DELIM: `=` ends an unquoted value, so the pair stops
+    // at the first delimiter instead of over-redacting through it.
+    assert_eq!(redact_query_secrets("token=abc=def"), "token=[REDACTED]=def");
+    // The quoted form is unaffected: the quoted branch owns the value.
+    assert_eq!(
+        redact_query_secrets("token=\"abc=def\""),
+        "token=\"[REDACTED]\""
+    );
+    // The pre-existing delimiters keep working.
+    assert_eq!(redact_query_secrets("token=abc;def"), "token=[REDACTED];def");
+}

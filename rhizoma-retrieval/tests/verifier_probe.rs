@@ -183,10 +183,13 @@ fn verifier_benign_and_boundary_inputs_stay_verbatim_in_the_persisted_query() {
         // of T8's 8-char minimum. That defense-in-depth layer is observed
         // and noted, not a T8 defect; the T8-level boundaries are pinned
         // by the direct redact_query_secrets checks below.
-        // NOTE: "token=" (empty value) is NOT in this list either: the
-        // PRE-EXISTING payload redactor consumes the JSON string's closing
-        // quote as the pair value and corrupts the payload (observed; the
-        // baseline reproduces the same class of corruption).
+        // NOTE: "token=" (empty value) WAS excluded from this list before
+        // T9: the PRE-EXISTING payload redactor consumed the JSON string's
+        // closing quote as the pair value and corrupted the payload. T9
+        // fixed that (an unterminated quoted value is left untouched, so
+        // the terminator survives), so the entry is now safe and pins the
+        // fix end-to-end through the seam.
+        "token=",
         "secretary notes about lunch",
     ] {
         let stored = persisted_query(&path, &ledger, benign);
@@ -257,13 +260,17 @@ fn verifier_redaction_runs_before_the_two_hundred_char_truncation() {
 }
 
 #[test]
-fn verifier_quoted_api_key_value_is_a_preexisting_corruption_t8_still_redacts() {
-    // A quoted `api_key="..."` value makes the PERSISTED payload invalid
-    // JSON: the pre-T8 ledger payload redactor (redact.rs) does not
-    // understand JSON escaping and mangles `api_key=\"...\"`. Observed
-    // identically at the baseline commit c1839ba (same column-79 error),
-    // so this is pre-existing, not T8-caused. T8's improvement: the secret
-    // VALUE no longer appears in the payload (the baseline leaked it).
+fn verifier_quoted_api_key_value_payload_stays_valid_json_after_the_t9_fix() {
+    // History: a quoted `api_key="..."` value used to make the PERSISTED
+    // payload invalid JSON. The pre-T8 ledger payload redactor (redact.rs)
+    // did not understand JSON escaping: its unquoted-value branch consumed
+    // the lone `\` of the `\"` escape as the pair value (a backslash is
+    // not a value delimiter), leaving a bare `"` that broke the document —
+    // and at the baseline c1839ba it also LEAKED the secret value (the
+    // emission-side redaction that hides the value landed in T8). T9 fixed
+    // the payload redactor: a JSON-escaped quoted value (`key=\"value\"`)
+    // is now recognized and redacted as a unit, so the persisted payload
+    // stays valid JSON and the secret never appears.
     let scratch = Scratch::new("quoted-preexisting");
     let path = scratch.path("ledger.jsonl");
     let ledger = enabled_ledger(&path);
@@ -287,12 +294,19 @@ fn verifier_quoted_api_key_value_is_a_preexisting_corruption_t8_still_redacts() 
         .expect("record");
     let value: serde_json::Value = serde_json::from_str(line).expect("record json");
     let raw = value["raw_payload"].as_str().expect("payload").to_string();
-    assert!(
-        serde_json::from_str::<serde_json::Value>(&raw).is_err(),
-        "the payload corruption is pre-existing (baseline reproduces it): {raw}"
-    );
+    let payload: serde_json::Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|error| panic!("the T9 fix keeps the payload valid JSON ({error}): {raw}"));
     assert!(
         !raw.contains("with space inside"),
-        "T8 redacts the value even in the corrupted payload: {raw}"
+        "the secret value never appears in the payload: {raw}"
+    );
+    let query = payload["query"].as_str().expect("the query field");
+    assert!(
+        query.contains("[REDACTED]"),
+        "the quoted value is redacted: {raw}"
+    );
+    assert!(
+        query.starts_with("api_key=") && query.ends_with(" rest"),
+        "the key and the benign framing stay verbatim: {raw}"
     );
 }

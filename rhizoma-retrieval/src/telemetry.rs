@@ -502,7 +502,10 @@ fn truncate_chars(value: &str, max: usize) -> String {
 ///   [`MIN_BEARER_TOKEN`] chars — the scheme word and separator stay);
 /// - `key=value` pairs whose key carries a secret token (`secret`, `token`,
 ///   `password`, `apikey`, case-insensitive, underscores ignored) — the key
-///   and `=` stay, the value goes (quoted values included).
+///   and `=` stay, the value goes (quoted values included; an unterminated
+///   quoted value redacts to the end of the input, T9 R1-003, and an
+///   unquoted value stops at the first delimiter, `=` included, T9
+///   R3-REDACT-PAIR-DELIM).
 ///
 /// Std-only and deterministic: a single left-to-right pass, no regex.
 pub fn redact_query_secrets(input: &str) -> String {
@@ -643,12 +646,14 @@ fn redact_span(
     Some(end)
 }
 
-/// Bytes that end an unquoted `key=value` value.
+/// Bytes that end an unquoted `key=value` value. `=` ends the value too
+/// (T9, R3-REDACT-PAIR-DELIM), so `token=abc=def` stops at the first `=`
+/// instead of over-redacting through the whole `abc=def` run.
 fn is_pair_value_delimiter(byte: u8) -> bool {
     byte.is_ascii_whitespace()
         || matches!(
             byte,
-            b';' | b',' | b'&' | b'"' | b'\'' | b'(' | b')' | b'{' | b'}'
+            b';' | b',' | b'&' | b'=' | b'"' | b'\'' | b'(' | b')' | b'{' | b'}'
         )
 }
 
@@ -700,13 +705,22 @@ fn try_secret_pair(input: &str, at: usize, out: &mut String) -> Option<usize> {
         while end < bytes.len() && bytes[end] != first {
             end += 1;
         }
-        if end >= bytes.len() || end == value_start + 1 {
-            return None;
+        if end < bytes.len() {
+            if end == value_start + 1 {
+                // An empty, terminated quoted value carries nothing to redact.
+                return None;
+            }
+            out.push_str(&input[at..value_start + 1]);
+            out.push_str(QUERY_REDACTED);
+            out.push(first as char);
+            return Some(end + 1);
         }
+        // Unterminated quoted value (T9, R1-003): the closing quote is
+        // missing, so the value may run to the end of the input — redact
+        // the whole remainder instead of letting the pair escape redaction.
         out.push_str(&input[at..value_start + 1]);
         out.push_str(QUERY_REDACTED);
-        out.push(first as char);
-        return Some(end + 1);
+        return Some(bytes.len());
     }
     let value_end = run_end(bytes, value_start, |byte| !is_pair_value_delimiter(byte));
     if value_end == value_start {

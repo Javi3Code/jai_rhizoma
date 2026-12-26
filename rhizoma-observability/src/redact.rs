@@ -274,11 +274,62 @@ fn try_env_pair(input: &str, at: usize, out: &mut String) -> Option<usize> {
     }
 
     let first = bytes[value_start];
+    // JSON-escaped quoted value (T9, the T8 verifier's finding): a persisted
+    // payload carries its string values JSON-escaped, so a quoted secret
+    // arrives as `key=\"value\"`. Scan for the value's closing `\"` or the
+    // JSON string's bare `"` terminator, whichever comes first, and redact
+    // the value between them — the document stays parseable.
+    if first == b'\\' && bytes.get(value_start + 1) == Some(&b'"') {
+        let mut end = value_start + 2;
+        let mut json_terminator: Option<usize> = None;
+        while end < bytes.len() {
+            if bytes[end] == b'"' {
+                json_terminator = Some(end);
+                break;
+            }
+            if bytes[end] == b'\\' && bytes.get(end + 1) == Some(&b'"') {
+                break;
+            }
+            end += 1;
+        }
+        let inner = &input[value_start + 2..end];
+        if inner.is_empty() {
+            return None;
+        }
+        if !is_sensitive_key(key) && !looks_secret_shaped(inner) {
+            return None;
+        }
+        let consumed_end = match json_terminator {
+            // The JSON string ends here: leave the terminator in place so
+            // the document stays parseable.
+            Some(pos) => pos,
+            // The value's closing `\"` stays; the scan stopped on it.
+            None if end < bytes.len() => end + 2,
+            // The value runs to the end of the input.
+            None => bytes.len(),
+        };
+        out.push_str(&input[at..value_start]);
+        out.push_str("\\\"");
+        out.push_str(REDACTED);
+        if json_terminator.is_none() && end < bytes.len() {
+            out.push_str("\\\"");
+        }
+        return Some(consumed_end);
+    }
     if first == b'"' || first == b'\'' {
         let quote = first;
         let mut end = value_start + 1;
         while end < bytes.len() && bytes[end] != quote {
             end += 1;
+        }
+        // Unterminated quoted value (T9): the closing quote is missing. In
+        // a JSON payload the `"` after `=` is the string terminator, not a
+        // value quote — consuming it corrupts the document (the pre-T9
+        // trailing-`key=` corruption). Leave the pair untouched; the
+        // emission-side redaction and the provider/bearer/blob layers still
+        // catch secret-shaped content.
+        if end >= bytes.len() {
+            return None;
         }
         let inner = &input[value_start + 1..end];
         if inner.is_empty() {
@@ -289,11 +340,8 @@ fn try_env_pair(input: &str, at: usize, out: &mut String) -> Option<usize> {
         }
         out.push_str(&input[at..value_start + 1]);
         out.push_str(REDACTED);
-        if end < bytes.len() {
-            out.push(quote as char);
-            return Some(end + 1);
-        }
-        return Some(end);
+        out.push(quote as char);
+        return Some(end + 1);
     }
 
     let mut value_end = value_start;

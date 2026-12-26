@@ -1996,3 +1996,175 @@ fn a_tombstoned_record_below_the_prune_boundary_still_has_its_payload_stripped()
         "stripped records are excluded from every tombstone filter"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T9 hardening: the unknown-line-type message (R3-UNKNOWN-TYPE-MSG), the
+// physical line-order invariant (R3-AUDIT-ORDER-UNPINNED) and the
+// payload-redactor JSON handling (the T8 verifier's pre-existing finding).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_unknown_line_type_names_every_supported_kind_in_the_error() {
+    let scratch = Scratch::new("unknown-type");
+    let path = scratch.path("ledger.jsonl");
+    fs::write(
+        &path,
+        "{\"type\":\"epoch\",\"epoch\":0,\"run_id\":\"run-a\",\"version\":\"1.0.0\",\"started_at_ms\":1000}\n{\"type\":\"bogus\"}\n",
+    )
+    .expect("the scratch ledger must be writable");
+    let error = read_ledger(&path).expect_err("an unknown kind must refuse loudly");
+    let message = error.to_string();
+    assert!(
+        message.contains("epoch, record or tombstone_audit"),
+        "the error must list every supported kind: {message}"
+    );
+    assert!(
+        message.contains("bogus"),
+        "the error must name the unknown kind: {message}"
+    );
+}
+
+/// The intended physical line-order invariant (T9, R3-AUDIT-ORDER-UNPINNED),
+/// pinned: a rewrite (tombstone/prune) re-converges the physical order to
+/// epochs, then records, then tombstone_audit lines; a record appended after
+/// a rewrite lands AFTER the audit lines (the append path writes at
+/// end-of-file), so the physical audit position is operation-dependent.
+/// Readers collect by type, so parsing never depends on the physical order:
+/// the snapshot carries every record in append order and every audit in
+/// append order regardless of where the lines sit.
+#[test]
+fn the_physical_line_order_is_epochs_records_audits_and_appends_land_after_audits() {
+    let scratch = Scratch::new("audit-order");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&query_payload_json("alpha", Some(1), None, None)))
+        .unwrap();
+    ledger
+        .record(Query, RO::Ok, "q2", Some(&query_payload_json("beta", Some(1), None, None)))
+        .unwrap();
+
+    let types = |path: &Path| -> Vec<String> {
+        file_lines(path)
+            .iter()
+            .map(|line| line["type"].as_str().expect("a known type").to_string())
+            .collect()
+    };
+
+    // The tombstone rewrite re-converges the order: epoch, records, audit.
+    let filter = TombstoneFilter {
+        query_substring: Some("beta".to_string()),
+        ..TombstoneFilter::default()
+    };
+    assert_eq!(ledger.tombstone(&filter).unwrap().tombstoned(), 1);
+    assert_eq!(
+        types(&path),
+        vec!["epoch", "record", "record", "tombstone_audit"],
+        "a rewrite emits epochs, then records, then audit lines"
+    );
+
+    // A record appended after the rewrite lands AFTER the audit lines: the
+    // append path writes at end-of-file, so the physical order shifts.
+    ledger.record(Query, RO::Ok, "q3", Some("gamma")).unwrap();
+    assert_eq!(
+        types(&path),
+        vec!["epoch", "record", "record", "tombstone_audit", "record"],
+        "an appended record lands after the audit lines"
+    );
+
+    // The next rewrite re-converges to epochs/records/audits.
+    ledger.prune_raw_payloads(100).unwrap();
+    assert_eq!(
+        types(&path),
+        vec!["epoch", "record", "record", "record", "tombstone_audit"],
+        "the next rewrite re-converges the order"
+    );
+
+    // Readers collect by type: parsing is order-independent. The snapshot
+    // carries every record in append order and every audit in append order,
+    // regardless of the physical positions pinned above.
+    let snapshot = read_ledger(&path).expect("the ledger must read back");
+    let seqs: Vec<u64> = snapshot.records().iter().map(LedgerRecord::seq).collect();
+    assert_eq!(seqs, vec![0, 1, 2], "records collect in append order");
+    assert_eq!(snapshot.tombstone_audits().len(), 1);
+    assert_eq!(snapshot.tombstone_audits()[0].seq(), 1);
+}
+
+#[test]
+fn a_json_escaped_quoted_secret_is_redacted_and_the_payload_stays_valid_json() {
+    let scratch = Scratch::new("payload-json-redaction");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+
+    // A payload whose query field carries a JSON-escaped quoted secret — the
+    // shape the emission seam persists (json_escape turns the query's quotes
+    // into `\"`). The ledger-side payload redactor must understand the
+    // escaping: the secret value goes and the document stays parseable.
+    let payload = r#"{"now_ms":2000,"query":"call api_key=\"my secret value\" now"}"#;
+    ledger.record(Query, RO::Ok, "q1", Some(payload)).unwrap();
+
+    let snapshot = read_ledger(&path).expect("the ledger must read back");
+    let stored = snapshot.records()[0]
+        .raw_payload()
+        .expect("the payload survives");
+    let parsed: serde_json::Value = serde_json::from_str(stored)
+        .expect("the persisted payload must stay valid JSON");
+    let query = parsed["query"].as_str().expect("the query field");
+    assert!(
+        !query.contains("my secret value"),
+        "the secret must not survive: {stored}"
+    );
+    assert!(
+        query.contains("[REDACTED]"),
+        "the quoted value is redacted: {stored}"
+    );
+    assert!(
+        query.starts_with("call ") && query.ends_with(" now"),
+        "the benign framing around the secret stays verbatim: {stored}"
+    );
+
+    // Benign quoted text stays verbatim: a quoted value under a non-secret
+    // key is not a secret pair.
+    let benign = r#"{"query":"she said \"hello world\" loudly"}"#;
+    ledger.record(Query, RO::Ok, "q2", Some(benign)).unwrap();
+    let snapshot = read_ledger(&path).expect("the ledger must read back");
+    let stored = snapshot.records()[1]
+        .raw_payload()
+        .expect("the payload survives");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stored).expect("valid JSON");
+    assert_eq!(
+        parsed["query"].as_str(),
+        Some("she said \"hello world\" loudly"),
+        "benign quoted text stays verbatim: {stored}"
+    );
+}
+
+#[test]
+fn a_trailing_key_with_no_value_keeps_the_payload_valid_json() {
+    let scratch = Scratch::new("payload-trailing-key");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+
+    // A query ending in `token=`: in the persisted JSON the `=` is the last
+    // content char and the `"` after it is the JSON string terminator, not a
+    // value quote. The redactor must not consume it (the pre-T9 corruption:
+    // the terminator was treated as a value quote and the document broke).
+    let payload = r#"{"now_ms":2000,"query":"find token="}"#;
+    ledger.record(Query, RO::Ok, "q1", Some(payload)).unwrap();
+
+    let snapshot = read_ledger(&path).expect("the ledger must read back");
+    let stored = snapshot.records()[0]
+        .raw_payload()
+        .expect("the payload survives");
+    let parsed: serde_json::Value = serde_json::from_str(stored)
+        .expect("the persisted payload must stay valid JSON");
+    assert_eq!(
+        parsed["query"].as_str(),
+        Some("find token="),
+        "the trailing key= stays verbatim: {stored}"
+    );
+}
