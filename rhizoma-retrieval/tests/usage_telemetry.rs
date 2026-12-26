@@ -11,14 +11,38 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use rhizoma_domain::{FixedClock, MemoryKind};
 use rhizoma_observability::{LedgerConfig, RecordKind, RecordOutcome, UsageLedger, digest_hex};
+use rhizoma_retrieval::telemetry::{is_test_mode, sample_decision, sha256_digest_hex};
 use rhizoma_retrieval::{
     Capabilities, RecordSet, Retriever, RulePlanSelector, SearchRequest, Strategy, UsageEmission,
 };
 
 use common::{FailingRecords, candidate, ts};
+
+/// Serialises every test that emits or touches the telemetry environment
+/// variables: `NAN_TELEMETRY_MODE` and `NAN_TELEMETRY_SAMPLE` are read at
+/// emission time, so a concurrent emit in another test would observe them.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn env_guard() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Env mutation under the lock: every telemetry env change happens while
+/// `ENV_LOCK` is held, so no concurrent emit can observe a half-set state.
+fn set_env(key: &str, value: &str) {
+    // SAFETY: callers hold ENV_LOCK; no other thread reads these variables
+    // outside the lock (every emitting test takes the guard).
+    unsafe { std::env::set_var(key, value) };
+}
+
+fn remove_env(key: &str) {
+    // SAFETY: as above.
+    unsafe { std::env::remove_var(key) };
+}
 
 /// Per-test scratch directory outside the worktree; removed on drop.
 struct Scratch(PathBuf);
@@ -88,6 +112,7 @@ fn keyword_retriever<'a>(
 
 #[test]
 fn an_enabled_ledger_receives_one_query_record_per_search_with_digest_and_no_raw_text() {
+    let _guard = env_guard();
     let scratch = Scratch::new("enabled");
     let path = scratch.path("ledger.jsonl");
     let ledger = enabled_ledger(&path);
@@ -151,6 +176,7 @@ fn an_enabled_ledger_receives_one_query_record_per_search_with_digest_and_no_raw
 
 #[test]
 fn the_outcome_is_derived_from_the_retrieval_path() {
+    let _guard = env_guard();
     // Empty pool: the lexical gate abstains by design.
     let scratch = Scratch::new("abstain");
     let path = scratch.path("ledger.jsonl");
@@ -219,6 +245,7 @@ fn an_absent_handle_is_inert_and_the_call_still_succeeds() {
 
 #[test]
 fn a_disabled_ledger_refusal_is_swallowed_and_the_call_still_succeeds() {
+    let _guard = env_guard();
     let scratch = Scratch::new("disabled");
     let path = scratch.path("ledger.jsonl");
     let ledger = Arc::new(
@@ -246,6 +273,7 @@ fn a_disabled_ledger_refusal_is_swallowed_and_the_call_still_succeeds() {
 
 #[test]
 fn a_storage_failure_is_swallowed_and_the_call_still_succeeds() {
+    let _guard = env_guard();
     let scratch = Scratch::new("storage");
     let path = scratch.path("ledger.jsonl");
     let ledger = enabled_ledger(&path);
@@ -293,6 +321,7 @@ fn the_handle_exposes_its_supplied_instant_and_scopes() {
 
 #[test]
 fn the_record_payload_escapes_scope_text_without_breaking_json() {
+    let _guard = env_guard();
     let scratch = Scratch::new("escape");
     let path = scratch.path("ledger.jsonl");
     let ledger = enabled_ledger(&path);
@@ -314,5 +343,181 @@ fn the_record_payload_escapes_scope_text_without_breaking_json() {
     assert_eq!(
         payload["agent_scope"],
         serde_json::json!("agent\"with\\quotes")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test-mode tagging and deterministic sampling (T1, S8): the Python telemetry
+// contract — NAN_TELEMETRY_MODE=test tags records, NAN_TELEMETRY_SAMPLE keeps
+// events by a stable SHA-256 bucket, and both are read at emission time.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_mode_env_tags_emitted_records_and_absence_keeps_them_real() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("test-mode");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+
+    // Unset: real records, and the line keeps the old shape (no test key).
+    remove_env("NAN_TELEMETRY_MODE");
+    assert!(!is_test_mode());
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q1", &[], 1.0));
+    assert!(!ledger.records()[0].is_test());
+
+    // `test` tags the record (case-insensitive, trimmed).
+    set_env("NAN_TELEMETRY_MODE", "test");
+    assert!(is_test_mode());
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q2", &[], 1.0));
+    assert!(ledger.records()[1].is_test());
+    set_env("NAN_TELEMETRY_MODE", " TEST ");
+    assert!(is_test_mode(), "the mode match must be trimmed and case-insensitive");
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q3", &[], 1.0));
+    assert!(ledger.records()[2].is_test());
+
+    // Anything else is a real call.
+    set_env("NAN_TELEMETRY_MODE", "production");
+    assert!(!is_test_mode());
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q4", &[], 1.0));
+    assert!(!ledger.records()[3].is_test());
+    remove_env("NAN_TELEMETRY_MODE");
+
+    // The tagged state is visible in the persisted file for read_ledger
+    // consumers; the untagged lines keep the exact old shape.
+    let snapshot = rhizoma_observability::read_ledger(&path).expect("the ledger must parse");
+    assert!(!snapshot.records()[0].is_test());
+    assert!(snapshot.records()[1].is_test());
+    assert!(snapshot.records()[2].is_test());
+    assert!(!snapshot.records()[3].is_test());
+    let lines: Vec<serde_json::Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(lines[1].get("test").is_none(), "untagged lines keep the old shape");
+    assert_eq!(lines[2]["test"], serde_json::json!(true));
+}
+
+#[test]
+fn sampling_env_zero_drops_every_event_and_one_keeps_every_event() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("sample-env");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+
+    // 0 keeps nothing: the event is dropped, nothing lands, emit reports it.
+    set_env("NAN_TELEMETRY_SAMPLE", "0");
+    assert!(
+        !emission.emit(RecordKind::Query, RecordOutcome::Ok, "q1", &[], 1.0),
+        "a zero sample rate must drop the event"
+    );
+    assert!(ledger.records().is_empty(), "a dropped event records nothing");
+
+    // 1 keeps everything.
+    set_env("NAN_TELEMETRY_SAMPLE", "1");
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q2", &[], 1.0));
+    assert_eq!(ledger.records().len(), 1);
+
+    // Invalid or blank values mean keep-all (the Python `_sample_rate` rule).
+    set_env("NAN_TELEMETRY_SAMPLE", "nonsense");
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q3", &[], 1.0));
+    set_env("NAN_TELEMETRY_SAMPLE", "");
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q4", &[], 1.0));
+    remove_env("NAN_TELEMETRY_SAMPLE");
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q5", &[], 1.0));
+    assert_eq!(ledger.records().len(), 4);
+}
+
+#[test]
+fn sample_decision_is_deterministic_and_monotonic_in_the_rate() {
+    // Explicit rates: 1.0 keeps, 0.0 drops, invalid rates fall back to keep.
+    assert!(sample_decision("key", Some(1.0)));
+    assert!(!sample_decision("key", Some(0.0)));
+    assert!(sample_decision("key", Some(f64::NAN)));
+    assert!(sample_decision("key", Some(1.5)));
+    assert!(sample_decision("key", Some(-0.5)));
+
+    // Determinism: the same key always gives the same answer.
+    for index in 0..100 {
+        let key = format!("key-{index}");
+        assert_eq!(
+            sample_decision(&key, Some(0.5)),
+            sample_decision(&key, Some(0.5)),
+            "the bucket must be a stable digest, never a random draw"
+        );
+    }
+
+    // Monotonicity: keys kept at 0.1 are kept at 0.5 and at 1.0, and a lower
+    // rate keeps strictly fewer of a large key space.
+    let keys: Vec<String> = (0..2_000).map(|index| format!("key-{index}")).collect();
+    let kept10: Vec<&String> = keys.iter().filter(|k| sample_decision(k, Some(1.0))).collect();
+    let kept05: Vec<&String> = keys.iter().filter(|k| sample_decision(k, Some(0.5))).collect();
+    let kept01: Vec<&String> = keys.iter().filter(|k| sample_decision(k, Some(0.1))).collect();
+    assert_eq!(kept10.len(), keys.len());
+    for key in &kept01 {
+        assert!(kept05.contains(key), "0.1-kept keys must survive 0.5");
+    }
+    assert!(
+        kept01.len() < kept05.len() && kept05.len() < kept10.len(),
+        "the kept count must grow with the rate, got {} / {} / {}",
+        kept01.len(),
+        kept05.len(),
+        kept10.len()
+    );
+
+    // The env path matches the explicit rate at call time.
+    let _guard = env_guard();
+    set_env("NAN_TELEMETRY_SAMPLE", "0.5");
+    for key in &keys[..100] {
+        assert_eq!(sample_decision(key, None), sample_decision(key, Some(0.5)));
+    }
+    remove_env("NAN_TELEMETRY_SAMPLE");
+}
+
+#[test]
+fn an_active_sample_rate_is_visible_in_the_record_payload() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("sample-visible");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path); // epoch run_id "run-t3"
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+
+    // Unset: no sample rate is recorded.
+    remove_env("NAN_TELEMETRY_SAMPLE");
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q1", &[], 1.0));
+    let payload: serde_json::Value =
+        serde_json::from_str(ledger.records()[0].raw_payload().expect("payload")).unwrap();
+    assert!(
+        payload.get("sample_rate").is_none(),
+        "an unset sample rate must not appear in the payload"
+    );
+
+    // Pin a rate the epoch key survives, then require it in the payload.
+    let rate = [0.5f64, 0.6, 0.7, 0.8, 0.9, 0.95]
+        .into_iter()
+        .find(|rate| sample_decision("run-t3", Some(*rate)))
+        .expect("some rate must keep the epoch key");
+    set_env("NAN_TELEMETRY_SAMPLE", &rate.to_string());
+    assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q2", &[], 1.0));
+    let payload: serde_json::Value =
+        serde_json::from_str(ledger.records()[1].raw_payload().expect("payload")).unwrap();
+    assert_eq!(payload["sample_rate"], serde_json::json!(rate));
+    remove_env("NAN_TELEMETRY_SAMPLE");
+}
+
+#[test]
+fn the_sha256_digest_matches_the_canonical_vectors() {
+    // The sampling bucket is a SHA-256 digest; pin the implementation against
+    // the canonical test vectors so a drift cannot pass silently.
+    assert_eq!(
+        sha256_digest_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_digest_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
 }

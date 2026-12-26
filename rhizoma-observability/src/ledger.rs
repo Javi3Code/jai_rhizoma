@@ -15,6 +15,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,6 +29,12 @@ pub const LEDGER_SCHEMA_ID: &str = "rhizoma-usage-ledger/1";
 
 /// Default bound on a stored raw payload, in bytes.
 pub const DEFAULT_MAX_RAW_PAYLOAD_BYTES: usize = 4096;
+
+/// Size bound (in bytes) of the live ledger file before it rotates: the
+/// Python telemetry contract (`DEFAULT_MAX_BYTES = 1 MiB`). Once the file
+/// reaches this size, the next write rotates it into a dated sibling
+/// `<path>.<UTCstamp>.jsonl` and starts a fresh file.
+pub const DEFAULT_MAX_BYTES: u64 = 1_048_576;
 
 /// Plain-language disclosure repeated by the ledger and its reader.
 pub const LEDGER_DISCLOSURE: &str = "durable usage ledger: append-only epoch-stamped records; \
@@ -233,6 +240,10 @@ pub struct LedgerRecord {
     content_digest: String,
     raw_payload: Option<String>,
     pruned: bool,
+    /// Test-mode tag: additive and backward compatible — a record written
+    /// before this field existed parses as `false` (a real call).
+    #[serde(default)]
+    test: bool,
 }
 
 impl LedgerRecord {
@@ -284,6 +295,12 @@ impl LedgerRecord {
     /// Whether retention pruning removed this record's raw payload.
     pub fn pruned(&self) -> bool {
         self.pruned
+    }
+
+    /// Whether this record was tagged as a test-mode event. Records written
+    /// before the tag existed read as `false`.
+    pub fn is_test(&self) -> bool {
+        self.test
     }
 }
 
@@ -495,7 +512,7 @@ fn epoch_line_json(meta: &EpochMeta) -> serde_json::Value {
 }
 
 fn record_line_json(record: &LedgerRecord) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "type": "record",
         "seq": record.seq,
         "epoch": record.epoch,
@@ -507,7 +524,13 @@ fn record_line_json(record: &LedgerRecord) -> serde_json::Value {
         "content_digest": record.content_digest,
         "raw_payload": record.raw_payload,
         "pruned": record.pruned,
-    })
+    });
+    // Additive field: written only when tagged, so an untagged record line
+    // keeps the exact shape it had before the tag existed.
+    if record.test {
+        value["test"] = serde_json::json!(true);
+    }
+    value
 }
 
 fn encode_line(value: &serde_json::Value) -> LedgerResult<String> {
@@ -631,7 +654,7 @@ impl UsageLedger {
         let mut state = self.lock();
         self.open_epoch_locked(&mut state, run_id, version, started_at_ms)?;
         let kind = RecordKind::Ingest;
-        self.record_locked(&mut state, kind, outcome, content, raw_payload)
+        self.record_locked(&mut state, kind, outcome, content, raw_payload, false)
     }
 
     /// Appends one record to the open epoch. `content` is kept only as its
@@ -644,8 +667,22 @@ impl UsageLedger {
         content: &str,
         raw_payload: Option<&str>,
     ) -> LedgerResult<u64> {
+        self.record_with_test(kind, outcome, content, raw_payload, false)
+    }
+
+    /// Appends one record tagged with the test-mode flag. The tag is additive:
+    /// untagged records keep the exact old line shape, and records written
+    /// before the tag existed parse as untagged.
+    pub fn record_with_test(
+        &self,
+        kind: RecordKind,
+        outcome: RecordOutcome,
+        content: &str,
+        raw_payload: Option<&str>,
+        test: bool,
+    ) -> LedgerResult<u64> {
         self.config.require_enabled()?;
-        self.record_locked(&mut self.lock(), kind, outcome, content, raw_payload)
+        self.record_locked(&mut self.lock(), kind, outcome, content, raw_payload, test)
     }
 
     fn record_locked(
@@ -655,6 +692,7 @@ impl UsageLedger {
         outcome: RecordOutcome,
         content: &str,
         raw_payload: Option<&str>,
+        test: bool,
     ) -> LedgerResult<u64> {
         let epoch = state.epochs.last().ok_or(LedgerError::NoOpenEpoch)?.clone();
         let seq = state.next_seq;
@@ -672,6 +710,7 @@ impl UsageLedger {
                 truncate_utf8(&redacted, self.config.max_raw_payload_bytes)
             }),
             pruned: false,
+            test,
         };
         // Advance the counter only once the record line is durably written:
         // a storage failure must not skip identifiers.
@@ -736,6 +775,13 @@ impl UsageLedger {
     }
 
     fn append_line(&self, value: &serde_json::Value) -> LedgerResult<()> {
+        // Size-based rotation (the Python `_maybe_rotate` contract): a file at
+        // or past DEFAULT_MAX_BYTES rotates on the next write. Rotation is
+        // best-effort — a failed rotation never corrupts the active file and
+        // the write still lands in it.
+        if let Err(error) = self.maybe_rotate() {
+            let _ = error;
+        }
         let path = self.ledger_path()?;
         let line = encode_line(value)?;
         let mut file = OpenOptions::new()
@@ -745,6 +791,43 @@ impl UsageLedger {
             .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
         file.write_all(line.as_bytes())
             .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))
+    }
+
+    /// Rotates the live ledger file when it has reached [`DEFAULT_MAX_BYTES`]:
+    /// renames it to a dated sibling `<path>.<UTCstamp>.jsonl` (a numeric
+    /// suffix keeps a same-second rotation from ever overwriting a sibling,
+    /// so no record is lost) and starts a fresh file carrying the same
+    /// permissions. Rename-then-create: a failed rotation leaves the active
+    /// file untouched.
+    fn maybe_rotate(&self) -> LedgerResult<()> {
+        let path = self.ledger_path()?;
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(LedgerError::Storage(format!("{}: {error}", path.display())));
+            }
+        };
+        if metadata.len() < DEFAULT_MAX_BYTES {
+            return Ok(());
+        }
+        let stamp = utc_stamp(SystemTime::now());
+        let mut rotated = rotated_path(path, &stamp, None);
+        let mut suffix = 2u32;
+        while rotated.exists() {
+            rotated = rotated_path(path, &stamp, Some(suffix));
+            suffix += 1;
+        }
+        let permissions = metadata.permissions();
+        fs::rename(path, &rotated)
+            .map_err(|error| LedgerError::Storage(format!("{}: {error}", path.display())))?;
+        // Start the fresh file with the same permissions, so a restricted
+        // ledger never becomes world-readable through the rotation. A failure
+        // here is not fatal: the next append creates the fresh file.
+        if let Ok(file) = OpenOptions::new().append(true).create(true).open(path) {
+            let _ = file.set_permissions(permissions);
+        }
+        Ok(())
     }
 
     fn rewrite_file(&self, state: &LedgerState) -> LedgerResult<()> {
@@ -786,4 +869,55 @@ impl UsageLedger {
         }
         Ok(())
     }
+}
+
+/// The dated sibling name `<path>.<stamp>.jsonl`, optionally carrying a
+/// numeric suffix `<path>.<stamp>.<n>.jsonl` for a same-second rotation.
+fn rotated_path(path: &Path, stamp: &str, suffix: Option<u32>) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ledger".to_owned());
+    let sibling = match suffix {
+        None => format!("{name}.{stamp}.jsonl"),
+        Some(suffix) => format!("{name}.{stamp}.{suffix}.jsonl"),
+    };
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(sibling),
+        _ => PathBuf::from(sibling),
+    }
+}
+
+/// The UTC stamp `YYYYMMDDTHHMMSSZ` of `moment` (the Python rotation stamp).
+fn utc_stamp(moment: SystemTime) -> String {
+    let secs = moment
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    let hour = secs % 86_400 / 3_600;
+    let minute = secs % 3_600 / 60;
+    let second = secs % 60;
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
+/// Days since the Unix epoch to a proleptic Gregorian `(year, month, day)`
+/// (Howard Hinnant's `civil_from_days`), std-only.
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64; // [0, 146096]
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * shifted_month + 2) / 5 + 1) as u32;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
 }

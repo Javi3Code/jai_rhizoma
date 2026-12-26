@@ -551,6 +551,246 @@ fn read_ledger_distinguishes_a_missing_file_from_a_metadata_error() {
     assert!(matches!(error, LedgerError::Storage(_)), "got {error:?}");
 }
 
+// ---------------------------------------------------------------------------
+// Size-based rotation (T1, S8): the Python telemetry contract — a ledger that
+// passes DEFAULT_MAX_BYTES rotates on the next write into a dated sibling
+// `<path>.<UTCstamp>.jsonl`, never losing a record.
+// ---------------------------------------------------------------------------
+
+/// An enabled ledger whose raw-payload bound allows a single record to push
+/// the file past the rotation threshold, with one epoch already open.
+fn oversized_ledger(path: &Path) -> UsageLedger {
+    let config = LedgerConfig {
+        ledger_enabled: true,
+        ledger_path: Some(path.to_path_buf()),
+        max_raw_payload_bytes: rhizoma_observability::MAX_BOUND_BYTES,
+    };
+    let ledger = UsageLedger::new(config).expect("an enabled ledger with a path must construct");
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger
+}
+
+fn big_payload() -> String {
+    // 'x' is not a hex digit and the run carries no uppercase/digit mix, so
+    // redaction leaves it intact at the full bound.
+    "x".repeat(rhizoma_observability::MAX_BOUND_BYTES)
+}
+
+/// Sibling files of `path` in the same directory (anything named `<name>.*`).
+fn siblings(path: &Path) -> Vec<PathBuf> {
+    let dir = path.parent().expect("the ledger path has a parent");
+    let prefix = format!(
+        "{}.",
+        path.file_name()
+            .expect("the ledger path has a file name")
+            .to_string_lossy()
+    );
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .expect("the scratch directory must be readable")
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Asserts a sibling name carries the UTC stamp shape `YYYYMMDDTHHMMSSZ`.
+fn assert_dated_sibling_shape(path: &Path) {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the sibling name must be UTF-8");
+    let prefix = "ledger.jsonl.";
+    assert!(name.starts_with(prefix), "sibling name {name} must start with {prefix}");
+    assert!(name.ends_with(".jsonl"), "sibling name {name} must end with .jsonl");
+    let stamp = &name[prefix.len()..name.len() - ".jsonl".len()];
+    assert_eq!(stamp.len(), 16, "the UTC stamp must be YYYYMMDDTHHMMSSZ, got {stamp}");
+    assert_eq!(&stamp[8..9], "T", "the UTC stamp must carry T, got {stamp}");
+    assert!(stamp.ends_with('Z'), "the UTC stamp must end with Z, got {stamp}");
+    assert!(
+        stamp[..8].chars().all(|character| character.is_ascii_digit())
+            && stamp[9..15].chars().all(|character| character.is_ascii_digit()),
+        "the UTC stamp must be all digits around T and Z, got {stamp}"
+    );
+}
+
+#[test]
+fn rotation_moves_an_oversized_ledger_to_a_dated_sibling_and_starts_a_fresh_file() {
+    let scratch = Scratch::new("rotate");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
+    assert!(
+        fs::metadata(&path).unwrap().len() >= rhizoma_observability::ledger::DEFAULT_MAX_BYTES,
+        "the fixture must exceed the rotation bound"
+    );
+
+    // The next write rotates: the old file becomes a dated sibling, the fresh
+    // file carries only the post-rotation record.
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+
+    let sibs = siblings(&path);
+    assert_eq!(sibs.len(), 1, "exactly one dated sibling must exist, got {sibs:?}");
+    assert_dated_sibling_shape(&sibs[0]);
+
+    // The sibling holds the pre-rotation history: the epoch line and q1.
+    let rotated = file_lines(&sibs[0]);
+    assert_eq!(rotated.len(), 2, "the sibling must hold the epoch and q1");
+    assert_eq!(rotated[0]["type"], "epoch");
+    assert_eq!(rotated[1]["type"], "record");
+    assert_eq!(rotated[1]["seq"], 0);
+
+    // The fresh file holds only the record written after the rotation.
+    let fresh = file_lines(&path);
+    assert_eq!(fresh.len(), 1, "the fresh file must hold only the post-rotation record");
+    assert_eq!(fresh[0]["type"], "record");
+    assert_eq!(fresh[0]["seq"], 1);
+}
+
+#[test]
+fn a_ledger_below_the_rotation_bound_never_rotates() {
+    let scratch = Scratch::new("no-rotate");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger.record(Query, RO::Ok, "q1", Some("alpha")).unwrap();
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+    assert!(
+        fs::metadata(&path).unwrap().len() < rhizoma_observability::ledger::DEFAULT_MAX_BYTES,
+        "the fixture must stay below the rotation bound"
+    );
+    assert!(
+        siblings(&path).is_empty(),
+        "a ledger below the bound must never rotate"
+    );
+    assert_eq!(file_lines(&path).len(), 3, "every line stays in the active file");
+}
+
+#[test]
+#[cfg(unix)]
+fn rotation_preserves_permissions_on_both_the_sibling_and_the_fresh_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("rotate-perms");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    // Restrict the ledger before the rotating write: neither the rotated
+    // sibling nor the fresh file may become world-readable.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+
+    let sibs = siblings(&path);
+    assert_eq!(sibs.len(), 1);
+    let sibling_mode = fs::metadata(&sibs[0]).unwrap().permissions().mode() & 0o777;
+    assert_eq!(sibling_mode, 0o600, "the rotated sibling must keep 0600, got {sibling_mode:o}");
+    let fresh_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(fresh_mode, 0o600, "the fresh ledger must keep 0600, got {fresh_mode:o}");
+}
+
+#[test]
+fn rotation_never_loses_a_record() {
+    let scratch = Scratch::new("rotate-lossless");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+    ledger.record(Query, RO::Abstain, "q3", None).unwrap();
+
+    // Every record survives across the sibling and the fresh file.
+    let mut record_seqs: Vec<u64> = Vec::new();
+    for file in std::iter::once(&path).chain(siblings(&path).iter()) {
+        for line in file_lines(file) {
+            if line["type"] == "record" {
+                record_seqs.push(line["seq"].as_u64().expect("record seq"));
+            }
+        }
+    }
+    record_seqs.sort_unstable();
+    assert_eq!(record_seqs, vec![0, 1, 2], "rotation must lose no record");
+    // The in-memory view is untouched by the rotation.
+    assert_eq!(ledger.records().len(), 3);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_failed_rotation_leaves_the_active_file_intact_and_the_write_still_lands() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("rotate-fail");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    ledger.record(Query, RO::Ok, "q1", Some(&big_payload())).unwrap();
+
+    // Make the directory read-only: the rename cannot happen. Rotation is
+    // best-effort — the active file must stay intact and the write must land.
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o500)).unwrap();
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        siblings(&path).is_empty(),
+        "a failed rotation must not produce a sibling"
+    );
+    let lines = file_lines(&path);
+    assert_eq!(lines.len(), 3, "the active file must keep every line");
+    assert_eq!(lines[2]["seq"], 1, "the post-failure write must still land");
+}
+
+// ---------------------------------------------------------------------------
+// Test-mode tagging (T1, S8): additive `test` field on the record; old files
+// without it keep parsing, and untagged lines keep their exact old shape.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_ledger_parses_old_record_lines_without_the_test_field() {
+    let scratch = Scratch::new("old-parse");
+    let path = scratch.path("ledger.jsonl");
+    fs::write(
+        &path,
+        concat!(
+            "{\"type\":\"epoch\",\"epoch\":0,\"run_id\":\"run-a\",\"version\":\"1.0.0\",\"started_at_ms\":1000}\n",
+            "{\"type\":\"record\",\"seq\":0,\"epoch\":0,\"run_id\":\"run-a\",\"version\":\"1.0.0\",\"started_at_ms\":1000,\"kind\":\"query\",\"outcome\":\"ok\",\"content_digest\":\"abc\",\"raw_payload\":null,\"pruned\":false}\n",
+        ),
+    )
+    .unwrap();
+    let snapshot = read_ledger(&path).expect("an old ledger file must still parse");
+    assert_eq!(snapshot.records().len(), 1);
+    assert!(
+        !snapshot.records()[0].is_test(),
+        "a record without the test field defaults to real"
+    );
+}
+
+#[test]
+fn test_tagged_records_round_trip_and_untagged_lines_keep_the_old_shape() {
+    let scratch = Scratch::new("test-tag");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    ledger.record(Query, RO::Ok, "q1", None).unwrap();
+    ledger
+        .record_with_test(Query, RO::Ok, "q2", None, true)
+        .unwrap();
+
+    let lines = file_lines(&path);
+    assert_eq!(lines.len(), 3);
+    assert!(
+        lines[1].get("test").is_none(),
+        "an untagged record line must keep the exact old shape"
+    );
+    assert_eq!(lines[2]["test"], serde_json::json!(true));
+
+    let snapshot = read_ledger(&path).expect("the tagged file must parse");
+    assert!(!snapshot.records()[0].is_test());
+    assert!(snapshot.records()[1].is_test());
+}
+
 #[test]
 fn a_failed_rewrite_leaves_the_in_memory_state_unchanged() {
     let scratch = Scratch::new("prune-failure");
