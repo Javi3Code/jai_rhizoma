@@ -3,8 +3,10 @@
 //!
 //! The ledger is opt-in and ships **disabled** (the `gaia_enabled` precedent):
 //! while disabled every writing entry point refuses loudly with
-//! [`LedgerError::Disabled`] and writes nothing. Instants arrive as data —
-//! the caller passes them; no system clock is ever read. Content derived from
+//! [`LedgerError::Disabled`] and writes nothing. Record instants arrive as
+//! data — the caller passes them; the single wall-clock exception is the
+//! audit and rotation instants (the tombstone-audit stamp and the rotation
+//! stamp), which record WHEN an operation ran. Content derived from
 //! a query or a record is stored only as a fixed-width [`crate::metrics::digest_hex`]
 //! digest; raw payloads are redacted through [`crate::redact`] before
 //! storage, and the query text riding in a payload passes the emission-side
@@ -56,11 +58,13 @@ pub const DEFAULT_MAX_BYTES: u64 = 1_048_576;
 /// Plain-language disclosure repeated by the ledger and its reader.
 pub const LEDGER_DISCLOSURE: &str = "durable usage ledger: append-only epoch-stamped records; \
 query and record content is stored only as fixed-width digests, raw payloads are redacted and \
-bounded (the persisted query text passes secret-shaped-token redaction at emission), pruning \
+bounded (the persisted query text has secret-shaped tokens matching a conservative pattern set \
+replaced at emission, while other content may persist verbatim), pruning \
 strips raw payloads below the seq boundary and tombstones records matching the filter flags — \
 tombstoned records are excluded from every aggregate and every flip is recorded as a tombstone \
-audit line — and aggregates and epoch metadata always survive, and the ledger is local-only \
-with no network path";
+audit line — rotated dated siblings keep their pre-rotation payloads and are not reached by \
+prune or tombstone — and aggregates and epoch metadata always survive, and the ledger is \
+local-only with no network path";
 
 /// Closed vocabulary of usage record kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -841,7 +845,7 @@ pub fn read_ledger(path: &Path) -> LedgerResult<LedgerSnapshot> {
             }
             other => {
                 return Err(LedgerError::Encoding(format!(
-                    "line {} carries unknown ledger type {other:?}; expected epoch or record",
+                    "line {} carries unknown ledger type {other:?}; expected epoch, record or tombstone_audit",
                     index + 1
                 )));
             }
@@ -924,9 +928,13 @@ fn tombstone_audit_line_json(audit: &TombstoneAudit) -> serde_json::Value {
     })
 }
 
-/// The current epoch milliseconds for an audit timestamp: the one clock read
-/// on the retention path, the same precedent as the rotation stamp (the
-/// ledger's record instants always arrive as caller-supplied data).
+/// The current epoch milliseconds for an audit timestamp: one of the two
+/// wall-clock reads in the module (the other is the rotation stamp), the
+/// same precedent as it — the ledger's record instants always arrive as
+/// caller-supplied data. The `unwrap_or(0)` fallback is deliberate and
+/// documented: `duration_since` can only fail when the wall clock reads
+/// before the Unix epoch, and then the audit carries `0` — 1970-01-01T00:00:00Z
+/// — as its fallback instant.
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1551,6 +1559,17 @@ fn utc_stamp(moment: SystemTime) -> String {
 mod tests {
     use super::*;
 
+    /// Scratch directory guard (T9, R3-REEMIT-TEST-LEAK): removes the
+    /// directory on drop, so cleanup runs on every path — a failing
+    /// assertion never leaks the scratch.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// T8 item 3: the post-rename epoch-header re-emit is best-effort, but
     /// every failure of the re-emit itself is counted in
     /// `epoch_reemit_failures` so the degraded state is observable. A path
@@ -1564,15 +1583,15 @@ mod tests {
     #[cfg(unix)]
     fn a_failed_epoch_header_reemit_counts_the_failure() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
+        let dir = ScratchDir(std::env::temp_dir().join(format!(
             "rhizoma-ledger-reemit-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("the clock is after the epoch")
                 .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("the scratch directory must be creatable");
+        )));
+        fs::create_dir_all(&dir.0).expect("the scratch directory must be creatable");
         let mut state = LedgerState::default();
         state.epochs.push(EpochMeta {
             epoch: 0,
@@ -1584,14 +1603,14 @@ mod tests {
 
         // A directory cannot be opened for append: the re-emit fails and
         // the counter increments.
-        UsageLedger::reemit_epoch_header(&mut state, &dir, &permissions);
+        UsageLedger::reemit_epoch_header(&mut state, &dir.0, &permissions);
         assert_eq!(
             state.epoch_reemit_failures, 1,
             "a failed re-emit must increment the counter"
         );
 
         // A real path re-emits the open epoch header and never increments.
-        let path = dir.join("ledger.jsonl");
+        let path = dir.0.join("ledger.jsonl");
         UsageLedger::reemit_epoch_header(&mut state, &path, &permissions);
         assert_eq!(
             state.epoch_reemit_failures, 1,
@@ -1602,6 +1621,6 @@ mod tests {
             text.contains("\"type\":\"epoch\"") && text.contains("run-a"),
             "the open epoch header was re-emitted: {text}"
         );
-        let _ = fs::remove_dir_all(&dir);
+        // The ScratchDir guard removes the directory on drop, on every path.
     }
 }
