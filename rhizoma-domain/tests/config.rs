@@ -639,12 +639,10 @@ fn optional_strings_and_planner_resolve_from_env_and_settings() {
 fn tilde_local_store_path_expands_against_the_home() {
     // A tilde-prefixed localStorePath in the global settings file resolves
     // to the home-expanded absolute path, not the literal `~/...` string.
-    let fs = MemFs::new()
-        .with_home("/home/u")
-        .file(
-            "/home/u/.pi/agent/rhizoma.json",
-            r#"{"localStorePath": "~/.local/share/rhizoma2/store.sqlite3"}"#,
-        );
+    let fs = MemFs::new().with_home("/home/u").file(
+        "/home/u/.pi/agent/rhizoma.json",
+        r#"{"localStorePath": "~/.local/share/rhizoma2/store.sqlite3"}"#,
+    );
     let settings = resolve(&MapEnv::new(), &fs, "/repo").expect("resolves");
     assert_eq!(
         settings.local_store_path.as_deref(),
@@ -655,8 +653,10 @@ fn tilde_local_store_path_expands_against_the_home() {
 #[test]
 fn tilde_env_local_store_path_expands_against_the_home() {
     // An env override with a tilde prefix also expands.
-    let env =
-        MapEnv::new().set("RHIZOMA_LOCAL_STORE_PATH", "~/.local/share/rhizoma2/store.sqlite3");
+    let env = MapEnv::new().set(
+        "RHIZOMA_LOCAL_STORE_PATH",
+        "~/.local/share/rhizoma2/store.sqlite3",
+    );
     let fs = MemFs::new().with_home("/home/u");
     let settings = resolve(&env, &fs, "/repo").expect("resolves");
     assert_eq!(
@@ -668,12 +668,10 @@ fn tilde_env_local_store_path_expands_against_the_home() {
 #[test]
 fn absolute_local_store_path_is_unchanged_by_expansion() {
     // An absolute path passes through expansion unchanged.
-    let fs = MemFs::new()
-        .with_home("/home/u")
-        .file(
-            "/home/u/.pi/agent/rhizoma.json",
-            r#"{"localStorePath": "/var/lib/rhizoma/store.sqlite3"}"#,
-        );
+    let fs = MemFs::new().with_home("/home/u").file(
+        "/home/u/.pi/agent/rhizoma.json",
+        r#"{"localStorePath": "/var/lib/rhizoma/store.sqlite3"}"#,
+    );
     let settings = resolve(&MapEnv::new(), &fs, "/repo").expect("resolves");
     assert_eq!(
         settings.local_store_path.as_deref(),
@@ -685,12 +683,10 @@ fn absolute_local_store_path_is_unchanged_by_expansion() {
 fn env_override_wins_over_tilde_settings_path() {
     // The env chain precedence is unchanged: env beats settings.
     let env = MapEnv::new().set("RHIZOMA_LOCAL_STORE_PATH", "/env/store.sqlite3");
-    let fs = MemFs::new()
-        .with_home("/home/u")
-        .file(
-            "/home/u/.pi/agent/rhizoma.json",
-            r#"{"localStorePath": "~/.local/share/rhizoma2/store.sqlite3"}"#,
-        );
+    let fs = MemFs::new().with_home("/home/u").file(
+        "/home/u/.pi/agent/rhizoma.json",
+        r#"{"localStorePath": "~/.local/share/rhizoma2/store.sqlite3"}"#,
+    );
     let settings = resolve(&env, &fs, "/repo").expect("resolves");
     assert_eq!(
         settings.local_store_path.as_deref(),
@@ -701,24 +697,88 @@ fn env_override_wins_over_tilde_settings_path() {
 #[test]
 fn tilde_bare_home_local_store_path_expands() {
     // A bare `~` expands to the home directory.
-    let fs = MemFs::new()
-        .with_home("/home/u")
-        .file("/home/u/.pi/agent/rhizoma.json", r#"{"localStorePath": "~"}"#);
+    let fs = MemFs::new().with_home("/home/u").file(
+        "/home/u/.pi/agent/rhizoma.json",
+        r#"{"localStorePath": "~"}"#,
+    );
     let settings = resolve(&MapEnv::new(), &fs, "/repo").expect("resolves");
     assert_eq!(settings.local_store_path.as_deref(), Some("/home/u"));
 }
 
 #[test]
-fn tilde_without_home_is_left_literal() {
-    // When no home directory is known, the tilde path is left as-is.
+fn tilde_local_store_path_without_home_fails_loudly() {
+    // When no home directory is known, a tilde-prefixed localStorePath cannot
+    // be expanded: the resolution fails loudly instead of silently opening a
+    // literal `~` store.
     let fs = MemFs::new().file(
         "/repo/.rhizoma.json",
         r#"{"localStorePath": "~/.local/share/rhizoma2/store.sqlite3"}"#,
     );
-    let settings = resolve(&MapEnv::new(), &fs, "/repo").expect("resolves");
+    let err = resolve(&MapEnv::new(), &fs, "/repo").expect_err("tilde path, home unknown");
+    assert_eq!(
+        err,
+        ConfigError::TildeWithoutHome {
+            key: "localStorePath".to_string(),
+            value: "~/.local/share/rhizoma2/store.sqlite3".to_string(),
+        }
+    );
+}
+
+#[test]
+fn bare_tilde_local_store_path_without_home_fails_loudly() {
+    // The bare `~` case from the advisory: never a literal `~` store.
+    let fs = MemFs::new().file("/repo/.rhizoma.json", r#"{"localStorePath": "~"}"#);
+    let err = resolve(&MapEnv::new(), &fs, "/repo").expect_err("bare tilde, home unknown");
+    assert_eq!(
+        err,
+        ConfigError::TildeWithoutHome {
+            key: "localStorePath".to_string(),
+            value: "~".to_string(),
+        }
+    );
+}
+
+#[test]
+fn tilde_env_local_store_path_without_home_fails_loudly() {
+    // The env override is a configured localStorePath too: same loud refusal.
+    let env = MapEnv::new().set("RHIZOMA_LOCAL_STORE_PATH", "~/store.sqlite3");
+    let err = resolve(&env, &MemFs::new(), "/repo").expect_err("env tilde, home unknown");
+    assert_eq!(
+        err,
+        ConfigError::TildeWithoutHome {
+            key: "RHIZOMA_LOCAL_STORE_PATH".to_string(),
+            value: "~/store.sqlite3".to_string(),
+        }
+    );
+}
+
+#[test]
+fn absolute_local_store_path_without_home_is_unchanged() {
+    // Absolute paths need no home: unchanged by the loud-refusal rule.
+    let fs = MemFs::new().file(
+        "/repo/.rhizoma.json",
+        r#"{"localStorePath": "/var/lib/rhizoma/store.sqlite3"}"#,
+    );
+    let settings = resolve(&MapEnv::new(), &fs, "/repo").expect("absolute path, no home needed");
     assert_eq!(
         settings.local_store_path.as_deref(),
-        Some("~/.local/share/rhizoma2/store.sqlite3")
+        Some("/var/lib/rhizoma/store.sqlite3")
+    );
+}
+
+#[test]
+fn env_absolute_store_path_wins_without_home_over_tilde_settings() {
+    // Env-override precedence is unchanged: the env head decides before the
+    // tilde settings layer is ever expanded.
+    let env = MapEnv::new().set("RHIZOMA_LOCAL_STORE_PATH", "/env/store.sqlite3");
+    let fs = MemFs::new().file(
+        "/repo/.rhizoma.json",
+        r#"{"localStorePath": "~/.local/share/rhizoma2/store.sqlite3"}"#,
+    );
+    let settings = resolve(&env, &fs, "/repo").expect("env head decides, no expansion needed");
+    assert_eq!(
+        settings.local_store_path.as_deref(),
+        Some("/env/store.sqlite3")
     );
 }
 
