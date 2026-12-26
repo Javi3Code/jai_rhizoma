@@ -20,9 +20,12 @@
 //! Test-mode tagging and deterministic sampling (T1, S8) carry over the
 //! retired Python telemetry contract: `NAN_TELEMETRY_MODE=test` tags records
 //! so harness runs can be pruned later, and `NAN_TELEMETRY_SAMPLE` keeps an
-//! event by a stable SHA-256 bucket of the run key — never a random draw.
-//! Both are read at emission time, never at construction.
+//! event by a stable SHA-256 bucket of a per-event key — the open epoch's run
+//! id, a per-event discriminator and the caller-supplied instant — so the
+//! configured rate applies per event, never a random draw and never whole
+//! runs. Both are read at emission time, never at construction.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rhizoma_observability::{RecordKind, RecordOutcome, UsageLedger};
@@ -72,6 +75,13 @@ pub struct UsageEmission {
     now_ms: i64,
     agent_scope: Option<String>,
     workspace_scope: Option<String>,
+    /// Per-event discriminator for the sampling key (T7 hardening, R4):
+    /// counts the sampling-active events this handle has emitted, so the
+    /// configured rate applies per event instead of keeping or dropping
+    /// whole runs. Same event inputs on a fresh handle give the same keys
+    /// and therefore the same decisions. Shared across clones of the handle
+    /// so a cloned handle continues the sequence instead of restarting it.
+    event_index: Arc<AtomicU64>,
 }
 
 impl PartialEq for UsageEmission {
@@ -92,6 +102,7 @@ impl UsageEmission {
             now_ms,
             agent_scope: None,
             workspace_scope: None,
+            event_index: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -174,9 +185,10 @@ impl UsageEmission {
         details: Option<&QueryDetails>,
     ) -> bool {
         // Sampling first (the Python contract): a dropped event never reaches
-        // the ledger at all.
+        // the ledger at all. A keep-all rate short-circuits without consuming
+        // a per-event discriminator.
         let rate = sample_rate_from_env();
-        if !sample_decision_with_rate(&self.sampling_key(), rate) {
+        if rate < 1.0 && !sample_decision_with_rate(&self.sampling_key(), rate) {
             return false;
         }
         let test = is_test_mode();
@@ -186,15 +198,21 @@ impl UsageEmission {
             .is_ok()
     }
 
-    /// The stable key an event is sampled by: the open epoch's run id, or the
-    /// caller-supplied instant when no epoch is open. The same key always
-    /// gives the same sampling decision.
+    /// The stable per-event key an event is sampled by (T7 hardening, R4):
+    /// the open epoch's run id (or the caller-supplied instant when no epoch
+    /// is open), a per-event discriminator and the caller-supplied instant.
+    /// The discriminator makes the configured rate apply per event instead of
+    /// keeping or dropping whole runs; the same event inputs always give the
+    /// same key, and therefore the same decision.
     fn sampling_key(&self) -> String {
-        self.ledger
+        let run_id = self
+            .ledger
             .epochs()
             .last()
             .map(|epoch| epoch.run_id().to_owned())
-            .unwrap_or_else(|| self.now_ms.to_string())
+            .unwrap_or_else(|| self.now_ms.to_string());
+        let event_index = self.event_index.fetch_add(1, Ordering::Relaxed);
+        event_sampling_key(&run_id, event_index, self.now_ms)
     }
 
     /// The raw payload: a deterministic JSON object with the instant, the
@@ -295,6 +313,15 @@ pub fn sample_decision(key: &str, rate: Option<f64>) -> bool {
         None => sample_rate_from_env(),
     };
     sample_decision_with_rate(key, effective)
+}
+
+/// The per-event sampling key (T7 hardening, R4): the open epoch's run id
+/// (or the caller-supplied instant when no epoch is open), the per-event
+/// discriminator and the caller-supplied instant, joined. The key is a stable
+/// digest input, never a random draw: the same inputs always give the same
+/// key, and therefore the same sampling decision.
+pub fn event_sampling_key(run_id: &str, event_index: u64, now_ms: i64) -> String {
+    format!("{run_id}:{event_index}:{now_ms}")
 }
 
 fn sample_decision_with_rate(key: &str, effective: f64) -> bool {

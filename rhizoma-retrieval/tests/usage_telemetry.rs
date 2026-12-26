@@ -15,7 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use rhizoma_domain::{FixedClock, MemoryKind};
 use rhizoma_observability::{LedgerConfig, RecordKind, RecordOutcome, UsageLedger, digest_hex};
-use rhizoma_retrieval::telemetry::{is_test_mode, sample_decision, sha256_digest_hex};
+use rhizoma_retrieval::telemetry::{event_sampling_key, is_test_mode, sample_decision, sha256_digest_hex};
 use rhizoma_retrieval::{
     Capabilities, RecordSet, Retriever, RulePlanSelector, SearchRequest, Strategy, UsageEmission,
 };
@@ -497,11 +497,15 @@ fn an_active_sample_rate_is_visible_in_the_record_payload() {
         "an unset sample rate must not appear in the payload"
     );
 
-    // Pin a rate the epoch key survives, then require it in the payload.
+    // Pin a rate the per-event key survives, then require it in the payload.
+    // The first emit ran with the rate unset (keep-all), so it consumed no
+    // sampling index: the second emit is event 0 of this handle, stamped
+    // with the open epoch's run id and the caller-supplied instant.
+    let key = event_sampling_key("run-t3", 0, 2_000);
     let rate = [0.5f64, 0.6, 0.7, 0.8, 0.9, 0.95]
         .into_iter()
-        .find(|rate| sample_decision("run-t3", Some(*rate)))
-        .expect("some rate must keep the epoch key");
+        .find(|rate| sample_decision(&key, Some(*rate)))
+        .expect("some rate must keep the per-event key");
     set_env("NAN_TELEMETRY_SAMPLE", &rate.to_string());
     assert!(emission.emit(RecordKind::Query, RecordOutcome::Ok, "q2", &[], 1.0));
     let payload: serde_json::Value =
@@ -521,6 +525,58 @@ fn the_sha256_digest_matches_the_canonical_vectors() {
     assert_eq!(
         sha256_digest_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn per_event_sampling_keeps_the_configured_rate_across_many_events() {
+    let _guard = env_guard();
+    let scratch = Scratch::new("sample-per-event");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+
+    // The sampling key is per event, not per run: a rate of 0.1 keeps ~10%
+    // of the events, not ~all or ~none of one constant run key. A per-run
+    // key would keep or drop all 2000 events together.
+    set_env("NAN_TELEMETRY_SAMPLE", "0.1");
+    let total = 2_000usize;
+    let mut kept = 0usize;
+    for index in 0..total {
+        if emission.emit(RecordKind::Query, RecordOutcome::Ok, &format!("q{index}"), &[], 1.0) {
+            kept += 1;
+        }
+    }
+    remove_env("NAN_TELEMETRY_SAMPLE");
+    assert_eq!(
+        ledger.records().len(),
+        kept,
+        "every kept event must land exactly one record"
+    );
+    // Expected 200 kept, std-dev ~13: the band (40, 400) is ~12 sigma wide
+    // and still excludes the per-run key's all-or-nothing outcomes (0/2000).
+    assert!(
+        kept > total / 50 && kept < total / 5,
+        "rate 0.1 must keep ~10% of events, kept {kept} of {total}"
+    );
+
+    // Determinism: the same event inputs on a fresh handle give the same
+    // decision sequence (the key is a stable digest, never a random draw).
+    let scratch = Scratch::new("sample-per-event-repeat");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    let emission = UsageEmission::new(Arc::clone(&ledger), 2_000);
+    set_env("NAN_TELEMETRY_SAMPLE", "0.1");
+    let mut kept_repeat = 0usize;
+    for index in 0..total {
+        if emission.emit(RecordKind::Query, RecordOutcome::Ok, &format!("q{index}"), &[], 1.0) {
+            kept_repeat += 1;
+        }
+    }
+    remove_env("NAN_TELEMETRY_SAMPLE");
+    assert_eq!(
+        kept, kept_repeat,
+        "the same event inputs must give the same sampling decisions"
     );
 }
 
