@@ -1027,7 +1027,7 @@ do_uninstall() {
   say "manifest   : $MANIFEST"
   say ""
 
-  local name entry dst sha backup kind h symlink_target state_gone
+  local name entry dst sha backup kind h symlink_target state_gone restore_tmp
   for name in $BINARIES; do
     entry="$(manifest_entry "$name")"
     if [ -z "$entry" ]; then
@@ -1109,8 +1109,25 @@ do_uninstall() {
         if [ "$DRY" = 1 ]; then
           say "  would restore $backup -> $dst (backup retained)"
         else
+          # Atomic restore: copy into a temp file in the target directory, then
+          # rename over the destination, so the restored file never appears at
+          # the path partially written. cp -pP keeps the backup's mode and
+          # timestamps. Renaming to a fresh inode is also the safe pattern for
+          # macOS taskgated: an in-place cp over an existing executable leaves
+          # the old inode's invalid code-signature registration in place and
+          # every exec is then SIGKILLed ("Code Signature Invalid").
           mkdir -p "$(dirname "$dst")"
-          cp -pP "$backup" "$dst"
+          restore_tmp="$dst.rhizoma-tmp.$$"
+          if ! cp -pP "$backup" "$restore_tmp"; then
+            rm -f "$restore_tmp"
+            echo "error: could not restore $dst from $backup" >&2
+            exit 1
+          fi
+          if ! mv -f "$restore_tmp" "$dst"; then
+            rm -f "$restore_tmp"
+            echo "error: could not move the restored file into place at $dst" >&2
+            exit 1
+          fi
           say "  restored $dst from $backup (backup retained)"
         fi
         restored=$((restored + 1))
