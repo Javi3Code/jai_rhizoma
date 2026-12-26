@@ -181,8 +181,9 @@ pub fn tool_switch_legacy_env(tool: &str) -> String {
 }
 
 /// The loud, documented configuration errors: a malformed settings file naming
-/// the path, or a boolean environment knob that is neither absent, blank nor
-/// the literal `"1"`.
+/// the path, a boolean environment knob that is neither absent, blank nor the
+/// literal `"1"`, or a tilde-prefixed path configured while the home directory
+/// is unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigError {
     /// A settings file exists but cannot be read, is not JSON, or does not
@@ -209,6 +210,16 @@ pub enum ConfigError {
     #[error("invalid integer for {key}: {value:?} (expected a positive integer)")]
     InvalidInteger {
         /// The environment key that carried the rejected value.
+        key: String,
+        /// The rejected raw value.
+        value: String,
+    },
+    /// A tilde-prefixed path was configured while the home directory could
+    /// not be determined, so the path cannot be expanded. Never silently a
+    /// literal `~` store.
+    #[error("cannot expand tilde in {key}: {value:?} (the home directory is unknown)")]
+    TildeWithoutHome {
+        /// The key that carried the tilde-prefixed value.
         key: String,
         /// The rejected raw value.
         value: String,
@@ -360,9 +371,11 @@ impl Fs for DiskFs {
 /// # Errors
 ///
 /// Returns [`ConfigError::MalformedFile`] when an existing settings file
-/// cannot be read or does not hold the documented shape, and
+/// cannot be read or does not hold the documented shape,
 /// [`ConfigError::InvalidLiteral`] when a boolean environment knob carries a
-/// non-empty value other than `"1"`.
+/// non-empty value other than `"1"`, and [`ConfigError::TildeWithoutHome`]
+/// when a tilde-prefixed `localStorePath` is configured while the home
+/// directory is unknown.
 pub fn resolve_settings(
     env: &dyn Env,
     fs: &dyn Fs,
@@ -382,9 +395,14 @@ pub fn resolve_settings(
         None => layer_bool(&layers, &["localOnly"])?.unwrap_or(true),
     };
     let local_store_path = match env_string(env, &[LOCAL_STORE_PATH_ENV]) {
-        Some(value) => Some(expand_tilde(&value, home.as_deref()).to_string_lossy().into_owned()),
+        Some(value) => Some(expand_tilde_or_refuse(
+            &value,
+            home.as_deref(),
+            LOCAL_STORE_PATH_ENV,
+        )?),
         None => layer_string(&layers, &["localStorePath"])?
-            .map(|value| expand_tilde(&value, home.as_deref()).to_string_lossy().into_owned()),
+            .map(|value| expand_tilde_or_refuse(&value, home.as_deref(), "localStorePath"))
+            .transpose()?,
     };
     let embed_base_url = match env_string(env, &EMBED_BASE_URL_ENV_CHAIN) {
         Some(value) => Some(value),
@@ -693,6 +711,30 @@ fn expand_tilde(value: &str, home: Option<&Path>) -> PathBuf {
         }
     }
     PathBuf::from(value)
+}
+
+/// True when `value` carries a tilde prefix in the shape [`expand_tilde`]
+/// would expand against a known home: the bare `~` or a `~/...` prefix.
+fn is_tilde_prefixed(value: &str) -> bool {
+    value == "~" || value.starts_with("~/")
+}
+
+/// The resolution-point expansion for a configured path value: when the home
+/// directory is unknown and the value is tilde-prefixed, fail loudly with
+/// [`ConfigError::TildeWithoutHome`] instead of silently keeping the literal
+/// `~`. Absolute and non-tilde values pass through unchanged.
+fn expand_tilde_or_refuse(
+    value: &str,
+    home: Option<&Path>,
+    key: &str,
+) -> Result<String, ConfigError> {
+    if home.is_none() && is_tilde_prefixed(value) {
+        return Err(ConfigError::TildeWithoutHome {
+            key: (*key).to_string(),
+            value: value.to_string(),
+        });
+    }
+    Ok(expand_tilde(value, home).to_string_lossy().into_owned())
 }
 
 fn resolve_workspace_layer(fs: &dyn Fs, start_dir: &Path) -> Result<Layer, ConfigError> {
