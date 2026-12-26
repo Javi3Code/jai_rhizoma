@@ -2168,3 +2168,35 @@ fn a_trailing_key_with_no_value_keeps_the_payload_valid_json() {
         "the trailing key= stays verbatim: {stored}"
     );
 }
+
+#[test]
+fn a_payload_with_a_trailing_key_in_the_query_stays_valid_json_when_another_field_follows() {
+    // T15 (R2-002) end-to-end: the emission seam persists the query field
+    // additively, so a query ending with a sensitive `key=` lands in a
+    // payload with further fields after it. T9 only covered the query-last
+    // order; with another field after the query the pre-T15 payload redactor
+    // consumed the JSON string terminator plus the next field's opening
+    // quote and broke the persisted payload. It must stay parseable JSON in
+    // every field order, with every field intact.
+    let scratch = Scratch::new("payload-trailing-key-not-last");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = enabled_ledger(&path);
+    ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+
+    let payload = r#"{"now_ms":2000,"total_ms":2.5,"stage_latency_ms":{"stage":1.5},"query":"find token=","n_results":3,"n_candidates":7}"#;
+    ledger.record(Query, RO::Ok, "q1", Some(payload)).unwrap();
+
+    let snapshot = read_ledger(&path).expect("the ledger must read back");
+    let stored = snapshot.records()[0]
+        .raw_payload()
+        .expect("the payload survives");
+    let parsed: serde_json::Value = serde_json::from_str(stored).unwrap_or_else(|error| {
+        panic!("the persisted payload must stay valid JSON ({error}): {stored}")
+    });
+    assert_eq!(parsed["query"].as_str(), Some("find token="));
+    assert_eq!(parsed["n_results"], serde_json::json!(3));
+    assert_eq!(parsed["n_candidates"], serde_json::json!(7));
+    assert_eq!(parsed["now_ms"], serde_json::json!(2000));
+    assert_eq!(parsed["total_ms"], serde_json::json!(2.5));
+    assert_eq!(parsed["stage_latency_ms"]["stage"], serde_json::json!(1.5));
+}

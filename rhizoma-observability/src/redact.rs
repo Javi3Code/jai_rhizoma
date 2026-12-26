@@ -282,14 +282,38 @@ fn try_env_pair(input: &str, at: usize, out: &mut String) -> Option<usize> {
     if first == b'\\' && bytes.get(value_start + 1) == Some(&b'"') {
         let mut end = value_start + 2;
         let mut json_terminator: Option<usize> = None;
+        // R2-002 (T15): track the backslash run so a `\"` whose backslash is
+        // itself escaped — the second half of a `\\` escaped backslash — is
+        // not read as the value's closing quote. After an EVEN backslash run
+        // the quote is bare: it is the JSON string's terminator (a value
+        // ending in an escaped backslash right before the terminator used to
+        // have its terminator consumed, breaking the document in every field
+        // order). After an ODD run the final backslash escapes the quote:
+        // the value's closing `\"` (T9), and the scan stops on it.
+        let mut backslash_run = 0usize;
         while end < bytes.len() {
-            if bytes[end] == b'"' {
+            let byte = bytes[end];
+            if byte == b'\\' {
+                backslash_run += 1;
+                end += 1;
+                continue;
+            }
+            if byte == b'"' {
+                if backslash_run % 2 == 1 {
+                    // Odd run: the final backslash escapes this quote — the
+                    // value's closing `\"` (T9). Step back onto the
+                    // backslash so the pair stays out of `inner` and
+                    // `consumed_end` covers both bytes, exactly as the
+                    // pre-T15 scan did.
+                    end -= 1;
+                    break;
+                }
+                // Even run (including none): the bare quote is the JSON
+                // string's terminator.
                 json_terminator = Some(end);
                 break;
             }
-            if bytes[end] == b'\\' && bytes.get(end + 1) == Some(&b'"') {
-                break;
-            }
+            backslash_run = 0;
             end += 1;
         }
         let inner = &input[value_start + 2..end];
@@ -318,6 +342,34 @@ fn try_env_pair(input: &str, at: usize, out: &mut String) -> Option<usize> {
     }
     if first == b'"' || first == b'\'' {
         let quote = first;
+        // R2-002 (T15): in a JSON payload the bare quote after `=` is a
+        // string boundary, never a value quote — string values carry their
+        // quotes JSON-escaped (`\"`, the branch above), so a bare `"` after
+        // `=` is the JSON string's terminator (the query ended with `key=`)
+        // and a bare `'` after `=` is the last content char of the string
+        // value (json_escape does not escape `'`), followed by the
+        // terminator. The terminator is followed by a JSON structural
+        // character (`,`, `}`, `]`, `:`); the trailing `'` by the terminator
+        // `"`. Whitespace between the boundary quote and the structural
+        // character is valid JSON and is skipped. Leave the pair untouched
+        // in those shapes: the pre-T15 scan consumed the terminator plus
+        // the next field's opening quote and broke the document whenever
+        // the query was not the last field (T9 only covered the query-last
+        // order, where the scan runs into end-of-input).
+        let mut probe = value_start + 1;
+        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+            probe += 1;
+        }
+        let string_boundary = match quote {
+            b'"' => matches!(
+                bytes.get(probe),
+                Some(b',') | Some(b'}') | Some(b']') | Some(b':')
+            ),
+            _ => bytes.get(probe) == Some(&b'"'),
+        };
+        if string_boundary {
+            return None;
+        }
         let mut end = value_start + 1;
         while end < bytes.len() && bytes[end] != quote {
             end += 1;

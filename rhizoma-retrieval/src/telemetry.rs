@@ -504,8 +504,10 @@ fn truncate_chars(value: &str, max: usize) -> String {
 ///   `password`, `apikey`, case-insensitive, underscores ignored) — the key
 ///   and `=` stay, the value goes (quoted values included; an unterminated
 ///   quoted value redacts to the end of the input, T9 R1-003, and an
-///   unquoted value stops at the first delimiter, `=` included, T9
-///   R3-REDACT-PAIR-DELIM).
+///   unquoted value stops at the first delimiter — `=` no longer ends it
+///   (T15 closes R1-PAIR-DELIM-EQ / R3-REDACT-EQ-PARTIAL-LEAK, superseding
+///   the `=` clause of T9's R3-REDACT-PAIR-DELIM), so an '='-bearing value
+///   is fully redacted).
 ///
 /// Std-only and deterministic: a single left-to-right pass, no regex.
 pub fn redact_query_secrets(input: &str) -> String {
@@ -646,14 +648,17 @@ fn redact_span(
     Some(end)
 }
 
-/// Bytes that end an unquoted `key=value` value. `=` ends the value too
-/// (T9, R3-REDACT-PAIR-DELIM), so `token=abc=def` stops at the first `=`
-/// instead of over-redacting through the whole `abc=def` run.
+/// Bytes that end an unquoted `key=value` value. `=` no longer ends the
+/// value (T15 closes R1-PAIR-DELIM-EQ / R3-REDACT-EQ-PARTIAL-LEAK,
+/// superseding the `=` clause of T9's R3-REDACT-PAIR-DELIM): `token=abc=def`
+/// redacts the whole `abc=def` run instead of leaking the `=def` tail. The
+/// change is strictly more redactive — the delimiter set only shrinks, so an
+/// unquoted value run can only grow, never shrink.
 fn is_pair_value_delimiter(byte: u8) -> bool {
     byte.is_ascii_whitespace()
         || matches!(
             byte,
-            b';' | b',' | b'&' | b'=' | b'"' | b'\'' | b'(' | b')' | b'{' | b'}'
+            b';' | b',' | b'&' | b'"' | b'\'' | b'(' | b')' | b'{' | b'}'
         )
 }
 
@@ -726,9 +731,40 @@ fn try_secret_pair(input: &str, at: usize, out: &mut String) -> Option<usize> {
     if value_end == value_start {
         return None;
     }
+    // T15 differential check: the '='-extended value run can end with a
+    // `bearer` scheme word glued to the value (`token=abc=bearer <token>`).
+    // The old `=` delimiter kept the scheme word out of the value, so the
+    // bearer span was processed on its own and its token was redacted; the
+    // extension must not regress that. Truncate the run before the glued
+    // scheme word so the bearer span is processed on its own and the token
+    // is never orphaned into a verbatim span.
+    let value_end = bearer_scheme_truncation(bytes, value_start, value_end).unwrap_or(value_end);
     out.push_str(&input[at..value_start]);
     out.push_str(QUERY_REDACTED);
     Some(value_end)
+}
+
+/// The truncation point of an unquoted pair value run that ends with a
+/// `bearer` scheme word glued to the value (T15 differential check): the
+/// last word-boundary `bearer` occurrence inside the run, or `None` when
+/// the run does not end with one. The caller truncates the value run there
+/// so the bearer span is processed on its own and its token is never
+/// orphaned into a verbatim span. A run that IS exactly the scheme word is
+/// left alone: truncating it would empty the value and un-redact the pair.
+fn bearer_scheme_truncation(bytes: &[u8], value_start: usize, value_end: usize) -> Option<usize> {
+    if value_end <= value_start + 6 {
+        return None;
+    }
+    let mut p = value_end - 6;
+    loop {
+        if bytes[p..p + 6].eq_ignore_ascii_case(b"bearer") && !is_word_byte(bytes[p - 1]) {
+            return Some(p);
+        }
+        if p == value_start + 1 {
+            return None;
+        }
+        p -= 1;
+    }
 }
 
 /// Minimal JSON string escaping for the scope and stage text.

@@ -906,8 +906,11 @@ fn redaction_applies_before_the_two_hundred_char_truncation() {
 
 // ---------------------------------------------------------------------------
 // T9 redactor hardening (reviews R1-003 and R3-REDACT-PAIR-DELIM): an
-// unterminated quoted value must not let the pair escape redaction, and `=`
-// ends an unquoted pair value so the pair stops at the first delimiter.
+// unterminated quoted value must not let the pair escape redaction, and an
+// unquoted pair value stops at the first delimiter. T15 supersedes the `=`
+// clause of R3-REDACT-PAIR-DELIM (R1-PAIR-DELIM-EQ / R3-REDACT-EQ-PARTIAL-
+// LEAK): `=` no longer ends an unquoted value, so an '='-bearing secret
+// value is fully redacted instead of leaking its tail.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -931,9 +934,11 @@ fn an_unterminated_quoted_secret_value_is_redacted_to_the_end_of_the_input() {
 
 #[test]
 fn an_unquoted_pair_value_stops_at_the_first_delimiter() {
-    // R3-REDACT-PAIR-DELIM: `=` ends an unquoted value, so the pair stops
-    // at the first delimiter instead of over-redacting through it.
-    assert_eq!(redact_query_secrets("token=abc=def"), "token=[REDACTED]=def");
+    // T15 (closes R1-PAIR-DELIM-EQ / R3-REDACT-EQ-PARTIAL-LEAK, superseding
+    // the `=` clause of T9's R3-REDACT-PAIR-DELIM): `=` no longer ends an
+    // unquoted value, so the whole '='-bearing run is redacted and the
+    // `=def` tail cannot leak.
+    assert_eq!(redact_query_secrets("token=abc=def"), "token=[REDACTED]");
     // The quoted form is unaffected: the quoted branch owns the value.
     assert_eq!(
         redact_query_secrets("token=\"abc=def\""),
@@ -941,4 +946,64 @@ fn an_unquoted_pair_value_stops_at_the_first_delimiter() {
     );
     // The pre-existing delimiters keep working.
     assert_eq!(redact_query_secrets("token=abc;def"), "token=[REDACTED];def");
+}
+
+#[test]
+fn an_equals_bearing_pair_value_is_fully_redacted() {
+    // T15 (R1-PAIR-DELIM-EQ / R3-REDACT-EQ-PARTIAL-LEAK): every shape of an
+    // '='-bearing unquoted value under a secret key is fully redacted — the
+    // emission side never emits a partial redaction whose tail survives.
+    // Multiple '=' in the value.
+    assert_eq!(redact_query_secrets("token=a=b=c"), "token=[REDACTED]");
+    // A value that starts with '=' (the key gate sees `token==abc`).
+    assert_eq!(redact_query_secrets("token==abc"), "token=[REDACTED]");
+    // Base64-style '=' padding is part of the value and goes with it.
+    assert_eq!(redact_query_secrets("token=YWJjZA=="), "token=[REDACTED]");
+    // Whitespace still ends the value: the text after it stays verbatim.
+    assert_eq!(
+        redact_query_secrets("token=abc=def ghi"),
+        "token=[REDACTED] ghi"
+    );
+    // The other delimiters still end the value.
+    assert_eq!(
+        redact_query_secrets("token=abc=def;ghi"),
+        "token=[REDACTED];ghi"
+    );
+    // The quoted branch is unchanged: the quoted value keeps its quotes.
+    assert_eq!(
+        redact_query_secrets("password=\"a=b\" end"),
+        "password=\"[REDACTED]\" end"
+    );
+    // A non-secret key is untouched: the key gate blocks the pair.
+    assert_eq!(redact_query_secrets("note=abc=def"), "note=abc=def");
+    // Two secret pairs in one query: each value is fully redacted.
+    assert_eq!(
+        redact_query_secrets("token=a=b password=c=d"),
+        "token=[REDACTED] password=[REDACTED]"
+    );
+    // The trailing `key=` shape (empty value) is untouched: there is no
+    // value to redact.
+    assert_eq!(redact_query_secrets("token="), "token=");
+    // A `bearer` scheme word glued to the value by '=' must not orphan its
+    // token into a verbatim span: the value run truncates before the glued
+    // scheme word, so the bearer span is processed on its own and the token
+    // stays redacted (the differential check's shape).
+    assert_eq!(
+        redact_query_secrets("token=abc=bearer xyz12345678"),
+        "token=[REDACTED]bearer [REDACTED]"
+    );
+    // The truncation only fires for a word-boundary scheme word: a value
+    // merely containing `bearer` inside a longer word keeps the full run
+    // (the trailing token is verbatim here exactly as it was before T15 —
+    // no '=' is involved, so the old and new value runs agree).
+    assert_eq!(
+        redact_query_secrets("token=xbearer xyz12345678"),
+        "token=[REDACTED] xyz12345678"
+    );
+    // A short token after the glued scheme word is prose, not a credential:
+    // the run still truncates, the short token stays verbatim.
+    assert_eq!(
+        redact_query_secrets("token=abc=bearer short"),
+        "token=[REDACTED]bearer short"
+    );
 }

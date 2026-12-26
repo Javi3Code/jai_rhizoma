@@ -215,3 +215,126 @@ fn a_trailing_key_with_no_value_leaves_the_text_untouched() {
         serde_json::from_str(&out).expect("the document must stay valid JSON");
     assert_eq!(parsed["query"].as_str(), Some("find token="));
 }
+
+// ---------------------------------------------------------------------------
+// T15 (R2-002, the T9 review's pre-existing finding): the payload redactor
+// must keep a JSON payload parseable REGARDLESS of which field follows the
+// query. T9 fixed the trailing-`key=` corruption only for the query-last
+// order (the scan runs into end-of-input and leaves the pair untouched); with
+// another field after the query the bare-quote scan consumed the JSON string
+// terminator plus the next field's opening quote and broke the document.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_trailing_sensitive_key_keeps_the_payload_valid_json_in_every_field_order() {
+    // A query ending with a sensitive `key=` carries no value: in the
+    // persisted JSON the `"` after `=` is the string terminator, never a
+    // value quote. The redactor must leave the pair untouched whichever
+    // field follows the query — the document stays valid JSON and no field
+    // is swallowed (R2-002).
+    for payload in [
+        r#"{"query":"find token=","n_results":3}"#,
+        r#"{"query":"find token=","n_results":3,"n_candidates":7}"#,
+        r#"{"query":"find password=","empty_reason":"low_lexical_signal"}"#,
+        r#"{"query":"find api_key=","n_results":0,"empty_reason":"no_candidates"}"#,
+        r#"{"query":"find secret=","agent_scope":"agent-1","n_results":3}"#,
+        r#"{"query":"find token="}"#,
+        // Whitespace between the terminator and the next structural
+        // character is valid JSON and must not reopen the scan.
+        r#"{"query":"find token=" ,"n_results":3}"#,
+        "{\"query\":\"find token=\"\t,\"n_results\":3}",
+    ] {
+        let out = redact(payload);
+        // Nothing in these payloads is secret-shaped: the redaction is a
+        // no-op and every field of the input survives verbatim.
+        assert_eq!(out, payload, "a trailing key= redacts nothing: {out}");
+        // The output parses as JSON in every field order (R2-002).
+        serde_json::from_str::<serde_json::Value>(&out)
+            .unwrap_or_else(|error| panic!("the payload must stay valid JSON ({error}): {out}"));
+    }
+}
+
+#[test]
+fn a_json_escaped_value_ending_in_an_escaped_backslash_keeps_the_payload_valid() {
+    // The quoted value ends with an escaped backslash (`\\`) right before
+    // the JSON string terminator: the scan must not read the terminator as
+    // the value's closing `\"` — the pre-T15 scan consumed it and broke the
+    // document in every field order (R2-002's sibling shape).
+    for payload in [
+        r#"{"query":"api_key=\"abc\\\\","n_results":3}"#,
+        r#"{"query":"api_key=\"abc\\\\"}"#,
+        r#"{"query":"api_key=\"abc\\\\","empty_reason":"x","n_results":3}"#,
+    ] {
+        let out = redact(payload);
+        let parsed: serde_json::Value = serde_json::from_str(&out)
+            .unwrap_or_else(|error| panic!("the payload must stay valid JSON ({error}): {out}"));
+        let query = parsed["query"].as_str().expect("the query field");
+        assert!(!query.contains("abc"), "the secret value is gone: {out}");
+        assert!(query.contains("[REDACTED]"), "the value is redacted: {out}");
+        let input_keys: Vec<String> = serde_json::from_str::<serde_json::Value>(payload)
+            .expect("the input is valid JSON")
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect();
+        let output_keys: Vec<String> = parsed
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            output_keys, input_keys,
+            "no field is swallowed by the redaction: {out}"
+        );
+    }
+}
+
+#[test]
+fn a_trailing_single_quote_keeps_the_following_fields_intact() {
+    // The query ends with `token='`: json_escape does not escape `'`, so the
+    // `'` is the last content char of the JSON string value, followed by the
+    // string terminator `"`. The redactor must not scan across the field
+    // boundary to a `'` in a later field and swallow everything between
+    // (the pre-T15 scan consumed the terminator, the next field and its
+    // opening quote).
+    let payload = r#"{"query":"find token='","note":"it's","n_results":3}"#;
+    let out = redact(payload);
+    let parsed: serde_json::Value = serde_json::from_str(&out)
+        .unwrap_or_else(|error| panic!("the payload must stay valid JSON ({error}): {out}"));
+    assert_eq!(parsed["query"].as_str(), Some("find token='"));
+    assert_eq!(parsed["note"].as_str(), Some("it's"));
+    assert_eq!(parsed["n_results"], serde_json::json!(3));
+}
+
+// ---------------------------------------------------------------------------
+// T15 item 3 (the T9 trade-off coverage): the payload-layer redactor leaves
+// an unterminated bare quoted value untouched — in a JSON payload the `"`
+// after `=` is the string terminator, not a value quote, and the emission-
+// side redaction is what catches the secret. Pinned here in every field
+// order: the document stays parseable and the pair stays verbatim.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_unterminated_bare_quoted_value_is_left_untouched_and_the_json_stays_valid() {
+    for payload in [
+        r#"{"query":"find token=","n_results":3}"#,
+        r#"{"query":"find token="}"#,
+        r#"{"query":"find note=","n_results":3}"#,
+        r#"{"query":"find note="}"#,
+        r#"{"query":"find token=","empty_reason":"x","n_results":3,"n_candidates":7}"#,
+    ] {
+        let out = redact(payload);
+        let parsed: serde_json::Value = serde_json::from_str(&out)
+            .unwrap_or_else(|error| panic!("the payload must stay valid JSON ({error}): {out}"));
+        assert_eq!(
+            out, payload,
+            "an unterminated bare quoted value is left untouched: {out}"
+        );
+        assert!(
+            parsed["query"].as_str().is_some(),
+            "the query field survives: {out}"
+        );
+    }
+}
