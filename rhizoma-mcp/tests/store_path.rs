@@ -64,6 +64,29 @@ impl Env for EmptyEnv {
     }
 }
 
+/// A minimal hermetic environment for the env-override test.
+#[derive(Debug, Default, Clone)]
+struct MapEnv {
+    vars: BTreeMap<String, String>,
+}
+
+impl MapEnv {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn set(mut self, key: &str, value: &str) -> Self {
+        self.vars.insert(key.to_string(), value.to_string());
+        self
+    }
+}
+
+impl Env for MapEnv {
+    fn get(&self, key: &str) -> Option<String> {
+        self.vars.get(key).cloned()
+    }
+}
+
 fn episodic_record(id: &str, content: &str) -> MemoryRecord {
     MemoryRecord::new(
         MemoryId::new(id).expect("valid id"),
@@ -94,9 +117,7 @@ fn call_tool(server: &McpServer, id: i64, name: &str, arguments: Value) -> Value
         "params": {"name": name, "arguments": arguments},
     }))
     .expect("serialize");
-    let response = server
-        .handle_line(&line)
-        .expect("a tool call answers");
+    let response = server.handle_line(&line).expect("a tool call answers");
     serde_json::from_str(&response).expect("JSON response")
 }
 
@@ -163,9 +184,9 @@ fn tilde_local_store_path_opens_the_real_store_and_returns_records() {
         json!({"query": "tilde expansion", "top_k": 5}),
     );
     let hits = payload(&response);
-    let hits = hits.as_array().unwrap_or_else(|| {
-        panic!("smart_search must return an array, got: {hits:?}")
-    });
+    let hits = hits
+        .as_array()
+        .unwrap_or_else(|| panic!("smart_search must return an array, got: {hits:?}"));
     assert!(
         !hits.is_empty(),
         "smart_search must return the seeded record, got: {hits:?}"
@@ -181,10 +202,7 @@ fn absolute_local_store_path_still_works_unchanged() {
     // Resolve settings with an absolute localStorePath.
     let fs = HomeFs::new(dir.path()).file(
         dir.path().join(".rhizoma.json"),
-        &format!(
-            r#"{{"localStorePath": "{}"}}"#,
-            store_path.display()
-        ),
+        &format!(r#"{{"localStorePath": "{}"}}"#, store_path.display()),
     );
     let settings = resolve_settings(&EmptyEnv, &fs, dir.path()).expect("settings resolve");
 
@@ -211,7 +229,10 @@ fn absolute_local_store_path_still_works_unchanged() {
     );
     let hits = payload(&response);
     let hits = hits.as_array().expect("hits array");
-    assert!(!hits.is_empty(), "smart_search must return records: {hits:?}");
+    assert!(
+        !hits.is_empty(),
+        "smart_search must return records: {hits:?}"
+    );
     assert_eq!(hits[0]["id"], "rec-abs");
 }
 
@@ -259,29 +280,9 @@ fn env_override_wins_over_tilde_settings_path_in_mcp() {
     );
     let hits = payload(&response);
     let hits = hits.as_array().expect("hits array");
-    assert!(!hits.is_empty(), "smart_search must return records: {hits:?}");
+    assert!(
+        !hits.is_empty(),
+        "smart_search must return records: {hits:?}"
+    );
     assert_eq!(hits[0]["id"], "rec-env");
-}
-
-/// A minimal hermetic environment for the env-override test.
-#[derive(Debug, Default, Clone)]
-struct MapEnv {
-    vars: BTreeMap<String, String>,
-}
-
-impl MapEnv {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn set(mut self, key: &str, value: &str) -> Self {
-        self.vars.insert(key.to_string(), value.to_string());
-        self
-    }
-}
-
-impl Env for MapEnv {
-    fn get(&self, key: &str) -> Option<String> {
-        self.vars.get(key).cloned()
-    }
 }
