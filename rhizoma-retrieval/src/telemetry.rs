@@ -9,8 +9,11 @@
 //!
 //! Redaction is by construction: content enters only as the ledger's own
 //! [`digest_hex`](rhizoma_observability::digest_hex) digest and the raw
-//! payload carries latencies, the instant and scopes — never query or record
-//! text. Every ledger refusal (disabled opt-in, no open epoch, storage
+//! payload carries latencies, the instant and scopes. Per the S5 query-mining
+//! contract the search query text rides additively in the payload (truncated
+//! to [`MAX_QUERY_CHARS`] chars) together with the result count, the
+//! abstain/empty reason and the candidate count; record text is never kept.
+//! Every ledger refusal (disabled opt-in, no open epoch, storage
 //! failure, encoding failure) is swallowed: telemetry never fails a search or
 //! a context assembly.
 //!
@@ -36,6 +39,27 @@ pub const SAMPLE_ENV: &str = "NAN_TELEMETRY_SAMPLE";
 
 /// The sample rate used when the environment carries none: keep everything.
 const DEFAULT_SAMPLE_RATE: f64 = 1.0;
+
+/// The bound on the query text stored in a usage payload, in chars (the
+/// Python telemetry contract): a longer query is truncated to this many
+/// chars.
+pub const MAX_QUERY_CHARS: usize = 200;
+
+/// The additive query-mining details (S5) one emitted usage record carries:
+/// the query text, the result count, the abstain/empty reason and the
+/// candidate count. Every field is optional — a `None` field is simply not
+/// written, so an emission without details keeps the exact old payload shape.
+#[derive(Debug, Clone, Default)]
+pub struct QueryDetails {
+    /// The query text (truncated to [`MAX_QUERY_CHARS`] chars at emission).
+    pub query: Option<String>,
+    /// The number of results the search returned.
+    pub n_results: Option<usize>,
+    /// The abstain/empty reason, when the search abstained or came back empty.
+    pub empty_reason: Option<String>,
+    /// The candidate count the search saw, when known.
+    pub n_candidates: Option<usize>,
+}
 
 /// Caller-supplied usage emission handle: the ledger, the instant and the
 /// scopes one usage event is recorded with.
@@ -132,6 +156,23 @@ impl UsageEmission {
         stage_latencies: &[(String, f64)],
         total_ms: f64,
     ) -> bool {
+        self.emit_with_query_details(kind, outcome, content, stage_latencies, total_ms, None)
+    }
+
+    /// Appends one best-effort usage record carrying the additive S5
+    /// query-mining details ([`QueryDetails`]) in its raw payload. Identical
+    /// to [`emit`](Self::emit) otherwise: sampling and test-mode tagging are
+    /// read from the environment at emission time, and every ledger refusal
+    /// is swallowed and reported as `false`.
+    pub fn emit_with_query_details(
+        &self,
+        kind: RecordKind,
+        outcome: RecordOutcome,
+        content: &str,
+        stage_latencies: &[(String, f64)],
+        total_ms: f64,
+        details: Option<&QueryDetails>,
+    ) -> bool {
         // Sampling first (the Python contract): a dropped event never reaches
         // the ledger at all.
         let rate = sample_rate_from_env();
@@ -139,7 +180,7 @@ impl UsageEmission {
             return false;
         }
         let test = is_test_mode();
-        let payload = self.payload(stage_latencies, total_ms, rate);
+        let payload = self.payload(stage_latencies, total_ms, rate, details);
         self.ledger
             .record_with_test(kind, outcome, content, Some(&payload), test)
             .is_ok()
@@ -158,13 +199,16 @@ impl UsageEmission {
 
     /// The raw payload: a deterministic JSON object with the instant, the
     /// total latency, the per-stage latencies, the effective sample rate
-    /// (only when it is below 1.0) and the scopes. Scope text is
-    /// JSON-escaped; the ledger redacts and bounds it on its side.
+    /// (only when it is below 1.0), the scopes and — additively, only when
+    /// the caller supplies them — the S5 query-mining details. Scope and
+    /// query text is JSON-escaped; the ledger redacts and bounds it on its
+    /// side.
     fn payload(
         &self,
         stage_latencies: &[(String, f64)],
         total_ms: f64,
         sample_rate: f64,
+        details: Option<&QueryDetails>,
     ) -> String {
         let mut out = String::from("{\"now_ms\":");
         out.push_str(&self.now_ms.to_string());
@@ -194,6 +238,26 @@ impl UsageEmission {
             out.push_str(",\"workspace_scope\":\"");
             out.push_str(&json_escape(workspace));
             out.push('"');
+        }
+        if let Some(details) = details {
+            if let Some(query) = &details.query {
+                out.push_str(",\"query\":\"");
+                out.push_str(&json_escape(&truncate_chars(query, MAX_QUERY_CHARS)));
+                out.push('"');
+            }
+            if let Some(n_results) = details.n_results {
+                out.push_str(",\"n_results\":");
+                out.push_str(&n_results.to_string());
+            }
+            if let Some(empty_reason) = &details.empty_reason {
+                out.push_str(",\"empty_reason\":\"");
+                out.push_str(&json_escape(empty_reason));
+                out.push('"');
+            }
+            if let Some(n_candidates) = details.n_candidates {
+                out.push_str(",\"n_candidates\":");
+                out.push_str(&n_candidates.to_string());
+            }
         }
         out.push('}');
         out
@@ -368,6 +432,12 @@ fn sanitize_latency(latency_ms: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// The first `max` chars of `value` (the S5 query-text bound): a char-boundary
+/// safe truncation, never a byte slice.
+fn truncate_chars(value: &str, max: usize) -> String {
+    value.chars().take(max).collect()
 }
 
 /// Minimal JSON string escaping for the scope and stage text.

@@ -438,3 +438,50 @@ fn bench_is_documented_in_the_help_text() {
     let global_help = rhiz_run(&sandbox, &["--help"]);
     assert!(global_help.stdout.contains("bench"));
 }
+
+#[test]
+fn usage_bench_skips_pruned_records() {
+    let sandbox = Sandbox::new("usage-bench-pruned");
+    let t0 = 1_700_000_000_000_i64;
+    let pruned = serde_json::json!({
+        "type": "record",
+        "seq": 1,
+        "epoch": 0,
+        "run_id": "run-a",
+        "version": "2.0.0",
+        "started_at_ms": t0,
+        "kind": "query",
+        "outcome": "ok",
+        "content_digest": "00",
+        "raw_payload": payload_line(&[("fetch", 90.0)]),
+        "pruned": true,
+    })
+    .to_string();
+    let lines = [
+        epoch_line(0, "run-a", "2.0.0", t0),
+        record_line(
+            0,
+            0,
+            "run-a",
+            "2.0.0",
+            t0,
+            "query",
+            "ok",
+            Some(payload_line(&[("fetch", 10.0)])),
+        ),
+        pruned,
+    ];
+    let ledger = sandbox
+        .write("pruned-ledger.jsonl", &(lines.join("\n") + "\n"))
+        .display()
+        .to_string();
+    let run = rhiz_run(
+        &sandbox,
+        &["usage", "bench", "--ledger", &ledger, "--enabled"],
+    );
+    let report = run.expect_ok();
+    let epochs = report["epochs"].as_array().expect("epochs array");
+    assert_eq!(epochs[0]["records"], 1, "the pruned record is skipped by bench");
+    assert_eq!(epochs[0]["stage_latency_ms"]["fetch"]["samples"], 1);
+    assert_eq!(epochs[0]["stage_latency_ms"]["fetch"]["max"], 10.0);
+}

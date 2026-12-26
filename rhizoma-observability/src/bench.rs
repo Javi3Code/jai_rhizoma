@@ -12,7 +12,8 @@
 //! nearest-rank over the sorted samples (`p50`, `p95`, `max`). A record
 //! without a payload contributes no samples; a payload that is not a JSON
 //! object is counted as an unparsed payload rather than silently dropped.
-//! The before/after comparison is `after` minus `before` for every count, and
+//! Pruned (tombstoned) records are skipped entirely by every summary. The
+//! before/after comparison is `after` minus `before` for every count, and
 //! a percentile delta exists only when both sides carry the stage.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -505,7 +506,7 @@ pub fn benchmark_epochs(snapshot: &LedgerSnapshot) -> Vec<EpochBenchmark> {
                 snapshot
                     .records()
                     .iter()
-                    .filter(|record| record.epoch() == meta.epoch()),
+                    .filter(|record| record.epoch() == meta.epoch() && !record.pruned()),
             );
             let stage_latency = tally.stage_latency();
             EpochBenchmark {
@@ -535,6 +536,9 @@ pub fn benchmark_versions(snapshot: &LedgerSnapshot) -> Vec<VersionBenchmark> {
         versions.entry(meta.version()).or_default();
     }
     for record in snapshot.records() {
+        if record.pruned() {
+            continue;
+        }
         versions.entry(record.version()).or_default().absorb(record);
     }
     versions
@@ -591,7 +595,7 @@ pub fn bench_target(snapshot: &LedgerSnapshot, target: &BenchTarget) -> Option<B
                 snapshot
                     .records()
                     .iter()
-                    .filter(|record| record.epoch() == meta.epoch()),
+                    .filter(|record| record.epoch() == meta.epoch() && !record.pruned()),
             );
             let stage_latency = tally.stage_latency();
             Some(BenchGroup {
@@ -615,7 +619,7 @@ pub fn bench_target(snapshot: &LedgerSnapshot, target: &BenchTarget) -> Option<B
                 snapshot
                     .records()
                     .iter()
-                    .filter(|record| record.version() == version.as_str()),
+                    .filter(|record| record.version() == version.as_str() && !record.pruned()),
             );
             if tally.records == 0
                 && !snapshot
