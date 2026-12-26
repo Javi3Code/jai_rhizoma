@@ -1,8 +1,9 @@
-//! Host wiring of the durable usage ledger (usage-telemetry T3b, spec S3):
-//! the host setting off keeps the request paths untouched and writes nothing;
-//! with the host setting on, one record lands per search/context with the
-//! right kind and no raw query text, and a ledger failure never fails a
-//! request.
+//! Host wiring of the durable usage ledger (usage-telemetry T3b, spec S3;
+//! query mining per S5, commit 6228660): the host setting off keeps the
+//! request paths untouched and writes nothing; with the host setting on, one
+//! record lands per search/context with the right kind, the mined (secret-
+//! redacted) query text and the agent scope ride the payload, record content
+//! stays digest-only, and a ledger failure never fails a request.
 
 mod common;
 
@@ -122,7 +123,7 @@ fn ledger_off_writes_nothing_and_the_request_behaves_as_before() {
 }
 
 #[test]
-fn ledger_on_records_one_query_record_per_search_without_query_text() {
+fn ledger_on_records_one_query_record_per_search_with_mined_query_and_scope() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (ledger, ledger_path) = enabled_ledger(dir.path());
     let state = open_state(dir.path(), Some(ledger));
@@ -131,11 +132,10 @@ fn ledger_on_records_one_query_record_per_search_without_query_text() {
         "rec-wheel",
         "the deployment ships as a zero-dependency wheel",
     );
-    let query = "zero dependency wheel";
-    state.search(query, 5).expect("first search ok");
-    state
-        .search("zzqqxx no overlap", 5)
-        .expect("second search ok");
+    let queries = ["zero dependency wheel", "zzqqxx no overlap"];
+    for query in queries {
+        state.search(query, 5).expect("search ok");
+    }
     let snapshot = read_ledger(&ledger_path).expect("the ledger reads back");
     assert_eq!(snapshot.epochs().len(), 1, "one epoch opened for the run");
     let epoch = &snapshot.epochs()[0];
@@ -145,17 +145,21 @@ fn ledger_on_records_one_query_record_per_search_without_query_text() {
         epoch.run_id()
     );
     assert_eq!(snapshot.records().len(), 2, "one record per search");
-    for record in snapshot.records() {
+    for (record, query) in snapshot.records().iter().zip(queries) {
         assert_eq!(record.kind(), RecordKind::Query);
         assert_ne!(
             record.content_digest(),
             query,
-            "the query is kept only as its digest"
+            "the record content stays digest-only, never the query text"
         );
         let payload = record.raw_payload().unwrap_or_default();
+        // S5 query mining (commit 6228660): the secret-redacted query text
+        // rides the payload additively; this query carries no secret-shaped
+        // token, so it stays verbatim (redaction itself is pinned in
+        // rhizoma-retrieval's telemetry tests).
         assert!(
-            !payload.contains(query),
-            "no raw query text in the raw payload"
+            payload.contains(&format!("\"query\":\"{query}\"")),
+            "the mined query text rides the payload: {payload}"
         );
         assert!(
             payload.contains("\"agent_scope\":\"local\""),
@@ -164,8 +168,8 @@ fn ledger_on_records_one_query_record_per_search_without_query_text() {
     }
     let text = fs::read_to_string(&ledger_path).expect("ledger text");
     assert!(
-        !text.contains(query),
-        "no raw query text anywhere in the ledger file"
+        text.contains(queries[0]),
+        "the mined query text persists in the ledger file (query mining depends on it)"
     );
 }
 
