@@ -374,6 +374,8 @@ fn parse_inline_table(raw: &str, label: &str, key: &str) -> BTreeMap<String, Str
 
 #[derive(Debug, Clone)]
 struct Dependency {
+    // Cargo features refer to the manifest key, not the package name.
+    feature_key: String,
     name: String,
     path: Option<String>,
     /// Whether the inline table declares `optional = true`.
@@ -434,23 +436,40 @@ fn load_workspace() -> WorkspacePolicy {
 }
 
 fn parse_dependencies(manifest: &Manifest, label: &str) -> Vec<Dependency> {
-    for section in manifest.tables.keys() {
-        for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
-            assert!(
-                !section.starts_with(prefix),
-                "{label}: dependency subtable `[{section}]` is not supported by the policy reader; declare dependencies inline as `name = {{ ... }}`"
-            );
-        }
-    }
     let mut deps = Vec::new();
-    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        let Some(table) = manifest.tables.get(section) else {
-            continue;
+    for (section, table) in &manifest.tables {
+        // Inspect every platform without evaluating cfg on the test host.
+        let kind = match section.strip_prefix("target.") {
+            Some(target) => {
+                // Quoted cfg expressions can themselves contain dots.
+                let separator = match target.chars().next() {
+                    Some('\'') => "'.",
+                    Some('"') => "\".",
+                    _ => ".",
+                };
+                target.split_once(separator).map_or("", |(_, kind)| kind)
+            }
+            None => section.as_str(),
         };
+        let (base, subtable) = kind.split_once('.').unwrap_or((kind, ""));
+        if !matches!(
+            base,
+            "dependencies" | "dev-dependencies" | "build-dependencies"
+        ) {
+            continue;
+        }
+        assert!(
+            subtable.is_empty(),
+            "{label}: dependency subtable `[{section}]` is not supported by the policy reader; declare dependencies inline as `name = {{ ... }}`"
+        );
         for (name, raw) in table {
             let value = raw.trim();
+            let mut package = name.clone();
             let (path, optional) = if value.starts_with('{') {
                 let fields = parse_inline_table(value, label, name);
+                if let Some(raw) = fields.get("package") {
+                    package = parse_string(raw, label, &format!("{name}.package"));
+                }
                 let path = fields
                     .get("path")
                     .map(|raw_path| parse_string(raw_path, label, &format!("{name}.path")));
@@ -470,7 +489,8 @@ fn parse_dependencies(manifest: &Manifest, label: &str) -> Vec<Dependency> {
                 (None, false)
             };
             deps.push(Dependency {
-                name: name.clone(),
+                name: package,
+                feature_key: name.clone(),
                 path,
                 optional,
             });
@@ -573,17 +593,17 @@ fn heavy_dependency_violation(
         .filter(|(_, entries)| {
             entries
                 .iter()
-                .any(|entry| feature_entry_references_dependency(entry, &dep.name))
+                .any(|entry| feature_entry_references_dependency(entry, &dep.feature_key))
         })
         .map(|(name, _)| name)
         .collect();
     if enabled_by.is_empty() {
         return Err(format!(
             "{crate_dir}: heavy crate `{}` is optional but no feature enables it (`dep:{}`)",
-            dep.name, dep.name
+            dep.name, dep.feature_key
         ));
     }
-    if default_features_enable(features, &dep.name) {
+    if default_features_enable(features, &dep.feature_key) {
         return Err(format!(
             "{crate_dir}: heavy crate `{}` must not be enabled by a default feature",
             dep.name
@@ -766,9 +786,40 @@ fn workspace_dependency_graph_is_acyclic_and_respects_adr003_boundaries() {
     }
 }
 
+#[test]
+fn policy_checks_real_package_but_features_reference_the_alias() {
+    let manifest = Manifest::parse(
+        r#"[dependencies]
+runtime = { package = "wasmtime", version = "32", optional = true }"#,
+        "fixture",
+    );
+    let deps = parse_dependencies(&manifest, "fixture");
+    let dep = &deps[0];
+    assert_eq!(dep.name, "wasmtime");
+    let features = synthetic_features(&[], &[("sandbox", &["dep:runtime"])]);
+    assert!(heavy_dependency_violation("rhizoma-domain", dep, &features).is_err());
+    assert!(heavy_dependency_violation("rhizoma-extensions", dep, &features).is_ok());
+    let default = synthetic_features(&["sandbox"], &[("sandbox", &["dep:runtime"])]);
+    assert!(heavy_dependency_violation("rhizoma-extensions", dep, &default).is_err());
+}
+
+#[test]
+fn policy_includes_platform_dependencies_even_on_other_hosts() {
+    for kind in ["dependencies", "build-dependencies", "dev-dependencies"] {
+        let source = format!(
+            r#"[target.'cfg(target_feature = "sse4.2")'.{kind}]
+rhizoma-domain = {{ path = "../rhizoma-domain" }}"#
+        );
+        let deps = parse_dependencies(&Manifest::parse(&source, "fixture"), "fixture");
+        assert_eq!(deps.len(), 1, "{kind}");
+        assert_eq!(deps[0].path.as_deref(), Some("../rhizoma-domain"));
+    }
+}
+
 fn synthetic_heavy_dep(optional: bool) -> Dependency {
     Dependency {
         name: "wasmtime".to_string(),
+        feature_key: "wasmtime".to_string(),
         path: None,
         optional,
     }
