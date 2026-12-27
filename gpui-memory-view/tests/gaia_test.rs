@@ -144,3 +144,118 @@ fn default_gaia_value_is_unavailable() {
     assert!(!g.is_available());
     assert!(g.runs_grouped().is_empty());
 }
+
+/// The REAL G7 gaia block shape (from the live `rhiz export-view`):
+/// `timeline` is a MAP `{count, entries, total_recorded}`, `last_run`
+/// carries usize `actions`/`window_count` plus a per-op `ops` map and
+/// unknown keys, `quarantine`/`counters`/`audit` are maps, action
+/// entries carry unknown `backup`/`undo_seq` keys, and the block carries
+/// unknown top-level keys (`cursor`, `footprint`, `note`). The reader
+/// must accept all of it and populate the panel.
+const REAL_GAIA_SHAPE: &str = r#"{
+  "available": true,
+  "note": "read-only gaia snapshot",
+  "cursor": {"last_key": null},
+  "footprint": {"by_area": {"state": 1213, "trace": 726}, "total_bytes": 1939},
+  "counters": {"runs": 1, "ops": 0, "cure_actions": 0, "backups": 0, "backups_pruned": 0, "expired": 0, "purged": 0, "quarantined": 0, "reorder_entries": 0, "restored": 0, "undo_dropped": 0},
+  "audit": {"contradictions_detected": 0, "duplicates_removed": 0, "false_positives": 0, "important_info_lost": 0, "obsolete_retired": 0, "restores_needed": 0},
+  "last_run": {
+    "run_id": "run-000001",
+    "started_at": "2026-12-25T18:58:33.931Z",
+    "finished_at": "2026-12-25T18:58:33.931Z",
+    "window_count": 0,
+    "actions": 0,
+    "capped": false,
+    "cursor_after": null,
+    "cursor_before": null,
+    "footprint_bytes": 1190,
+    "ops": {"cure": {"actions": 0}, "purge": {"quarantined": 0, "refused": 0}, "reorder": {"applied": 0, "planner": "deterministic"}, "review": {"contradictions": 0, "duplicates": 0, "low_retention": 0, "metadata_gaps": 0}}
+  },
+  "quarantine": {"bytes": 0, "expired": 0, "records": 0},
+  "timeline": {
+    "count": 4,
+    "total_recorded": 4,
+    "entries": [
+      {"ts": 1798225113884, "run_id": "provision", "op": "provision", "target": null, "outcome": "approved", "detail": {"created": true}, "backup": null, "undo_seq": null},
+      {"ts": 1798225113931, "run_id": "run-000001", "op": "review", "target": null, "outcome": "reviewed", "detail": {"contradictions": 0, "count": 0, "duplicates": 0, "low_retention": 0, "metadata_gaps": 0}, "backup": null, "undo_seq": null},
+      {"ts": 1798225113931, "run_id": "run-000001", "op": "reorder", "target": null, "outcome": "planned", "detail": {"applied": 0, "ledger_lines": 0, "planner": "deterministic"}, "backup": null, "undo_seq": null},
+      {"ts": 1798225113931, "run_id": "run-000001", "op": "run", "target": null, "outcome": "completed", "detail": {"actions": 0, "capped": false, "window_count": 0}, "backup": null, "undo_seq": null}
+    ]
+  }
+}"#;
+
+/// The real G7 shape parses and the panel data is populated.
+#[test]
+fn parses_the_real_gaia_block_shape() {
+    let m = model_with_gaia(REAL_GAIA_SHAPE);
+    let g = m.gaia().expect("the real gaia block is present");
+    assert!(g.is_available());
+
+    // timeline is a MAP {count, entries} — the entries are recovered.
+    let timeline = g.timeline.as_ref().expect("timeline entries");
+    assert_eq!(timeline.len(), 4, "all 4 entries recovered from the map");
+    assert_eq!(timeline[0].run_id.as_deref(), Some("provision"));
+    assert_eq!(timeline[0].op.as_deref(), Some("provision"));
+    assert_eq!(timeline[3].op.as_deref(), Some("run"));
+    // unknown action keys (backup, undo_seq) ignored; detail is a map.
+    assert!(
+        timeline[0]
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.contains_key("created"))
+    );
+
+    // last_run: usize actions + window_count, ops is a per-op map,
+    // unknown keys (capped, cursor_after, footprint_bytes) ignored.
+    let last = g.last_run.as_ref().expect("last_run");
+    assert_eq!(last.run_id.as_deref(), Some("run-000001"));
+    assert_eq!(last.actions, Some(0));
+    assert_eq!(last.window_count, Some(0));
+    assert!(
+        last.ops
+            .as_ref()
+            .is_some_and(|o| o.contains_key("review") && o.contains_key("cure"))
+    );
+
+    // quarantine + counters + audit are maps.
+    assert_eq!(g.quarantine.as_ref().and_then(|q| q.records), Some(0));
+    assert_eq!(g.counters.as_ref().and_then(|c| c.runs), Some(1));
+    assert!(
+        g.audit
+            .as_ref()
+            .is_some_and(|a| a.duplicates_removed == Some(0))
+    );
+
+    // panel data is populated: runs grouped by run_id, first-appearance
+    // order (provision first, then run-000001 with its 3 actions).
+    let groups = g.runs_grouped();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].run_id, "provision");
+    assert_eq!(groups[0].actions.len(), 1);
+    assert_eq!(groups[1].run_id, "run-000001");
+    assert_eq!(groups[1].actions.len(), 3);
+}
+
+/// PRESERVE: a bare-sequence timeline (the earlier shape) still parses.
+#[test]
+fn bare_sequence_timeline_still_parses() {
+    let m = model_with_gaia(
+        r#"{"available": true, "timeline": [{"ts": 1, "run_id": "r", "op": "review", "outcome": "ok"}]}"#,
+    );
+    let g = m.gaia().expect("gaia block");
+    let timeline = g.timeline.as_ref().expect("timeline");
+    assert_eq!(timeline.len(), 1);
+    assert_eq!(timeline[0].op.as_deref(), Some("review"));
+}
+
+/// Defensive: `last_run.actions` as a per-op MAP does not break the
+/// parse — the top-level integer tallies sum to the total.
+#[test]
+fn map_actions_do_not_break_the_parse() {
+    let m = model_with_gaia(
+        r#"{"available": true, "last_run": {"run_id": "r", "actions": {"cure": 2, "review": 3}}}"#,
+    );
+    let g = m.gaia().expect("gaia block");
+    let last = g.last_run.as_ref().expect("last_run");
+    assert_eq!(last.actions, Some(5), "per-op tallies sum to the total");
+}

@@ -42,7 +42,9 @@ pub struct GaiaLastRun {
     pub finished_at: Option<String>,
     #[serde(default)]
     pub window_count: Option<usize>,
-    #[serde(default)]
+    /// A plain count, or (defensively) a per-op map — the seam may emit
+    /// either; see [`deserialize_actions`].
+    #[serde(default, deserialize_with = "deserialize_actions")]
     pub actions: Option<usize>,
     /// Per-op tallies for the run (`review`, `cure`, …).
     #[serde(default)]
@@ -120,9 +122,16 @@ pub struct GaiaValue {
     pub audit: Option<GaiaAudit>,
     #[serde(default)]
     pub quarantine: Option<GaiaQuarantine>,
-    /// The bounded action timeline. Accepted under `timeline`, `actions`
-    /// or `trace` so the reader is robust to the seam's final key name.
-    #[serde(default, alias = "actions", alias = "trace")]
+    /// The bounded action timeline. Accepted as a bare sequence of
+    /// actions **or** as the G7 map `{count, entries, total_recorded}`
+    /// (the entries are what the panel renders); also under the `actions`
+    /// or `trace` keys so the reader is robust to the seam's final name.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_timeline",
+        alias = "actions",
+        alias = "trace"
+    )]
     pub timeline: Option<Vec<GaiaAction>>,
 }
 
@@ -169,4 +178,56 @@ pub fn format_action_ts(ms: i64) -> String {
     iso.get(..16)
         .map(|s| s.replace('T', " "))
         .unwrap_or_else(|| iso.clone())
+}
+
+/// The action timeline arrives either as a bare sequence of actions or as
+/// the G7 map `{count, entries, total_recorded}`; the `entries` are what
+/// the panel renders. Both forms are accepted so the reader never breaks
+/// on the seam's shape.
+fn deserialize_timeline<'de, D>(deserializer: D) -> Result<Option<Vec<GaiaAction>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Array(arr) => Some(actions_from_values(arr).map_err(Error::custom)?),
+        serde_json::Value::Object(map) => match map.get("entries") {
+            Some(serde_json::Value::Array(arr)) => {
+                Some(actions_from_values(arr.clone()).map_err(Error::custom)?)
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Deserialize a sequence of JSON values into actions.
+fn actions_from_values(arr: Vec<serde_json::Value>) -> Result<Vec<GaiaAction>, serde_json::Error> {
+    arr.into_iter().map(serde_json::from_value).collect()
+}
+
+/// `last_run.actions` arrives either as a plain count or (defensively) as
+/// a per-op map; a map's top-level integer tallies sum to the total. Both
+/// forms are accepted so the reader never breaks on the seam's shape.
+fn deserialize_actions<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(n) => n.as_u64().map(|u| u as usize),
+        serde_json::Value::Object(map) => {
+            let mut total = 0usize;
+            for v in map.values() {
+                if let Some(n) = v.as_u64() {
+                    total = total.saturating_add(n as usize);
+                }
+            }
+            Some(total)
+        }
+        _ => None,
+    })
 }
