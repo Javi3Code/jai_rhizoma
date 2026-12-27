@@ -12,8 +12,10 @@
 //! **No stub, no simulation.** Every call runs the engine's own guards: the
 //! single-flight lock, the disk caps, the atomic writes, the quarantine and
 //! the bounded trace. The seam adds no behaviour of its own beyond the scope
-//! (`private` scope of the local agent, the same scope `rhiz remember` writes
-//! by default) and the JSON serialization of the typed reports.
+//! (`global`, the shared imported corpus every agent can read and write) and
+//! the JSON serialization of the typed reports. The acting agent stays the
+//! local agent: the store readability check (`RecordQuery.agent`) and the
+//! trace/audit attribution keep naming it.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -90,14 +92,8 @@ fn offline_service<'a>(
     agent: &AgentId,
 ) -> Result<GaiaService<'a>, ServerError> {
     let config = gaia_config_from_settings(&RhizomaSettings::default(), gaia, store_path);
-    GaiaService::new(
-        repository,
-        clock,
-        Scope::Private(agent.clone()),
-        agent.clone(),
-        config,
-    )
-    .map_err(map_gaia_error)
+    GaiaService::new(repository, clock, Scope::Global, agent.clone(), config)
+        .map_err(map_gaia_error)
 }
 
 /// `cron --print` over the resolved settings without opening the store: the
@@ -219,7 +215,7 @@ impl GaiaRuntime {
             repository,
             clock,
             agent: agent.clone(),
-            scope: Scope::Private(agent.clone()),
+            scope: Scope::Global,
             config,
         }))
     }
