@@ -489,22 +489,87 @@ fn an_identity_change_prunes_foreign_entries_from_the_sidecar() {
     );
 }
 
-// --- R1-002: the atomic-write temp name is process-unique ----------------------
+// --- R1-002 + F1/A4: the atomic-write temp name is process-unique and a
+// --- failed write reclaims its own temp ---------------------------------------
 
 #[test]
 fn temp_writes_are_process_unique_not_a_fixed_suffix() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (_state, store, _clock) = seeded(&dir, &[("r1", "alpha content"), ("r2", "beta content")]);
-    // Make the journal path unwritable so every persist leaves its temp file
-    // behind: with a fixed temp suffix the second attempt would overwrite the
-    // first, with a process-unique name each attempt leaves its own.
+    // Make the journal path unwritable so every persist fails: with a fixed
+    // temp suffix the second attempt would overwrite the first, with a
+    // process-unique name each attempt gets its own — and (F1/A4) each failed
+    // write reclaims its own temp instead of leaving it behind.
     std::fs::create_dir(journal_path(&dir)).expect("journal path as directory");
-    let counting = Arc::new(CountingEmbedder::default());
-    let counting_dyn: Arc<dyn Embedder> = counting.clone();
-    let source = PersistentEmbeddingSource::open(Arc::clone(&store), counting_dyn);
-    source.vectors(&[mem_id("r1")]).expect("first batch");
-    source.vectors(&[mem_id("r2")]).expect("second batch");
 
+    // A watcher observes the temp names in flight: the window between the
+    // failed rename and the reclaim is microseconds, so the observation is
+    // best-effort, but any name observed must carry the process-unique form.
+    let dir_path = dir.path().to_path_buf();
+    let (seen_tx, seen_rx) = mpsc::channel::<String>();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let watcher = std::thread::spawn(move || {
+        let mut seen: Vec<String> = Vec::new();
+        loop {
+            if stop_rx.try_recv().is_ok() {
+                break;
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir_path) {
+                for entry in entries.filter_map(|entry| entry.ok()) {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("store.sqlite3.embeddings.rzjc.tmp.")
+                        && !seen.contains(&name)
+                    {
+                        seen.push(name.clone());
+                        let _ = seen_tx.send(name);
+                    }
+                }
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    // Repeated failed persists, each through a fresh source so every batch is
+    // a miss that attempts an atomic write against the unwritable journal.
+    for _ in 0..10 {
+        let counting = Arc::new(CountingEmbedder::default());
+        let counting_dyn: Arc<dyn Embedder> = counting.clone();
+        let source = PersistentEmbeddingSource::open(Arc::clone(&store), counting_dyn);
+        source
+            .vectors(&[mem_id("r1")])
+            .expect("a persistence failure never fails the search");
+    }
+
+    stop_tx.send(()).expect("stop the watcher");
+    watcher.join().expect("the watcher completes");
+
+    // The process-unique naming pin (R1-002): every temp name observed in
+    // flight carries the process id and a numeric counter, and the fixed
+    // suffix is gone.
+    let pid = std::process::id().to_string();
+    while let Ok(name) = seen_rx.try_recv() {
+        assert!(
+            name != "store.sqlite3.embeddings.rzjc.tmp",
+            "the fixed temp suffix is gone: {name}"
+        );
+        let suffix = name
+            .strip_prefix("store.sqlite3.embeddings.rzjc.tmp.")
+            .expect("prefix");
+        let (pid_part, seq_part) = suffix
+            .split_once('.')
+            .unwrap_or_else(|| panic!("temp name carries pid.counter: {name}"));
+        assert_eq!(
+            pid_part, pid,
+            "the temp name carries the process id: {name}"
+        );
+        assert!(
+            seq_part.parse::<u64>().is_ok(),
+            "the temp name carries a numeric counter: {name}"
+        );
+    }
+
+    // The F1/A4 pin: after repeated failed persists NO `.tmp.*` leftovers
+    // remain — the failed write reclaimed its own temp file.
     let leftovers: Vec<String> = std::fs::read_dir(dir.path())
         .expect("read dir")
         .filter_map(|entry| entry.ok())
@@ -512,14 +577,9 @@ fn temp_writes_are_process_unique_not_a_fixed_suffix() {
         .filter(|name| name.starts_with("store.sqlite3.embeddings.rzjc.tmp"))
         .collect();
     assert!(
-        leftovers.len() >= 2,
-        "each failed atomic write leaves its own process-unique temp file: {leftovers:?}"
-    );
-    assert!(
-        !leftovers
-            .iter()
-            .any(|name| name == "store.sqlite3.embeddings.rzjc.tmp"),
-        "the fixed temp suffix is gone: {leftovers:?}"
+        leftovers.is_empty(),
+        "a failed atomic write reclaims its temp file, so repeated failures \
+         never accumulate leftovers: {leftovers:?}"
     );
 }
 

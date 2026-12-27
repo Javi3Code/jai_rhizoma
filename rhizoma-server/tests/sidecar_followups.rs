@@ -1,0 +1,543 @@
+//! Follow-up hardening tests for the persistent embedding sidecar (L6
+//! follow-ups F1-F3 and verifier advisories A1-A2 from
+//! `odd/tasks/vector-storage-pgvector.md`). Each test pins one finding
+//! through the public interface:
+//!
+//! * F1/A4: a failed atomic write reclaims its temp file best-effort, so a
+//!   sustained persistence failure never grows the store directory without
+//!   bound;
+//! * F2: the once-per-burst persistence-failure warning is emitted outside
+//!   the state mutex, so a slow tracing subscriber never serializes the
+//!   search path;
+//! * F3/A2: journaled `CacheOp::Remove` frames survive the single-flight
+//!   re-check path (every miss resolved by a concurrent thread) and the
+//!   embed-failure / cardinality-mismatch early returns;
+//! * A1: a mid-batch invalid vector persists the entries inserted before the
+//!   failure instead of leaving them journal-only in memory.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use rhizoma_domain::{
+    AgentId, Clock, EpisodicBody, KindBody, MemoryId, MemoryKind, MemoryRecord, Scope, SourceRef,
+    Timestamp,
+};
+use rhizoma_observability::{InMemorySink, ObservabilityConfig, ObserverHandle};
+use rhizoma_retrieval::{EmbedRole, Embedder, RetrievalResult, VectorSource};
+use rhizoma_server::providers::PersistentEmbeddingSource;
+use rhizoma_server::{AppParts, AppState, RetrievalProviders};
+use rhizoma_storage::{Store, StoreConfig};
+use rhizoma_vector::replay_journal;
+use tempfile::TempDir;
+
+const AGENT: &str = "local";
+const CREATED_MS: i64 = 1_600_000_000_000;
+/// The cache identity every test embedder reports. The test doubles below
+/// stand in for ONE logical embedding function (their failure modes are test
+/// mechanics, not identity changes), and `PersistentEmbeddingSource::open`
+/// keys the sidecar identity on `embedder.name()` — a shared name keeps the
+/// identity stable across the warm/active/verifier sources so entries are
+/// never pruned as foreign (the V1 identity-invalidation feature) before the
+/// durability check runs.
+const EMBEDDER_IDENTITY: &str = "test-embedder";
+
+fn agent(raw: &str) -> AgentId {
+    AgentId::new(raw).expect("valid agent id")
+}
+
+fn mem_id(raw: &str) -> MemoryId {
+    MemoryId::new(raw).expect("valid memory id")
+}
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_millis(CREATED_MS).expect("valid timestamp")
+    }
+}
+
+fn record(id: &str, content: &str) -> MemoryRecord {
+    let owner_id = agent(AGENT);
+    MemoryRecord::new(
+        mem_id(id),
+        content,
+        MemoryKind::Episodic,
+        KindBody::Episodic(
+            EpisodicBody::new(
+                "session-1",
+                vec![owner_id.clone()],
+                vec!["turn".to_string()],
+                None,
+            )
+            .expect("valid episodic body"),
+        ),
+        Scope::Global,
+        owner_id,
+        SourceRef::new("test", None, None).expect("valid source"),
+        Timestamp::from_millis(CREATED_MS).expect("valid timestamp"),
+    )
+    .expect("valid record")
+}
+
+/// A store seeded with the given records.
+fn seeded(dir: &TempDir, records: &[(&str, &str)]) -> (Arc<AppState>, Arc<Store>, Arc<FixedClock>) {
+    let store = Arc::new(
+        Store::open(dir.path().join("store.sqlite3"), StoreConfig::default()).expect("store opens"),
+    );
+    let observer = ObserverHandle::from_sink(ObservabilityConfig::default(), InMemorySink::new(16))
+        .expect("valid observer config");
+    let clock = Arc::new(FixedClock);
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let state = AppState::compose(AppParts {
+        store: Arc::clone(&store),
+        settings: rhizoma_domain::RhizomaSettings::default(),
+        clock: clock_dyn,
+        observer,
+        providers: RetrievalProviders::keyword_only(Arc::clone(&store)),
+        local_agent: agent(AGENT),
+        backups_dir: dir.path().join("backups"),
+    });
+    for (id, content) in records {
+        state.write_record(record(id, content)).expect("seed write");
+    }
+    (state, store, clock)
+}
+
+fn vector_for(text: &str) -> Vec<f32> {
+    let mut vector = Vec::with_capacity(4);
+    for index in 0..4 {
+        let byte = text.as_bytes().get(index).copied().unwrap_or(7);
+        vector.push(f32::from(byte) / 255.0 + 0.1);
+    }
+    vector
+}
+
+/// A deterministic counting embedder: every text embeds to a 4-component
+/// vector derived from its first bytes, and every call is counted.
+#[derive(Default)]
+struct CountingEmbedder {
+    calls: AtomicUsize,
+}
+
+impl CountingEmbedder {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Embedder for CountingEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(texts.iter().map(|text| vector_for(text)).collect())
+    }
+
+    fn name(&self) -> String {
+        EMBEDDER_IDENTITY.to_string()
+    }
+}
+
+/// An embedder that fails the first batch containing a "fail" text and
+/// succeeds afterwards: the observable seam for the embed-failure early
+/// return (F3/A2).
+#[derive(Default)]
+struct FailOnceEmbedder {
+    failed: AtomicUsize,
+}
+
+impl Embedder for FailOnceEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        if texts.iter().any(|text| text.contains("fail"))
+            && self.failed.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            return Err(rhizoma_retrieval::RetrievalError::EmbedderFailed(
+                "injected embed failure".to_string(),
+            ));
+        }
+        Ok(texts.iter().map(|text| vector_for(text)).collect())
+    }
+
+    fn name(&self) -> String {
+        EMBEDDER_IDENTITY.to_string()
+    }
+}
+
+/// An embedder that returns a non-finite (invalid) vector for the text
+/// containing "nan": the observable seam for the mid-batch
+/// `CacheEntry::new` failure (A1). Earlier texts in the same batch embed to
+/// valid vectors, so the batch is partially inserted before the failure.
+struct NanEmbedder;
+
+impl Embedder for NanEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        Ok(texts
+            .iter()
+            .map(|text| {
+                if text.contains("nan") {
+                    vec![f32::NAN; 4]
+                } else {
+                    vector_for(text)
+                }
+            })
+            .collect())
+    }
+
+    fn name(&self) -> String {
+        EMBEDDER_IDENTITY.to_string()
+    }
+}
+
+/// A tracing subscriber that blocks inside `event` while a WARN is being
+/// emitted: the observable seam for "the warning must not be emitted under
+/// the state lock" (F2). It signals on entry and waits to be released.
+struct BlockingWarnSubscriber {
+    entered_tx: mpsc::Sender<()>,
+    release_rx: Mutex<mpsc::Receiver<()>>,
+}
+
+impl tracing::Subscriber for BlockingWarnSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            let _ = self.entered_tx.send(());
+            let _ = self.release_rx.lock().expect("release receiver").recv();
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// A no-op subscriber: installed as an outer scoped dispatcher so the
+/// callsite interest is rebuilt from the registered dispatchers
+/// (`Rebuilder::Read`) instead of caching a thread-local `Interest::never`
+/// (the same pattern the sidecar_hardening burst test uses).
+struct NoopSubscriber;
+
+impl tracing::Subscriber for NoopSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn journal_path(dir: &TempDir) -> std::path::PathBuf {
+    dir.path().join("store.sqlite3.embeddings.rzjc")
+}
+
+/// Collects the sidecar temp-file names left in the store directory.
+fn temp_leftovers(dir: &TempDir) -> Vec<String> {
+    std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("store.sqlite3.embeddings.rzjc.tmp"))
+        .collect()
+}
+
+// --- F1/A4: a failed atomic write reclaims its temp file ----------------------
+
+#[test]
+fn failed_persists_reclaim_their_temp_files() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) = seeded(&dir, &[("r1", "alpha content"), ("r2", "beta content")]);
+    // Make the journal path unwritable: a directory cannot be the rename
+    // target of the atomic write, so every journal persist fails.
+    std::fs::create_dir(journal_path(&dir)).expect("journal path as directory");
+    let counting = Arc::new(CountingEmbedder::default());
+    let counting_dyn: Arc<dyn Embedder> = counting.clone();
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), counting_dyn);
+
+    // Repeated failed persists: each one attempts an atomic write that fails.
+    for index in 0..5 {
+        let id = if index % 2 == 0 { "r1" } else { "r2" };
+        source
+            .vectors(&[mem_id(id)])
+            .expect("a persistence failure never fails the search");
+    }
+
+    let leftovers = temp_leftovers(&dir);
+    assert!(
+        leftovers.is_empty(),
+        "a failed atomic write reclaims its temp file best-effort, so repeated \
+         failures never accumulate leftovers: {leftovers:?}"
+    );
+    // The sidecar still degrades to recompute (the search path is unaffected).
+    assert!(counting.calls() >= 1, "the miss path still embeds");
+}
+
+// --- F2: the once-per-burst warning is emitted outside the state lock ---------
+
+#[test]
+fn persistence_warning_is_emitted_outside_the_state_lock() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) = seeded(&dir, &[("r1", "alpha content")]);
+    // Unwritable journal path: the persist fails and the once-per-burst warn
+    // fires (R4-silent).
+    std::fs::create_dir(journal_path(&dir)).expect("journal path as directory");
+    let counting = Arc::new(CountingEmbedder::default());
+    let counting_dyn: Arc<dyn Embedder> = counting.clone();
+    let source = Arc::new(PersistentEmbeddingSource::open(
+        Arc::clone(&store),
+        counting_dyn,
+    ));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let blocking = BlockingWarnSubscriber {
+        entered_tx,
+        release_rx: Mutex::new(release_rx),
+    };
+
+    let source_for_warn = Arc::clone(&source);
+    let warn_handle = std::thread::spawn(move || {
+        // Two nested scoped subscribers (the sidecar_hardening pattern): the
+        // outer forces the callsite interest to be rebuilt from the registered
+        // dispatchers, the inner is the thread default that receives the WARN.
+        tracing::subscriber::with_default(NoopSubscriber, || {
+            tracing::subscriber::with_default(blocking, || {
+                let _ = source_for_warn.vectors(&[mem_id("r1")]);
+            });
+        });
+    });
+
+    // Wait until the warning subscriber is inside `event`: the warning is
+    // being emitted right now.
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the persistence warning is emitted");
+
+    // While the warning is being emitted, the state lock must be free: a
+    // concurrent stats() read (which takes the state lock) must not be
+    // serialized behind the blocked subscriber (F2).
+    let (done_tx, done_rx) = mpsc::channel();
+    let source_for_stats = Arc::clone(&source);
+    std::thread::spawn(move || {
+        let _ = source_for_stats.stats();
+        let _ = done_tx.send(());
+    });
+    let served = done_rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        served.is_ok(),
+        "the state lock is not held across the warning emission: a concurrent \
+         stats() read is served while the warning subscriber is blocked"
+    );
+
+    release_tx.send(()).expect("release the warn subscriber");
+    warn_handle.join().expect("the warn thread completes");
+}
+
+// --- F3/A2: removals are durable on the single-flight and error paths ---------
+
+#[test]
+fn removals_survive_the_single_flight_resolves_all_misses_path() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) = seeded(&dir, &[("r1", "alpha content"), ("r2", "beta content")]);
+
+    // Warm r2 so it is cached, then purge it: r2 becomes a stale id whose
+    // removal must be journaled and persisted.
+    let warm = Arc::new(CountingEmbedder::default());
+    let warm_dyn: Arc<dyn Embedder> = warm.clone();
+    {
+        let source = PersistentEmbeddingSource::open(Arc::clone(&store), warm_dyn);
+        source.vectors(&[mem_id("r2")]).expect("warm r2");
+    }
+    store
+        .delete(
+            &mem_id("r2"),
+            Timestamp::from_millis(CREATED_MS + 5_000).expect("valid ts"),
+        )
+        .expect("purge r2");
+
+    // The hog thread fills r1 through the SHARED source and holds the
+    // single-flight gate across its (blocked) embed, so the main thread's
+    // re-check finds r1 resolved and takes the early return (F3).
+    let (hog_started_tx, hog_started_rx) = mpsc::channel();
+    let (hog_release_tx, hog_release_rx) = mpsc::channel();
+    struct HogEmbedder {
+        started_tx: mpsc::Sender<()>,
+        release_rx: Mutex<mpsc::Receiver<()>>,
+    }
+    impl Embedder for HogEmbedder {
+        fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+            if texts.iter().any(|text| text.contains("alpha")) {
+                let _ = self.started_tx.send(());
+                let _ = self.release_rx.lock().expect("release receiver").recv();
+            }
+            Ok(texts.iter().map(|text| vector_for(text)).collect())
+        }
+        fn name(&self) -> String {
+            EMBEDDER_IDENTITY.to_string()
+        }
+    }
+    let hog: Arc<dyn Embedder> = Arc::new(HogEmbedder {
+        started_tx: hog_started_tx,
+        release_rx: Mutex::new(hog_release_rx),
+    });
+    // One shared source: the hog thread and the main thread are two callers
+    // of the same sidecar state, so the hog's merge is visible to the main
+    // thread's single-flight re-check.
+    let shared = Arc::new(PersistentEmbeddingSource::open(
+        Arc::clone(&store),
+        Arc::clone(&hog),
+    ));
+    let hog_handle = std::thread::spawn({
+        let shared = Arc::clone(&shared);
+        move || shared.vectors(&[mem_id("r1")])
+    });
+    hog_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the hog embed starts");
+
+    // The main search runs on its own thread: it requests r1 (a miss) and r2
+    // (stale) through the same source, journals the r2 removal, then blocks
+    // on the gate behind the hog. The release must be sent while the main
+    // thread is blocked, so it cannot live on the same thread as the call.
+    let shared_for_main = Arc::clone(&shared);
+    let main_handle =
+        std::thread::spawn(move || shared_for_main.vectors(&[mem_id("r1"), mem_id("r2")]));
+    // Give the main thread time to journal the removal and block on the gate
+    // (the state-lock work is microseconds; the hog holds the gate, so the
+    // main thread parks in `embed_misses`).
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Let the hog finish: it merges r1 and releases the gate; the main
+    // thread's re-check then resolves r1 and returns early.
+    hog_release_tx.send(()).expect("release the hog");
+    hog_handle
+        .join()
+        .expect("the hog search completes")
+        .expect("the hog search answers");
+    let entries = main_handle
+        .join()
+        .expect("the main search completes")
+        .expect("the main search answers");
+    // The purged r2 is stale: it contributes no vector (the frozen contract),
+    // so only r1 answers — resolved through the single-flight re-check.
+    assert_eq!(
+        entries.len(),
+        1,
+        "only r1 answers; the purged r2 is stale and contributes no vector"
+    );
+
+    // The r2 removal must be durable: a fresh source must not serve r2.
+    let verifier = Arc::new(CountingEmbedder::default());
+    let verifier_dyn: Arc<dyn Embedder> = verifier.clone();
+    let reopened = PersistentEmbeddingSource::open(Arc::clone(&store), verifier_dyn);
+    let _ = reopened.vectors(&[mem_id("r1"), mem_id("r2")]);
+    let stats = reopened.stats();
+    assert_eq!(
+        stats.hits, 1,
+        "only r1 is served from the sidecar; the r2 removal survived the \
+         single-flight early return (hits={})",
+        stats.hits
+    );
+}
+
+#[test]
+fn removals_survive_an_embed_failure_early_return() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) = seeded(&dir, &[("r1", "fail content"), ("r2", "beta content")]);
+
+    // Warm r2 (the "beta content" record) so it is cached, then purge it.
+    let warm = Arc::new(CountingEmbedder::default());
+    let warm_dyn: Arc<dyn Embedder> = warm.clone();
+    {
+        let source = PersistentEmbeddingSource::open(Arc::clone(&store), warm_dyn);
+        source.vectors(&[mem_id("r2")]).expect("warm r2");
+    }
+    store
+        .delete(
+            &mem_id("r2"),
+            Timestamp::from_millis(CREATED_MS + 5_000).expect("valid ts"),
+        )
+        .expect("purge r2");
+
+    // A batch whose live record embeds to a "fail" text: the embed fails, so
+    // the early return must still persist the journaled r2 removal (F3/A2).
+    let failer: Arc<dyn Embedder> = Arc::new(FailOnceEmbedder::default());
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), Arc::clone(&failer));
+    let result = source.vectors(&[mem_id("r1"), mem_id("r2")]);
+    assert!(
+        result.is_err(),
+        "the injected embed failure refuses the search as a typed error"
+    );
+
+    // The r2 removal must be durable despite the failed search: the journal
+    // on disk no longer carries r2's entry. (A purged record can never be
+    // served, so the sidecar-level pin is the replayed journal, the same
+    // shape the sidecar_hardening churn probes use.)
+    let journal_bytes = std::fs::read(journal_path(&dir)).expect("journal exists");
+    let replay = replay_journal(&journal_bytes).expect("journal replays");
+    assert!(
+        replay.cache.get(&mem_id("r2")).is_none(),
+        "the r2 removal survived the embed-failure early return"
+    );
+    assert!(
+        replay.cache.get(&mem_id("r1")).is_none(),
+        "the failed batch persisted no entry for r1"
+    );
+}
+
+// --- A1: a mid-batch invalid vector persists the earlier entries --------------
+
+#[test]
+fn mid_batch_invalid_vector_persists_the_earlier_entries() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // "alpha content" embeds to a valid vector; "nan content" embeds to NaN.
+    let (_state, store, _clock) = seeded(&dir, &[("r1", "alpha content"), ("r2", "nan content")]);
+    let nan: Arc<dyn Embedder> = Arc::new(NanEmbedder);
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), Arc::clone(&nan));
+
+    // r1 is merged first (valid), then r2 fails `CacheEntry::new` (NaN). The
+    // chosen semantics: the entries inserted before the failure are persisted
+    // best-effort instead of being left journal-only in memory.
+    let result = source.vectors(&[mem_id("r1"), mem_id("r2")]);
+    assert!(
+        result.is_err(),
+        "the invalid vector still refuses the search as a typed error"
+    );
+
+    // The r1 insertion (merged before the r2 failure) must be durable.
+    let verifier = Arc::new(CountingEmbedder::default());
+    let verifier_dyn: Arc<dyn Embedder> = verifier.clone();
+    let reopened = PersistentEmbeddingSource::open(Arc::clone(&store), verifier_dyn);
+    let entries = reopened
+        .vectors(&[mem_id("r1")])
+        .expect("the warm path after the partial batch");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        verifier.calls(),
+        0,
+        "the entry inserted before the mid-batch failure was persisted, so the \
+         reopened source serves it without re-embedding"
+    );
+}

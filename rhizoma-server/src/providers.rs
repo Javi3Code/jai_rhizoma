@@ -254,14 +254,22 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// written first and renamed over it, so a crash never leaves a half-written
 /// sidecar behind. The temp name carries the process id and a per-process
 /// counter, so two processes sharing a store path cannot clobber each other's
-/// partial bytes (R1-002).
+/// partial bytes (R1-002). A failed write reclaims its own temp file
+/// best-effort (F1/A4): the sidecar is derived and disposable, so repeated
+/// persistence failures never accumulate leftovers without bound.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut temp = path.as_os_str().to_os_string();
     temp.push(format!(".tmp.{}.{}", std::process::id(), seq));
     let temp_path = PathBuf::from(temp);
-    std::fs::write(&temp_path, bytes)?;
-    std::fs::rename(&temp_path, path)
+    let result = std::fs::write(&temp_path, bytes).and_then(|()| std::fs::rename(&temp_path, path));
+    if result.is_err() {
+        // Best effort: the remove error is ignored — there is nothing better
+        // to do from here, and a leftover temp is only disk noise in the
+        // disposable sidecar directory.
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
 }
 
 /// The FNV-1a 64-bit digest of the content bytes, as 16 hex digits: the local
@@ -364,7 +372,13 @@ fn load_sidecar(snapshot_path: &Path, journal_path: &Path) -> (EmbeddingCache, V
 /// and disposable, so a write failure never fails the search — it only skips
 /// persistence for this batch and counts as an observable persistence failure
 /// (R4-silent).
-fn persist(state: &mut CacheState) {
+///
+/// Returns `Some` with the failure count when the once-per-burst gate says the
+/// caller should surface a warning (F2): the gate is decided here under the
+/// state lock, but the warning itself is emitted by the caller AFTER the lock
+/// is released, so a slow tracing subscriber never serializes the search path
+/// behind the mutex.
+fn persist(state: &mut CacheState) -> Option<u64> {
     let mut failed = false;
     if write_atomic(&state.journal_path, &state.journal).is_err() {
         state.persistence_failures += 1;
@@ -391,22 +405,33 @@ fn persist(state: &mut CacheState) {
             }
         }
     }
-    // Surface the degradation at most once per failure burst (R4-silent): the
-    // first failure of a consecutive-failure run is logged, later ones are not,
-    // and a successful persist re-arms the gate. The counters stay exact and
-    // the search path is never failed.
+    // Decide the once-per-burst gate under the lock (R4-silent): the first
+    // failure of a consecutive-failure run is surfaced, later ones are not,
+    // and a successful persist re-arms the gate. The returned counter is the
+    // warning payload; the caller emits the warning after releasing the state
+    // lock (F2). The counters stay exact and the search path is never failed.
     if failed {
-        if !state.last_persist_failed {
-            tracing::warn!(
-                persistence_failures = state.persistence_failures,
-                "embedding sidecar persistence failed; the derived sidecar degrades to \
-                 recompute and searches are unaffected"
-            );
-        }
+        let should_warn = !state.last_persist_failed;
         state.last_persist_failed = true;
+        if should_warn {
+            return Some(state.persistence_failures);
+        }
+        None
     } else {
         state.last_persist_failed = false;
+        None
     }
+}
+
+/// Emits the once-per-burst persistence-failure warning (R4-silent). Callers
+/// invoke it only after the state lock is released (F2): a slow tracing
+/// subscriber must never serialize the search path behind the mutex.
+fn warn_persistence_failures(persistence_failures: u64) {
+    tracing::warn!(
+        persistence_failures,
+        "embedding sidecar persistence failed; the derived sidecar degrades to \
+         recompute and searches are unaffected"
+    );
 }
 
 /// The tag prefix every entry of this identity carries (`{identity}|fp:`): an
@@ -588,6 +613,12 @@ impl PersistentEmbeddingSource {
             }
         }
         if pending.is_empty() {
+            // F3/A2: every miss was resolved by a concurrent thread. Persist
+            // best effort before the early return so removals journaled by
+            // this batch are durable even when the resolving thread's persist
+            // raced ahead of them (the sidecar is derived and disposable; a
+            // failed write never fails the search).
+            self.persist_and_surface();
             return Ok(());
         }
         let texts: Vec<String> = pending.iter().map(|index| rows[*index].1.clone()).collect();
@@ -604,26 +635,63 @@ impl PersistentEmbeddingSource {
             )));
         }
         // Merge the batch back under the state lock.
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        for (slot, embedding) in pending.iter().zip(embeddings) {
-            let (id, content) = &rows[*slot];
-            let entry = CacheEntry::new(id.clone(), cache_tag(&state.identity, content), embedding)
-                .map_err(|_| {
-                    RetrievalError::VectorFailed(
-                        "the provider returned an invalid embedding vector".to_string(),
-                    )
-                })?;
-            vectors[*slot] = Some(entry.vector.clone());
-            state.cache.insert(entry.clone());
-            append_journal(&mut state.journal, &CacheOp::Put(entry)).map_err(|_| {
-                RetrievalError::VectorFailed(
-                    "the cache journal could not encode the entry".to_string(),
-                )
-            })?;
-            state.journal_ops += 1;
+        let (merge_error, warn_count) = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut merge_error: Option<RetrievalError> = None;
+            for (slot, embedding) in pending.iter().zip(embeddings) {
+                let (id, content) = &rows[*slot];
+                let entry = match CacheEntry::new(
+                    id.clone(),
+                    cache_tag(&state.identity, content),
+                    embedding,
+                ) {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        merge_error = Some(RetrievalError::VectorFailed(
+                            "the provider returned an invalid embedding vector".to_string(),
+                        ));
+                        break;
+                    }
+                };
+                vectors[*slot] = Some(entry.vector.clone());
+                state.cache.insert(entry.clone());
+                if append_journal(&mut state.journal, &CacheOp::Put(entry)).is_err() {
+                    merge_error = Some(RetrievalError::VectorFailed(
+                        "the cache journal could not encode the entry".to_string(),
+                    ));
+                    break;
+                }
+                state.journal_ops += 1;
+            }
+            // A1: a mid-batch failure (an invalid vector or a journal encode
+            // error) still persists the entries inserted before it, best
+            // effort, instead of leaving them journal-only in memory; the
+            // typed error is returned after the persist.
+            let warn_count = persist(&mut state);
+            (merge_error, warn_count)
+        };
+        if let Some(persistence_failures) = warn_count {
+            warn_persistence_failures(persistence_failures);
         }
-        persist(&mut state);
+        if let Some(error) = merge_error {
+            return Err(error);
+        }
         Ok(())
+    }
+
+    /// Persists the state best effort and surfaces a once-per-burst
+    /// persistence-failure warning outside the state lock (F2): the gate is
+    /// decided under the lock, the warning is emitted after the lock is
+    /// released, so a slow tracing subscriber never serializes the search
+    /// path behind the mutex.
+    fn persist_and_surface(&self) {
+        let warn_count = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            persist(&mut state)
+        };
+        if let Some(persistence_failures) = warn_count {
+            warn_persistence_failures(persistence_failures);
+        }
     }
 }
 
@@ -682,10 +750,18 @@ impl VectorSource for PersistentEmbeddingSource {
             }
         }
         if !misses.is_empty() {
-            self.embed_misses(&rows, &mut vectors, &misses)?;
+            let embed_result = self.embed_misses(&rows, &mut vectors, &misses);
+            if embed_result.is_err() && removals > 0 {
+                // F3/A2: the embed-failure and cardinality-mismatch early
+                // returns must not lose the journaled removals: persist them
+                // best effort before returning the typed error. (The
+                // mid-batch invalid-vector path already persisted inside
+                // `embed_misses`; the extra persist is idempotent.)
+                self.persist_and_surface();
+            }
+            embed_result?;
         } else if removals > 0 {
-            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            persist(&mut state);
+            self.persist_and_surface();
         }
         let mut entries = Vec::with_capacity(rows.len());
         for ((id, _), vector) in rows.into_iter().zip(vectors) {

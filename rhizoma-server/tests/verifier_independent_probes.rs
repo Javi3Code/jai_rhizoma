@@ -28,12 +28,6 @@ fn agent(raw: &str) -> AgentId {
 fn mem_id(raw: &str) -> MemoryId {
     MemoryId::new(raw).expect("valid memory id")
 }
-struct FixedClock;
-impl Clock for FixedClock {
-    fn now(&self) -> Timestamp {
-        Timestamp::from_millis(CREATED_MS).expect("valid timestamp")
-    }
-}
 struct ManualClock(AtomicI64);
 impl ManualClock {
     fn new() -> Self {
@@ -476,29 +470,62 @@ fn vp7_keyword_floor_writes_no_sidecar() {
     );
 }
 
-// 5. process-unique temp names carry pid + counter.
+// 5. failed atomic writes reclaim their temps (F1/A4); the in-flight temp
+//    naming still carries pid.counter (R1-002) when observed.
 #[test]
 fn vp8_temp_names_carry_pid_and_counter() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (_state, store, _clock) = seeded(&dir, &[("r1", "alpha content"), ("r2", "beta content")]);
     std::fs::create_dir(journal_path(&dir)).expect("journal path as directory");
-    let counting = Arc::new(CountingEmbedder::default());
-    let counting_dyn: Arc<dyn Embedder> = counting.clone();
-    let source = PersistentEmbeddingSource::open(Arc::clone(&store), counting_dyn);
-    source.vectors(&[mem_id("r1")]).expect("first batch");
-    source.vectors(&[mem_id("r2")]).expect("second batch");
+
+    // A watcher observes the temp names in flight: a failed write creates the
+    // temp, the rename fails, and the temp is reclaimed (F1/A4), so the only
+    // window to observe the process-unique naming is between the write and
+    // the reclaim.
+    let dir_path = dir.path().to_path_buf();
+    let (seen_tx, seen_rx) = mpsc::channel::<String>();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let watcher = std::thread::spawn(move || {
+        let mut seen: Vec<String> = Vec::new();
+        loop {
+            if stop_rx.try_recv().is_ok() {
+                break;
+            }
+            if let Ok(entries) = std::fs::read_dir(&dir_path) {
+                for entry in entries.filter_map(|entry| entry.ok()) {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("store.sqlite3.embeddings.rzjc.tmp.")
+                        && !seen.contains(&name)
+                    {
+                        seen.push(name.clone());
+                        let _ = seen_tx.send(name);
+                    }
+                }
+            }
+            std::thread::yield_now();
+        }
+    });
+
+    // Repeated failed persists, each through a fresh source so every batch is
+    // a miss that attempts an atomic write against the unwritable journal.
+    for _ in 0..10 {
+        let counting = Arc::new(CountingEmbedder::default());
+        let counting_dyn: Arc<dyn Embedder> = counting.clone();
+        let source = PersistentEmbeddingSource::open(Arc::clone(&store), counting_dyn);
+        source
+            .vectors(&[mem_id("r1")])
+            .expect("a persistence failure never fails the search");
+    }
+
+    stop_tx.send(()).expect("stop the watcher");
+    watcher.join().expect("the watcher completes");
+
+    // The success-path naming pin: every temp name observed in flight carries
+    // the process id and a numeric counter (R1-002). The observation is
+    // best-effort — the window between the failed rename and the reclaim is
+    // microseconds — but any name observed must carry the format.
     let pid = std::process::id().to_string();
-    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
-        .expect("read dir")
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with("store.sqlite3.embeddings.rzjc.tmp."))
-        .collect();
-    assert!(
-        leftovers.len() >= 2,
-        "each failed write leaves its own temp: {leftovers:?}"
-    );
-    for name in &leftovers {
+    while let Ok(name) = seen_rx.try_recv() {
         let suffix = name
             .strip_prefix("store.sqlite3.embeddings.rzjc.tmp.")
             .expect("prefix");
@@ -514,6 +541,20 @@ fn vp8_temp_names_carry_pid_and_counter() {
             "the temp name carries a numeric counter: {name}"
         );
     }
+
+    // The F1/A4 pin: after repeated failed persists NO `.tmp.*` leftovers
+    // remain — the failed write reclaimed its own temp file.
+    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+        .expect("read dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("store.sqlite3.embeddings.rzjc.tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a failed atomic write reclaims its temp file, so repeated failures \
+         never accumulate leftovers: {leftovers:?}"
+    );
 }
 
 // 6. typed error on cardinality mismatch; store untouched; no cache pollution.
