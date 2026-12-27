@@ -18,7 +18,9 @@ use rhizoma_observability::{RetrievalTrace, TraceStageName};
 use rhizoma_retrieval::SearchRequest;
 use serde_json::{Value, json};
 
-use crate::config::{GAIA_STATE_MISSING_REASON, GAIA_UNAVAILABLE_REASON, MAX_EXPLAIN_MAX_ITEMS};
+use crate::config::{
+    GAIA_STATE_MISSING_REASON, GAIA_UNAVAILABLE_REASON, MAX_EXPLAIN_MAX_ITEMS, MAX_TRACE_LIMIT,
+};
 use crate::error::ServerError;
 use crate::gaia::PREVIEW_NOTE;
 use crate::state::{AppState, display_title, is_active_record};
@@ -720,6 +722,12 @@ impl AppState {
     ///   `Purged`, and the viewer distinguishes `State::Superseded` (its
     ///   status bar counts it), so the closing version stays visible with its
     ///   own `invalid_at` window.
+    ///
+    /// The additive top-level `gaia` block (G7, spec S3) is a read-only
+    /// snapshot of the caretaker's own state (see `export_gaia_block`): the
+    /// block is present whenever the session carries a caretaker, and the
+    /// document validates with or without it. The export never fails on gaia
+    /// and never creates caretaker state.
     pub fn export_view(&self) -> Result<Value, ServerError> {
         let records = self.store().list(&RecordQuery::default())?;
         let mut nodes: Vec<Value> = records
@@ -782,11 +790,49 @@ impl AppState {
                 })
         });
         let edges = export_edges(&records, &nodes);
-        Ok(json!({
+        let mut document = json!({
             "schema": VIEW_SCHEMA_ID,
             "nodes": nodes,
             "edges": edges,
-        }))
+        });
+        document["gaia"] = self.export_gaia_block();
+        Ok(document)
+    }
+
+    /// The additive top-level `gaia` block of the export document (G7, spec
+    /// S3): the caretaker's read-only status fields (`last_run`, `counters`,
+    /// `audit`, `quarantine`, `cursor`, `footprint`) plus a bounded action
+    /// timeline from its trace (the "what it did" view), or the honest
+    /// unavailability when the session carries no caretaker or the caretaker
+    /// has never run. The block is built entirely from the read-only seam:
+    /// `status()` and `timeline()` create nothing, so the export never
+    /// creates caretaker state and never fails the export (a refused read
+    /// degrades to the honest unavailability naming the refusal).
+    fn export_gaia_block(&self) -> Value {
+        if !self.gaia_configured() {
+            return gaia_unavailable(GAIA_UNAVAILABLE_REASON);
+        }
+        if !self.gaia_state_exists() {
+            return gaia_unavailable(GAIA_STATE_MISSING_REASON);
+        }
+        match self.gaia_status() {
+            Ok(status) => {
+                let timeline = self.gaia_timeline(MAX_TRACE_LIMIT).unwrap_or(Value::Null);
+                let field = |name: &str| status.get(name).cloned().unwrap_or(Value::Null);
+                json!({
+                    "available": true,
+                    "note": EXPORT_GAIA_NOTE,
+                    "last_run": field("last_run"),
+                    "counters": field("counters"),
+                    "audit": field("audit"),
+                    "quarantine": field("quarantine"),
+                    "cursor": field("cursor"),
+                    "footprint": field("footprint"),
+                    "timeline": timeline,
+                })
+            }
+            Err(error) => gaia_unavailable(&error.to_string()),
+        }
     }
 
     // --- the Gaia read views (FASE 5, T3b) -----------------------------------
@@ -921,6 +967,14 @@ impl AppState {
 fn gaia_unavailable(reason: &str) -> Value {
     json!({ "available": false, "reason": reason })
 }
+
+/// The note the export's additive `gaia` block carries: the block is a
+/// read-only snapshot of the caretaker's own state (its status fields plus a
+/// bounded action timeline from the trace); the export never creates caretaker
+/// state and never mutates the store.
+const EXPORT_GAIA_NOTE: &str = "read-only gaia snapshot: the caretaker's status fields and a \
+bounded action timeline from its trace; the export never creates caretaker state and never \
+mutates the store";
 
 fn view_kind(kind: MemoryKind) -> &'static str {
     match kind {

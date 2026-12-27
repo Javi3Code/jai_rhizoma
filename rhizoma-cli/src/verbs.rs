@@ -347,22 +347,57 @@ fn require_store(invocation: &Invocation, command: &str) -> Result<StoreChoice, 
 }
 
 fn app_state(path: &Path) -> Result<Arc<AppState>, CliError> {
+    app_state_with_gaia(path, GaiaSettings::default())
+}
+
+/// Opens the shared server state over `path` with the resolved caretaker
+/// settings (the studio server's composition: the settings snapshot, the
+/// usage ledger and the gaia keys of the settings chain).
+fn app_state_with_gaia(path: &Path, gaia: GaiaSettings) -> Result<Arc<AppState>, CliError> {
     let settings = settings_snapshot(&cwd())?;
     let usage_ledger = usage_ledger_settings()?;
     let config = ServerConfig::new(path)
         .with_settings(settings)
+        .with_gaia(gaia)
         .with_usage_ledger(usage_ledger);
     AppState::open(&config).map_err(runtime)
 }
 
 fn require_existing_store(path: &Path) -> Result<Arc<AppState>, CliError> {
+    require_existing_store_with_gaia(path, GaiaSettings::default())
+}
+
+fn require_existing_store_with_gaia(
+    path: &Path,
+    gaia: GaiaSettings,
+) -> Result<Arc<AppState>, CliError> {
     if !path.is_file() {
         return Err(CliError::runtime(format!(
             "store not found at {}: run `rhiz remember` or `rhiz migrate` to create it",
             path.display()
         )));
     }
-    app_state(path)
+    app_state_with_gaia(path, gaia)
+}
+
+/// The Gaia settings the export carries, resolved the same way the studio
+/// server resolves them (`cmd_studio`): the `gaia*` keys of the settings
+/// document chain, then the documented default state directory when the
+/// session is configured. So `rhiz export-view --store` carries the additive
+/// gaia block when gaia is configured, and the honest unavailability when it
+/// is not; the export itself stays read-only (the block never creates the
+/// state directory it reads).
+fn export_gaia_settings() -> Result<GaiaSettings, CliError> {
+    let document = settings_document(None)?;
+    let gaia = GaiaSettings::from_document(&document).map_err(runtime)?;
+    if !gaia.is_configured() {
+        return Ok(GaiaSettings::default());
+    }
+    let state_dir = match &gaia.state_dir {
+        Some(dir) => expand_tilde(&dir.display().to_string()),
+        None => expand_tilde(DEFAULT_GAIA_STATE_DIR),
+    };
+    Ok(gaia.with_state_dir(state_dir))
 }
 
 fn local_agent() -> Result<AgentId, CliError> {
@@ -2585,7 +2620,8 @@ fn cmd_export_view(invocation: &Invocation) -> Result<Outcome, CliError> {
         })
     } else {
         let store = require_store(invocation, "export-view")?;
-        let state = require_existing_store(&store.path)?;
+        let gaia = export_gaia_settings()?;
+        let state = require_existing_store_with_gaia(&store.path, gaia)?;
         store_reported = Some(store.path.display().to_string());
         state.export_view().map_err(runtime)?
     };
