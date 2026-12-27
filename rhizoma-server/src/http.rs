@@ -96,6 +96,12 @@ impl Server {
             while !accept_inner.stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // accept() on a non-blocking listener hands the new socket the
+                        // listener's O_NONBLOCK flag on macOS/BSD; restore blocking mode so
+                        // the SO_RCVTIMEO read/write timeouts set in handle_connection are
+                        // honored instead of returning a spurious EAGAIN before the request
+                        // bytes arrive.
+                        let _ = stream.set_nonblocking(false);
                         if accept_inner.active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                             let body = json!({
                                 "error": "server is busy: too many concurrent connections"
