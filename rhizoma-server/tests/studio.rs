@@ -1184,6 +1184,120 @@ fn export_view_emits_canonical_schema_and_v1_alias_matches_the_audited_route() {
     assert!(note.contains("no audited /api/* route is removed"));
 }
 
+/// The export memo pin (T5, S1/S2): repeated exports with no write are O(1)
+/// memo hits — byte-identical to the fresh computation and without a
+/// recompute — and any store write invalidates the memo so the next export
+/// recomputes and still carries the frozen document shape (schema id, top
+/// level keys, node keys, canonical order).
+#[test]
+fn export_view_memoizes_by_the_write_counter_with_byte_identical_hits() {
+    let harness = Harness::read_only();
+    harness.seed(&episodic(
+        "rec-a",
+        "deployment runbook",
+        AGENT,
+        Scope::Global,
+        CREATED_MS,
+    ));
+
+    // The first export is a miss: the full computation runs once.
+    let first = harness.get("/api/export/view");
+    assert_eq!(first.status, 200);
+    let metrics = harness.get("/api/metrics").json();
+    assert_eq!(
+        metrics["counts"]["export_view_cache_misses_total"], 1,
+        "the first export computes the document"
+    );
+    assert_eq!(
+        metrics["counts"]["export_view_cache_hits_total"]
+            .as_u64()
+            .unwrap_or(0),
+        0,
+        "a counter that never fired is absent from the bounded registry"
+    );
+
+    // Repeated exports with no write: O(1) hits, byte-identical bodies and
+    // no recompute (the miss counter stays at 1).
+    for hits in 1..=3 {
+        let again = harness.get("/api/export/view");
+        assert_eq!(again.status, 200);
+        assert_eq!(
+            again.body, first.body,
+            "a memo hit is byte-identical to the fresh computation"
+        );
+        let metrics = harness.get("/api/metrics").json();
+        assert_eq!(
+            metrics["counts"]["export_view_cache_hits_total"], hits,
+            "hit {hits} is served from the memo"
+        );
+        assert_eq!(
+            metrics["counts"]["export_view_cache_misses_total"], 1,
+            "a hit never recomputes"
+        );
+    }
+
+    // A write invalidates the memo: the next export recomputes (a miss) and
+    // still carries the frozen document shape with the new record.
+    harness.seed(&episodic(
+        "rec-b",
+        "rollback checklist",
+        AGENT,
+        Scope::Global,
+        CREATED_MS + 1_000,
+    ));
+    let after_write = harness.get("/api/export/view");
+    assert_eq!(after_write.status, 200);
+    let document = after_write.json();
+    assert_eq!(
+        document["schema"], "rhizoma-view/1",
+        "the export schema id is a pin"
+    );
+    let object = document.as_object().expect("document object");
+    for key in ["schema", "nodes", "edges", "gaia"] {
+        assert!(
+            object.contains_key(key),
+            "the frozen top-level key '{key}' survives the recompute"
+        );
+    }
+    let nodes = document["nodes"].as_array().expect("nodes");
+    let ids: Vec<&str> = nodes
+        .iter()
+        .map(|node| node["id"].as_str().expect("node id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["rec-a", "rec-b"],
+        "the recompute carries the new record in canonical order"
+    );
+    for node in nodes {
+        for key in [
+            "id",
+            "kind",
+            "layer",
+            "state",
+            "title",
+            "content",
+            "salience",
+            "valence",
+            "confidence",
+            "valid_from",
+            "created",
+            "tags",
+        ] {
+            assert!(
+                node.get(key).is_some(),
+                "the frozen node key '{key}' survives the recompute"
+            );
+        }
+    }
+    let metrics = harness.get("/api/metrics").json();
+    assert_eq!(
+        metrics["counts"]["export_view_cache_misses_total"], 2,
+        "the write forced a recompute"
+    );
+    assert_eq!(metrics["counts"]["export_view_cache_hits_total"], 3);
+}
+
 #[test]
 fn studio_views_over_an_empty_store_remain_honest() {
     let harness = Harness::read_only();

@@ -9,8 +9,10 @@
 //! honest `available: false` payload naming the reason when the session has no
 //! caretaker or the caretaker has never run (a read view never creates state).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 
 use rhizoma_context::ContextItem;
 use rhizoma_domain::{MemoryKind, MemoryRecord, MemoryStatus, RecordQuery, Scope};
@@ -187,6 +189,35 @@ fn episode_summary(record: &MemoryRecord) -> Value {
 fn internal(error: impl std::fmt::Display) -> ServerError {
     ServerError::Internal(error.to_string())
 }
+
+/// The export memo (T5, S1/S2): the last produced `rhizoma-view/1` document
+/// plus the exact inputs it was produced under — the store write counter
+/// (the O(1) invalidation signal, ADR-007) and the gaia block. The gaia
+/// block belongs in the key because the caretaker's state is its own durable
+/// state: a review, expire or provision changes the block with the store
+/// counter untouched, and a counter-only key would serve a stale block.
+/// A repeated export with the same key returns the cached document —
+/// byte-identical to the fresh computation, without the store scan, the node
+/// build and the sort — and any store write (counter bump) or block change
+/// misses and recomputes.
+struct ExportMemo {
+    key: (u64, Value),
+    document: Value,
+}
+
+/// The process-wide export memo registry: one memo per store path (the
+/// composition root composes one state per store, the same assumption the
+/// sidecar stats registry makes). The memo holds the produced document — the
+/// same derived, disposable bytes the route already serves, never a second
+/// source of truth — and never the store rows themselves.
+static EXPORT_MEMO_REGISTRY: LazyLock<Mutex<HashMap<PathBuf, ExportMemo>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The bounded metrics counters the export memo reports (additive, FASE 8
+/// registry): a hit returns the memoized document in O(1); a miss runs the
+/// full store scan, node build and sort.
+const EXPORT_CACHE_HITS_METRIC: &str = "export_view_cache_hits_total";
+const EXPORT_CACHE_MISSES_METRIC: &str = "export_view_cache_misses_total";
 
 impl AppState {
     /// The bounded episode list: summary rows without stored content, ordered
@@ -755,7 +786,60 @@ impl AppState {
     /// block is present whenever the session carries a caretaker, and the
     /// document validates with or without it. The export never fails on gaia
     /// and never creates caretaker state.
+    ///
+    /// Memoization (T5, S1/S2): the produced document is memoized keyed on
+    /// the store write counter plus the gaia block (see [`ExportMemo`]), so
+    /// a repeated export with no write and no caretaker-state change is an
+    /// O(1) hit returning the cached document — byte-identical to the fresh
+    /// computation — and any store write invalidates it. The hit/miss counts
+    /// surface as the additive `export_view_cache_hits_total` /
+    /// `export_view_cache_misses_total` metrics counters.
     pub fn export_view(&self) -> Result<Value, ServerError> {
+        // The memo key: the O(1) write counter plus the gaia block, the only
+        // inputs that can change the document. The block is computed once
+        // per call and reused on a miss, so a hit never pays it twice.
+        let gaia = self.export_gaia_block();
+        let write_counter = self.store().content_fingerprint().value();
+        let store_path = self.store().path().to_path_buf();
+        let key = (write_counter, gaia.clone());
+
+        // The hit path: the cached document, byte-identical to the fresh
+        // computation, returned without the store scan, the node build and
+        // the sort. The registry lock is never held across the computation.
+        if let Some(document) = {
+            let registry = EXPORT_MEMO_REGISTRY
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            registry
+                .get(&store_path)
+                .filter(|memo| memo.key == key)
+                .map(|memo| memo.document.clone())
+        } {
+            self.metrics().increment(EXPORT_CACHE_HITS_METRIC, 1);
+            return Ok(document);
+        }
+
+        let document = self.export_view_document(gaia)?;
+        {
+            let mut registry = EXPORT_MEMO_REGISTRY
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            registry.insert(
+                store_path,
+                ExportMemo {
+                    key,
+                    document: document.clone(),
+                },
+            );
+        }
+        self.metrics().increment(EXPORT_CACHE_MISSES_METRIC, 1);
+        Ok(document)
+    }
+
+    /// The full document computation behind the memo (T5): the store scan,
+    /// the node build, the canonical sort and the edges, with the already
+    /// computed gaia block attached. Only a memo miss runs it.
+    fn export_view_document(&self, gaia: Value) -> Result<Value, ServerError> {
         let records = self.store().list(&RecordQuery::default())?;
         let mut nodes: Vec<Value> = records
             .iter()
@@ -822,7 +906,7 @@ impl AppState {
             "nodes": nodes,
             "edges": edges,
         });
-        document["gaia"] = self.export_gaia_block();
+        document["gaia"] = gaia;
         Ok(document)
     }
 
