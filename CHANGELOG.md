@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [2.2.0](#220---2026-12-27) | 2026-12-27 | The embedding-sidecar and Gaia-visibility release: the persisted ADR-007 embedding sidecar makes repeated identical semantic searches ~16x faster warm (own-scenario measurement), the GPUI viewer gains a Gaia panel with real-time layouts, and the usage-telemetry, MCP and installer waves close their advisory findings |
 | [2.1.0](#210---2026-12-25) | 2026-12-25 | The headless store bridge for `rhiz export-view` (`--store` reads the LocalStore's rows read-only through the additive `export_store_rows()` seam), the usage-telemetry wave — the opt-in durable usage ledger, `rhiz usage`, the product-health panel and the settings-gated semantic-provider composition on the read path — plus the bridge hardening (bounded connect/read timeouts, a 64 MiB body cap, `--url` with `--fixture` a usage error) |
 | [2.0.0](#200---unreleased) | — | The Rust migration (FASE 0–9): a 19-crate Cargo workspace with the canonical SQLite store, hybrid retrieval, multi-agent isolation, CRDT-ready sync, local inference, a Wasmtime sandbox, Studio and observability; G10 executed 2026-12-25 under owner decision — the Python transition state removed from repo and host, reversible via the retained backup |
 | [0.9.0](#090---2026-12-24) | 2026-12-24 | The package-architecture wave: `src/` becomes the `rhizoma` package with faithful re-export shims and a lazy facade, plus the comment-quality pass, the loopback-security note and the preset capability switches |
@@ -162,6 +163,108 @@ repository and the host, reversible via the retained backup.
   implemented (see Added); G10 was executed 2026-12-25 under owner decision — the Python
   transition state was removed from the repository and the host, reversible via the retained
   backup.
+
+---
+
+## [2.2.0] - 2026-12-27
+
+The embedding-sidecar and Gaia-visibility release: the persisted ADR-007 embedding sidecar
+makes repeated identical semantic searches ~16x faster warm (own-scenario measurement), the
+GPUI viewer gains a Gaia panel with real-time layouts and reliable search, and the
+usage-telemetry, MCP and installer waves close their advisory findings.
+
+> **Highlight** — the ADR-007 embedding sidecar is wired into the live search path: a
+> repeated identical semantic search serves cached corpus vectors with zero embedding
+> computation — measured ~16x faster warm on an own scenario (single runs, labelled).
+
+### Added
+
+- **ADR-007 embedding sidecar in the live search path** — repeated identical semantic
+  searches serve cached corpus vectors with zero embedding computation; a corrupt or
+  missing sidecar degrades to recompute.
+- **Gaia block in the `rhizoma-view/1` export** — an additive `gaia` key carries the
+  caretaker status report and a bounded 200-action timeline; unconfigured state degrades
+  to `available: false` with a reason, and the CLI export resolves Gaia settings.
+- **Gaia panel in the GPUI viewer** — a rail section with a per-run grouped action
+  timeline, counters, audit and quarantine, and an honest unconfigured state; the parser
+  accepts both real export shapes.
+- **Usage-ledger mining and maintenance** — `rhiz usage queries` mines queries from the
+  ledger, `prune` tombstones by test/query/date, `compact` writes per-day aggregation
+  archives and `paths` reads out the resolved ledger.
+- **Ledger rotation and test telemetry** — the ledger rotates at 1 MiB into dated
+  siblings without losing records; `NAN_TELEMETRY_MODE`/`NAN_TELEMETRY_SAMPLE` tag and
+  sample test telemetry.
+- **Telemetry view in the GPUI dashboard** — an embeddable view computing the
+  telemetry-review aggregates (empty and degraded rates, p95, per-day series) with the
+  decision-gate verdict, mounted via `--ledger`.
+- **MCP semantic-provider composition** — the MCP server composes the configured
+  embed/rerank providers from settings instead of degrading every search to lexical-only.
+- **The installer ships `rhizoma-mcp`** — built and installed alongside `rhiz`/`jai-ctx`
+  through the existing atomic pipeline, ending the manual-copy practice behind the
+  stale-signature crash.
+- **Real graph data in the export** — `export_view` emits real edges from record
+  relations, layers from the kind taxonomy, valence from metadata and flagged/superseded
+  state, additive within `rhizoma-view/1`.
+- **Viewer layout foundations** — the swimlane anchor derives from the corpus minimum
+  date, loopback hosts parse strictly, and a bounded deterministic layout cache keeps
+  positions byte-identical.
+
+### Changed
+
+- **MCP child-bridge hardening** — the child environment is allowlisted (Rhizoma family
+  plus system basics) so ambient secrets never reach it; a settings value wins over an
+  inherited env var; a missing `rhizoma-mcp` binary degrades gracefully.
+- **Sidecar hardening** — embedding runs outside the state lock behind a single-flight
+  gate; journal-only frames survive reopen; observable counters surface persistence
+  degradation; failed writes reclaim their temp file.
+- **CLI transport split** — the transport moves into a library with thin `rhiz`/`jai-ctx`
+  wrappers; bin names, argv handling, exit codes and the JSON stdout contract are
+  unchanged.
+
+### Fixed
+
+- **Owner-reported viewer defects** — the time axis renders the real domain instead of
+  1970; search is deterministic with a match count; swimlanes place nodes by real time;
+  edge-less stores cluster by kind/layer/day; the inspector is readable.
+- **Import timestamps** — naive UTC instants from the Engram source parse deterministically
+  instead of degrading to epoch 0, and an additive idempotent `repair_record_timestamps`
+  repairs epoch-0 records in one transaction.
+- **Tilde `localStorePath`** — tilde expands at the settings resolution point, so a bare
+  `rhizoma-mcp` launch no longer opens a literal `~/...` store, and a tilde path is
+  refused when home is unknown.
+- **Usage-ledger and redaction advisories** — rotation-aware rewrite with epoch re-emit
+  and per-event sampling; conservative secret redaction before truncation; tombstone audit
+  lines; split retention semantics; a payload redactor that keeps emitted JSON valid.
+- **Usage verb honors the host ledger opt-in** — host settings and environment heads
+  enable the ledger, not just the per-invocation `--enabled` flag.
+- **Installer advisories** — under `--no-build` a missing `rhizoma-mcp` skips with a
+  warning instead of failing, the PATH claim is emitted only when verified, the version
+  falls back loudly, and `--uninstall` restore is atomic.
+
+### Docs
+
+- **rustdoc warnings resolved** — `cargo doc` emits zero warnings in the workspace and
+  gpui-memory-view.
+- **Tombstone exclusion disclosed** — the usage verb help and ledger disclosure state that
+  aggregates exclude tombstoned/stripped records.
+
+### Tests
+
+- **Independent-verifier probes for the sidecar** — zero embed calls on repeated identical
+  search, journal survival across reopen, single-flight under a blocked slow embed, temp
+  reclaim under two failure modes, removal durability and mid-batch invalid-vector
+  persistence.
+- **Wave pins from independent verification** — S5 threading/mining probes, T8
+  redaction/audit/retention probes, the MCP capability and cache pins, the sanctioned
+  mined-query ledger contract, and a deterministic same-second rotation probe.
+
+### Benchmarks
+
+- **Sidecar warm-latency measurement** — real loopback 0.6B over 120 records: cold
+  58.2/60.8 ms vs warm 3.48–3.73 ms (~16x); a fake provider proves zero new embed calls
+  on warm searches. Own scenario, single runs, labelled.
+- **Viewer performance observed** — the real 935-node export and a 10k synthetic stay far
+  under a 60fps frame.
 
 ---
 
