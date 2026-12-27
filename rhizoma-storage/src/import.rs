@@ -20,12 +20,18 @@
 //! No source file is ever opened for writing: every SQLite source is opened
 //! with `mode=ro` and `PRAGMA query_only = ON`, and every other source is read
 //! through `std::fs::read`.
+//!
+//! The module also carries the additive repair path
+//! ([`repair_record_timestamps`]): it backfills records whose canonical row
+//! still carries the epoch-0 import fingerprint from the same read-only
+//! sources, without ever overwriting a non-zero timestamp.
 
 mod dedup;
 mod hash;
 mod iso8601;
 mod journal;
 mod pipeline;
+mod repair;
 mod report;
 mod source;
 mod transform;
@@ -35,6 +41,7 @@ pub use pipeline::{
     ImportConfig, MigrationPlan, PlanSource, import, plan_import, resume_import,
     stored_import_report,
 };
+pub use repair::{RepairAction, RepairDetail, RepairReport, repair_record_timestamps};
 pub use report::{
     Counts, ImportError, ImportReport, RejectedRow, SourceKind, SourceReport, VerifySummary,
 };
