@@ -173,7 +173,13 @@ The `live` feature adds the demo's `--url` loader against `GET /api/export/view`
 
 ## 11. Known gaps (honest list)
 
-- **Sync**: R3-003 (no compaction delta for lagging peers) remains open.
+- **Sync**: a delta cannot restore operations already pruned on the sender (R3-003).
+  Before **each** checkpoint or compaction, synchronize every peer or preserve the
+  required `export_authored_json` files from each author in trusted local storage.
+  Replay retained files in counter order with `import_oplog_json_from` and an
+  independently authenticated author. An empty export is a no-op, not evidence
+  of convergence. Without retained history, a local checkpoint restores only the
+  same replica; it is not a peer snapshot-transfer protocol.
   Remote batches stage a copy of the state and retained log, then commit rows and conflict
   projections in one SQLite transaction before publishing the copy (R1-003 / R3-002).
   This costs memory proportional to replica size. The global admission limit is 1,024 entries

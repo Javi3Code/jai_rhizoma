@@ -323,3 +323,39 @@ fn host_identity_is_required_for_every_entry_even_on_redelivery() {
     assert!(receiver.import_oplog_json_from(b.actor(), &only_a).is_err());
     assert_eq!(receiver.store().unwrap().oplog_entries().unwrap().len(), 1);
 }
+
+#[test]
+fn lagging_peer_needs_retained_author_history_after_compaction() {
+    let root = tempdir().unwrap();
+    let mut origin = Replica::open(agent("origin"), store(root.path(), "origin.db")).unwrap();
+    origin
+        .create_record(record("rec-1", "base"), ts(1_000))
+        .unwrap();
+    let history = origin.export_authored_json().unwrap();
+    origin.compact_store().unwrap();
+    drop(origin);
+    let origin = Replica::open(agent("origin"), store(root.path(), "origin.db")).unwrap();
+    let mut peer = Replica::open(agent("peer"), store(root.path(), "peer.db")).unwrap();
+    let empty = origin.export_authored_json().unwrap();
+    let before = peer.state().clone();
+    let report = peer.import_oplog_json_from(origin.actor(), &empty).unwrap();
+    assert_eq!((report.applied, report.duplicates), (0, 0));
+    assert_eq!(peer.state(), &before);
+    assert_eq!(peer.store().unwrap().oplog_len().unwrap(), 0);
+    assert_ne!(peer.state(), origin.state());
+
+    let applied = peer
+        .import_oplog_json_from(origin.actor(), &history)
+        .unwrap();
+    assert!(applied.applied > 0);
+    assert_eq!(applied.duplicates, 0);
+    assert_eq!(peer.state(), origin.state());
+    drop(peer);
+    let mut reopened = Replica::open(agent("peer"), store(root.path(), "peer.db")).unwrap();
+    assert_eq!(reopened.state(), origin.state());
+    let replay = reopened
+        .import_oplog_json_from(origin.actor(), &history)
+        .unwrap();
+    assert_eq!((replay.applied, replay.duplicates), (0, applied.applied));
+    assert_eq!(reopened.state(), origin.state());
+}
