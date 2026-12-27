@@ -951,6 +951,15 @@ fn encode_line(value: &serde_json::Value) -> LedgerResult<String> {
 struct LedgerState {
     epochs: Vec<EpochMeta>,
     records: Vec<LedgerRecord>,
+    /// The maintained per-epoch aggregates (T4, S1/S2): counts by kind and
+    /// outcome, kept byte-identical to [`build_aggregates`] over the same
+    /// epochs and records. [`UsageLedger::aggregates`] returns this state
+    /// instead of rebuilding from every record on each call. Only
+    /// [`UsageLedger::open_epoch_locked`] and [`UsageLedger::record_locked`]
+    /// change the aggregate inputs: prune and tombstone flip `pruned` and
+    /// strip payloads but never change a record's kind, outcome or epoch,
+    /// and rotation never touches the in-memory record set.
+    aggregates: Vec<EpochAggregate>,
     next_epoch: u64,
     next_seq: u64,
     /// Seq of the first record written after the last successful rotation;
@@ -1000,6 +1009,10 @@ impl UsageLedger {
                 state.epochs = snapshot.epochs;
                 state.records = snapshot.records;
                 state.tombstone_audits = snapshot.tombstone_audits;
+                // The maintained aggregates (T4) start from the same one-time
+                // build the reader already ran: construction is O(n) either
+                // way, and every later record is O(1) maintenance.
+                state.aggregates = build_aggregates(&state.epochs, &state.records);
             }
         }
         Ok(Self {
@@ -1060,6 +1073,18 @@ impl UsageLedger {
         self.append_line(state, &epoch_line_json(&meta))?;
         state.next_epoch = epoch + 1;
         state.epochs.push(meta);
+        // The maintained aggregates (T4) gain the new epoch as an empty
+        // entry: an epoch with zero records still reads as a zero aggregate,
+        // exactly as build_aggregates would produce it.
+        state.aggregates.push(EpochAggregate {
+            epoch,
+            run_id: run_id.to_owned(),
+            version: version.to_owned(),
+            started_at_ms,
+            counts_by_kind: BTreeMap::new(),
+            counts_by_outcome: BTreeMap::new(),
+            total: 0,
+        });
         Ok(epoch)
     }
 
@@ -1143,6 +1168,20 @@ impl UsageLedger {
         self.append_line(state, &record_line_json(&record))?;
         state.next_seq = seq + 1;
         state.records.push(record);
+        // Incremental aggregate maintenance (T4): the record belongs to the
+        // last-opened epoch, so the maintained aggregate for that epoch gains
+        // one count per kind and outcome — byte-identical to what
+        // build_aggregates computes over the same records.
+        debug_assert_eq!(
+            state.aggregates.last().map(|aggregate| aggregate.epoch),
+            Some(epoch.epoch),
+            "the maintained aggregates stay parallel to the open epochs"
+        );
+        if let Some(aggregate) = state.aggregates.last_mut() {
+            *aggregate.counts_by_kind.entry(kind).or_insert(0) += 1;
+            *aggregate.counts_by_outcome.entry(outcome).or_insert(0) += 1;
+            aggregate.total += 1;
+        }
         Ok(seq)
     }
 
@@ -1180,10 +1219,13 @@ impl UsageLedger {
     }
 
     /// Per-epoch aggregates: counts by kind and outcome. Always available,
-    /// including for epochs with zero records.
+    /// including for epochs with zero records. O(1) in the record count
+    /// (T4, S1/S2): the counters are maintained incrementally by
+    /// `open_epoch_locked` and `record_locked`, so this returns the
+    /// maintained state instead of rebuilding from every record on each
+    /// call — byte-identical to [`aggregates_over`] over the same records.
     pub fn aggregates(&self) -> Vec<EpochAggregate> {
-        let state = self.lock();
-        build_aggregates(&state.epochs, &state.records)
+        self.lock().aggregates.clone()
     }
 
     /// Retention pruning: removes the raw payload field of every record with
@@ -1206,6 +1248,10 @@ impl UsageLedger {
         }
         self.rewrite_file(&candidate)?;
         state.records = candidate.records;
+        // The maintained aggregates (T4) need no invalidation here: pruning
+        // flips `pruned` and strips payloads but never changes a record's
+        // kind, outcome or epoch, so the counters stay byte-identical to a
+        // fresh build over the same records.
         Ok(PruneReport {
             pruned,
             records: state.records.len() as u64,
@@ -1254,6 +1300,8 @@ impl UsageLedger {
         }
         state.records = candidate.records;
         state.tombstone_audits = candidate.tombstone_audits;
+        // The maintained aggregates (T4) need no invalidation here: a
+        // tombstone flip never changes a record's kind, outcome or epoch.
         Ok(TombstoneReport {
             tombstoned,
             records: state.records.len() as u64,
@@ -1308,6 +1356,8 @@ impl UsageLedger {
         }
         state.records = candidate.records;
         state.tombstone_audits = candidate.tombstone_audits;
+        // The maintained aggregates (T4) need no invalidation here: neither
+        // the strip nor the flip changes a record's kind, outcome or epoch.
         Ok(PruneTombstoneReport {
             pruned,
             tombstoned,
@@ -1629,5 +1679,43 @@ mod tests {
             "the open epoch header was re-emitted: {text}"
         );
         // The ScratchDir guard removes the directory on drop, on every path.
+    }
+
+    /// T4 (S1/S2): the maintained aggregates stay byte-identical to a fresh
+    /// `build_aggregates` over the same epochs and records — the internal
+    /// invariant behind the O(1) [`UsageLedger::aggregates`]. The public
+    /// parity pin (against `aggregates_over`) lives in
+    /// `tests/big_o_pins.rs`.
+    #[test]
+    fn the_maintained_aggregates_stay_identical_to_a_fresh_build() {
+        let dir = ScratchDir(std::env::temp_dir().join(format!(
+            "rhizoma-ledger-aggregates-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("the clock is after the epoch")
+                .as_nanos()
+        )));
+        fs::create_dir_all(&dir.0).expect("the scratch directory must be creatable");
+        let path = dir.0.join("ledger.jsonl");
+        let ledger = UsageLedger::new(LedgerConfig::new(&path).with_enabled(true))
+            .expect("an enabled ledger with a path must construct");
+        ledger.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+        ledger
+            .record(RecordKind::Query, RecordOutcome::Ok, "q1", None)
+            .unwrap();
+        ledger
+            .record(RecordKind::Ingest, RecordOutcome::Error, "i1", None)
+            .unwrap();
+        ledger.open_epoch("run-b", "1.1.0", 2_000).unwrap();
+        ledger
+            .record(RecordKind::System, RecordOutcome::Abstain, "s1", None)
+            .unwrap();
+        let state = ledger.lock();
+        assert_eq!(
+            state.aggregates,
+            build_aggregates(&state.epochs, &state.records),
+            "the maintained aggregates must stay byte-identical to a fresh build"
+        );
     }
 }
