@@ -14,7 +14,7 @@ fn store(dir: &std::path::Path, name: &str) -> CanonicalStore {
 
 fn write_export(dir: &std::path::Path, name: &str, replica: &Replica) -> PathBuf {
     let path = dir.join(name);
-    let payload = replica.export_oplog_json().expect("export op log");
+    let payload = replica.export_authored_json().expect("export op log");
     fs::write(&path, payload).expect("write exported op log");
     path
 }
@@ -46,7 +46,9 @@ fn two_replicas_exchange_op_logs_over_files_and_converge_with_conflict_records()
     assert!(a1.is_file());
 
     // B applies A's round-1 export, then both write concurrently.
-    let report = b.import_oplog_json(&read_export(&a1)).unwrap();
+    let report = b
+        .import_oplog_json_from(a.actor(), &read_export(&a1))
+        .unwrap();
     assert!(report.duplicates == 0 && report.applied > 0);
     assert!(b.materialize(&id("rec-1")).unwrap().is_some());
 
@@ -72,8 +74,12 @@ fn two_replicas_exchange_op_logs_over_files_and_converge_with_conflict_records()
     let a2 = write_export(&mail, "a-round2.json", &a);
     let b1 = write_export(&mail, "b-round1.json", &b);
 
-    let a_import = a.import_oplog_json(&read_export(&b1)).unwrap();
-    let b_import = b.import_oplog_json(&read_export(&a2)).unwrap();
+    let a_import = a
+        .import_oplog_json_from(b.actor(), &read_export(&b1))
+        .unwrap();
+    let b_import = b
+        .import_oplog_json_from(a.actor(), &read_export(&a2))
+        .unwrap();
     assert!(a_import.applied > 0);
     assert!(b_import.applied > 0);
 
@@ -173,12 +179,16 @@ fn full_op_log_files_enable_a_third_replica_to_catch_up_without_loss() {
     .unwrap();
     let a_file = write_export(&mail, "a.json", &a);
     let b_file = write_export(&mail, "b.json", &b);
-    a.import_oplog_json(&read_export(&b_file)).unwrap();
-    b.import_oplog_json(&read_export(&a_file)).unwrap();
+    a.import_oplog_json_from(b.actor(), &read_export(&b_file))
+        .unwrap();
+    b.import_oplog_json_from(a.actor(), &read_export(&a_file))
+        .unwrap();
 
     let mut c = Replica::new(agent("agent:c"));
-    c.import_oplog_json(&read_export(&a_file)).unwrap();
-    c.import_oplog_json(&read_export(&b_file)).unwrap();
+    c.import_oplog_json_from(a.actor(), &read_export(&a_file))
+        .unwrap();
+    c.import_oplog_json_from(b.actor(), &read_export(&b_file))
+        .unwrap();
     assert_eq!(
         c.state(),
         a.state(),
@@ -256,4 +266,60 @@ fn pending_limit_is_global_but_does_not_block_duplicates_or_gap_closure() {
     assert_eq!(receiver.apply_remote(&pending[..1]).unwrap().duplicates, 1);
     assert_eq!(receiver.apply_remote(&[first, extra]).unwrap().applied, 2);
     assert_eq!(receiver.state().version.get(origin.actor()), 1025);
+}
+
+#[test]
+fn host_identity_is_required_for_every_entry_even_on_redelivery() {
+    let root = tempdir().unwrap();
+    let mut receiver = Replica::open(agent("receiver"), store(root.path(), "db")).unwrap();
+    let mut a = Replica::new(agent("a"));
+    let mut b = Replica::new(agent("b"));
+    a.create_record(record("one", "one"), ts(1)).unwrap();
+    b.create_record(record("two", "two"), ts(2)).unwrap();
+    let only_a = a.export_oplog_json().unwrap();
+    a.apply_remote(b.oplog().entries()).unwrap();
+    let mixed = a.export_oplog_json().unwrap();
+    let before = receiver.state().clone();
+    for (actor, raw) in [(b.actor(), &only_a), (a.actor(), &mixed)] {
+        let error = receiver.import_oplog_json_from(actor, raw).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid op log: operation actor differs from authenticated sender"
+        );
+        assert_eq!(receiver.state(), &before);
+        assert!(receiver.oplog().entries().is_empty());
+        assert!(
+            receiver
+                .store()
+                .unwrap()
+                .oplog_entries()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            receiver
+                .store()
+                .unwrap()
+                .conflicts(None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(a.export_authored_json().unwrap(), only_a);
+    assert_eq!(
+        receiver
+            .import_oplog_json_from(a.actor(), &only_a)
+            .unwrap()
+            .applied,
+        1
+    );
+    assert_eq!(
+        receiver
+            .import_oplog_json_from(a.actor(), &only_a)
+            .unwrap()
+            .duplicates,
+        1
+    );
+    assert!(receiver.import_oplog_json_from(b.actor(), &only_a).is_err());
+    assert_eq!(receiver.store().unwrap().oplog_entries().unwrap().len(), 1);
 }

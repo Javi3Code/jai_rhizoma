@@ -126,8 +126,11 @@ peer seniority discards the losing concurrent value — the constraint "conflict
 it out) and Automerge 0.6.0 (MSRV/dependency cost). Concurrent writes produce a conflict record
 carrying both versions; nothing is silently lost. Merge is commutative, associative and
 idempotent (property tests); three-replica convergence holds under every apply order.
-Honest limit: identity is host-asserted; the file-import path believes what the file declares
-(advisory R1-004, `[pending]`).
+For file exchange use `export_authored_json` and `import_oplog_json_from`: the trusted local
+host supplies an independently authenticated actor. A mismatch anywhere rejects the whole file,
+even for duplicate operations. Do not infer identity from the file or its name. This is not a
+signature or a record ownership check. `import_oplog_json` and `apply_remote` are low-level
+trusted snapshot/merge APIs; they do not authenticate input (R1-004).
 
 ## 8. Multi-agent isolation and the admin gate
 
@@ -170,7 +173,7 @@ The `live` feature adds the demo's `--url` loader against `GET /api/export/view`
 
 ## 11. Known gaps (honest list)
 
-- **Sync**: R1-004 (file-import identity) and R3-003 (no compaction delta for lagging peers) remain open.
+- **Sync**: R3-003 (no compaction delta for lagging peers) remains open.
   Remote batches stage a copy of the state and retained log, then commit rows and conflict
   projections in one SQLite transaction before publishing the copy (R1-003 / R3-002).
   This costs memory proportional to replica size. The global admission limit is 1,024 entries

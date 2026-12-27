@@ -167,8 +167,8 @@ pub fn run_workload(workload: &Workload) -> SyncResult<MeasurementReport> {
     for _ in 0..reps {
         let mut ra = Replica::new(agent("agent:a"));
         let mut rb = Replica::new(agent("agent:b"));
-        ra.import_oplog_json(&base_export)?;
-        rb.import_oplog_json(&base_export)?;
+        ra.import_oplog_json_from(origin.actor(), &base_export)?;
+        rb.import_oplog_json_from(origin.actor(), &base_export)?;
 
         for k in 0..m {
             let index = k % n;
@@ -227,17 +227,17 @@ pub fn run_workload(workload: &Workload) -> SyncResult<MeasurementReport> {
         let delta_a = ra.export_delta_json(&rb.state().version)?;
         delta_bytes = delta_a.len();
         let started = Instant::now();
-        rb.import_oplog_json(&delta_a)?;
+        rb.import_oplog_json_from(ra.actor(), &delta_a)?;
         samples_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
 
         let delta_b = rb.export_delta_json(&ra.state().version)?;
-        ra.import_oplog_json(&delta_b)?;
+        ra.import_oplog_json_from(rb.actor(), &delta_b)?;
 
         if ra.state() != rb.state() || ra.conflicts() != rb.conflicts() {
             converged = false;
         }
         let before_redelivery = ra.state().clone();
-        let redelivered = ra.import_oplog_json(&delta_b)?;
+        let redelivered = ra.import_oplog_json_from(rb.actor(), &delta_b)?;
         if redelivered.applied != 0 || ra.state() != &before_redelivery {
             idempotent = false;
         }

@@ -276,7 +276,41 @@ impl Replica {
         Ok(report)
     }
 
-    /// Imports a JSON op-log export and applies its entries idempotently.
+    /// Import a single sender's file. The trusted local host MUST authenticate
+    /// the sender independently of the JSON. This does not verify signatures,
+    /// record ownership, or the causal claims made by a trusted sender.
+    pub fn import_oplog_json_from(
+        &mut self,
+        authenticated: &AgentId,
+        raw: &str,
+    ) -> SyncResult<MergeReport> {
+        let log = OpLog::import_json(raw)?;
+        if log
+            .entries()
+            .iter()
+            .any(|entry| &entry.stamp.actor != authenticated)
+        {
+            return Err(SyncError::InvalidOpLog(
+                "operation actor differs from authenticated sender".into(),
+            ));
+        }
+        self.apply_remote(log.entries())
+    }
+
+    /// Export only retained operations authored here, excluding relayed stamps.
+    /// Use one file per authenticated author for peer exchange.
+    pub fn export_authored_json(&self) -> SyncResult<String> {
+        let entries: Vec<_> = self
+            .oplog
+            .entries()
+            .iter()
+            .filter(|e| e.stamp.actor == self.actor)
+            .collect();
+        encode(&entries)
+    }
+
+    /// Restore a trusted multi-actor JSON snapshot without checking its source.
+    /// Never pass peer files here: use [`Self::import_oplog_json_from`] instead.
     pub fn import_oplog_json(&mut self, raw: &str) -> SyncResult<MergeReport> {
         let log = OpLog::import_json(raw)?;
         self.apply_remote(log.entries())
