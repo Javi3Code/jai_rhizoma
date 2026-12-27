@@ -42,7 +42,14 @@ impl BatchPacer {
 
     fn remaining(&self, now: Instant) -> Duration {
         self.hold.map_or(Duration::ZERO, |(since, delay)| {
-            delay.saturating_sub(now.saturating_duration_since(since))
+            // A delayed hint may carry a timestamp older than the active hold.
+            // Compare both deadlines relative to that timestamp, without adding
+            // an untrusted duration to an Instant.
+            if now < since {
+                delay.saturating_add(since.duration_since(now))
+            } else {
+                delay.saturating_sub(now.duration_since(since))
+            }
         })
     }
 

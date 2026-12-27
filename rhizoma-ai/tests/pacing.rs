@@ -66,9 +66,25 @@ fn provider_cooldown_can_extend_but_not_shorten_a_local_interval() {
 #[test]
 fn accepted_wait_preserves_the_result_and_counts_only_local_time() {
     let mut p = budget(6000);
-    p.defer_for(Instant::now(), Duration::from_millis(5));
     let start = Instant::now();
+    let delay = Duration::from_millis(50);
+    p.defer_for(start, delay);
     assert_eq!(p.run(Duration::from_secs(1), || 42), Ok(42));
     assert_eq!(p.started(), 1);
+    assert!(start.elapsed() >= delay);
+    assert!(p.waited() > Duration::ZERO);
     assert!(p.waited() <= start.elapsed());
+}
+
+#[test]
+fn a_delayed_hint_cannot_move_an_active_deadline_backwards() {
+    let mut p = budget(60);
+    let old = Instant::now();
+    let start = old + Duration::from_secs(3);
+    p.try_start(start).unwrap();
+    p.defer_for(old, Duration::from_secs(2));
+    assert_eq!(p.try_start(start), Err(Duration::from_secs(1)));
+    p.defer_for(old, Duration::from_secs(5));
+    assert_eq!(p.try_start(start), Err(Duration::from_secs(2)));
+    assert_eq!(p.try_start(start + Duration::from_secs(2)), Ok(()));
 }
