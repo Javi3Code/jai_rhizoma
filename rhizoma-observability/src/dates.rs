@@ -29,7 +29,7 @@ pub(super) fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 /// Days from the Unix epoch to a proleptic Gregorian date (Howard Hinnant's
 /// `days_from_civil`), std-only; `None` for an out-of-range month or day.
 pub(super) fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if month < 1 || month > 12 || day < 1 || day > 31 {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let year = if month <= 2 { year - 1 } else { year };
