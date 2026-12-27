@@ -176,6 +176,8 @@ The `live` feature adds the demo's `--url` loader against `GET /api/export/view`
 - **Sync**: a delta cannot restore operations already pruned on the sender (R3-003).
   Before **each** checkpoint or compaction, synchronize every peer or preserve the
   required `export_authored_json` files from each author in trusted local storage.
+  Check that the configured actor is correct and that the archive covers the missing
+  counters: relayed stamps are excluded and a different actor can yield an empty file.
   Replay retained files in counter order with `import_oplog_json_from` and an
   independently authenticated author. An empty export is a no-op, not evidence
   of convergence. Without retained history, a local checkpoint restores only the
@@ -185,17 +187,14 @@ The `live` feature adds the demo's `--url` loader against `GET /api/export/view`
   This costs memory proportional to replica size. The global admission limit is 1,024 entries
   above gaps (R1-002); deliver missing counters before retrying a refused batch. It is not a
   byte limit or a retention limit on stamp history. Existing durable logs replay without it.
-- **`[pending]` items from `docs/benchmark.md` §51–§53** (local-only): no `cargo-fuzz`
-  campaigns (targets compile only); no 8B GPU-opt-in live measurement; no published-corpus
-  recall claims for FASE 6–8; epoch ticker production wiring left to the composition root;
-  `Search`/`ProvideConnector` host functions fail closed; CLI not rewired to the server
-  `GET /api/doctor`; HTTP end-to-end render cost unmeasured.
+- **Measurement limits**: bounded local fuzz campaigns ran without ASan. Loopback HTTP
+  timings exclude browser paint. The retrieval corpus is project-owned, not an external
+  quality benchmark. Evidence and methodology: `docs/benchmark.md` (local only).
+- **Integration gaps**: epoch ticker production wiring remains at the composition root;
+  `Search`/`ProvideConnector` host functions fail closed; the CLI does not use `GET /api/doctor`.
 - **MSRV**: workspace `rust-version = "1.85"`; `wasmtime =32.0.0` declares 1.84.0 (confirmed
   with `cargo info`, recorded in §51.2). The 1.85 floor is the declared metadata; no CI matrix
   beyond it is claimed here.
-- **G10 legacy retirement is `[pending]`**: the Python system remains installed until an
-  explicit owner decision (G10 gate, `docs/migration/ROADMAP.md`, local-only;
-  `docs/deployment/CUT_OVER.md`, local-only).
 - **Duplicate-build-target manifest warning — resolved**: the transport now lives in
   `rhizoma-cli/src/lib.rs` (`rhizoma_cli::run`); the `rhiz` and `jai-ctx` bins are thin wrappers
   (`src/main.rs` and `src/bin/jai_ctx.rs`), so cargo no longer warns about the duplicate build
@@ -217,5 +216,4 @@ The `live` feature adds the demo's `--url` loader against `GET /api/export/view`
   (904 records, `pending=0`, `rejected=0`, 90 cache rows skipped, `verify.clean=true`;
   deterministic re-import byte-identical; backup restored in rehearsal; retained backup at
   `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`), and `./install.sh` is now the
-  Rust distribution installer (contract in `README.md`). The Python cut-over itself remains
-  `[pending]` on the explicit owner decision.
+  Rust distribution installer (contract in `README.md`). The Python cut-over was completed on 2026-12-25.

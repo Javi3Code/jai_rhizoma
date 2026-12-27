@@ -6,22 +6,22 @@
 
 Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICENSE](LICENSE).
 
-## Status: Rust 2.0
+## Status: Rust 2.4.0
 
 The Rust workspace is the shipping implementation (FASE 0–9 of the migration). Current release:
-2.3.0 (2026-12-27) — the server hot-path performance wave; see [CHANGELOG.md](CHANGELOG.md).
+2.4.0 (2026-12-27) — local Sync and BM25 improvements; see [CHANGELOG.md](CHANGELOG.md).
 G10 was executed 2026-12-25 under owner decision; the Python transition state was removed from
 the repository and the host, reversible via the retained backup
 at `~/.local/share/rhizoma2/legacy-retirement-backup/20261225T121006Z/`. See
 `docs/deployment/CUT_OVER.md` and `docs/deployment/CLEANUP.md` (local-only material; `docs/` is
 git-ignored).
 
-## Candidate: 2.4.0-rc.1 (unreleased)
+## 2.4.0: local Sync and BM25
 
 BM25 avoids unnecessary document lookups. Sync applies remote batches atomically and
 adds author-specific file exchange for trusted local integrations. The host must
 identify the sender independently. Before compaction, synchronize all peers or
-retain the required author files. See [release notes](CHANGELOG.md#240-rc1---unreleased).
+retain the required author files. See [release notes](CHANGELOG.md#240---2026-12-27).
 
 ## 2.3.0: the server hot-path performance wave
 
@@ -197,9 +197,12 @@ cache: it needs one `cargo fetch` or a vendored copy before `--offline` works. S
 
 Recorded in `docs/benchmark.md` (local-only material; `docs/` is git-ignored):
 
-- `cargo test --workspace --offline`: **1687 passed, 0 failed, 2 ignored** at HEAD `c5da1b0`;
-  the 1669 figure is the 2.2.0 baseline at `31e1c4a` (tag `v2.2.0`), and 1312 the earlier 2.0.0
-  baseline at `2c764fb`.
+- 2.4.0 validation: **1,697 workspace tests and 118 headless viewer tests passed**.
+  The two sidecar measurements and one viewer measurement also passed separately.
+- In-memory BM25, 10,000 synthetic records: Criterion estimated 29.5% less time for
+  the matching query and 98.9% less for a miss versus `586579d`. These are component
+  measurements, not end-to-end latency. The comparison covered 3,750 identical rankings
+  including score bits, timestamps and IDs.
 - Sidecar warm-latency measurement (2.2.0): real loopback 0.6B over 120 records — cold
   58.2/60.8 ms vs warm 3.48–3.73 ms (~16x); a fake provider proves zero new embed calls on warm
   searches. Own scenario, single runs, labelled.
