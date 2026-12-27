@@ -8,12 +8,35 @@ Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICEN
 
 ## Status: Rust 2.0
 
-The Rust workspace is the shipping implementation (FASE 0–9 of the migration). G10 was executed
-2026-12-25 under owner decision; the Python transition state was removed from the repository and
-the host, reversible via the retained backup at
-`~/.local/share/rhizoma2/legacy-retirement-backup/20261225T121006Z/`. See
+The Rust workspace is the shipping implementation (FASE 0–9 of the migration). Current release:
+2.2.0 (tag `v2.2.0`, 2026-12-27) — the embedding-sidecar and Gaia-visibility release; see
+[CHANGELOG.md](CHANGELOG.md). G10 was executed 2026-12-25 under owner decision; the Python
+transition state was removed from the repository and the host, reversible via the retained backup
+at `~/.local/share/rhizoma2/legacy-retirement-backup/20261225T121006Z/`. See
 `docs/deployment/CUT_OVER.md` and `docs/deployment/CLEANUP.md` (local-only material; `docs/` is
 git-ignored).
+
+## 2.2.0: the embedding sidecar and Gaia visibility
+
+- **ADR-007 embedding sidecar in the live search path** (`rhizoma-server`): the vector crate's
+  snapshot + journal sidecar is persisted next to the canonical store, so a repeated identical
+  semantic search serves cached corpus vectors with zero embedding computation; invalidation is by
+  content fingerprint plus embedding-function identity, and a corrupt or missing sidecar degrades
+  to recompute. Hardened after native review: embedding runs outside the state lock behind a
+  single-flight gate, journal-only frames survive reopen, `SidecarStats` counters surface
+  persistence degradation, and failed writes reclaim their temp file.
+- **Gaia block in the `rhizoma-view/1` export**: an additive `gaia` key carries the caretaker
+  status report and a bounded 200-action timeline; unconfigured state degrades to
+  `available: false` with a reason, and the CLI export resolves Gaia settings. The GPUI viewer
+  gains a Gaia panel: a per-run grouped action timeline, counters, audit and quarantine, and an
+  honest unconfigured state.
+- **Import timestamps**: naive UTC instants from the Engram source parse deterministically instead
+  of degrading to epoch 0, and the additive idempotent `repair_record_timestamps` repairs
+  epoch-0 records in one transaction (append-only; non-zero timestamps are never overwritten).
+- **Verification**: the wave's changes carry native reviews plus independent-verifier probes —
+  zero embed calls on repeated identical search, journal survival across reopen, single-flight
+  under a blocked slow embed, temp reclaim under failure modes, and wave pins for the
+  telemetry, MCP and installer advisories.
 
 ## The workspace
 
@@ -23,7 +46,7 @@ committed `Cargo.lock`). The dependency DAG is enforced by the `workspace_dag` p
 
 | Crate | Role |
 | --- | --- |
-| `rhizoma-domain` | ids, `MemoryRecord` and the 8 kinds, bi-temporal types, closed reason vocabulary, config/env resolution chain, compatibility contracts; zero internal dependencies |
+| `rhizoma-domain` | ids, `MemoryRecord` and the 8 kinds, bi-temporal types, closed reason vocabulary, config/env resolution chain (`RHIZOMA_*` > legacy `JAI_CTX_*` > `NAN_*`), compatibility contracts; zero internal dependencies |
 | `rhizoma-observability` | tracing/logging facade, redaction by construction, bounded local-only sinks; zero internal dependencies |
 | `rhizoma-storage` | canonical SQLite store (single source of truth), `PRAGMA user_version` migration chain, additive sync/multi-agent DDL, backup/restore/compact, import module |
 | `rhizoma-temporal` | validity algebra, as-of reconstruction, succession vs contradiction classification |
@@ -39,13 +62,15 @@ committed `Cargo.lock`). The dependency DAG is enforced by the `workspace_dag` p
 | `rhizoma-sync` | op-log, version-vector merge, conflict records (hand-rolled per-field merge, ADR-017), replica transport |
 | `rhizoma-consolidation` | clustering, duplicate fusion, gist promotion, plan journal with `revert`, the bounded Gaia caretaker |
 | `rhizoma-planning` | opt-in planning engine: turns Rhizoma memory into a validated planning problem, solves it with a deterministic greedy floor, and records the outcome back; ships inert (`PlanningConfig::default().enabled == false`), is pure (no clock, randomness, I/O or network) and has no MCP/CLI/server surface yet |
-| `rhizoma-server` | composition root, service layer, std-only loopback HTTP/1.1 server, Studio bundle, admin gate |
+| `rhizoma-server` | composition root, service layer, std-only loopback HTTP/1.1 server, Studio bundle, admin gate, the persisted ADR-007 embedding sidecar |
 | `rhizoma-mcp` | stdio JSON-RPC MCP server with the frozen tool names and input schemas |
 | `rhizoma-cli` | the `rhiz` CLI (legacy alias `jai-ctx`): one JSON document on stdout, exit codes 0/1/2, credentials never printed |
 
 `gpui-memory-view/` (package `rhizoma-view`) is a standalone GPUI consumer outside the workspace:
-it renders the `rhizoma-view/1` export document and still accepts the legacy `jai-memory-view/1`
-schema id.
+it renders the `rhizoma-view/1` export document (including the additive `gaia` block), still
+accepts the legacy `jai-memory-view/1` schema id, and carries the Gaia panel (per-run action
+timeline, counters, audit and quarantine) plus an embeddable telemetry view mounted via
+`--ledger`.
 
 ## Build and run
 
@@ -65,20 +90,19 @@ crate with no bin target — the server runs through the CLI's `studio` verb.
 
 The CLI verbs: `search`, `context`, `remember` (`--undo`), `migrate`, `migrate-rust`,
 `export-view`, `backup`, `restore`, `cache`, `envelope`, `doctor`, `init`, `studio`,
-`capabilities`, `agents`, `workspaces`, `shares`, `gaia`. Full list: `rhiz --help`.
+`capabilities`, `agents`, `workspaces`, `shares`, `gaia`, `usage`. Full list: `rhiz --help`.
 
 ## Install
 
 `./install.sh` is the Rust distribution installer (FASE 9): it builds the workspace
 (`cargo build --release --offline` against the committed `Cargo.lock`) and installs the `rhiz`
-CLI and its legacy alias `jai-ctx` into `~/.local/bin` (override with `--prefix`). Flags:
-`--help`, `--dry-run`, `--check`, `--prefix <dir>`, `--no-build`, `--allow-online-fetch`
-(one-time cargo-cache population on a connected host) and `--uninstall`. Python-era shims are
-backed up into `$XDG_DATA_HOME/rhizoma2/installer-backups/` before being replaced, and
-`--uninstall` restores them; the installer never reads, writes or prints settings,
-credentials or user memory. G10 was executed 2026-12-25 under owner decision; the Python
-transition state was removed from the repository and the host, reversible via the retained
-backup. `./install.sh --check` is read-only and post-retirement reports rust=2, conflicts=0.
+CLI, its legacy alias `jai-ctx` and the `rhizoma-mcp` stdio MCP server into `~/.local/bin`
+(override with `--prefix`). Flags: `--help`, `--dry-run`, `--check`, `--prefix <dir>`,
+`--no-build`, `--allow-online-fetch` (one-time cargo-cache population on a connected host) and
+`--uninstall`. Python-era shims are backed up into `$XDG_DATA_HOME/rhizoma2/installer-backups/`
+before being replaced, and `--uninstall` restores them; the installer never reads, writes or
+prints settings, credentials or user memory. `./install.sh --check` is read-only and
+post-retirement reports rust=2, conflicts=0.
 
 ## Gentle Shell + Engram extension (Rust era)
 
@@ -107,9 +131,7 @@ path).
 `rhiz migrate-rust` has run against production (G9): 904 records imported (`transformed: 904`),
 `pending=0`, `rejected=0`, 90 cache rows skipped, `verify.clean=true`; a deterministic
 re-import on a copy was byte-identical and the backup was restored in rehearsal. The retained
-backup is at `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`. G10 was executed
-2026-12-25 under owner decision; the Python transition state was removed from the repository and
-the host, reversible via the retained backup.
+backup is at `~/.local/share/rhizoma2/backups/import-1-75b668d0816bb578`.
 
 ## Local inference
 
@@ -149,10 +171,15 @@ cache: it needs one `cargo fetch` or a vendored copy before `--offline` works. S
 
 ## Verification observed
 
-Recorded in `docs/benchmark.md` §53 (local-only material; `docs/` is git-ignored):
+Recorded in `docs/benchmark.md` (local-only material; `docs/` is git-ignored):
 
-- `cargo test --offline`: **1312 passed, 0 failed** at HEAD `2c764fb` (commit record; the
-  1300 figure in §53 is the earlier FASE 8 baseline).
+- `cargo test --workspace --offline`: **1669 passed, 0 failed, 2 ignored** at HEAD `31e1c4a`
+  (tag `v2.2.0`); the 1312 figure is the earlier 2.0.0 baseline at `2c764fb`.
+- Sidecar warm-latency measurement (2.2.0): real loopback 0.6B over 120 records — cold
+  58.2/60.8 ms vs warm 3.48–3.73 ms (~16x); a fake provider proves zero new embed calls on warm
+  searches. Own scenario, single runs, labelled.
+- The 2.2.0 wave's changes carry native reviews plus independent-verifier probes (sidecar
+  zero-embed/journal/single-flight/temp-reclaim probes; telemetry, MCP and installer wave pins).
 - Studio/guard/asset contract: **62 tests** (requirement was ≥ 60).
 - Export schema compatibility: **3 tests** — `rhizoma-view/1` emitted, legacy
   `jai-memory-view/1` accepted.
