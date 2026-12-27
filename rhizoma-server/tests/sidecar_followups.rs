@@ -541,3 +541,205 @@ fn mid_batch_invalid_vector_persists_the_earlier_entries() {
          reopened source serves it without re-embedding"
     );
 }
+
+// --- big-o-o1-wave T2: incremental fingerprint cache -------------------------
+//
+// The sidecar cache tag used to re-hash the full record content (FNV-1a over
+// every content byte) for every row on every search. The fingerprint cache
+// serves the tag in O(1) per row while the record version is unchanged and
+// recomputes only when the record changed. These pins prove the invalidation
+// fires on every mutation path the per-row loops see — put, remove and reopen
+// — that the cached tag always equals the fresh `cache_tag` computation, and
+// that a repeated identical search does not recompute.
+
+/// A record with an explicit record time: the store's per-id version axis is
+/// `bi_temporal.record_time` (set from `created_at` by `MemoryRecord::new`),
+/// and an edit must carry a strictly later record time than the current
+/// version (the store refuses duplicates and regressions with `Conflict`).
+fn record_at(id: &str, content: &str, ms: i64) -> MemoryRecord {
+    let owner_id = agent(AGENT);
+    MemoryRecord::new(
+        mem_id(id),
+        content,
+        MemoryKind::Episodic,
+        KindBody::Episodic(
+            EpisodicBody::new(
+                "session-1",
+                vec![owner_id.clone()],
+                vec!["turn".to_string()],
+                None,
+            )
+            .expect("valid episodic body"),
+        ),
+        Scope::Global,
+        owner_id,
+        SourceRef::new("test", None, None).expect("valid source"),
+        Timestamp::from_millis(ms).expect("valid timestamp"),
+    )
+    .expect("valid record")
+}
+
+/// The test-side replica of the production cache tag: FNV-1a 64 over the
+/// content bytes in the `{identity}|fp:{hex}|len:{len}` format. The pins
+/// compare the sidecar entry's provider tag against this fresh computation
+/// after every mutation path, so a stale or mis-formatted cached tag fails
+/// the pin (S2: the tag format stays byte-identical).
+fn expected_tag(content: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in content.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{EMBEDDER_IDENTITY}|fp:{hash:016x}|len:{}", content.len())
+}
+
+/// The provider tag of the sidecar entry for `id` in the persisted journal,
+/// or `None` when the entry is absent (removed or never written).
+fn journal_tag(dir: &TempDir, id: &str) -> Option<String> {
+    let journal_bytes = std::fs::read(journal_path(dir)).expect("journal exists");
+    let replay = replay_journal(&journal_bytes).expect("journal replays");
+    replay
+        .cache
+        .get(&mem_id(id))
+        .map(|entry| entry.provider.clone())
+}
+
+#[test]
+fn fingerprint_cache_invalidates_on_put_remove_and_reopen() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) = seeded(&dir, &[("r1", "alpha content"), ("r2", "beta content")]);
+    let counting = Arc::new(CountingEmbedder::default());
+    let counting_dyn: Arc<dyn Embedder> = counting.clone();
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), counting_dyn);
+
+    // Cold search: both rows hash their content once (the fingerprint cache
+    // is cold) and embed once. The cached tag equals the fresh computation.
+    source
+        .vectors(&[mem_id("r1"), mem_id("r2")])
+        .expect("cold search");
+    assert_eq!(
+        source.fingerprint_recompute_count(),
+        2,
+        "the cold search hashes each record content once"
+    );
+    assert_eq!(counting.calls(), 1, "the cold search embeds one batch");
+    assert_eq!(
+        journal_tag(&dir, "r1").as_deref(),
+        Some(expected_tag("alpha content").as_str()),
+        "the cached tag equals the fresh cache_tag computation"
+    );
+    assert_eq!(
+        journal_tag(&dir, "r2").as_deref(),
+        Some(expected_tag("beta content").as_str()),
+        "the cached tag equals the fresh cache_tag computation"
+    );
+
+    // A repeated identical search: the fingerprint cache serves both tags in
+    // O(1) per row — no content re-hash, no re-embed.
+    source
+        .vectors(&[mem_id("r1"), mem_id("r2")])
+        .expect("warm search");
+    assert_eq!(
+        source.fingerprint_recompute_count(),
+        2,
+        "a repeated identical search does not recompute fingerprints"
+    );
+    assert_eq!(
+        counting.calls(),
+        1,
+        "a repeated identical search does not re-embed"
+    );
+
+    // PUT an existing id: the record version changed, so only that record's
+    // fingerprint is recomputed (per-record invalidation) and only that
+    // record re-embeds; the cached tag equals the fresh computation of the
+    // new content and the untouched record keeps its tag.
+    store
+        .put(&record_at("r1", "alpha v2", CREATED_MS + 10_000))
+        .expect("edit r1");
+    source
+        .vectors(&[mem_id("r1"), mem_id("r2")])
+        .expect("search after put");
+    assert_eq!(
+        source.fingerprint_recompute_count(),
+        3,
+        "only the edited record's fingerprint is recomputed"
+    );
+    assert_eq!(counting.calls(), 2, "only the edited record re-embeds");
+    assert_eq!(
+        journal_tag(&dir, "r1").as_deref(),
+        Some(expected_tag("alpha v2").as_str()),
+        "the cached tag equals the fresh computation after the put"
+    );
+    assert_eq!(
+        journal_tag(&dir, "r2").as_deref(),
+        Some(expected_tag("beta content").as_str()),
+        "the untouched record keeps its tag"
+    );
+
+    // REMOVE: the purged record contributes no vector and its sidecar entry
+    // is dropped; no fingerprint is recomputed for it.
+    store
+        .delete(
+            &mem_id("r2"),
+            Timestamp::from_millis(CREATED_MS + 20_000).expect("valid ts"),
+        )
+        .expect("purge r2");
+    let entries = source
+        .vectors(&[mem_id("r1"), mem_id("r2")])
+        .expect("search after remove");
+    assert_eq!(entries.len(), 1, "the purged record contributes no vector");
+    assert_eq!(
+        source.fingerprint_recompute_count(),
+        3,
+        "the removed record recomputes no fingerprint"
+    );
+    assert!(
+        journal_tag(&dir, "r2").is_none(),
+        "the removed record's sidecar entry is gone"
+    );
+
+    // A purged-and-reused id: the re-put carries a strictly later record
+    // time, so the fingerprint cache cannot serve the removed record's stale
+    // entry — it recomputes and re-embeds.
+    store
+        .put(&record_at("r2", "gamma content", CREATED_MS + 30_000))
+        .expect("re-put r2");
+    source
+        .vectors(&[mem_id("r2")])
+        .expect("search after re-put");
+    assert_eq!(
+        source.fingerprint_recompute_count(),
+        4,
+        "the reused id recomputes its fingerprint"
+    );
+    assert_eq!(counting.calls(), 3, "the reused id re-embeds");
+    assert_eq!(
+        journal_tag(&dir, "r2").as_deref(),
+        Some(expected_tag("gamma content").as_str()),
+        "the reused id's cached tag equals the fresh computation"
+    );
+
+    // REOPEN: a fresh source has a cold fingerprint cache — every requested
+    // row re-hashes once — but the sidecar still serves the persisted vectors:
+    // the reopened source's fresh tag computation matches the persisted entry
+    // (a hit, zero embeds).
+    drop(source);
+    let verifier = Arc::new(CountingEmbedder::default());
+    let verifier_dyn: Arc<dyn Embedder> = verifier.clone();
+    let reopened = PersistentEmbeddingSource::open(Arc::clone(&store), verifier_dyn);
+    let entries = reopened.vectors(&[mem_id("r1")]).expect("reopened search");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        reopened.fingerprint_recompute_count(),
+        1,
+        "the reopened source recomputes every requested fingerprint once"
+    );
+    assert_eq!(
+        verifier.calls(),
+        0,
+        "the reopened source serves the persisted vector: its fresh tag \
+         computation matches the persisted entry"
+    );
+    assert_eq!(reopened.stats().hits, 1);
+}

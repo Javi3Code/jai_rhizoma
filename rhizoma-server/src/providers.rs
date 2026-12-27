@@ -307,6 +307,57 @@ fn cache_tag(identity: &str, content: &str) -> String {
     )
 }
 
+/// One per-record fingerprint-cache entry (big-o-o1-wave T2): the record
+/// version the cached tag was computed at, plus the tag itself.
+struct FingerprintEntry {
+    /// The record version (`bi_temporal.record_time`) the tag was computed
+    /// at. The store enforces a strictly increasing record time per id on
+    /// every version append (duplicate and regressing record times are
+    /// refused with a `Conflict`), so this value identifies the content
+    /// version the tag describes.
+    record_time: i64,
+    /// The cache tag the record's content produced at that version.
+    tag: String,
+}
+
+/// The cache tag for one record row, served from the per-record fingerprint
+/// cache while the record version is unchanged — O(1) per row instead of
+/// re-hashing the full content bytes — and recomputed only when the record
+/// changed (big-o-o1-wave T2).
+///
+/// The change signal is the record's own `bi_temporal.record_time`, which
+/// travels atomically with the fetched record: the same id at the same record
+/// time is always the same content version, and a changed record always
+/// carries a later one. The store's in-memory write counter is deliberately
+/// NOT the hook: it is incremented after the write transaction commits
+/// (`put_record`: `tx.commit()?; counter.fetch_add(1)`), so a counter read
+/// taken apart from the data read has a window where the data is visible but
+/// the counter still lags — a stale-tag window the per-record version axis
+/// does not have (and the version axis is also sound across processes, which
+/// the per-process in-memory counter is not).
+fn cached_cache_tag(
+    state: &mut CacheState,
+    id: &MemoryId,
+    record_time: i64,
+    content: &str,
+) -> String {
+    if let Some(entry) = state.fingerprints.get(id) {
+        if entry.record_time == record_time {
+            return entry.tag.clone();
+        }
+    }
+    let tag = cache_tag(&state.identity, content);
+    state.fingerprint_recomputes += 1;
+    state.fingerprints.insert(
+        id.clone(),
+        FingerprintEntry {
+            record_time,
+            tag: tag.clone(),
+        },
+    );
+    tag
+}
+
 /// The observable sidecar health counters (R4-silent): the sidecar is derived
 /// and disposable, so a persistence failure never fails a search — these
 /// counters make that silent degradation observable instead of invisible.
@@ -397,6 +448,16 @@ struct CacheState {
     /// consecutive failures logs once instead of per call; a successful persist
     /// re-arms it.
     last_persist_failed: bool,
+    /// The per-record content-fingerprint cache (big-o-o1-wave T2): the tag
+    /// each record's content produced at its current version, so a repeated
+    /// identical search serves the tag in O(1) per row instead of re-hashing
+    /// every record's content bytes. Derived and in-memory only: it never
+    /// persists, and the record version axis gates every reuse, so an entry
+    /// can never describe a different content version.
+    fingerprints: HashMap<MemoryId, FingerprintEntry>,
+    /// The number of content fingerprints recomputed since open (big-o-o1-wave
+    /// T2 seam): flat across warm searches, moves only when a record changed.
+    fingerprint_recomputes: u64,
 }
 
 /// Loads the sidecar: the snapshot when it decodes, then the journal replayed
@@ -588,6 +649,9 @@ fn lock_gate(gate: &Mutex<()>, timeout: Duration) -> Option<MutexGuard<'_, ()>> 
 /// embedding-function identity plus an FNV-1a digest of the record content it
 /// was embedded from, so an edited record, a purged-and-reused id or a changed
 /// provider/model all miss and recompute — a stale embedding is never served.
+/// The tag itself is served from a per-record fingerprint cache (big-o-o1-wave
+/// T2), keyed by the record's version axis, so a repeated identical search
+/// hashes no content bytes and a changed record recomputes only its own tag.
 /// Invalidation also removes: a requested id whose record is gone, purged or
 /// contentless is dropped from the sidecar, and entries tagged with a
 /// different embedding function are pruned on open, so the sidecar does not
@@ -677,6 +741,8 @@ impl PersistentEmbeddingSource {
             stats: Arc::clone(&stats),
             journal_dirty: false,
             last_persist_failed: false,
+            fingerprints: HashMap::new(),
+            fingerprint_recomputes: 0,
         };
         // Identity-change invalidation: entries tagged with a different
         // embedding function can never be a hit under this identity, so prune
@@ -703,6 +769,18 @@ impl PersistentEmbeddingSource {
     #[must_use]
     pub fn stats(&self) -> SidecarStats {
         self.stats.snapshot()
+    }
+
+    /// The number of content fingerprints recomputed since open (big-o-o1-wave
+    /// T2 test seam): the fingerprint cache serves a repeated identical search
+    /// in O(1) per row, so this counter stays flat across warm searches and
+    /// moves only when a record changed or the source reopened.
+    #[must_use]
+    pub fn fingerprint_recompute_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .fingerprint_recomputes
     }
 
     /// Overrides the bounded wait for the single-flight embed gate (F5): the
@@ -735,7 +813,7 @@ impl PersistentEmbeddingSource {
     /// (R1-001/R3-lock/R4-lock).
     fn embed_misses(
         &self,
-        rows: &[(MemoryId, String)],
+        rows: &[(MemoryId, String, i64)],
         vectors: &mut [Option<Vec<f32>>],
         misses: &[usize],
     ) -> RetrievalResult<()> {
@@ -755,10 +833,10 @@ impl PersistentEmbeddingSource {
         // misses while this batch waited on the gate.
         let mut pending: Vec<usize> = Vec::new();
         {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             for &index in misses {
-                let (id, content) = &rows[index];
-                let tag = cache_tag(&state.identity, content);
+                let (id, content, record_time) = &rows[index];
+                let tag = cached_cache_tag(&mut state, id, *record_time, content);
                 match state.cache.get(id) {
                     Some(entry) if entry.provider == tag => {
                         vectors[index] = Some(entry.vector.clone());
@@ -799,10 +877,10 @@ impl PersistentEmbeddingSource {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let mut merge_error: Option<RetrievalError> = None;
             for (slot, embedding) in pending.iter().zip(embeddings) {
-                let (id, content) = &rows[*slot];
+                let (id, content, record_time) = &rows[*slot];
                 let entry = match CacheEntry::new(
                     id.clone(),
-                    cache_tag(&state.identity, content),
+                    cached_cache_tag(&mut state, id, *record_time, content),
                     embedding,
                 ) {
                     Ok(entry) => entry,
@@ -858,7 +936,7 @@ impl PersistentEmbeddingSource {
 
 impl VectorSource for PersistentEmbeddingSource {
     fn vectors(&self, ids: &[MemoryId]) -> RetrievalResult<Vec<VectorEntry>> {
-        let mut rows: Vec<(MemoryId, String)> = Vec::with_capacity(ids.len());
+        let mut rows: Vec<(MemoryId, String, i64)> = Vec::with_capacity(ids.len());
         let mut stale_ids: Vec<MemoryId> = Vec::new();
         for id in ids {
             let record = self
@@ -870,7 +948,11 @@ impl VectorSource for PersistentEmbeddingSource {
                     if record.status != MemoryStatus::Purged
                         && !record.content.trim().is_empty() =>
                 {
-                    rows.push((id.clone(), record.content));
+                    rows.push((
+                        id.clone(),
+                        record.content,
+                        record.bi_temporal.record_time.millis(),
+                    ));
                 }
                 _ => stale_ids.push(id.clone()),
             }
@@ -883,8 +965,8 @@ impl VectorSource for PersistentEmbeddingSource {
         let mut removals = 0;
         {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            for (index, (id, content)) in rows.iter().enumerate() {
-                let tag = cache_tag(&state.identity, content);
+            for (index, (id, content, record_time)) in rows.iter().enumerate() {
+                let tag = cached_cache_tag(&mut state, id, *record_time, content);
                 match state.cache.get(id) {
                     Some(entry) if entry.provider == tag => {
                         vectors[index] = Some(entry.vector.clone());
@@ -901,6 +983,11 @@ impl VectorSource for PersistentEmbeddingSource {
             // removal so the sidecar does not grow monotonically with churn
             // (verifier V1).
             for id in &stale_ids {
+                // The fingerprint entry describes a record version that is no
+                // longer served; drop it so the map does not grow with churn
+                // (a reused id always carries a later record time and would
+                // recompute anyway).
+                state.fingerprints.remove(id);
                 if state.cache.get(id).is_some() {
                     state.cache.remove(id);
                     if append_journal(&mut state.journal, &CacheOp::Remove(id.clone())).is_ok() {
@@ -926,7 +1013,7 @@ impl VectorSource for PersistentEmbeddingSource {
             self.persist_and_surface();
         }
         let mut entries = Vec::with_capacity(rows.len());
-        for ((id, _), vector) in rows.into_iter().zip(vectors) {
+        for ((id, _, _), vector) in rows.into_iter().zip(vectors) {
             let vector = vector.ok_or_else(|| {
                 RetrievalError::VectorFailed("every requested row resolved to a vector".to_string())
             })?;
