@@ -16,6 +16,13 @@ at `~/.local/share/rhizoma2/legacy-retirement-backup/20261225T121006Z/`. See
 `docs/deployment/CUT_OVER.md` and `docs/deployment/CLEANUP.md` (local-only material; `docs/` is
 git-ignored).
 
+## Candidate: 2.4.0-rc.1 (unreleased)
+
+BM25 avoids unnecessary document lookups. Sync applies remote batches atomically and
+adds author-specific file exchange for trusted local integrations. The host must
+identify the sender independently. Before compaction, synchronize all peers or
+retain the required author files. See [release notes](CHANGELOG.md#240-rc1---unreleased).
+
 ## 2.3.0: the server hot-path performance wave
 
 - **O(1) repeated-work paths**: `export_view` memoized by the store write counter, the sidecar
