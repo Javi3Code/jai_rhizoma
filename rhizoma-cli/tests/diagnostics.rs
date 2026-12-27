@@ -550,7 +550,8 @@ fn capabilities_refuses_a_malformed_settings_file_and_a_missing_workspace() {
     assert!(stderr.contains("is not a directory"), "{stderr}");
 }
 
-/// Seeds two duplicate records into the sandbox store through `rhiz remember`.
+/// Seeds two duplicate records into the sandbox store through `rhiz remember`
+/// in the global scope: the caretaker's window is the shared global corpus.
 fn gaia_seeded(sandbox: &Sandbox) -> String {
     let store = sandbox.store_str();
     for id in ["dup-1", "dup-2"] {
@@ -564,6 +565,8 @@ fn gaia_seeded(sandbox: &Sandbox) -> String {
                 "el usuario configura el proyecto rhizoma en el servidor local cada lunes",
                 "--type",
                 "long_term",
+                "--scope",
+                "\"global\"",
                 "--id",
                 id,
             ],

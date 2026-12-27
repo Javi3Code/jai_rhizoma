@@ -21,7 +21,7 @@ const DEFAULT_SAMPLE_RATE: f64 = 1.0;
 /// The effective test-mode reading of a raw `NAN_TELEMETRY_MODE` value:
 /// trimmed, case-insensitive `test`; anything else is off.
 pub fn test_mode_from_raw(raw: &str) -> bool {
-    raw.trim().to_ascii_lowercase() == "test"
+    raw.trim().eq_ignore_ascii_case("test")
 }
 
 /// The effective sample rate of a raw `NAN_TELEMETRY_SAMPLE` value: unset,

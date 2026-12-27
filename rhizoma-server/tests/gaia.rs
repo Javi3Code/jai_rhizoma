@@ -130,8 +130,21 @@ impl GaiaHarness {
             .expect("seed write succeeds");
     }
 
+    /// Seeds a record straight through the canonical store, the way the
+    /// importer writes the shared corpus: a foreign owner is not the local
+    /// agent, so the engine's create-ownership rule does not apply to the
+    /// seeded row.
+    fn seed_imported(&self, record: &MemoryRecord) {
+        self.state
+            .store()
+            .put(record)
+            .expect("importer seed write succeeds");
+    }
+
     fn seed_corpus(&self) {
-        let scope = Scope::Private(agent(AGENT));
+        // The caretaker's window is the global scope: the corpus it maintains
+        // is the shared imported corpus, not the local agent's private scope.
+        let scope = Scope::Global;
         self.seed(&episodic(
             "dup-a",
             "el usuario configura el proyecto rhizoma en el servidor local cada lunes",
@@ -233,6 +246,11 @@ impl GaiaHarness {
 
 fn private_scope() -> Scope {
     Scope::Private(agent(AGENT))
+}
+
+/// An imported-corpus record: global scope, foreign owner.
+fn global_imported(id: &str, content: &str, created_ms: i64) -> MemoryRecord {
+    episodic(id, content, "importer", Scope::Global, created_ms)
 }
 
 #[test]
@@ -666,7 +684,7 @@ fn trace_and_quarantine_never_expose_record_content() {
         "secret-row",
         SECRET_CONTENT,
         AGENT,
-        private_scope(),
+        Scope::Global,
         NOW_MS - 400 * DAY_MS,
     );
     let mut record = record;
@@ -733,4 +751,102 @@ fn the_caretaker_runs_on_the_injected_clock_with_no_network() {
         harness.dir.path().starts_with(std::env::temp_dir()),
         "the caretaker state can only live inside the test temp directory"
     );
+}
+
+#[test]
+fn status_window_covers_global_records_regardless_of_owner() {
+    let harness = GaiaHarness::configured(true);
+    // The imported-corpus shape: global records owned by the foreign importer.
+    harness.seed_imported(&global_imported(
+        "imported-a",
+        "el usuario importa el corpus global compartido del proyecto",
+        NOW_MS - 10 * DAY_MS,
+    ));
+    harness.seed_imported(&global_imported(
+        "imported-b",
+        "el usuario importa el corpus global compartido del proyecto",
+        NOW_MS - 9 * DAY_MS,
+    ));
+    harness.seed_imported(&global_imported(
+        "imported-c",
+        "el usuario revisa el corpus global compartido cada semana",
+        NOW_MS - 8 * DAY_MS,
+    ));
+    // A private record of the local agent stays outside the global window.
+    harness.seed(&episodic(
+        "private-row",
+        "el usuario usa su scope privado local",
+        AGENT,
+        private_scope(),
+        NOW_MS - DAY_MS,
+    ));
+
+    let response = harness.get("/api/gaia/status");
+    assert_eq!(response.status, 200);
+    let status = response.json();
+    assert_eq!(
+        status["store_rows"], 3,
+        "the caretaker window covers active global records regardless of owner"
+    );
+}
+
+#[test]
+fn run_processes_the_global_window_within_batch_caps() {
+    let harness = GaiaHarness::start(
+        true,
+        GaiaSettings::default()
+            .with_enabled(true)
+            .with_batch_size(2),
+    );
+    // Five global records owned by the foreign importer; the window is capped.
+    const DUP: &str = "el usuario configura el proyecto rhizoma en el servidor local cada lunes";
+    harness.seed_imported(&global_imported("g-dup-a", DUP, NOW_MS - 10 * DAY_MS));
+    harness.seed_imported(&global_imported("g-dup-b", DUP, NOW_MS - 10 * DAY_MS));
+    let mut fresh = global_imported(
+        "g-fresh-1",
+        "el usuario accede al repositorio principal cada manana",
+        NOW_MS - DAY_MS,
+    );
+    fresh.importance = 0.9;
+    fresh.validate().expect("valid fresh record");
+    harness.seed_imported(&fresh);
+    harness.seed_imported(&global_imported(
+        "g-fresh-2",
+        "el usuario revisa el corpus global compartido cada semana",
+        NOW_MS - 2 * DAY_MS,
+    ));
+    let mut stale = global_imported(
+        "g-stale",
+        "el usuario usaba el servidor antiguo antes de la migracion",
+        NOW_MS - 400 * DAY_MS,
+    );
+    stale.importance = 0.05;
+    stale.validate().expect("valid stale record");
+    harness.seed_imported(&stale);
+
+    // One bounded cycle over the global window: capped at batch_size, the
+    // duplicate pair collapses by supersession, the cursor advances.
+    let report = harness.state.gaia_run().expect("run succeeds");
+    assert_eq!(report["op"], "run");
+    assert_eq!(
+        report["window_count"], 2,
+        "the window covers the global records and stays capped at batch_size"
+    );
+    assert_eq!(report["cursor_after"], "g-dup-b");
+    assert!(
+        report["ops"]["cure"]["counts"]["superseded"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
+        "the duplicate pair collapses inside the global window: {report}"
+    );
+    assert_eq!(
+        report["store_rows"], 4,
+        "one duplicate closed by supersession; the rest stay active"
+    );
+
+    // The durable cursor resumes the next cycle over the remaining records.
+    let second = harness.state.gaia_run().expect("second run succeeds");
+    assert_eq!(second["cursor_before"], "g-dup-b");
+    assert_eq!(second["window_count"], 2);
+    assert_eq!(second["store_rows"], 4);
 }
