@@ -44,6 +44,7 @@ pub mod error;
 pub mod local_inference;
 pub mod loopback;
 pub mod models;
+pub mod pacing;
 pub mod provider;
 pub mod types;
 

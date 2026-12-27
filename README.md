@@ -168,6 +168,19 @@ provider degrades to it with a closed reason, never a hard failure. Remote endpo
 require a key. **Loopback is not authentication**: it restricts reachability to this machine, it
 does not authenticate between untrusted local processes or users.
 
+### Pacing sequential batch jobs
+
+Rust callers can wrap individual provider calls with `rhizoma_ai::pacing::BatchPacer`.
+Keep one instance per upstream quota pool. For example, 120 requests/minute spaces
+starts at least 500 ms apart; choose a lower share if other clients use the same pool.
+`run` returns the required delay without sending anything when it exceeds your local
+wait budget. `try_start` never sleeps. `started()` counts admitted calls, including
+failures; `waited()` measures local sleep, **not** server queue time or network latency.
+`defer_for` accepts a caller-supplied cooldown. Nothing automatically reads proxy
+limits or headers. Disable internal retries to account for every HTTP attempt.
+This opt-in helper does not change interactive search, merge queries or cache vectors.
+See the runnable example in `rhizoma-ai/src/pacing.rs`.
+
 ## Opt-in features
 
 | Feature | Crate | Cost |
