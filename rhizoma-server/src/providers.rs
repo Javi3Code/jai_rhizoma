@@ -38,8 +38,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use rhizoma_ai::{
     EmbedRequest as AiEmbedRequest, EmbedRole as AiEmbedRole, Embedder as AiEmbedder,
@@ -232,6 +233,15 @@ const JOURNAL_COMPACT_THRESHOLD: usize = 64;
 /// as a whole when it would exceed the bound (a derived session cache, never
 /// a store of record).
 const QUERY_CACHE_MAX_ENTRIES: usize = 256;
+/// The bounded wait for the single-flight embed gate (F5): a caller that
+/// cannot take the gate within this bound degrades to the typed embed failure
+/// (the engine's lexical floor) instead of stalling forever behind a hung
+/// embed. The wait never holds the gate or the state lock, and never panics.
+const EMBED_GATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The poll interval of the bounded gate wait (F5): the wait retries the gate
+/// acquisition at this cadence until the bound elapses, so it never parks a
+/// thread on the mutex itself.
+const EMBED_GATE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// The sidecar file paths derived from the canonical store path: the snapshot
 /// and the journal sit next to the store file with an explicit suffix, so the
@@ -310,6 +320,59 @@ pub struct SidecarStats {
     pub persistence_failures: u64,
 }
 
+/// The shared counter cell behind [`SidecarStats`] (F4): hits, misses and
+/// persistence failures live here as atoms so the process-wide stats registry
+/// and [`PersistentEmbeddingSource::stats`] read the same values, with no
+/// second bookkeeping that could drift. The cell is created when a source is
+/// opened and registered under the store path; the registry keeps it alive, so
+/// the status surface can still report the last counters of a sidecar that has
+/// been recomposed.
+#[derive(Debug, Default)]
+struct SidecarStatsCell {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    persistence_failures: AtomicU64,
+}
+
+impl SidecarStatsCell {
+    /// The current counters as a [`SidecarStats`] snapshot.
+    fn snapshot(&self) -> SidecarStats {
+        SidecarStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            persistence_failures: self.persistence_failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The process-wide sidecar stats registry (F4): each composed
+/// [`PersistentEmbeddingSource`] registers its counter cell here under the
+/// store path when it opens, so the status surface can read the sidecar health
+/// counters without the composition root threading a handle through every
+/// layer. Keyed by store path; the most recently opened source for a path wins
+/// (production composes one source per store). The registry only ever holds
+/// small counter cells, never record content.
+static SIDECAR_STATS_REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Arc<SidecarStatsCell>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Registers `cell` under `store_path` in the process-wide stats registry
+/// (F4). Best effort: a poisoned registry never blocks the sidecar.
+fn register_sidecar_stats(store_path: &Path, cell: &Arc<SidecarStatsCell>) {
+    if let Ok(mut registry) = SIDECAR_STATS_REGISTRY.lock() {
+        registry.insert(store_path.to_path_buf(), Arc::clone(cell));
+    }
+}
+
+/// The sidecar health counters registered for `store_path` (F4), or `None`
+/// when no persistent sidecar is composed for that store (the keyword floor or
+/// the cold [`LiveEmbeddingSource`] path). These are the live counters of the
+/// most recently opened source for the path; they never fail a search.
+#[must_use]
+pub fn sidecar_stats_for(store_path: &Path) -> Option<SidecarStats> {
+    let registry = SIDECAR_STATS_REGISTRY.lock().ok()?;
+    registry.get(store_path).map(|cell| cell.snapshot())
+}
+
 /// The in-memory sidecar state: the decoded cache, the journal bytes awaiting
 /// persistence, the frame count and the sidecar paths.
 struct CacheState {
@@ -319,10 +382,16 @@ struct CacheState {
     identity: String,
     snapshot_path: PathBuf,
     journal_path: PathBuf,
-    /// Observable health counters (R4-silent); they never fail a search.
-    hits: u64,
-    misses: u64,
-    persistence_failures: u64,
+    /// The shared counter cell (F4): hits, misses and persistence failures
+    /// live here so the registry and [`PersistentEmbeddingSource::stats`] read
+    /// the same atoms.
+    stats: Arc<SidecarStatsCell>,
+    /// Whether the journal carries operations the last persist did not write
+    /// (the journal-dirty gate): a persist is scheduled only while this is
+    /// true, so a clean single-flight early return never holds the state lock
+    /// across a pointless write. Every successful journal append sets it; a
+    /// successful journal write clears it.
+    journal_dirty: bool,
     /// Once-per-burst gate for the persistence-failure surfacing (R4-silent):
     /// true while the most recent persist had a failure, so a run of
     /// consecutive failures logs once instead of per call; a successful persist
@@ -381,8 +450,14 @@ fn load_sidecar(snapshot_path: &Path, journal_path: &Path) -> (EmbeddingCache, V
 fn persist(state: &mut CacheState) -> Option<u64> {
     let mut failed = false;
     if write_atomic(&state.journal_path, &state.journal).is_err() {
-        state.persistence_failures += 1;
+        state
+            .stats
+            .persistence_failures
+            .fetch_add(1, Ordering::Relaxed);
         failed = true;
+    } else {
+        // The journal is on disk: it is no longer dirty until the next append.
+        state.journal_dirty = false;
     }
     if state.journal_ops >= JOURNAL_COMPACT_THRESHOLD {
         match state.cache.encode_snapshot() {
@@ -390,17 +465,29 @@ fn persist(state: &mut CacheState) -> Option<u64> {
                 if write_atomic(&state.snapshot_path, &snapshot).is_ok() {
                     state.journal.clear();
                     state.journal_ops = 0;
+                    // The journal is empty after compaction: nothing new to
+                    // persist until the next append (the journal-dirty gate).
+                    state.journal_dirty = false;
                     if write_atomic(&state.journal_path, &[]).is_err() {
-                        state.persistence_failures += 1;
+                        state
+                            .stats
+                            .persistence_failures
+                            .fetch_add(1, Ordering::Relaxed);
                         failed = true;
                     }
                 } else {
-                    state.persistence_failures += 1;
+                    state
+                        .stats
+                        .persistence_failures
+                        .fetch_add(1, Ordering::Relaxed);
                     failed = true;
                 }
             }
             Err(_) => {
-                state.persistence_failures += 1;
+                state
+                    .stats
+                    .persistence_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 failed = true;
             }
         }
@@ -414,7 +501,7 @@ fn persist(state: &mut CacheState) -> Option<u64> {
         let should_warn = !state.last_persist_failed;
         state.last_persist_failed = true;
         if should_warn {
-            return Some(state.persistence_failures);
+            return Some(state.stats.persistence_failures.load(Ordering::Relaxed));
         }
         None
     } else {
@@ -447,24 +534,49 @@ fn identity_tag_prefix(identity: &str) -> String {
 /// entry can never be served, so it is removed instead of persisting forever.
 /// The sidecar is derived and disposable — a pruned entry only ever costs one
 /// recompute if the identity returns.
-fn prune_foreign_identity(
-    cache: &mut EmbeddingCache,
-    journal: &mut Vec<u8>,
-    identity: &str,
-) -> usize {
-    let prefix = identity_tag_prefix(identity);
-    let stale: Vec<MemoryId> = cache
+fn prune_foreign_identity(state: &mut CacheState) -> usize {
+    let prefix = identity_tag_prefix(&state.identity);
+    let stale: Vec<MemoryId> = state
+        .cache
         .iter()
         .filter(|(_id, entry)| !entry.provider.starts_with(&prefix))
         .map(|(id, _entry)| id.clone())
         .collect();
     for id in &stale {
-        cache.remove(id);
+        state.cache.remove(id);
         // Best effort: a failed journal append leaves the entry pruned in
-        // memory only; the next open prunes it again (idempotent).
-        let _ = append_journal(journal, &CacheOp::Remove(id.clone()));
+        // memory only; the next open prunes it again (idempotent). A
+        // successful append makes the journal dirty so the removal is
+        // persisted by the journal-dirty gate.
+        if append_journal(&mut state.journal, &CacheOp::Remove(id.clone())).is_ok() {
+            state.journal_dirty = true;
+        }
     }
     stale.len()
+}
+
+/// Takes the single-flight gate with a bounded wait (F5): the gate is never
+/// held across the wait (the wait polls `try_lock` and sleeps between
+/// attempts), so a hung embed behind the gate degrades the caller instead of
+/// stalling it forever. Returns `None` when the bound elapses with the gate
+/// still held; a poisoned gate is recovered exactly as the `Mutex::lock`
+/// recovery used elsewhere here does.
+fn lock_gate(gate: &Mutex<()>, timeout: Duration) -> Option<MutexGuard<'_, ()>> {
+    let start = Instant::now();
+    loop {
+        match gate.try_lock() {
+            Ok(guard) => return Some(guard),
+            // A poisoned gate is recovered exactly as the `Mutex::lock`
+            // recovery used elsewhere here does.
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if start.elapsed() >= timeout {
+                    return None;
+                }
+                std::thread::sleep(EMBED_GATE_POLL_INTERVAL);
+            }
+        }
+    }
 }
 
 /// The persistent read-path vector source: the ADR-007 embedding sidecar
@@ -486,12 +598,17 @@ fn prune_foreign_identity(
 /// it behind a single-flight gate (a batch another thread already filled is
 /// re-checked and skipped, never re-embedded), and the results are merged
 /// back under the lock. A warm cache hit is therefore never serialized behind
-/// a slow or hung embed (R1-001/R3-lock/R4-lock).
+/// a slow or hung embed (R1-001/R3-lock/R4-lock). The gate wait is bounded
+/// (F5): a caller that cannot take the gate within [`EMBED_GATE_TIMEOUT`]
+/// degrades to the typed embed failure (the engine's lexical floor) instead
+/// of stalling forever behind a hung embed.
 ///
 /// Observability: [`PersistentEmbeddingSource::stats`] exposes the hit, miss
-/// and persistence-failure counters. A persistence failure never fails a
-/// search (the sidecar is derived and disposable) but is no longer invisible
-/// (R4-silent).
+/// and persistence-failure counters, and the process-wide stats registry
+/// ([`sidecar_stats_for`]) makes them readable through the status surface
+/// without holding the composition handle (F4). A persistence failure never
+/// fails a search (the sidecar is derived and disposable) but is no longer
+/// invisible (R4-silent).
 ///
 /// A corrupt or missing sidecar degrades to a recompute and never surfaces an
 /// error to the caller; deleting the sidecar files never loses canonical data
@@ -509,6 +626,12 @@ pub struct PersistentEmbeddingSource {
     /// across the cache snapshot or the merge, so a warm cache hit is never
     /// serialized behind a slow or hung embed (R1-001/R3-lock/R4-lock).
     embed_gate: Mutex<()>,
+    /// The bounded wait for the single-flight gate (F5); the production
+    /// default is [`EMBED_GATE_TIMEOUT`].
+    embed_gate_timeout: Duration,
+    /// The shared counter cell (F4): the same atoms the process-wide stats
+    /// registry reads, so [`Self::stats`] and the status surface agree.
+    stats: Arc<SidecarStatsCell>,
 }
 
 impl std::fmt::Debug for PersistentEmbeddingSource {
@@ -539,44 +662,68 @@ impl PersistentEmbeddingSource {
         identity: String,
     ) -> Self {
         let (snapshot_path, journal_path) = sidecar_paths(store.path());
-        let (mut cache, mut journal, mut journal_ops) = load_sidecar(&snapshot_path, &journal_path);
+        let (cache, journal, journal_ops) = load_sidecar(&snapshot_path, &journal_path);
+        // The counter cell (F4): created here, registered under the store path
+        // so the status surface can read it, and shared with the cache state.
+        let stats = Arc::new(SidecarStatsCell::default());
+        register_sidecar_stats(store.path(), &stats);
+        let mut state = CacheState {
+            cache,
+            journal,
+            journal_ops,
+            identity,
+            snapshot_path,
+            journal_path,
+            stats: Arc::clone(&stats),
+            journal_dirty: false,
+            last_persist_failed: false,
+        };
         // Identity-change invalidation: entries tagged with a different
         // embedding function can never be a hit under this identity, so prune
         // them and journal the removals instead of letting the sidecar grow
         // monotonically with churn (verifier V1).
-        let pruned = prune_foreign_identity(&mut cache, &mut journal, &identity);
-        journal_ops += pruned;
+        let pruned = prune_foreign_identity(&mut state);
+        state.journal_ops += pruned;
         Self {
             store,
             embedder,
             embed_gate: Mutex::new(()),
-            state: Mutex::new(CacheState {
-                cache,
-                journal,
-                journal_ops,
-                identity,
-                snapshot_path,
-                journal_path,
-                hits: 0,
-                misses: 0,
-                persistence_failures: 0,
-                last_persist_failed: false,
-            }),
+            embed_gate_timeout: EMBED_GATE_TIMEOUT,
+            stats,
+            state: Mutex::new(state),
         }
     }
 
     /// The observable sidecar health counters: warm cache hits, misses that
     /// required an embedding, and failed persistence writes. The sidecar is
     /// derived and disposable, so these counters never fail a search; they
-    /// make silent persistence degradation observable (R4-silent).
+    /// make silent persistence degradation observable (R4-silent). The same
+    /// atoms are readable through the status surface via [`sidecar_stats_for`]
+    /// (F4).
     #[must_use]
     pub fn stats(&self) -> SidecarStats {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        SidecarStats {
-            hits: state.hits,
-            misses: state.misses,
-            persistence_failures: state.persistence_failures,
-        }
+        self.stats.snapshot()
+    }
+
+    /// Overrides the bounded wait for the single-flight embed gate (F5): the
+    /// test seam for the timeout. The production default is
+    /// [`EMBED_GATE_TIMEOUT`]; a shorter bound only changes how quickly a
+    /// caller degrades behind a hung embed, never the sidecar's correctness.
+    #[must_use]
+    pub fn with_embed_gate_timeout(mut self, timeout: Duration) -> Self {
+        self.embed_gate_timeout = timeout;
+        self
+    }
+
+    /// Whether the journal carries operations the last persist did not write
+    /// (the journal-dirty gate): the single-flight early return persists only
+    /// while this is true, so a clean early return never holds the state lock
+    /// across a pointless write.
+    fn journal_dirty(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .journal_dirty
     }
 }
 
@@ -592,10 +739,18 @@ impl PersistentEmbeddingSource {
         vectors: &mut [Option<Vec<f32>>],
         misses: &[usize],
     ) -> RetrievalResult<()> {
-        let _gate = self
-            .embed_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let Some(_gate) = lock_gate(&self.embed_gate, self.embed_gate_timeout) else {
+            // F5: the gate is held past the bound (a hung embed). Degrade to
+            // the typed embed failure — the engine's existing lexical-floor
+            // path — instead of stalling this caller forever. The wait never
+            // held the gate or the state lock, and this caller journaled
+            // nothing, so there is no partial state to clean up.
+            return Err(RetrievalError::EmbedderFailed(format!(
+                "the single-flight embed gate is held for over {:?} by another \
+                 embed; degrading to the lexical floor instead of stalling",
+                self.embed_gate_timeout
+            )));
+        };
         // Re-check under the state lock: another thread may have filled the
         // misses while this batch waited on the gate.
         let mut pending: Vec<usize> = Vec::new();
@@ -613,12 +768,17 @@ impl PersistentEmbeddingSource {
             }
         }
         if pending.is_empty() {
-            // F3/A2: every miss was resolved by a concurrent thread. Persist
-            // best effort before the early return so removals journaled by
-            // this batch are durable even when the resolving thread's persist
-            // raced ahead of them (the sidecar is derived and disposable; a
-            // failed write never fails the search).
-            self.persist_and_surface();
+            // F3/A2 + the journal-dirty gate: every miss was resolved by a
+            // concurrent thread. Persist best effort before the early return
+            // so removals journaled by this batch are durable even when the
+            // resolving thread's persist raced ahead of them — but only when
+            // the journal is dirty, so a clean early return never holds the
+            // state lock across a pointless write. A batch that journaled
+            // removals left the journal dirty, so the F3 durability guarantee
+            // is preserved.
+            if self.journal_dirty() {
+                self.persist_and_surface();
+            }
             return Ok(());
         }
         let texts: Vec<String> = pending.iter().map(|index| rows[*index].1.clone()).collect();
@@ -662,6 +822,7 @@ impl PersistentEmbeddingSource {
                     break;
                 }
                 state.journal_ops += 1;
+                state.journal_dirty = true;
             }
             // A1: a mid-batch failure (an invalid vector or a journal encode
             // error) still persists the entries inserted before it, best
@@ -727,11 +888,11 @@ impl VectorSource for PersistentEmbeddingSource {
                 match state.cache.get(id) {
                     Some(entry) if entry.provider == tag => {
                         vectors[index] = Some(entry.vector.clone());
-                        state.hits += 1;
+                        state.stats.hits.fetch_add(1, Ordering::Relaxed);
                     }
                     _ => {
                         misses.push(index);
-                        state.misses += 1;
+                        state.stats.misses.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -744,6 +905,7 @@ impl VectorSource for PersistentEmbeddingSource {
                     state.cache.remove(id);
                     if append_journal(&mut state.journal, &CacheOp::Remove(id.clone())).is_ok() {
                         state.journal_ops += 1;
+                        state.journal_dirty = true;
                         removals += 1;
                     }
                 }
@@ -793,6 +955,9 @@ pub struct CachedQueryEmbedder {
     /// misses single-flight instead of stampeding duplicate embeds
     /// (R1-001/R3-lock/R4-lock).
     embed_gate: Mutex<()>,
+    /// The bounded wait for the single-flight gate (F5); the production
+    /// default is [`EMBED_GATE_TIMEOUT`].
+    embed_gate_timeout: Duration,
 }
 
 impl std::fmt::Debug for CachedQueryEmbedder {
@@ -811,7 +976,18 @@ impl CachedQueryEmbedder {
             inner,
             cache: Mutex::new(HashMap::new()),
             embed_gate: Mutex::new(()),
+            embed_gate_timeout: EMBED_GATE_TIMEOUT,
         }
+    }
+
+    /// Overrides the bounded wait for the single-flight query embed gate
+    /// (F5): the test seam for the timeout. The production default is
+    /// [`EMBED_GATE_TIMEOUT`]; a shorter bound only changes how quickly a
+    /// caller degrades behind a hung embed.
+    #[must_use]
+    pub fn with_embed_gate_timeout(mut self, timeout: Duration) -> Self {
+        self.embed_gate_timeout = timeout;
+        self
     }
 }
 
@@ -835,10 +1011,16 @@ impl Embedder for CachedQueryEmbedder {
             }
         }
         if !misses.is_empty() {
-            let _gate = self
-                .embed_gate
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+            let Some(_gate) = lock_gate(&self.embed_gate, self.embed_gate_timeout) else {
+                // F5: the gate is held past the bound (a hung embed). Degrade
+                // to the typed embed failure instead of stalling this caller
+                // forever. The wait never held the gate or the cache lock.
+                return Err(RetrievalError::EmbedderFailed(format!(
+                    "the single-flight query embed gate is held for over {:?} by \
+                     another embed; degrading instead of stalling",
+                    self.embed_gate_timeout
+                )));
+            };
             // Re-check under the cache lock: another thread may have embedded
             // the same texts while this batch waited on the gate.
             let mut pending: Vec<usize> = Vec::new();

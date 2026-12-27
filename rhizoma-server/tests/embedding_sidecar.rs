@@ -18,8 +18,9 @@
 //! latency numbers; they are run explicitly with `--ignored --nocapture`.
 
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rhizoma_domain::{
@@ -27,7 +28,9 @@ use rhizoma_domain::{
     RhizomaSettings, Scope, SourceRef, Timestamp,
 };
 use rhizoma_observability::{InMemorySink, ObservabilityConfig, ObserverHandle};
-use rhizoma_retrieval::{Capabilities, EmbedRole, Embedder, RetrievalResult, RuleId, VectorSource};
+use rhizoma_retrieval::{
+    Capabilities, EmbedRole, Embedder, RetrievalError, RetrievalResult, RuleId, VectorSource,
+};
 use rhizoma_server::providers::{CachedQueryEmbedder, PersistentEmbeddingSource};
 use rhizoma_server::state::StoreRecordProvider;
 use rhizoma_server::{AppParts, AppState, RetrievalProviders, ServerConfig};
@@ -37,6 +40,13 @@ use tempfile::TempDir;
 const AGENT: &str = "local";
 const CREATED_MS: i64 = 1_600_000_000_000;
 const LOOPBACK_EMBED: &str = "http://127.0.0.1:8082/v1";
+/// The cache identity every test embedder in this file reports. The doubles
+/// below stand in for ONE logical embedding function, and
+/// `PersistentEmbeddingSource::open` keys the sidecar identity on
+/// `embedder.name()` — a shared name keeps the identity stable across the
+/// warm/active sources so entries are never pruned as foreign before the
+/// durability check runs.
+const EMBEDDER_IDENTITY: &str = "counting-embedder";
 const LOOPBACK_EMBED_MODEL: &str = "Qwen3-Embedding-0.6B-4bit-DWQ";
 
 fn agent(raw: &str) -> AgentId {
@@ -173,6 +183,34 @@ fn seeded(dir: &TempDir) -> (Arc<AppState>, Arc<Store>, Arc<ManualClock>) {
     state
         .write_record(record("r2", "graph database migration notes for the wiki"))
         .expect("seed write");
+    (state, store, clock)
+}
+
+/// A store seeded with the given `(id, content)` records plus the composed
+/// state and the steppable clock (the [`seeded`] shape with explicit rows).
+fn seeded_records(
+    dir: &TempDir,
+    records: &[(&str, &str)],
+) -> (Arc<AppState>, Arc<Store>, Arc<ManualClock>) {
+    let store = Arc::new(
+        Store::open(dir.path().join("store.sqlite3"), StoreConfig::default()).expect("store opens"),
+    );
+    let observer = ObserverHandle::from_sink(ObservabilityConfig::default(), InMemorySink::new(16))
+        .expect("valid observer config");
+    let clock = Arc::new(ManualClock::new());
+    let clock_dyn: Arc<dyn Clock> = clock.clone();
+    let state = AppState::compose(AppParts {
+        store: Arc::clone(&store),
+        settings: RhizomaSettings::default(),
+        clock: clock_dyn,
+        observer,
+        providers: RetrievalProviders::keyword_only(Arc::clone(&store)),
+        local_agent: agent(AGENT),
+        backups_dir: dir.path().join("backups"),
+    });
+    for (id, content) in records {
+        state.write_record(record(id, content)).expect("seed write");
+    }
     (state, store, clock)
 }
 
@@ -557,6 +595,22 @@ fn loopback_embed_reachable() -> bool {
         .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok())
 }
 
+/// The machine-readable discriminator marker (F6): CI greps for this exact
+/// token to tell "measured" from "skipped", so a silent skip (no loopback
+/// server up) can never masquerade as a measured pass. The harness prints
+/// exactly one of these per run; local behavior (exit code, the measured
+/// numbers) is unchanged — the marker is purely additive.
+const LOOPBACK_HARNESS_MARKER: &str = "RZ_LOOPBACK_HARNESS";
+
+/// The discriminator line for one harness outcome: `MEASURED` when the
+/// loopback numbers were produced, `SKIP` when no server was reachable.
+fn loopback_harness_marker(measured: bool) -> String {
+    format!(
+        "{LOOPBACK_HARNESS_MARKER}: {}",
+        if measured { "MEASURED" } else { "SKIP" }
+    )
+}
+
 #[test]
 #[ignore = "measurement harness: run with --ignored --nocapture against the local loopback inference server (127.0.0.1:8082)"]
 fn measure_repeated_search_latency_loopback() {
@@ -567,6 +621,7 @@ fn measure_repeated_search_latency_loopback() {
              Start the server (or use the fake-provider harness) and re-run with \
              --ignored --nocapture."
         );
+        println!("{}", loopback_harness_marker(false));
         return;
     }
     let dir = tempfile::tempdir().expect("temp dir");
@@ -606,5 +661,337 @@ fn measure_repeated_search_latency_loopback() {
          cold={cold_ms:.3}ms warm_min={:.3}ms warm_avg={warm_avg:.3}ms cold_semantic_ran={cold_semantic}",
         warm_ms.iter().copied().fold(f64::INFINITY, f64::min),
     );
+    println!("{}", loopback_harness_marker(true));
     assert!(!cold.results.is_empty());
+}
+
+// --- F4: the sidecar health counters are observable through the public
+// --- status surface (the AppState read view), not only through the source
+// --- handle the composition owns.
+
+#[test]
+fn sidecar_stats_are_observable_through_the_status_surface() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) = seeded(&dir);
+    let counting = Arc::new(CountingEmbedder::default());
+    let counting_dyn: Arc<dyn Embedder> = counting.clone();
+    let source = Arc::new(PersistentEmbeddingSource::open(
+        Arc::clone(&store),
+        Arc::clone(&counting_dyn),
+    ));
+    let embedder: Arc<dyn Embedder> = Arc::new(CachedQueryEmbedder::new(Arc::clone(&counting_dyn)));
+    let state = compose_with(
+        &dir,
+        RetrievalProviders {
+            records: Arc::new(StoreRecordProvider::new(Arc::clone(&store))),
+            embedder: Some(embedder),
+            reranker: None,
+            vectors: Some(Arc::clone(&source) as Arc<dyn VectorSource>),
+            graph: None,
+            capabilities: semantic_capabilities(),
+        },
+    );
+    // No search yet: the sidecar is composed but idle.
+    let idle = state.sidecar_stats();
+    assert_eq!(
+        idle["available"], true,
+        "the composed sidecar is observable: {idle}"
+    );
+    assert_eq!(idle["hits"], 0);
+    assert_eq!(idle["misses"], 0);
+    assert_eq!(idle["persistence_failures"], 0);
+
+    // Drive the sidecar directly for deterministic counts: one cold batch
+    // (both seeded rows miss and embed) and one warm batch (both rows are
+    // served from the sidecar). The composed search path is pinned by the
+    // zero-recompute test above; this test pins that the counters the sidecar
+    // accumulates are readable through the public status surface.
+    let ids = [mem_id("r1"), mem_id("r2")];
+    source.vectors(&ids).expect("the cold path answers");
+    source.vectors(&ids).expect("the warm path answers");
+
+    let report = state.sidecar_stats();
+    assert_eq!(
+        report["hits"], 2,
+        "the warm batch served both rows: {report}"
+    );
+    assert_eq!(
+        report["misses"], 2,
+        "the cold batch missed both rows: {report}"
+    );
+    assert_eq!(
+        report["persistence_failures"], 0,
+        "a healthy sidecar reports no persistence failures: {report}"
+    );
+    // The counters agree with the source handle the composition owns.
+    let direct = source.stats();
+    assert_eq!(report["hits"], direct.hits);
+    assert_eq!(report["misses"], direct.misses);
+    assert_eq!(report["persistence_failures"], direct.persistence_failures);
+}
+
+#[test]
+fn the_status_surface_reports_honest_unavailability_without_a_sidecar() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, _store, _clock) = seeded(&dir);
+    let report = state.sidecar_stats();
+    assert_eq!(
+        report["available"], false,
+        "the keyword floor has no sidecar to report: {report}"
+    );
+    assert!(
+        report["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "the unavailability names its reason: {report}"
+    );
+}
+
+// --- F5: the single-flight gate has a bounded wait ---------------------------
+
+/// An embedder that blocks inside `embed` while the text contains "hog" until
+/// released: the observable seam for "the gate is held across a hung embed".
+struct GateHogEmbedder {
+    started_tx: mpsc::Sender<()>,
+    release_rx: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Embedder for GateHogEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        if texts.iter().any(|text| text.contains("hog")) {
+            let _ = self.started_tx.send(());
+            let _ = self.release_rx.lock().expect("release receiver").recv();
+        }
+        Ok(texts.iter().map(|text| vector_for(text)).collect())
+    }
+
+    fn name(&self) -> String {
+        EMBEDDER_IDENTITY.to_string()
+    }
+}
+
+/// The bounded wait: a caller that cannot take the single-flight gate within
+/// the bound degrades to the typed embed failure (the engine's lexical floor)
+/// instead of stalling forever behind a hung embed. The wait never holds the
+/// gate or the state lock, and never panics.
+#[test]
+fn a_hung_embed_degrades_the_waiting_caller_instead_of_stalling_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) = seeded_records(&dir, &[("r1", "hog content")]);
+    let (hog_started_tx, hog_started_rx) = mpsc::channel();
+    let (hog_release_tx, hog_release_rx) = mpsc::channel();
+    let hog: Arc<dyn Embedder> = Arc::new(GateHogEmbedder {
+        started_tx: hog_started_tx,
+        release_rx: Mutex::new(hog_release_rx),
+    });
+    // A short gate bound so the test observes the timeout without waiting the
+    // production 30s; the production default stays the documented constant.
+    let source = Arc::new(
+        PersistentEmbeddingSource::open(Arc::clone(&store), Arc::clone(&hog))
+            .with_embed_gate_timeout(Duration::from_millis(250)),
+    );
+    // The hog takes the gate and hangs inside the embed.
+    let hog_handle = std::thread::spawn({
+        let source = Arc::clone(&source);
+        move || source.vectors(&[mem_id("r1")])
+    });
+    hog_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the hog embed starts and holds the gate");
+
+    // The waiting caller: it misses r1, parks on the gate behind the hog, and
+    // must degrade within the bound instead of stalling forever.
+    let waiting_source = Arc::clone(&source);
+    let (result_tx, result_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = waiting_source.vectors(&[mem_id("r1")]);
+        let _ = result_tx.send(result);
+    });
+    let waited = result_rx.recv_timeout(Duration::from_secs(5));
+    // Always release the hog so the test cannot leak a blocked thread.
+    hog_release_tx.send(()).expect("release the hog");
+    hog_handle
+        .join()
+        .expect("the hog completes")
+        .expect("the hog answers");
+
+    let result = waited.expect(
+        "the waiting caller degraded within the bound instead of stalling behind \
+         the hung embed",
+    );
+    match result {
+        Err(RetrievalError::EmbedderFailed(message)) => assert!(
+            message.contains("gate") || message.contains("timed out"),
+            "the typed failure names the bounded gate wait: {message}"
+        ),
+        other => panic!("the waiting caller degrades to the typed embed failure, got {other:?}"),
+    }
+}
+
+/// The same bounded wait on the query-side single-flight gate: a hung query
+/// embed degrades the waiting caller to the typed failure instead of stalling.
+#[test]
+fn a_hung_query_embed_degrades_the_waiting_caller_instead_of_stalling_it() {
+    let (hog_started_tx, hog_started_rx) = mpsc::channel();
+    let (hog_release_tx, hog_release_rx) = mpsc::channel();
+    let hog: Arc<dyn Embedder> = Arc::new(GateHogEmbedder {
+        started_tx: hog_started_tx,
+        release_rx: Mutex::new(hog_release_rx),
+    });
+    let cached = Arc::new(
+        CachedQueryEmbedder::new(Arc::clone(&hog))
+            .with_embed_gate_timeout(Duration::from_millis(250)),
+    );
+    // The hog takes the query gate and hangs.
+    let hog_handle = std::thread::spawn({
+        let cached = Arc::clone(&cached);
+        move || cached.embed(&["hog query".to_string()], EmbedRole::Query)
+    });
+    hog_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the hog query embed starts and holds the gate");
+
+    let waiting_cached = Arc::clone(&cached);
+    let (result_tx, result_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = waiting_cached.embed(&["hog query".to_string()], EmbedRole::Query);
+        let _ = result_tx.send(result);
+    });
+    let waited = result_rx.recv_timeout(Duration::from_secs(5));
+    hog_release_tx.send(()).expect("release the hog");
+    hog_handle
+        .join()
+        .expect("the hog completes")
+        .expect("the hog answers");
+
+    let result =
+        waited.expect("the waiting query caller degraded within the bound instead of stalling");
+    assert!(
+        result.is_err(),
+        "the waiting query caller degrades to the typed failure: {result:?}"
+    );
+}
+
+// --- journal-dirty gate: the single-flight early return still persists when
+// --- the journal is dirty, and a cardinality mismatch does not lose removals.
+
+/// An embedder that returns one vector too few: the cardinality-mismatch seam.
+struct ShortEmbedder;
+
+impl Embedder for ShortEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        // Drop the trailing vector: the port contract refuses the mismatch.
+        let mut vectors: Vec<Vec<f32>> = texts.iter().map(|text| vector_for(text)).collect();
+        vectors.pop();
+        Ok(vectors)
+    }
+
+    fn name(&self) -> String {
+        EMBEDDER_IDENTITY.to_string()
+    }
+}
+
+/// The cardinality-mismatch early return must not lose the journaled removals
+/// (the same durability the embed-failure path already pins): the purged
+/// record's removal survives so a reopened sidecar never serves it.
+#[test]
+fn removals_survive_the_cardinality_mismatch_early_return() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) =
+        seeded_records(&dir, &[("r1", "alpha content"), ("r2", "beta content")]);
+    // Warm r2 so it is cached, then purge it: r2 becomes a stale id whose
+    // removal is journaled before the embed runs.
+    let warm = Arc::new(CountingEmbedder::default());
+    let warm_dyn: Arc<dyn Embedder> = warm.clone();
+    {
+        let source = PersistentEmbeddingSource::open(Arc::clone(&store), warm_dyn);
+        source.vectors(&[mem_id("r2")]).expect("warm r2");
+    }
+    store
+        .delete(
+            &mem_id("r2"),
+            Timestamp::from_millis(CREATED_MS + 5_000).expect("valid ts"),
+        )
+        .expect("purge r2");
+
+    let short: Arc<dyn Embedder> = Arc::new(ShortEmbedder);
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), Arc::clone(&short));
+    let result = source.vectors(&[mem_id("r1"), mem_id("r2")]);
+    assert!(
+        result.is_err(),
+        "the cardinality mismatch refuses the search as a typed error"
+    );
+
+    // The r2 removal must be durable despite the failed search.
+    let journal_bytes = std::fs::read(journal_path(&dir)).expect("journal exists");
+    let replay = rhizoma_vector::replay_journal(&journal_bytes).expect("journal replays");
+    assert!(
+        replay.cache.get(&mem_id("r2")).is_none(),
+        "the r2 removal survived the cardinality-mismatch early return"
+    );
+}
+
+// --- F6: the loopback harness distinguishes "skipped" from "measured" --------
+
+/// The discriminator tokens are exact, distinct and grep-stable: CI keys on
+/// them, so a silent skip can never be mistaken for a measurement.
+#[test]
+fn the_loopback_harness_discriminator_is_machine_readable() {
+    assert_eq!(
+        loopback_harness_marker(false),
+        "RZ_LOOPBACK_HARNESS: SKIP",
+        "the skip token is the exact grep-stable string"
+    );
+    assert_eq!(
+        loopback_harness_marker(true),
+        "RZ_LOOPBACK_HARNESS: MEASURED",
+        "the measured token is the exact grep-stable string"
+    );
+    assert_ne!(
+        loopback_harness_marker(false),
+        loopback_harness_marker(true),
+        "the two branches carry distinct markers"
+    );
+}
+
+/// End to end: the harness prints the machine-readable discriminator. When the
+/// local inference server is down (the CI case) the nested run takes the SKIP
+/// branch and must print the SKIP marker; when the server is up the nested run
+/// would perform the full real measurement, which the normal suite must never
+/// trigger, so this run defers and the MEASURED marker stays pinned by the
+/// contract test above. Local behavior (exit code, numbers) is unchanged.
+#[test]
+fn the_loopback_harness_skip_branch_prints_the_discriminator() {
+    if loopback_embed_reachable() {
+        eprintln!(
+            "note: the loopback server is reachable; deferring the nested harness run to \
+             avoid triggering a real measurement (the MEASURED marker is pinned by \
+             the_loopback_harness_discriminator_is_machine_readable)"
+        );
+        return;
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "measure_repeated_search_latency_loopback",
+        ])
+        .output()
+        .expect("re-invoke the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "the nested harness run succeeds: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("RZ_LOOPBACK_HARNESS: SKIP"),
+        "the SKIP branch prints the machine-readable discriminator: {stdout}"
+    );
+    assert!(
+        !stdout.contains("RZ_LOOPBACK_HARNESS: MEASURED"),
+        "the SKIP branch never claims a measurement: {stdout}"
+    );
 }

@@ -23,6 +23,7 @@ use crate::config::{
 };
 use crate::error::ServerError;
 use crate::gaia::PREVIEW_NOTE;
+use crate::providers::sidecar_stats_for;
 use crate::state::{AppState, display_title, is_active_record};
 
 /// The closed set of function words the audited `note_terms` drops.
@@ -704,6 +705,32 @@ impl AppState {
             .get("retrieval_trace")
             .cloned()
             .unwrap_or(Value::Null))
+    }
+
+    /// The embedding sidecar health counters (F4): warm cache hits, misses
+    /// that required an embedding, and failed persistence writes, read through
+    /// the process-wide stats registry so the status surface reports them
+    /// without holding the composition handle. The sidecar is derived and
+    /// disposable, so these counters never fail a read; a session with no
+    /// persistent sidecar (the keyword floor or the cold embed path) reports
+    /// the honest unavailability naming its reason.
+    pub fn sidecar_stats(&self) -> Value {
+        match sidecar_stats_for(self.store().path()) {
+            Some(stats) => json!({
+                "available": true,
+                "hits": stats.hits,
+                "misses": stats.misses,
+                "persistence_failures": stats.persistence_failures,
+                "note": "embedding sidecar health counters (the ADR-007 derived/disposable \
+                         sidecar); a persistence failure never fails a search, it only \
+                         degrades to recompute",
+            }),
+            None => json!({
+                "available": false,
+                "reason": "no persistent embedding sidecar is composed for this store \
+                           (the keyword floor or the cold embed path)",
+            }),
+        }
     }
 
     /// The validated `rhizoma-view/1` export document built from the stored
