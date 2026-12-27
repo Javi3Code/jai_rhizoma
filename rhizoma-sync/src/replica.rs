@@ -11,7 +11,7 @@
 //! checkpoint covered. `conflicts` rows are the queryable conflict-as-data
 //! projection kept in step with the state on every applied operation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rhizoma_domain::{AgentId, MemoryId, MemoryRecord, Timestamp};
 use rhizoma_storage::Store;
@@ -96,7 +96,7 @@ impl Replica {
             let covered = state
                 .version
                 .covers_counter(&entry.stamp.actor, entry.stamp.counter);
-            state.apply(&entry).map_err(|error| {
+            state.replay(&entry).map_err(|error| {
                 SyncError::Persistence(format!("persisted op-log entry cannot be applied: {error}"))
             })?;
             // The retained log mirrors every persisted stamp the loaded
@@ -216,25 +216,63 @@ impl Replica {
 
     /// Applies a batch of remote op entries through the single apply path.
     ///
-    /// Every entry is validated before any mutation, so a malformed batch is a
-    /// typed error that leaves state, version vector and op log untouched.
+    /// Stages the batch and publishes it only after the SQLite transaction
+    /// commits. At most 1024 out-of-order entries may await gaps across actors;
+    /// redelivery and gap closure remain possible at capacity.
     pub fn apply_remote(&mut self, entries: &[OpEntry]) -> SyncResult<MergeReport> {
+        if entries.is_empty() {
+            return Ok(MergeReport::default());
+        }
         for entry in entries {
             entry.validate()?;
         }
+        let mut state = self.state.clone();
+        let mut log = self.oplog.clone();
         let mut report = MergeReport::default();
-        let mut touched: BTreeSet<MemoryId> = BTreeSet::new();
+        let mut touched = BTreeSet::new();
+        let mut changed = BTreeMap::new();
+        let mut rows = Vec::new();
         for entry in entries {
             touched.insert(entry.record_id().clone());
-            let outcome = self.apply_and_record(entry)?;
-            match outcome.status {
-                ApplyStatus::Applied => report.applied += 1,
-                ApplyStatus::Duplicate => report.duplicates += 1,
+            if state.apply(entry)?.status == ApplyStatus::Duplicate {
+                report.duplicates += 1;
+                continue;
+            }
+            log.append(entry.clone())?;
+            report.applied += 1;
+            if self.store.is_some() {
+                changed.insert(entry.record_id(), entry.stamp.at.millis());
+                rows.push(rhizoma_storage::OplogRow {
+                    actor: entry.stamp.actor.to_string(),
+                    counter: entry.stamp.counter,
+                    at_ms: entry.stamp.at.millis(),
+                    seen_json: encode(&entry.seen)?,
+                    payload_json: encode(&entry.payload)?,
+                });
             }
         }
+        let mut projections = Vec::new();
         for id in touched {
-            report.conflicts.extend(self.state.conflicts_for(&id));
+            let conflicts = state.conflicts_for(&id);
+            if let Some(at) = changed.get(&id) {
+                for field in FieldName::ALL {
+                    let versions = conflicts
+                        .iter()
+                        .find(|c| c.field == field)
+                        .map(|c| encode(&c.versions))
+                        .transpose()?;
+                    projections.push((id.to_string(), field.as_str().to_owned(), versions, *at));
+                }
+            }
+            report.conflicts.extend(conflicts);
         }
+        if let Some(store) = &self.store {
+            if !rows.is_empty() {
+                store.commit_sync_batch(rows, projections)?;
+            }
+        }
+        self.state = state;
+        self.oplog = log;
         Ok(report)
     }
 
@@ -384,4 +422,8 @@ impl Replica {
         }
         Ok(())
     }
+}
+
+fn encode(value: &impl serde::Serialize) -> SyncResult<String> {
+    serde_json::to_string(value).map_err(|e| SyncError::Serialization(e.to_string()))
 }

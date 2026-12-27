@@ -912,48 +912,39 @@ impl Store {
         seen_json: &str,
         payload_json: &str,
     ) -> StorageResult<bool> {
-        validate_sync_token(actor, "oplog.actor")?;
-        if counter == 0 {
-            return Err(StorageError::InvalidInput(
-                "oplog.counter must be at least 1".to_string(),
-            ));
-        }
-        let counter_i64 = i64::try_from(counter).map_err(|_| {
-            StorageError::InvalidInput(format!("oplog.counter {counter} exceeds i64"))
-        })?;
-        validate_timestamp(at_ms)?;
-        validate_json_text(seen_json, "oplog.seen")?;
-        validate_json_text(payload_json, "oplog.payload")?;
+        let row = OplogRow {
+            actor: actor.to_owned(),
+            counter,
+            at_ms,
+            seen_json: seen_json.to_owned(),
+            payload_json: payload_json.to_owned(),
+        };
+        self.writer.run(move |conn, _| insert_sync_row(conn, &row))
+    }
 
-        let actor = actor.to_string();
-        let seen_json = seen_json.to_string();
-        let payload_json = payload_json.to_string();
+    /// Commit remote operations and the final conflict projection for each
+    /// touched (record, field) together. None clears a resolved conflict.
+    pub fn commit_sync_batch(
+        &self,
+        rows: Vec<OplogRow>,
+        projections: Vec<(String, String, Option<String>, i64)>,
+    ) -> StorageResult<()> {
         self.writer.run(move |conn, _| {
-            let existing: Option<(i64, String, String)> = conn
-                .query_row(
-                    "SELECT at_ms, seen, payload FROM oplog WHERE actor = ?1 AND counter = ?2",
-                    params![actor, counter_i64],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-            match existing {
-                Some((existing_at, seen, payload)) => {
-                    if existing_at == at_ms && seen == seen_json && payload == payload_json {
-                        Ok(false)
-                    } else {
-                        Err(StorageError::Conflict(format!(
-                            "oplog stamp {actor}:{counter_i64} already exists with a different timestamp, seen vector or payload"
-                        )))
-                    }
-                }
-                None => {
-                    conn.execute(
-                        "INSERT INTO oplog (actor, counter, at_ms, seen, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![actor, counter_i64, at_ms, seen_json, payload_json],
-                    )?;
-                    Ok(true)
+            let tx = conn.transaction()?;
+            for row in &rows { insert_sync_row(&tx, row)?; }
+            for (record_id, field, versions, at) in projections {
+                validate_sync_token(&record_id, "conflicts.record_id")?;
+                validate_sync_token(&field, "conflicts.field")?;
+                validate_timestamp(at)?;
+                if let Some(json) = versions {
+                    serde_json::from_str::<Vec<serde_json::Value>>(&json).map_err(|error| StorageError::InvalidInput(format!("conflicts.versions must be a JSON array: {error}")))?;
+                    tx.execute("INSERT INTO conflicts (record_id, field, versions, recorded_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(record_id, field) DO UPDATE SET versions = excluded.versions, recorded_at_ms = excluded.recorded_at_ms",params![record_id,field,json,at])?;
+                } else {
+                    tx.execute("DELETE FROM conflicts WHERE record_id = ?1 AND field = ?2",params![record_id,field])?;
                 }
             }
+            tx.commit()?;
+            Ok(())
         })
     }
 
@@ -2751,4 +2742,51 @@ fn sync_file(path: &Path) -> StorageResult<()> {
     let file = fs::OpenOptions::new().write(true).open(path)?;
     file.sync_all()?;
     Ok(())
+}
+
+fn insert_sync_row(conn: &Connection, row: &OplogRow) -> StorageResult<bool> {
+    let (actor, counter, at_ms, seen_json, payload_json) = (
+        row.actor.as_str(),
+        row.counter,
+        row.at_ms,
+        row.seen_json.as_str(),
+        row.payload_json.as_str(),
+    );
+    validate_sync_token(actor, "oplog.actor")?;
+    if counter == 0 {
+        return Err(StorageError::InvalidInput(
+            "oplog.counter must be at least 1".to_string(),
+        ));
+    }
+    let counter_i64 = i64::try_from(counter)
+        .map_err(|_| StorageError::InvalidInput(format!("oplog.counter {counter} exceeds i64")))?;
+    validate_timestamp(at_ms)?;
+    validate_json_text(seen_json, "oplog.seen")?;
+    validate_json_text(payload_json, "oplog.payload")?;
+
+    let existing: Option<(i64, String, String)> = conn
+        .query_row(
+            "SELECT at_ms, seen, payload FROM oplog WHERE actor = ?1 AND counter = ?2",
+            params![actor, counter_i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    match existing {
+        Some((existing_at, seen, payload)) => {
+            if existing_at == at_ms && seen == seen_json && payload == payload_json {
+                Ok(false)
+            } else {
+                Err(StorageError::Conflict(format!(
+                    "oplog stamp {actor}:{counter_i64} already exists with a different timestamp, seen vector or payload"
+                )))
+            }
+        }
+        None => {
+            conn.execute(
+                        "INSERT INTO oplog (actor, counter, at_ms, seen, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![actor, counter_i64, at_ms, seen_json, payload_json],
+                    )?;
+            Ok(true)
+        }
+    }
 }

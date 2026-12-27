@@ -168,11 +168,12 @@ The `live` feature adds the demo's `--url` loader against `GET /api/export/view`
 
 ## 11. Known gaps (honest list)
 
-- **Five native-review advisories on `rhizoma-sync`, all `[pending]`**
-  (`docs/benchmark.md` §52.6, local-only): R1-002 (unbounded out-of-order buffer in
-  `ReplicaState`), R1-003 / R3-002 (batch atomicity of `Replica::apply_remote` — entries
-  validated before mutation, but application is per entry), R1-004 (no actor authentication on
-  the file-import path), R3-003 (no compaction delta for lagging peers).
+- **Sync**: R1-004 (file-import identity) and R3-003 (no compaction delta for lagging peers) remain open.
+  Remote batches stage a copy of the state and retained log, then commit rows and conflict
+  projections in one SQLite transaction before publishing the copy (R1-003 / R3-002).
+  This costs memory proportional to replica size. The global admission limit is 1,024 entries
+  above gaps (R1-002); deliver missing counters before retrying a refused batch. It is not a
+  byte limit or a retention limit on stamp history. Existing durable logs replay without it.
 - **`[pending]` items from `docs/benchmark.md` §51–§53** (local-only): no `cargo-fuzz`
   campaigns (targets compile only); no 8B GPU-opt-in live measurement; no published-corpus
   recall claims for FASE 6–8; epoch ticker production wiring left to the composition root;

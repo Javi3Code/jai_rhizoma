@@ -165,10 +165,33 @@ impl ReplicaState {
     /// register through the per-field algebra and reports a conflict record
     /// when more than one concurrent version survives.
     pub fn apply(&mut self, entry: &OpEntry) -> SyncResult<ApplyOutcome> {
+        self.apply_inner(entry, true)
+    }
+
+    // Previously accepted durable logs must remain readable even when an old
+    // checkpoint already exceeds the admission limit.
+    pub(crate) fn replay(&mut self, entry: &OpEntry) -> SyncResult<ApplyOutcome> {
+        self.apply_inner(entry, false)
+    }
+
+    fn apply_inner(&mut self, entry: &OpEntry, enforce_limit: bool) -> SyncResult<ApplyOutcome> {
         if let Some(outcome) = self.seen_stamp(entry)? {
             return Ok(outcome);
         }
 
+        if enforce_limit
+            && entry.stamp.counter > self.version.get(&entry.stamp.actor).saturating_add(1)
+            && self
+                .applied_above_floor
+                .values()
+                .map(BTreeMap::len)
+                .sum::<usize>()
+                >= 1024
+        {
+            return Err(SyncError::InvalidOpLog(
+                "pending limit (1024) reached; deliver missing counters first".into(),
+            ));
+        }
         let record_id = entry.record_id().clone();
         let record_state = self.records.entry(record_id.clone()).or_default();
         let touched: Option<ConflictRecord> = match &entry.payload {

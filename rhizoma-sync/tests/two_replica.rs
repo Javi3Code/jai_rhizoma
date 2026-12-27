@@ -189,3 +189,71 @@ fn full_op_log_files_enable_a_third_replica_to_catch_up_without_loss() {
         a.materialize(&id("rec-1")).unwrap()
     );
 }
+
+#[test]
+fn conflicting_tail_rolls_back_remote_prefix_and_allows_retry() {
+    let mut origin = Replica::new(agent("a"));
+    let first = origin.create_record(record("one", "one"), ts(1)).unwrap();
+    let mut conflict = first.clone();
+    conflict.stamp.at = ts(2);
+    let mut receiver = Replica::new(agent("b"));
+    let before = receiver.state().clone();
+    assert!(receiver.apply_remote(&[first.clone(), conflict]).is_err());
+    assert_eq!(receiver.state(), &before);
+    assert!(receiver.oplog().entries().is_empty());
+    assert_eq!(receiver.apply_remote(&[first]).unwrap().applied, 1);
+}
+
+#[test]
+fn sqlite_rejection_rolls_back_remote_prefix_and_conflict_projection() {
+    let dir = tempdir().unwrap();
+    let mut receiver = Replica::open(agent("b"), store(dir.path(), "db")).unwrap();
+    receiver
+        .create_record(record("one", "local"), ts(1))
+        .unwrap();
+    let mut origin = Replica::new(agent("a"));
+    let first = origin
+        .create_record(record("one", "remote"), ts(2))
+        .unwrap();
+    let second = origin
+        .create_record(record("two", "second"), ts(3))
+        .unwrap();
+    let db = receiver.store().unwrap();
+    db.append_oplog_entry("a", 2, 4, "{}", "{}").unwrap();
+    let rows = db.oplog_entries().unwrap();
+    let before = receiver.state().clone();
+    let log = receiver.oplog().clone();
+    assert!(receiver.apply_remote(&[first, second]).is_err());
+    assert_eq!(receiver.store().unwrap().oplog_entries().unwrap(), rows);
+    assert!(
+        receiver
+            .store()
+            .unwrap()
+            .conflicts(None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(receiver.state(), &before);
+    assert_eq!(receiver.oplog(), &log);
+}
+
+#[test]
+fn pending_limit_is_global_but_does_not_block_duplicates_or_gap_closure() {
+    let mut origin = Replica::new(agent("a"));
+    let first = origin.create_record(record("one", "one"), ts(1)).unwrap();
+    let mut receiver = Replica::new(agent("b"));
+    let pending: Vec<_> = (2..=1025)
+        .map(|counter| origin.add_tag(&id("one"), "t", ts(counter)).unwrap())
+        .collect();
+    assert_eq!(receiver.apply_remote(&pending).unwrap().applied, 1024);
+    let mut other = Replica::new(agent("c"));
+    other.create_record(record("two", "two"), ts(1)).unwrap();
+    let extra = other.add_tag(&id("two"), "t", ts(2)).unwrap();
+    let before = receiver.state().clone();
+    assert!(receiver.apply_remote(std::slice::from_ref(&extra)).is_err());
+    assert_eq!(receiver.state(), &before);
+    assert_eq!(receiver.oplog().entries().len(), 1024);
+    assert_eq!(receiver.apply_remote(&pending[..1]).unwrap().duplicates, 1);
+    assert_eq!(receiver.apply_remote(&[first, extra]).unwrap().applied, 2);
+    assert_eq!(receiver.state().version.get(origin.actor()), 1025);
+}
