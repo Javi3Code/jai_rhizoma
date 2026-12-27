@@ -889,33 +889,38 @@ fn query_payload_json(
 
 /// One hand-written record line with the additive mining payload, so a mined
 /// fixture can carry pruned and test-tagged records without the writing API.
-fn mined_record_line(
+#[derive(Default)]
+struct MinedRecordLine {
     seq: u64,
     epoch: u64,
     started_at_ms: i64,
-    kind: &str,
-    outcome: &str,
+    kind: &'static str,
+    outcome: &'static str,
     payload: Option<String>,
     test: bool,
     pruned: bool,
-) -> String {
-    let mut value = serde_json::json!({
-        "type": "record",
-        "seq": seq,
-        "epoch": epoch,
-        "run_id": "run-a",
-        "version": "1.0.0",
-        "started_at_ms": started_at_ms,
-        "kind": kind,
-        "outcome": outcome,
-        "content_digest": "00",
-        "raw_payload": payload,
-        "pruned": pruned,
-    });
-    if test {
-        value["test"] = serde_json::json!(true);
+}
+
+impl MinedRecordLine {
+    fn to_line(&self) -> String {
+        let mut value = serde_json::json!({
+            "type": "record",
+            "seq": self.seq,
+            "epoch": self.epoch,
+            "run_id": "run-a",
+            "version": "1.0.0",
+            "started_at_ms": self.started_at_ms,
+            "kind": self.kind,
+            "outcome": self.outcome,
+            "content_digest": "00",
+            "raw_payload": self.payload,
+            "pruned": self.pruned,
+        });
+        if self.test {
+            value["test"] = serde_json::json!(true);
+        }
+        value.to_string()
     }
-    value.to_string()
 }
 
 #[test]
@@ -977,64 +982,68 @@ fn mine_queries_sorts_empties_first_limits_top_and_filters_test_and_pruned() {
         r#"{"type":"epoch","epoch":0,"run_id":"run-a","version":"1.0.0","started_at_ms":1000}"#;
     let lines = [
         epoch.to_string(),
-        mined_record_line(
-            0,
-            0,
-            1_000,
-            "query",
-            "ok",
-            Some(query_payload_json("alpha", Some(2), None, Some(5))),
-            false,
-            false,
-        ),
-        mined_record_line(
-            1,
-            0,
-            1_000,
-            "query",
-            "abstain",
-            Some(query_payload_json(
+        MinedRecordLine {
+            seq: 0,
+            started_at_ms: 1_000,
+            kind: "query",
+            outcome: "ok",
+            payload: Some(query_payload_json("alpha", Some(2), None, Some(5))),
+            ..Default::default()
+        }
+        .to_line(),
+        MinedRecordLine {
+            seq: 1,
+            started_at_ms: 1_000,
+            kind: "query",
+            outcome: "abstain",
+            payload: Some(query_payload_json(
                 "beta",
                 Some(0),
                 Some("low_lexical_signal"),
                 Some(3),
             )),
-            false,
-            false,
-        ),
-        mined_record_line(
-            2,
-            0,
-            1_000,
-            "query",
-            "ok",
-            Some(query_payload_json("gamma", Some(1), None, Some(4))),
-            true,
-            false,
-        ),
-        mined_record_line(
-            3,
-            0,
-            1_000,
-            "query",
-            "ok",
-            Some(query_payload_json("delta", Some(0), None, Some(6))),
-            false,
-            false,
-        ),
+            ..Default::default()
+        }
+        .to_line(),
+        MinedRecordLine {
+            seq: 2,
+            started_at_ms: 1_000,
+            kind: "query",
+            outcome: "ok",
+            payload: Some(query_payload_json("gamma", Some(1), None, Some(4))),
+            test: true,
+            ..Default::default()
+        }
+        .to_line(),
+        MinedRecordLine {
+            seq: 3,
+            started_at_ms: 1_000,
+            kind: "query",
+            outcome: "ok",
+            payload: Some(query_payload_json("delta", Some(0), None, Some(6))),
+            ..Default::default()
+        }
+        .to_line(),
         // Not a query: never mined.
-        mined_record_line(4, 0, 1_000, "ingest", "ok", None, false, false),
+        MinedRecordLine {
+            seq: 4,
+            started_at_ms: 1_000,
+            kind: "ingest",
+            outcome: "ok",
+            ..Default::default()
+        }
+        .to_line(),
         // Pruned: excluded from every mining pass.
-        mined_record_line(
-            5,
-            0,
-            1_000,
-            "query",
-            "ok",
-            Some(query_payload_json("epsilon", Some(9), None, Some(9))),
-            false,
-            true,
-        ),
+        MinedRecordLine {
+            seq: 5,
+            started_at_ms: 1_000,
+            kind: "query",
+            outcome: "ok",
+            payload: Some(query_payload_json("epsilon", Some(9), None, Some(9))),
+            pruned: true,
+            ..Default::default()
+        }
+        .to_line(),
     ];
     fs::write(&path, lines.join("\n") + "\n").unwrap();
     let snapshot = read_ledger(&path).expect("the mined fixture must parse");
@@ -1044,7 +1053,7 @@ fn mine_queries_sorts_empties_first_limits_top_and_filters_test_and_pruned() {
     let rows = mine_queries(snapshot.records(), &QueryMineOptions::default());
     let seqs: Vec<u64> = rows.iter().map(|row| row.seq()).collect();
     assert_eq!(seqs, vec![0, 1, 3]);
-    assert_eq!(rows[0].query().as_deref(), Some("alpha"));
+    assert_eq!(rows[0].query(), Some("alpha"));
     assert_eq!(rows[0].outcome(), RO::Ok);
     assert_eq!(rows[0].n_results(), Some(2));
     assert_eq!(rows[0].n_candidates(), Some(5));
@@ -1052,12 +1061,9 @@ fn mine_queries_sorts_empties_first_limits_top_and_filters_test_and_pruned() {
     assert!(!rows[0].is_test());
     assert_eq!(rows[0].epoch(), 0);
     assert_eq!(rows[0].started_at_ms(), 1_000);
-    assert_eq!(rows[1].query().as_deref(), Some("beta"));
+    assert_eq!(rows[1].query(), Some("beta"));
     assert_eq!(rows[1].outcome(), RO::Abstain);
-    assert_eq!(
-        rows[1].empty_reason().as_deref(),
-        Some("low_lexical_signal")
-    );
+    assert_eq!(rows[1].empty_reason(), Some("low_lexical_signal"));
 
     // `--sort empty`: empties (abstain or zero results) first, then the rest.
     let sorted = mine_queries(

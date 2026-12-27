@@ -104,13 +104,13 @@ fn probe_mine_queries_sort_top_filters_and_pruned() {
     let records = snapshot.records();
 
     // Default: append order, test excluded, pruned excluded.
-    let rows = mine_queries(&records, &QueryMineOptions::default());
+    let rows = mine_queries(records, &QueryMineOptions::default());
     let seqs: Vec<u64> = rows.iter().map(|r| r.seq()).collect();
     assert_eq!(seqs, vec![0, 1, 3], "pruned seq 5 and test seq 2 excluded");
 
     // Empty-first: seq 1 and 3 are empty (abstain), then seq 0 by append order.
     let rows = mine_queries(
-        &records,
+        records,
         &QueryMineOptions {
             sort_empty_first: true,
             ..Default::default()
@@ -121,7 +121,7 @@ fn probe_mine_queries_sort_top_filters_and_pruned() {
 
     // top truncates after the sort.
     let rows = mine_queries(
-        &records,
+        records,
         &QueryMineOptions {
             sort_empty_first: true,
             top: Some(2),
@@ -133,7 +133,7 @@ fn probe_mine_queries_sort_top_filters_and_pruned() {
 
     // --test keeps only test-tagged.
     let rows = mine_queries(
-        &records,
+        records,
         &QueryMineOptions {
             test_only: true,
             ..Default::default()
@@ -144,7 +144,7 @@ fn probe_mine_queries_sort_top_filters_and_pruned() {
 
     // --include-test adds the test record.
     let rows = mine_queries(
-        &records,
+        records,
         &QueryMineOptions {
             include_test: true,
             ..Default::default()
@@ -154,7 +154,7 @@ fn probe_mine_queries_sort_top_filters_and_pruned() {
     assert_eq!(seqs, vec![0, 1, 2, 3]);
 
     // Carried fields.
-    let rows = mine_queries(&records, &QueryMineOptions::default());
+    let rows = mine_queries(records, &QueryMineOptions::default());
     let beta = rows.iter().find(|r| r.seq() == 1).expect("row 1");
     assert_eq!(beta.query(), Some("beta"));
     assert_eq!(beta.n_results(), Some(0));

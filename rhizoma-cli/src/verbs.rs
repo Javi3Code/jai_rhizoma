@@ -3985,9 +3985,7 @@ fn parse_utc_instant(raw: &str) -> Option<i64> {
     if let Some(time) = time {
         // The instant form requires the trailing `Z` (T8 item 5): offsets
         // and a missing `Z` are refused, never silently accepted.
-        let Some(time) = time.strip_suffix('Z') else {
-            return None;
-        };
+        let time = time.strip_suffix('Z')?;
         let time_parts: Vec<&str> = time.split(':').collect();
         if time_parts.len() != 3
             || !time_parts
@@ -4127,12 +4125,12 @@ fn usage_compact(path: &Path, invocation: &Invocation) -> Result<Value, CliError
     }))
 }
 
-/// The telemetry environment contract strings and their effective readings
-/// are the shared `rhizoma-observability` telemetry-env helpers (T8 item
-/// 10): the emission side (`rhizoma-retrieval`'s telemetry seam) and this
-/// readout call the same rule, so the two can never drift. Read here for
-/// the `usage paths` readout only — the emission side lives in the
-/// retrieval telemetry.
+// The telemetry environment contract strings and their effective readings
+// are the shared `rhizoma-observability` telemetry-env helpers (T8 item
+// 10): the emission side (`rhizoma-retrieval`'s telemetry seam) and this
+// readout call the same rule, so the two can never drift. Read here for
+// the `usage paths` readout only — the emission side lives in the
+// retrieval telemetry.
 
 /// The raw `NAN_TELEMETRY_MODE` value and its effective test-mode reading
 /// (trimmed, case-insensitive `test`; unset means off), mirroring the

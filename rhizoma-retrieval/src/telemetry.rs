@@ -609,7 +609,7 @@ fn try_provider_secret(input: &str, at: usize, out: &mut String) -> Option<usize
         return None;
     }
     if starts_with(bytes, at, b"sk-") {
-        let end = run_end(bytes, at + 3, |byte| is_word_byte(byte));
+        let end = run_end(bytes, at + 3, is_word_byte);
         return redact_span(end, at + 3, MIN_PROVIDER_SUFFIX, out);
     }
     if starts_with(bytes, at, b"ghp_") || starts_with(bytes, at, b"gho_") {

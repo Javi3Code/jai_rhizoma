@@ -713,35 +713,40 @@ fn usage_report_skips_pruned_records() {
 // ---------------------------------------------------------------------------
 
 /// One record line carrying the additive S5 mining payload fields.
-fn mining_record_line(
+#[derive(Default)]
+struct MiningRecordLine {
     seq: u64,
     epoch: u64,
-    run_id: &str,
-    version: &str,
+    run_id: &'static str,
+    version: &'static str,
     started_at_ms: i64,
-    kind: &str,
-    outcome: &str,
+    kind: &'static str,
+    outcome: &'static str,
     payload: serde_json::Value,
     test: bool,
     pruned: bool,
-) -> String {
-    let mut value = serde_json::json!({
-        "type": "record",
-        "seq": seq,
-        "epoch": epoch,
-        "run_id": run_id,
-        "version": version,
-        "started_at_ms": started_at_ms,
-        "kind": kind,
-        "outcome": outcome,
-        "content_digest": "00",
-        "raw_payload": payload.to_string(),
-        "pruned": pruned,
-    });
-    if test {
-        value["test"] = serde_json::json!(true);
+}
+
+impl MiningRecordLine {
+    fn to_line(&self) -> String {
+        let mut value = serde_json::json!({
+            "type": "record",
+            "seq": self.seq,
+            "epoch": self.epoch,
+            "run_id": self.run_id,
+            "version": self.version,
+            "started_at_ms": self.started_at_ms,
+            "kind": self.kind,
+            "outcome": self.outcome,
+            "content_digest": "00",
+            "raw_payload": self.payload.to_string(),
+            "pruned": self.pruned,
+        });
+        if self.test {
+            value["test"] = serde_json::json!(true);
+        }
+        value.to_string()
     }
-    value.to_string()
 }
 
 fn mining_payload(query: &str, n_results: u64, n_candidates: u64) -> serde_json::Value {
@@ -761,73 +766,78 @@ fn mining_fixture_ledger(sandbox: &Sandbox) -> String {
     let t0 = 1_700_000_000_000_i64;
     let lines = [
         epoch_line(0, "run-1", "2.0.0", t0),
-        mining_record_line(
-            0,
-            0,
-            "run-1",
-            "2.0.0",
-            t0,
-            "query",
-            "ok",
-            mining_payload("alpha", 2, 5),
-            false,
-            false,
-        ),
+        MiningRecordLine {
+            seq: 0,
+            run_id: "run-1",
+            version: "2.0.0",
+            started_at_ms: t0,
+            kind: "query",
+            outcome: "ok",
+            payload: mining_payload("alpha", 2, 5),
+            ..Default::default()
+        }
+        .to_line(),
         {
             let mut payload = mining_payload("beta", 0, 3);
             payload["empty_reason"] = serde_json::json!("low_lexical_signal");
-            mining_record_line(
-                1, 0, "run-1", "2.0.0", t0, "query", "abstain", payload, false, false,
-            )
+            MiningRecordLine {
+                seq: 1,
+                run_id: "run-1",
+                version: "2.0.0",
+                started_at_ms: t0,
+                kind: "query",
+                outcome: "abstain",
+                payload,
+                ..Default::default()
+            }
+            .to_line()
         },
-        mining_record_line(
-            2,
-            0,
-            "run-1",
-            "2.0.0",
-            t0,
-            "query",
-            "ok",
-            mining_payload("gamma", 1, 4),
-            true,
-            false,
-        ),
-        mining_record_line(
-            3,
-            0,
-            "run-1",
-            "2.0.0",
-            t0,
-            "query",
-            "ok",
-            mining_payload("delta", 0, 6),
-            false,
-            false,
-        ),
-        mining_record_line(
-            4,
-            0,
-            "run-1",
-            "2.0.0",
-            t0,
-            "ingest",
-            "ok",
-            serde_json::Value::Null,
-            false,
-            false,
-        ),
-        mining_record_line(
-            5,
-            0,
-            "run-1",
-            "2.0.0",
-            t0,
-            "query",
-            "ok",
-            mining_payload("epsilon", 9, 9),
-            false,
-            true,
-        ),
+        MiningRecordLine {
+            seq: 2,
+            run_id: "run-1",
+            version: "2.0.0",
+            started_at_ms: t0,
+            kind: "query",
+            outcome: "ok",
+            payload: mining_payload("gamma", 1, 4),
+            test: true,
+            ..Default::default()
+        }
+        .to_line(),
+        MiningRecordLine {
+            seq: 3,
+            run_id: "run-1",
+            version: "2.0.0",
+            started_at_ms: t0,
+            kind: "query",
+            outcome: "ok",
+            payload: mining_payload("delta", 0, 6),
+            ..Default::default()
+        }
+        .to_line(),
+        MiningRecordLine {
+            seq: 4,
+            run_id: "run-1",
+            version: "2.0.0",
+            started_at_ms: t0,
+            kind: "ingest",
+            outcome: "ok",
+            payload: serde_json::Value::Null,
+            ..Default::default()
+        }
+        .to_line(),
+        MiningRecordLine {
+            seq: 5,
+            run_id: "run-1",
+            version: "2.0.0",
+            started_at_ms: t0,
+            kind: "query",
+            outcome: "ok",
+            payload: mining_payload("epsilon", 9, 9),
+            pruned: true,
+            ..Default::default()
+        }
+        .to_line(),
     ];
     sandbox
         .write("mining-ledger.jsonl", &(lines.join("\n") + "\n"))
