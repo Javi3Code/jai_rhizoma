@@ -9,12 +9,29 @@ Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICEN
 ## Status: Rust 2.0
 
 The Rust workspace is the shipping implementation (FASE 0–9 of the migration). Current release:
-2.2.0 (tag `v2.2.0`, 2026-12-27) — the embedding-sidecar and Gaia-visibility release; see
-[CHANGELOG.md](CHANGELOG.md). G10 was executed 2026-12-25 under owner decision; the Python
-transition state was removed from the repository and the host, reversible via the retained backup
+2.3.0 (2026-12-27) — the server hot-path performance wave; see [CHANGELOG.md](CHANGELOG.md).
+G10 was executed 2026-12-25 under owner decision; the Python transition state was removed from
+the repository and the host, reversible via the retained backup
 at `~/.local/share/rhizoma2/legacy-retirement-backup/20261225T121006Z/`. See
 `docs/deployment/CUT_OVER.md` and `docs/deployment/CLEANUP.md` (local-only material; `docs/` is
 git-ignored).
+
+## 2.3.0: the server hot-path performance wave
+
+- **O(1) repeated-work paths**: `export_view` memoized by the store write counter, the sidecar
+  cache tag served from an incremental fingerprint cache, usage-ledger aggregates maintained
+  incrementally, O(1) id-to-index lookups in the retrieval engine stages and O(1) layout-cache
+  hits in the GPUI viewer; every default output pinned byte-identical.
+- **Sidecar follow-ups**: observable `SidecarStats` counters on the status surface, a bounded 30s
+  single-flight gate wait (`EMBED_GATE_TIMEOUT`), journal-dirty tracking, and a machine-readable
+  `RZ_LOOPBACK_HARNESS` SKIP/MEASURED discriminator on the latency harness.
+- **Caretaker working window covers the global scope**: the server seam passes `Scope::Global` to
+  the Gaia service; the acting agent stays local for readability checks and trace/audit
+  attribution.
+- **Accepted loopback sockets restored to blocking mode**: on macOS/BSD the listener's
+  `O_NONBLOCK` flag was inherited by accepted sockets, so the read/write timeouts were ignored
+  and connections could close with no response; targeted stress (own scenario): 408 passed,
+  0 failures over 8 rounds.
 
 ## 2.2.0: the embedding sidecar and Gaia visibility
 
@@ -173,8 +190,9 @@ cache: it needs one `cargo fetch` or a vendored copy before `--offline` works. S
 
 Recorded in `docs/benchmark.md` (local-only material; `docs/` is git-ignored):
 
-- `cargo test --workspace --offline`: **1669 passed, 0 failed, 2 ignored** at HEAD `31e1c4a`
-  (tag `v2.2.0`); the 1312 figure is the earlier 2.0.0 baseline at `2c764fb`.
+- `cargo test --workspace --offline`: **1687 passed, 0 failed, 2 ignored** at HEAD `c5da1b0`;
+  the 1669 figure is the 2.2.0 baseline at `31e1c4a` (tag `v2.2.0`), and 1312 the earlier 2.0.0
+  baseline at `2c764fb`.
 - Sidecar warm-latency measurement (2.2.0): real loopback 0.6B over 120 records — cold
   58.2/60.8 ms vs warm 3.48–3.73 ms (~16x); a fake provider proves zero new embed calls on warm
   searches. Own scenario, single runs, labelled.

@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [2.3.0](#230---2026-12-27) | 2026-12-27 | The server hot-path performance wave: `export_view` memoized by the store write counter, an incremental sidecar fingerprint cache, O(1) usage-ledger aggregates, O(1) retrieval id lookups and viewer layout/cluster caches, the sidecar follow-ups (observable stats, bounded gate, journal-dirty), the caretaker working window covers the global scope, and accepted loopback sockets restored to blocking mode |
 | [2.2.0](#220---2026-12-27) | 2026-12-27 | The embedding-sidecar and Gaia-visibility release: the persisted ADR-007 embedding sidecar makes repeated identical semantic searches ~16x faster warm (own-scenario measurement), the GPUI viewer gains a Gaia panel with real-time layouts, and the usage-telemetry, MCP and installer waves close their advisory findings |
 | [2.1.0](#210---2026-12-25) | 2026-12-25 | The headless store bridge for `rhiz export-view` (`--store` reads the LocalStore's rows read-only through the additive `export_store_rows()` seam), the usage-telemetry wave — the opt-in durable usage ledger, `rhiz usage`, the product-health panel and the settings-gated semantic-provider composition on the read path — plus the bridge hardening (bounded connect/read timeouts, a 64 MiB body cap, `--url` with `--fixture` a usage error) |
 | [2.0.0](#200---unreleased) | — | The Rust migration (FASE 0–9): a 19-crate Cargo workspace with the canonical SQLite store, hybrid retrieval, multi-agent isolation, CRDT-ready sync, local inference, a Wasmtime sandbox, Studio and observability; G10 executed 2026-12-25 under owner decision — the Python transition state removed from repo and host, reversible via the retained backup |
@@ -163,6 +164,93 @@ repository and the host, reversible via the retained backup.
   implemented (see Added); G10 was executed 2026-12-25 under owner decision — the Python
   transition state was removed from the repository and the host, reversible via the retained
   backup.
+
+---
+
+## [2.3.0] - 2026-12-27
+
+The server hot-path performance wave: repeated work on the search, export,
+observability and view paths becomes O(1) — `export_view` memoized by the
+store write counter, the sidecar cache tag served from an incremental
+fingerprint cache, usage-ledger aggregates maintained incrementally, O(1)
+id-to-index lookups in the retrieval engine stages and O(1) layout-cache
+hits in the GPUI viewer — the sidecar follow-ups land, the caretaker
+working window covers the global scope, and accepted loopback sockets are
+restored to blocking mode.
+
+> **Highlight** — the server's repeated-work paths are now O(1): a repeated
+> export with no write and no caretaker change is a byte-identical O(1) memo
+> hit, the sidecar cache tag is O(1) per row on warm searches, and the
+> usage-ledger aggregates no longer rebuild from every record; the accepted
+> socket fix ends the intermittent empty-response flake under load (targeted
+> stress, own scenario: 408 passed / 0 failures over 8 rounds, where the
+> pre-fix code reproduced in round 4).
+
+### Added
+
+- **Sidecar follow-ups: observable stats, bounded gate, dirty journal** —
+  `SidecarStats` counters (hits/misses/persistence_failures) surface through
+  the status surface with an honest unavailable reason; the per-source
+  single-flight gate gains a bounded 30s wait (`EMBED_GATE_TIMEOUT`) that
+  never holds the gate or state lock; journal-dirty tracking stops a clean
+  early-return from rewriting the journal; the loopback latency harness
+  prints a machine-readable `RZ_LOOPBACK_HARNESS` SKIP/MEASURED discriminator.
+- **Caretaker working window covers the global scope** — the server seam
+  passes `Scope::Global` to the Gaia service at both construction sites, so
+  the window covers active global records regardless of owner; the acting
+  agent stays local for readability checks and trace/audit attribution.
+
+### Changed
+
+- **`export_view` memoized by the store write counter** — a repeated export
+  with no write and no caretaker change is an O(1) hit returning a
+  byte-identical document; hit/miss surface as additive FASE-8 metrics counters.
+- **Incremental fingerprint cache for the sidecar cache tag** — the per-row
+  FNV-1a tag is O(1) per row on warm searches and recomputed only when the
+  record changed; invalidation keys on the record's own bi-temporal record
+  time, so a commit-to-counter lag window can never cache a stale tag; the
+  tag format stays byte-identical.
+- **O(1) usage-ledger aggregates** — per-epoch counters are maintained
+  incrementally instead of rebuilding from every record on each call; the
+  prune, tombstone and rotation paths are audited to change nothing that
+  affects them.
+- **O(1) id-to-index lookups in the retrieval engine stages** — the semantic,
+  graph and bm25 stages build a first-occurrence-wins id→index map once per
+  stage instead of scanning the candidate list per hit; stage outputs
+  (scores, order, tie order) are pinned byte-identical.
+- **O(1) layout-cache hits and cached cluster aggregation in the viewer** —
+  a pinned digest memo makes identity checks O(1) by pointer and a
+  `ClusterCache` reuses the no-relations aggregation across frames with the
+  same visible set; bare borrow paths recompute exactly as before.
+- **Workspace lints cleared for real** — the last pre-existing clippy errors
+  are fixed without allow attributes or behavior changes, and the retrieval
+  sampling test is rustfmt'd; workspace clippy, fmt and tests exit 0.
+
+### Fixed
+
+- **Accepted loopback sockets restored to blocking mode** — on macOS/BSD
+  `accept()` hands the new socket the listener's `O_NONBLOCK` flag, so the
+  read/write timeouts were ignored and the first read could return a
+  spurious `EAGAIN`, closing the connection with no response; accepted
+  sockets are now set back to blocking so the intended timeouts are honored.
+  Targeted stress (4 raw-socket binaries x 32 threads + 24 CPU hogs, 8
+  rounds): 408 passed, 0 failures — own scenario, labelled; the pre-fix code
+  reproduced in round 4.
+
+### Tests
+
+- **Byte-identity pins for every O(1) path** — retrieval stage outputs, the
+  export hit/miss byte-identity and the frozen export shape, ledger
+  aggregates against a fresh-build oracle across the full lifecycle and a
+  real >1 MiB rotation, and fingerprint put/remove/reuse/reopen with warm
+  no-recompute; the frozen contract pins stay intact.
+
+### Docs
+
+- **README re-baselined to the shipped state** — the release section, the
+  observed test count and the HEAD pin are re-based from an observed
+  `cargo test --workspace --offline` run; legacy surfaces and banner verified
+  intact.
 
 ---
 
