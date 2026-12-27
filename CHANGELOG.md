@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [2.4.0-rc.1](#240-rc1---unreleased) | — | Atomic local Sync batches, host-bound file exchange and faster in-memory BM25 searches |
+| [2.4.0](#240---2026-12-27) | 2026-12-27 | Atomic local Sync batches, host-bound file exchange and faster in-memory BM25 searches |
 | [2.3.0](#230---2026-12-27) | 2026-12-27 | The server hot-path performance wave: `export_view` memoized by the store write counter, an incremental sidecar fingerprint cache, O(1) usage-ledger aggregates, O(1) retrieval id lookups and viewer layout/cluster caches, the sidecar follow-ups (observable stats, bounded gate, journal-dirty), the caretaker working window covers the global scope, and accepted loopback sockets restored to blocking mode |
 | [2.2.0](#220---2026-12-27) | 2026-12-27 | The embedding-sidecar and Gaia-visibility release: the persisted ADR-007 embedding sidecar makes repeated identical semantic searches ~16x faster warm (own-scenario measurement), the GPUI viewer gains a Gaia panel with real-time layouts, and the usage-telemetry, MCP and installer waves close their advisory findings |
 | [2.1.0](#210---2026-12-25) | 2026-12-25 | The headless store bridge for `rhiz export-view` (`--store` reads the LocalStore's rows read-only through the additive `export_store_rows()` seam), the usage-telemetry wave — the opt-in durable usage ledger, `rhiz usage`, the product-health panel and the settings-gated semantic-provider composition on the read path — plus the bridge hardening (bounded connect/read timeouts, a 64 MiB body cap, `--url` with `--fixture` a usage error) |
@@ -31,6 +31,38 @@ A local-first memory retrieval package with zero runtime dependencies.
 | [0.1.0](#010---2026-12-20) | 2026-12-20 | The initial public release |
 
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
+
+---
+
+## [2.4.0] - 2026-12-27
+
+> **Sync** — A rejected remote batch no longer leaves a partial prefix. For local
+> peer files, authenticate the sender outside Rhizoma before importing.
+
+### Added
+
+- **Author-specific exchange** — `export_authored_json` excludes relayed operations.
+  `import_oplog_json_from` checks every stamp against the host-supplied actor; it does not verify signatures.
+
+### Fixed
+
+- **Atomic batches** — SQLite commits the operation log and conflict projections together before publishing staged state.
+- **Bounded gaps** — Up to 1,024 out-of-order operations may remain pending across actors. Deliver missing counters first if a batch is refused.
+- **Index integrity** — In-memory verification detects stale update times that can change the order of tied results.
+
+### Changed
+
+- **BM25** — Queries with no matching postings skip corpus statistics. Matching queries reuse document metadata without changing the scoring formula.
+
+### Tests
+
+- **Recovery** — Tests cover rollback, duplicate delivery, sender mismatch and catch-up from retained author files after compaction.
+- **Workspace** — Dependency checks include aliases and platform-specific entries. The standalone fuzz lockfile matches the server dependencies.
+
+### Upgrade notes
+
+- **Before compaction** — Synchronize every peer or preserve the required history per author. Pruned operations cannot be recovered from a subsequent delta alone.
+- **Resource use** — Atomic remote batches stage the current state and retained log in memory. The pending limit is not a byte limit.
 
 ---
 
@@ -167,36 +199,6 @@ repository and the host, reversible via the retained backup.
   backup.
 
 ---
-
-## [2.4.0-rc.1] - Unreleased
-
-> **Sync** — A rejected remote batch no longer leaves a partial prefix. For local
-> peer files, authenticate the sender outside Rhizoma before importing.
-
-### Added
-
-- **Author-specific exchange** — `export_authored_json` excludes relayed operations.
-  `import_oplog_json_from` checks every stamp against the host-supplied actor; it does not verify signatures.
-
-### Fixed
-
-- **Atomic batches** — SQLite commits the operation log and conflict projections together before publishing staged state.
-- **Bounded gaps** — Up to 1,024 out-of-order operations may remain pending across actors. Deliver missing counters first if a batch is refused.
-- **Index integrity** — In-memory verification detects stale update times that can change the order of tied results.
-
-### Changed
-
-- **BM25** — Queries with no matching postings skip corpus statistics. Matching queries reuse document metadata without changing the scoring formula.
-
-### Tests
-
-- **Recovery** — Tests cover rollback, duplicate delivery, sender mismatch and catch-up from retained author files after compaction.
-- **Workspace** — Dependency checks include aliases and platform-specific entries. The standalone fuzz lockfile matches the server dependencies.
-
-### Upgrade notes
-
-- **Before compaction** — Synchronize every peer or preserve the required history per author. Pruned operations cannot be recovered from a subsequent delta alone.
-- **Resource use** — Atomic remote batches stage the current state and retained log in memory. The pending limit is not a byte limit.
 
 ## [2.3.0] - 2026-12-27
 
