@@ -38,10 +38,11 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
+use crate::cluster::ClusterCache;
 use crate::layout::{
     self, Band, KindBand, LayoutCache, LayoutMode, Point as LayoutPoint, Viewport,
 };
-use crate::model::{Kind, Layer, MemoryGraphModel, Node, State};
+use crate::model::{Filter, Kind, Layer, MemoryGraphModel, Node, State};
 use crate::state::{DisplayState, ViewSession};
 use crate::theme::{self, Palette};
 
@@ -122,7 +123,7 @@ struct ScreenGeometry<'a> {
 
 fn screen_geometry<'a>(
     cache: &'a mut LayoutCache,
-    model: &MemoryGraphModel,
+    model: &Rc<MemoryGraphModel>,
     mode: LayoutMode,
     viewport: Viewport,
     camera: Camera,
@@ -255,7 +256,9 @@ fn draw_graph(
     window: &mut Window,
     app: &mut App,
     cache: &mut LayoutCache,
-    model: &MemoryGraphModel,
+    cluster_cache: &mut ClusterCache,
+    model: &Rc<MemoryGraphModel>,
+    filter: &Filter,
     visible_nodes: &[&Node],
     visible_edges: &[&crate::model::Edge],
     mode: LayoutMode,
@@ -378,8 +381,8 @@ fn draw_graph(
     // draw bubbles instead of every node on top of every other. The
     // banner (rendered as an overlay in `render`) says so on screen.
     if model.edges().is_empty() && !visible_nodes.is_empty() {
-        let clusters = crate::cluster::clusters(visible_nodes);
-        let positions = layout::cluster_design_positions(mode, &clusters);
+        let clusters = cluster_cache.clusters_for(model, filter, visible_nodes);
+        let positions = layout::cluster_design_positions(mode, clusters);
         for (cluster, &center_design) in clusters.iter().zip(positions.iter()) {
             let base = geom.transform.apply(center_design);
             let cx = geom.viewport.width / 2.0;
@@ -815,8 +818,15 @@ pub struct MemoryView {
     canvas_active: bool,
     /// Deterministic layout cache: design-space positions are computed
     /// once per `(corpus identity, layout)` and reused while the corpus is
-    /// unchanged (P11).
+    /// unchanged (P11). A hit on the shared model handle is O(1): the
+    /// corpus digest is memoized per model object, never recomputed per
+    /// frame.
     layout_cache: Rc<RefCell<LayoutCache>>,
+    /// Deterministic cluster cache: the no-relations aggregation is
+    /// computed once per `(model, filter)` visible-set identity and
+    /// reused by repeated frames instead of re-running the aggregation
+    /// per frame.
+    cluster_cache: Rc<RefCell<ClusterCache>>,
     /// Kept alive for as long as the view lives.
     _keystrokes: Option<Subscription>,
 }
@@ -838,6 +848,7 @@ impl MemoryView {
             search_active: false,
             canvas_active: false,
             layout_cache: Rc::new(RefCell::new(LayoutCache::new())),
+            cluster_cache: Rc::new(RefCell::new(ClusterCache::new())),
             _keystrokes: None,
         };
         this._keystrokes = Some(cx.observe_keystrokes(|this, event, _window, cx| {
@@ -950,7 +961,7 @@ impl MemoryView {
         let mut cache = self.layout_cache.borrow_mut();
         let geom = screen_geometry(
             &mut cache,
-            self.session.model(),
+            self.session.model_rc(),
             self.session.layout_mode(),
             viewport,
             self.camera,
@@ -1054,7 +1065,7 @@ impl MemoryView {
         if let Some(bounds) = *self.bounds_cell.borrow() {
             let viewport = Self::viewport_from_bounds(bounds);
             let mut cache = self.layout_cache.borrow_mut();
-            let design = cache.design(self.session.model(), self.session.layout_mode());
+            let design = cache.design(self.session.model_rc(), self.session.layout_mode());
             if let Some(&p) = design.get(&best_id) {
                 let t = layout::fit_transform(self.session.layout_mode(), viewport);
                 let base = t.apply(p);
@@ -1099,6 +1110,7 @@ impl Render for MemoryView {
         let camera = self.camera;
         let bounds_cell = self.bounds_cell.clone();
         let layout_cache = self.layout_cache.clone();
+        let cluster_cache = self.cluster_cache.clone();
         let search_focus = self.search_focus.clone();
         let compact = self.compact;
         let counts = self.session.model().status_counts();
@@ -1127,11 +1139,14 @@ impl Render for MemoryView {
                 let visible_nodes = session_snapshot.visible_nodes();
                 let visible_edges = session_snapshot.visible_edges();
                 let mut cache = layout_cache.borrow_mut();
+                let mut cluster_cache = cluster_cache.borrow_mut();
                 draw_graph(
                     window,
                     app,
                     &mut cache,
-                    session_snapshot.model(),
+                    &mut cluster_cache,
+                    session_snapshot.model_rc(),
+                    session_snapshot.filter(),
                     &visible_nodes,
                     &visible_edges,
                     session_snapshot.layout_mode(),

@@ -19,6 +19,7 @@
 //!   row = kind, X = record date (`created`), vertical slot `i mod 3`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::cluster::Cluster;
 use crate::model::{Kind, Layer, MemoryGraphModel, Node};
@@ -619,16 +620,66 @@ pub fn corpus_identity(model: &MemoryGraphModel) -> u64 {
 /// cache starts over (bounded memory, deterministic).
 pub const LAYOUT_CACHE_MAX_ENTRIES: usize = 8;
 
+/// The model reference [`LayoutCache::design`] accepts: the model itself
+/// or an [`Rc`] handle to it.
+///
+/// The `Rc` form is the O(1) per-frame path — the view mounts its corpus
+/// as an `Rc` ([`crate::state::ViewSession::model_rc`]) and the cache
+/// pins the handle and checks identity by pointer, so the corpus digest
+/// runs once per model object instead of once per call. A bare borrow
+/// has no handle to pin, so it recomputes the digest exactly, as before.
+pub trait ModelRef {
+    /// The model the layout is computed from.
+    fn model(&self) -> &MemoryGraphModel;
+
+    /// A pinned handle to the model when the caller owns one behind an
+    /// [`Rc`]; `None` for a bare borrow.
+    fn pinned(&self) -> Option<Rc<MemoryGraphModel>> {
+        None
+    }
+}
+
+impl ModelRef for MemoryGraphModel {
+    fn model(&self) -> &MemoryGraphModel {
+        self
+    }
+}
+
+impl ModelRef for Rc<MemoryGraphModel> {
+    fn model(&self) -> &MemoryGraphModel {
+        self
+    }
+
+    fn pinned(&self) -> Option<Rc<MemoryGraphModel>> {
+        Some(Rc::clone(self))
+    }
+}
+
 /// Deterministic cache of design-space positions keyed on
 /// `(corpus_identity(model), mode)`: an unchanged corpus reuses the
 /// computed positions instead of recomputing them per paint. A miss
 /// computes exactly what [`layout_design`] would, so the cache never
 /// changes a result.
+///
+/// Per-frame cost: a hit on a shared model (an [`Rc`] handle — the
+/// view's path) is O(1). The digest memo below pins the handle and
+/// checks identity by pointer, so [`corpus_identity`] runs once per
+/// model object, never per frame. A bare borrow recomputes the digest
+/// exactly, as before.
 #[derive(Default)]
 pub struct LayoutCache {
     entries: HashMap<(u64, LayoutMode), HashMap<String, Point>>,
     hits: u64,
     misses: u64,
+    /// The digest memo: `(pinned model handle, digest)` pairs, most
+    /// recent last. The handle pins the model's address for as long as
+    /// the pair lives, so pointer equality is exact — a hit here never
+    /// recomputes [`corpus_identity`]. Bounded like [`entries`]
+    /// ([`LAYOUT_CACHE_MAX_ENTRIES`]).
+    memo: Vec<(Rc<MemoryGraphModel>, u64)>,
+    /// How many times [`corpus_identity`] has run — the observable
+    /// proof that a hit did not recompute the digest.
+    digest_computations: u64,
 }
 
 impl LayoutCache {
@@ -639,12 +690,8 @@ impl LayoutCache {
     /// Design-space positions for (model, mode): computed on the first
     /// call for this corpus identity and mode, reused while both are
     /// unchanged.
-    pub fn design(
-        &mut self,
-        model: &MemoryGraphModel,
-        mode: LayoutMode,
-    ) -> &HashMap<String, Point> {
-        let key = (corpus_identity(model), mode);
+    pub fn design<M: ModelRef>(&mut self, model: &M, mode: LayoutMode) -> &HashMap<String, Point> {
+        let key = (self.digest_of(model), mode);
         if self.entries.contains_key(&key) {
             self.hits += 1;
         } else {
@@ -655,7 +702,36 @@ impl LayoutCache {
         }
         self.entries
             .entry(key)
-            .or_insert_with(|| layout_design(model, mode))
+            .or_insert_with(|| layout_design(model.model(), mode))
+    }
+
+    /// The corpus digest for `model`, O(1) on a memo hit.
+    ///
+    /// A pinned handle (the `Rc` path) is checked by pointer against the
+    /// memo — the memo holds the handle, so its address cannot be reused
+    /// while the pair lives, and pointer equality is exact. A bare
+    /// borrow has nothing to pin, so the digest is recomputed exactly,
+    /// as before.
+    fn digest_of<M: ModelRef>(&mut self, model: &M) -> u64 {
+        if let Some(pinned) = model.pinned() {
+            if let Some(&(_, digest)) = self
+                .memo
+                .iter()
+                .find(|(handle, _)| Rc::ptr_eq(handle, &pinned))
+            {
+                return digest;
+            }
+            let digest = corpus_identity(model.model());
+            self.digest_computations += 1;
+            if self.memo.len() >= LAYOUT_CACHE_MAX_ENTRIES {
+                self.memo.clear();
+            }
+            self.memo.push((pinned, digest));
+            return digest;
+        }
+        let digest = corpus_identity(model.model());
+        self.digest_computations += 1;
+        digest
     }
 
     /// Cache hits (calls that reused a stored layout).
@@ -666,6 +742,13 @@ impl LayoutCache {
     /// Cache misses (calls that computed a layout).
     pub fn misses(&self) -> u64 {
         self.misses
+    }
+
+    /// How many times the corpus digest has been computed. A hit on a
+    /// shared model never moves it; a bare borrow moves it per call
+    /// (there is nothing to pin).
+    pub fn digest_computations(&self) -> u64 {
+        self.digest_computations
     }
 
     /// Distinct `(corpus identity, layout)` entries held.
