@@ -21,7 +21,7 @@
 //! the clock is injected ([`rhizoma_domain::Clock`]) and drives both the recency
 //! decay and every reported latency.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use rhizoma_domain::{
     AgentId, Clock, DegradedReason, KindBody, MemoryId, MemoryKind, MemoryRecord, Scope,
@@ -716,12 +716,12 @@ impl Retriever<'_> {
                 _ => DegradedReason::ProviderError,
             })?;
         let mut scores = vec![0.0_f64; candidates.len()];
+        // O(1) id→index map (first occurrence wins, exactly like the linear
+        // `position()` scan this replaces); the scan hits are looked up by id.
+        let index_by_id = id_index(candidates);
         for hit in scanned {
-            if let Some(index) = candidates
-                .iter()
-                .position(|candidate| candidate.id == hit.id)
-            {
-                scores[index] = sanitize(f64::from(hit.score).clamp(0.0, 1.0));
+            if let Some(index) = index_by_id.get(&hit.id) {
+                scores[*index] = sanitize(f64::from(hit.score).clamp(0.0, 1.0));
             }
         }
         Ok(scores)
@@ -811,12 +811,12 @@ impl Retriever<'_> {
             })
             .map_err(|_| DegradedReason::GraphProviderUnavailable)?;
         let mut scores = vec![0.0_f64; candidates.len()];
+        // O(1) id→index map (first occurrence wins, exactly like the linear
+        // `position()` scan this replaces); the relations are looked up by id.
+        let index_by_id = id_index(candidates);
         for relation in relationships {
-            if let Some(index) = candidates
-                .iter()
-                .position(|candidate| candidate.id == relation.id)
-            {
-                scores[index] = sanitize(relation.weight.clamp(0.0, 1.0));
+            if let Some(index) = index_by_id.get(&relation.id) {
+                scores[*index] = sanitize(relation.weight.clamp(0.0, 1.0));
             }
         }
         Ok(scores)
@@ -872,20 +872,41 @@ fn bm25_scores(query: &str, candidates: &[Candidate], fallback: &[f64]) -> Vec<f
         return fallback.to_vec();
     };
     let mut scores = vec![0.0_f64; candidates.len()];
+    // O(1) doc-id→index map (first occurrence wins, exactly like the linear
+    // `position()` scan this replaces); the bm25 hits are looked up by doc id.
+    let index_by_doc_id: HashMap<&str, usize> = id_index_by_str(candidates);
     for hit in hits {
-        if let Some(position) = candidates
-            .iter()
-            .position(|candidate| candidate.id.as_str() == hit.doc_id)
-        {
+        if let Some(position) = index_by_doc_id.get(hit.doc_id.as_str()) {
             let raw = if hit.score.is_finite() && hit.score > 0.0 {
                 hit.score
             } else {
                 0.0
             };
-            scores[position] = sanitize(raw / (1.0 + raw));
+            scores[*position] = sanitize(raw / (1.0 + raw));
         }
     }
     scores
+}
+
+/// Builds the O(1) `MemoryId` → candidate-index map for one stage. The first
+/// occurrence of an id wins, matching the linear `position()` scan semantics
+/// exactly.
+fn id_index(candidates: &[Candidate]) -> HashMap<MemoryId, usize> {
+    let mut index_by_id: HashMap<MemoryId, usize> = HashMap::with_capacity(candidates.len());
+    for (index, candidate) in candidates.iter().enumerate() {
+        index_by_id.entry(candidate.id.clone()).or_insert(index);
+    }
+    index_by_id
+}
+
+/// The same O(1) map keyed by the borrowed id string, for stages that match
+/// on `id.as_str()` (the bm25 doc ids).
+fn id_index_by_str(candidates: &[Candidate]) -> HashMap<&str, usize> {
+    let mut index_by_id: HashMap<&str, usize> = HashMap::with_capacity(candidates.len());
+    for (index, candidate) in candidates.iter().enumerate() {
+        index_by_id.entry(candidate.id.as_str()).or_insert(index);
+    }
+    index_by_id
 }
 
 /// Fraction of the query's useful tokens matched by the record's entity keys.
