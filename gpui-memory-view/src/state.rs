@@ -14,7 +14,8 @@
 //!   override — the no-match state never erases the user's criteria;
 //! - the inspector payload for the selected memory, including incident
 //!   edges with direction (a hidden selection stays in the inspector);
-//! - the timeline strip buckets (12 month cells, heat counts, closed
+//! - the timeline strip buckets (month cells covering the corpus's real
+//!   domain, heat counts, closed
 //!   months marked).
 
 use std::rc::Rc;
@@ -78,9 +79,11 @@ pub struct MonthCell {
     pub closed: bool,
 }
 
-/// The timeline strip payload: 12 month cells starting at the earliest
-/// created month of the corpus (empty corpus → no cells; zeros are real
-/// zeros, never fabricated).
+/// The timeline strip payload: month cells starting at the earliest
+/// created month of the corpus — 12 cells, or one more per month when the
+/// corpus spans more than 12 months, so the strip always covers the real
+/// domain (empty corpus → no cells; zeros are real zeros, never
+/// fabricated).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Timeline {
     pub months: Vec<MonthCell>,
@@ -285,22 +288,28 @@ impl ViewSession {
         Some(InspectorData { node, related })
     }
 
-    /// The timeline strip payload: 12 month cells starting at the earliest
-    /// created month. Records whose `created` prefix does not parse as
-    /// `YYYY-MM` contribute to no cell; a month is `closed` when a node or
-    /// edge `invalid_at` falls in it.
+    /// The timeline strip payload: month cells starting at the earliest
+    /// created month — 12 cells for a corpus spanning 12 months or fewer,
+    /// one more cell per month beyond that so the strip always shows the
+    /// corpus's real domain (G1: a Dec 2025 – Dec 2026 corpus shows every
+    /// month of it, never a truncated 1970 window). Records whose
+    /// `created` does not parse as an instant contribute to no cell; a
+    /// month is `closed` when a node or edge `invalid_at` falls in it.
     pub fn timeline(&self) -> Timeline {
         let mut start: Option<(i32, u32)> = None;
+        let mut end: Option<(i32, u32)> = None;
         let mut counts: Vec<((i32, u32), usize)> = Vec::new();
         for node in self.model.nodes() {
             if let Some(key) = month_of(&node.created) {
                 start = Some(start.map_or(key, |s: (i32, u32)| if key < s { key } else { s }));
+                end = Some(end.map_or(key, |e: (i32, u32)| if key > e { key } else { e }));
                 counts.push((key, 1));
             }
         }
         let Some(start) = start else {
             return Timeline::default();
         };
+        let end = end.unwrap_or(start);
 
         // Closed months: any node or edge whose invalid_at falls in them.
         let mut closed: Vec<(i32, u32)> = Vec::new();
@@ -315,9 +324,14 @@ impl ViewSession {
             }
         }
 
-        let months = (0..12)
+        // The strip covers the real domain: at least 12 cells, one more
+        // per month when the corpus spans more.
+        let span = (end.0 as i64 * 12 + end.1 as i64) - (start.0 as i64 * 12 + start.1 as i64) + 1;
+        let cells = 12.max(span as usize);
+
+        let months = (0..cells)
             .map(|i| {
-                let (year, month) = add_months(start, i);
+                let (year, month) = add_months(start, i as u32);
                 let count = counts
                     .iter()
                     .filter(|((y, m), _)| (*y, *m) == (year, month))
@@ -335,17 +349,12 @@ impl ViewSession {
     }
 }
 
-/// Parse a `YYYY-MM` prefix from an ISO date/timestamp string.
+/// Parse a record instant into its UTC `(year, month)` (G1): the instant
+/// is read through [`crate::time`], so ISO-8601 strings and epoch
+/// milliseconds alike contribute to their real month. Instants that do
+/// not parse contribute to no cell.
 fn month_of(s: &str) -> Option<(i32, u32)> {
-    if s.len() < 7 {
-        return None;
-    }
-    let year: i32 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    if !(1..=12).contains(&month) {
-        return None;
-    }
-    Some((year, month))
+    crate::time::month_of_ms(crate::time::parse_instant_ms(s)?)
 }
 
 /// The `i`-th month after `(year, month)`.

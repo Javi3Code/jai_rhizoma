@@ -29,10 +29,7 @@ fn record_line(
             // The payload is a JSON *string* inside the record line: its
             // quotes and backslashes are escaped exactly as the ledger
             // writer stores them.
-            Some(p) => format!(
-                "\"{}\"",
-                p.replace('\\', "\\\\").replace('"', "\\\"")
-            ),
+            Some(p) => format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\"")),
             None => "null".to_string(),
         }
     )
@@ -93,7 +90,11 @@ fn fixture_parses_records_epochs_and_malformed_counts() {
     let p = r.payload.as_ref().expect("seq 0 carries a payload");
     assert_eq!(p.now_ms, 1_699_999_999_999);
     assert!((p.total_ms - 100.0).abs() < 1e-9);
-    assert_eq!(p.stage_latency_ms.len(), 2, "stage latencies vary per record");
+    assert_eq!(
+        p.stage_latency_ms.len(),
+        2,
+        "stage latencies vary per record"
+    );
     assert!((p.stage_latency_ms["lexical"] - 10.0).abs() < 1e-9);
     assert!((p.stage_latency_ms["rank"] - 90.0).abs() < 1e-9);
 
@@ -112,7 +113,10 @@ fn summary_computes_skill_aggregates() {
     let s = model().summary();
     assert_eq!(s.total_calls, 6);
     assert_eq!(s.days, 3);
-    assert_eq!(s.day_range, Some(("2023-11-14".to_string(), "2023-11-16".to_string())));
+    assert_eq!(
+        s.day_range,
+        Some(("2023-11-14".to_string(), "2023-11-16".to_string()))
+    );
 
     assert_eq!(s.counts_by_kind[&RecordKind::Query], 5);
     assert_eq!(s.counts_by_kind[&RecordKind::Ingest], 1);
@@ -188,10 +192,20 @@ fn day_uses_payload_now_ms_else_started_at_ms() {
         .collect();
     assert_eq!(
         days,
-        vec!["2023-11-14", "2023-11-14", "2023-11-15", "2023-11-15", "2023-11-16", "2023-11-16"]
+        vec![
+            "2023-11-14",
+            "2023-11-14",
+            "2023-11-15",
+            "2023-11-15",
+            "2023-11-16",
+            "2023-11-16"
+        ]
     );
     // UTC midnight boundaries.
-    assert_eq!(rhizoma_view::telemetry::utc_day_of_ms(DAY2 - 1), "2023-11-14");
+    assert_eq!(
+        rhizoma_view::telemetry::utc_day_of_ms(DAY2 - 1),
+        "2023-11-14"
+    );
     assert_eq!(rhizoma_view::telemetry::utc_day_of_ms(DAY2), "2023-11-15");
 }
 
@@ -214,7 +228,11 @@ fn p95_is_nearest_rank() {
     let m = TelemetryModel::from_jsonl_str(&lines).expect("parses");
     let s = m.summary();
     assert_eq!(s.latency_samples, 20);
-    assert_eq!(s.p95_total_ms, Some(19.0), "ceil(0.95 * 20) = 19 -> sample 19.0");
+    assert_eq!(
+        s.p95_total_ms,
+        Some(19.0),
+        "ceil(0.95 * 20) = 19 -> sample 19.0"
+    );
 
     let single = TelemetryModel::from_jsonl_str(&record_line(
         0,
@@ -241,11 +259,20 @@ fn corrupt_raw_payload_keeps_record_and_counts_skip() {
     assert_eq!(m.records().len(), 1);
     assert_eq!(m.unparsed_payloads(), 1);
     assert!(m.records()[0].payload.is_none());
-    assert_eq!(m.records()[0].raw_payload.as_deref(), Some("not json at all"));
+    assert_eq!(
+        m.records()[0].raw_payload.as_deref(),
+        Some("not json at all")
+    );
     let s = m.summary();
     assert_eq!(s.total_calls, 1, "the record still counts");
-    assert_eq!(s.p95_total_ms, None, "no latency sample from a corrupt payload");
-    assert_eq!(s.per_day[0].day, "2023-11-14", "day falls back to started_at_ms");
+    assert_eq!(
+        s.p95_total_ms, None,
+        "no latency sample from a corrupt payload"
+    );
+    assert_eq!(
+        s.per_day[0].day, "2023-11-14",
+        "day falls back to started_at_ms"
+    );
 }
 
 /// The decision gates of the telemetry-review skill: insufficient below
@@ -340,18 +367,11 @@ fn ledger_flag_is_mutually_exclusive_with_fixture_and_url() {
     let err = validate_source_flags_with_ledger(None, Some("g.json"), Some("ledger.jsonl"))
         .expect_err("ledger + fixture rejected");
     assert!(err.to_string().contains("--ledger"));
-    let err = validate_source_flags_with_ledger(
-        Some("http://127.0.0.1:1/x"),
-        None,
-        Some("ledger.jsonl"),
-    )
-    .expect_err("ledger + url rejected");
+    let err =
+        validate_source_flags_with_ledger(Some("http://127.0.0.1:1/x"), None, Some("ledger.jsonl"))
+            .expect_err("ledger + url rejected");
     assert!(err.to_string().contains("--ledger"));
-    let err = validate_source_flags_with_ledger(
-        Some("http://127.0.0.1:1/x"),
-        Some("g.json"),
-        None,
-    )
-    .expect_err("url + fixture still rejected");
+    let err = validate_source_flags_with_ledger(Some("http://127.0.0.1:1/x"), Some("g.json"), None)
+        .expect_err("url + fixture still rejected");
     assert!(err.to_string().contains("--url"));
 }

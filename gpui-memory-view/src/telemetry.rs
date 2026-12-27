@@ -452,9 +452,7 @@ impl TelemetryModel {
             if let Some(payload) = &record.payload {
                 latencies.push(payload.total_ms);
             }
-            let acc = days
-                .entry(utc_day_of_ms(record.instant_ms()))
-                .or_default();
+            let acc = days.entry(utc_day_of_ms(record.instant_ms())).or_default();
             acc.calls += 1;
             acc.empty += usize::from(is_empty);
             acc.degraded += usize::from(is_degraded);
@@ -513,7 +511,7 @@ fn rate(part: usize, total: usize) -> f64 {
 /// Nearest-rank percentile of a sample set: the sample at rank
 /// `ceil(quantile * n)` of the sorted samples (the writer crate's bench
 /// definition, restated so the view never depends on it).
-fn percentile_nearest_rank(samples: &mut Vec<f64>, quantile: f64) -> Option<f64> {
+fn percentile_nearest_rank(samples: &mut [f64], quantile: f64) -> Option<f64> {
     if samples.is_empty() {
         return None;
     }
@@ -522,25 +520,9 @@ fn percentile_nearest_rank(samples: &mut Vec<f64>, quantile: f64) -> Option<f64>
     Some(samples[rank.saturating_sub(1).min(samples.len() - 1)])
 }
 
-/// The UTC calendar day (`YYYY-MM-DD`) of an epoch-millisecond instant.
+/// The UTC calendar day (`YYYY-MM-DD`) of an epoch-millisecond instant —
+/// the calendar arithmetic lives in [`crate::time`], the one place instants
+/// are read.
 pub fn utc_day_of_ms(ms: i64) -> String {
-    const DAY_MS: i64 = 86_400_000;
-    let (year, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// Days-since-epoch (1970-01-01) → (year, month, day), the Hinnant
-/// civil-calendar algorithm; pure integer arithmetic, no clock, no
-/// timezone database.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    crate::time::day_of_ms(ms)
 }

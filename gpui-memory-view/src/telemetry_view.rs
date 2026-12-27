@@ -343,8 +343,7 @@ impl Render for TelemetryView {
             .child(series);
 
         // --- data-quality disclosure -----------------------------------
-        let disclosure = if self.model.malformed_lines() > 0 || self.model.unparsed_payloads() > 0
-        {
+        let disclosure = if self.model.malformed_lines() > 0 || self.model.unparsed_payloads() > 0 {
             Some(
                 div()
                     .text_xs()

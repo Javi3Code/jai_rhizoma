@@ -349,19 +349,21 @@ fn draw_graph(
                     window.paint_quad(band_quad);
                 }
             }
-            // Month gridlines under the plot.
-            for (day, label) in layout::swimlane_gridlines() {
-                let x = layout::gridline_x(day);
+            // Month gridlines under the plot (G3): the real month starts
+            // of the corpus domain, labelled with month + 2-digit year.
+            let domain = layout::swimlane_domain(model);
+            for (x, label) in layout::swimlane_gridlines(domain.as_ref()) {
                 let mut pb = PathBuilder::stroke(px(1.0));
                 pb.move_to(point(px(x) + origin.x, px(78.0) + origin.y));
                 pb.line_to(point(px(x) + origin.x, px(652.0) + origin.y));
                 if let Ok(path) = pb.build() {
                     window.paint_path(path, solid_background(col(palette.line_soft, 1.0)));
                 }
-                let line = shape(window, label, 9.0, col(palette.muted, 1.0));
+                let line = shape(window, &label, 9.0, col(palette.muted, 1.0));
+                let w = f32::from(line.width());
                 paint_line(
                     &line,
-                    point(px(x - 8.0) + origin.x, px(656.0) + origin.y),
+                    point(px(x - w / 2.0) + origin.x, px(656.0) + origin.y),
                     9.0,
                     window,
                     app,
@@ -369,6 +371,63 @@ fn draw_graph(
             }
         }
         LayoutMode::RadialRings => {}
+    }
+
+    // G4: the no-relations view. With zero edges the graph is a point
+    // cloud, so aggregate the visible nodes into kind×layer clusters and
+    // draw bubbles instead of every node on top of every other. The
+    // banner (rendered as an overlay in `render`) says so on screen.
+    if model.edges().is_empty() && !visible_nodes.is_empty() {
+        let clusters = crate::cluster::clusters(visible_nodes);
+        let positions = layout::cluster_design_positions(mode, &clusters);
+        for (cluster, &center_design) in clusters.iter().zip(positions.iter()) {
+            let base = geom.transform.apply(center_design);
+            let cx = geom.viewport.width / 2.0;
+            let cy = geom.viewport.height / 2.0;
+            let center = point(
+                px((base.x - cx) * geom.camera.zoom + cx + geom.camera.pan_x) + origin.x,
+                px((base.y - cy) * geom.camera.zoom + cy + geom.camera.pan_y) + origin.y,
+            );
+            let radius = crate::cluster::cluster_radius(cluster.count) * geom.inset_scale;
+            let kind_color = palette.kind_color(cluster.kind);
+
+            // Body: kind fill @ node-fill alpha + solid kind stroke.
+            let body = quad(
+                Bounds::from_corners(
+                    point(center.x - px(radius), center.y - px(radius)),
+                    point(center.x + px(radius), center.y + px(radius)),
+                ),
+                Corners::all(px(radius)),
+                solid_background(col(kind_color, theme::node_fill_alpha())),
+                Edges::all(px(2.0)),
+                col(kind_color, 1.0),
+                BorderStyle::Solid,
+            );
+            window.paint_quad(body);
+
+            // Count inside the bubble.
+            let count_text = cluster.count.to_string();
+            let count = shape(window, &count_text, 12.0, col(palette.ink, 1.0));
+            let cw = f32::from(count.width());
+            paint_line(
+                &count,
+                point(center.x - px(cw / 2.0), center.y - px(7.0)),
+                12.0,
+                window,
+                app,
+            );
+            // `kind · layer` label above the bubble.
+            let label = shape(window, &cluster.label, 10.0, col(palette.ink2, 1.0));
+            let lw = f32::from(label.width());
+            paint_line(
+                &label,
+                point(center.x - px(lw / 2.0), center.y - px(radius + 16.0)),
+                10.0,
+                window,
+                app,
+            );
+        }
+        return;
     }
 
     // Edges first, batched per edge (GPUI-NOTES §7).
@@ -504,6 +563,7 @@ fn draw_graph(
     }
 
     // Nodes on top.
+    let mut label_placer = layout::LabelPlacer::new();
     for node in visible_nodes {
         let Some(&center) = geom.positions.get(&node.id) else {
             continue;
@@ -593,20 +653,27 @@ fn draw_graph(
             }
         }
 
-        // Id label under the node (skip off-screen nodes — GPUI-NOTES §7).
+        // Id label under the node (skip off-screen nodes — GPUI-NOTES
+        // §7), with greedy collision handling (G3): a label that would
+        // overlap an already-placed one is skipped, so a dense cluster
+        // stays legible instead of smearing.
         let lx = f32::from(center.x);
         let ly = f32::from(center.y);
         if lx >= -40.0 && lx <= viewport.width + 40.0 && ly >= -40.0 && ly <= viewport.height + 40.0
         {
             let line = shape(window, &node.id, LABEL_SIZE, col(palette.muted, 1.0));
             let w = f32::from(line.width());
-            paint_line(
-                &line,
-                point(center.x - px(w / 2.0), center.y + px(radius + 4.0)),
-                LABEL_SIZE,
-                window,
-                app,
-            );
+            let lx0 = f32::from(center.x) - w / 2.0;
+            let ly0 = f32::from(center.y) + radius + 4.0;
+            if label_placer.try_place(lx0, ly0, lx0 + w, ly0 + LABEL_SIZE * 1.35) {
+                paint_line(
+                    &line,
+                    point(center.x - px(w / 2.0), center.y + px(radius + 4.0)),
+                    LABEL_SIZE,
+                    window,
+                    app,
+                );
+            }
         }
     }
 
@@ -872,6 +939,11 @@ impl MemoryView {
     /// Hit-test a canvas-local position: nearest visible node within
     /// `r + 12`.
     fn hit_test(&self, local: Point<Pixels>) -> Option<String> {
+        // G4: in the no-relations view the canvas draws clusters, not
+        // nodes — nothing is selectable there.
+        if self.session.model().edges().is_empty() {
+            return None;
+        }
         let bounds = self.bounds_cell.borrow();
         let bounds = bounds.as_ref()?;
         let viewport = Self::viewport_from_bounds(*bounds);
@@ -933,7 +1005,20 @@ impl MemoryView {
             match ks.key.as_str() {
                 "left" | "up" => self.cycle_selection(-1, cx),
                 "right" | "down" => self.cycle_selection(1, cx),
-                _ => {}
+                _ => {
+                    // Type-to-search (G2): a printable character typed on
+                    // the canvas activates the search box and seeds the
+                    // query, so typing always filters instead of doing
+                    // nothing until the box is clicked first.
+                    if let Some(c) = ks.key_char.as_deref() {
+                        self.search_active = true;
+                        self.canvas_active = false;
+                        let mut q = self.session.filter().query.clone().unwrap_or_default();
+                        q.push_str(c);
+                        self.session.set_query(Some(q));
+                        cx.notify();
+                    }
+                }
             }
         }
     }
@@ -1309,6 +1394,24 @@ impl Render for MemoryView {
             .into_any_element(),
         ];
 
+        // Match count (G2): while a search is active, show how many
+        // nodes the query keeps visible — the owner's named bug was a
+        // search box that gave no reliable feedback.
+        let match_count: Option<AnyElement> = query.as_ref().map(|_| {
+            div()
+                .text_xs()
+                .text_color(col(palette.accent, 1.0))
+                .child(format!(
+                    "{} coincidencia{}",
+                    visible_counts.nodes,
+                    if visible_counts.nodes == 1 { "" } else { "s" }
+                ))
+                .into_any_element()
+        });
+
+        // G8: the Gaia block, if the document carries one.
+        let gaia = self.session.model().gaia();
+
         let rail = if compact {
             None
         } else {
@@ -1360,6 +1463,7 @@ impl Render for MemoryView {
                                     }),
                             ),
                     )
+                    .children(match_count)
                     .child(rail_section("Capas", palette, layer_chips))
                     .child(rail_section("Kinds", palette, kind_chips))
                     .child(rail_section("Estados", palette, state_chips))
@@ -1390,7 +1494,8 @@ impl Render for MemoryView {
                                 cx.notify();
                             }))
                             .child("Limpiar filtros"),
-                    ),
+                    )
+                    .child(gaia_rail_section(gaia, palette)),
             )
         };
 
@@ -1495,6 +1600,39 @@ impl Render for MemoryView {
                 )
                 .into_any_element(),
             );
+
+        // G4 banner: say on screen that the store carries no relations
+        // and the canvas is showing the aggregated cluster view.
+        let no_relations_banner: Option<AnyElement> = if counts.edges == 0
+            && visible_counts.nodes > 0
+        {
+            Some(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .left_1()
+                        .right_1()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(col(palette.panel, 0.92))
+                                .border_1()
+                                .border_color(col(palette.warn, 0.7))
+                                .text_xs()
+                                .text_color(col(palette.ink2, 1.0))
+                                .child(
+                                    "el store no tiene relaciones · vista agregada por clústeres (kind · capa)",
+                                ),
+                        )
+                        .into_any_element(),
+                )
+        } else {
+            None
+        };
 
         let mode_label = match mode {
             LayoutMode::LayerColumns => "columnas por capa",
@@ -1691,6 +1829,7 @@ impl Render for MemoryView {
                                 }),
                             )
                             .child(canvas_el)
+                            .children(no_relations_banner)
                             .children(overlay),
                     )
                     .child(inspector),
@@ -1714,6 +1853,128 @@ fn rail_section(title: &str, palette: Palette, chips: Vec<AnyElement>) -> AnyEle
                 .child(title.to_string()),
         )
         .children(chips)
+        .into_any_element()
+}
+
+/// G8: the Gaia panel in the rail. An honest "Gaia no configurado"
+/// state when the block is absent or unavailable; otherwise the last
+/// run, cumulative counters, audit, quarantine and the bounded action
+/// timeline grouped by run. Consistent with `theme.rs` (same text sizes
+/// and palette roles as the rest of the rail).
+fn gaia_rail_section(gaia: Option<&crate::gaia::GaiaValue>, palette: Palette) -> AnyElement {
+    let mut rows: Vec<AnyElement> = Vec::new();
+
+    match gaia {
+        None => rows.push(gaia_row("Gaia no configurado", palette.ink2)),
+        Some(g) if !g.is_available() => {
+            rows.push(gaia_row("Gaia no configurado", palette.ink2));
+            if let Some(reason) = g.reason.as_deref() {
+                rows.push(gaia_row(reason, palette.muted));
+            }
+        }
+        Some(g) => {
+            // Last run.
+            if let Some(last) = g.last_run.as_ref() {
+                let mut line = last
+                    .run_id
+                    .clone()
+                    .unwrap_or_else(|| "última corrida".into());
+                if let Some(started) = last.started_at.as_deref() {
+                    if let Some(ms) = crate::time::parse_instant_ms(started) {
+                        line.push_str(&format!(" · {}", crate::gaia::format_action_ts(ms)));
+                    }
+                }
+                rows.push(gaia_row(&format!("última: {line}"), palette.ink2));
+                if let Some(actions) = last.actions {
+                    rows.push(gaia_row(
+                        &format!(
+                            "{actions} acciones · {} ventanas",
+                            last.window_count.unwrap_or(0)
+                        ),
+                        palette.muted,
+                    ));
+                }
+            }
+            // Cumulative counters.
+            if let Some(c) = g.counters.as_ref() {
+                rows.push(gaia_row(
+                    &format!(
+                        "acumulado: {} corridas · {} ops · {} cure",
+                        c.runs.unwrap_or(0),
+                        c.ops.unwrap_or(0),
+                        c.cure_actions.unwrap_or(0)
+                    ),
+                    palette.ink2,
+                ));
+            }
+            // Audit.
+            if let Some(a) = g.audit.as_ref() {
+                rows.push(gaia_row(
+                    &format!(
+                        "auditoría: {} dup · {} contradicción",
+                        a.duplicates_removed.unwrap_or(0),
+                        a.contradictions_detected.unwrap_or(0)
+                    ),
+                    palette.ink2,
+                ));
+            }
+            // Quarantine.
+            if let Some(q) = g.quarantine.as_ref() {
+                rows.push(gaia_row(
+                    &format!(
+                        "cuarentena: {} registros · {} B",
+                        q.records.unwrap_or(0),
+                        q.bytes.unwrap_or(0)
+                    ),
+                    palette.ink2,
+                ));
+            }
+            // Action timeline grouped by run (bounded display).
+            let groups = g.runs_grouped();
+            if !groups.is_empty() {
+                rows.push(gaia_row("acciones", palette.muted));
+                for group in groups.iter().take(8) {
+                    let ops: Vec<&str> = group
+                        .actions
+                        .iter()
+                        .filter_map(|a| a.op.as_deref())
+                        .collect();
+                    let ts = group
+                        .actions
+                        .first()
+                        .map(|a| crate::gaia::format_action_ts(a.ts))
+                        .unwrap_or_default();
+                    let label = if group.run_id.is_empty() {
+                        format!("• {ts}: {}", ops.join(", "))
+                    } else {
+                        format!("• {} ({}): {}", group.run_id, ts, ops.join(", "))
+                    };
+                    rows.push(gaia_row(&label, palette.ink2));
+                }
+            }
+        }
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(col(palette.muted, 1.0))
+                .child("Gaia"),
+        )
+        .children(rows)
+        .into_any_element()
+}
+
+/// One compact text row of the Gaia panel.
+fn gaia_row(text: &str, hex: u32) -> AnyElement {
+    div()
+        .text_xs()
+        .text_color(col(hex, 1.0))
+        .child(text.to_string())
         .into_any_element()
 }
 
@@ -1849,7 +2110,9 @@ fn inspector_panel(
                     div()
                         .text_xs()
                         .text_color(col(palette.ink2, 1.0))
-                        .child(node.content.clone()),
+                        // G5: render the record content as readable text,
+                        // not raw markdown.
+                        .child(crate::text::strip_markdown(&node.content)),
                 );
 
             // Metric bars (salience, valence, confidence, trust).
@@ -1961,9 +2224,10 @@ fn inspector_panel(
 }
 
 /// A 3 px metric bar (GPUI-NOTES §3: confidence/trust metrics with bar).
+/// G5: the fill is a fraction of the track, so the bar lines up with the
+/// number exactly (the old fixed-px fill did not track the track width).
 fn metric_bar(label: &str, value: f32, domain: (f32, f32), palette: Palette) -> impl IntoElement {
-    let (lo, hi) = domain;
-    let t = ((value - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let t = crate::text::metric_fill_fraction(value, domain);
     let color = if label == "valencia" {
         if value >= 0.0 {
             palette.ok
@@ -1992,7 +2256,7 @@ fn metric_bar(label: &str, value: f32, domain: (f32, f32), palette: Palette) -> 
                 .child(
                     div()
                         .h_full()
-                        .w(px(120.0 * t))
+                        .w(DefiniteLength::Fraction(t))
                         .rounded_full()
                         .bg(col(color, 1.0)),
                 ),

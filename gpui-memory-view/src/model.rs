@@ -32,7 +32,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde::{Deserialize, Deserializer, de::Visitor};
 
 pub type NodeId = String;
 pub type EdgeId = String;
@@ -216,12 +217,21 @@ pub struct Node {
     pub trust: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<Scope>,
-    /// Start of the record's own validity window (required).
+    /// Start of the record's own validity window (required). An ISO-8601
+    /// string or an epoch-millisecond number (G1: the store's native
+    /// unit); the raw text is kept and [`crate::time`] reads it.
+    #[serde(deserialize_with = "instant_string")]
     pub valid_from: String,
     /// End of the validity window; absent/null = open ("vigente").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "instant_option"
+    )]
     pub invalid_at: Option<String>,
-    /// Record creation timestamp (layout 03's time axis).
+    /// Record creation timestamp (layout 03's time axis). ISO-8601 or
+    /// epoch milliseconds, kept as raw text.
+    #[serde(deserialize_with = "instant_string")]
     pub created: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_path: Option<String>,
@@ -249,9 +259,16 @@ pub struct Edge {
     pub rel: String,
     /// 0..1.
     pub weight: f32,
+    /// ISO-8601 or epoch milliseconds (G1), kept as raw text.
+    #[serde(deserialize_with = "instant_string")]
     pub valid_from: String,
-    /// Closed window when set: the edge paints dashed and muted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Closed window when set: the edge paints dashed and muted. ISO-8601
+    /// or epoch milliseconds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "instant_option"
+    )]
     pub invalid_at: Option<String>,
     /// Closed `contradiction.decide` vocabulary upstream (e.g.
     /// `temporal_change`); opaque here, counted as a conflict.
@@ -288,6 +305,89 @@ impl From<serde_json::Error> for ModelError {
     }
 }
 
+/// Date-field deserialization (G1): a record instant arrives either as an
+/// ISO-8601 string or as an epoch-millisecond number (the store's native
+/// unit). The raw text is kept — numbers are stored in their decimal form
+/// — and [`crate::time::parse_instant_ms`] reads it wherever a date is
+/// rendered. Accepting numbers is additive: documents of strings parse
+/// exactly as before.
+fn instant_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_any(InstantVisitor)
+}
+
+/// [`instant_string`] for the optional (`Option<String>`) date fields:
+/// JSON `null` and absence both read as `None`.
+fn instant_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_option(InstantOptionVisitor)
+}
+
+struct InstantVisitor;
+
+impl<'de> Visitor<'de> for InstantVisitor {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an ISO-8601 instant string or an epoch-millisecond number")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<String, E> {
+        Ok(v.to_owned())
+    }
+
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<String, E> {
+        Ok(v)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<String, E> {
+        Ok(v.to_string())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<String, E> {
+        Ok(v.to_string())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<String, E> {
+        if v.is_finite() && v.fract() == 0.0 && v.abs() < 9.2e18 {
+            Ok(format!("{}", v as i64))
+        } else {
+            Err(E::custom(
+                "epoch-millisecond instants must be integer values",
+            ))
+        }
+    }
+}
+
+struct InstantOptionVisitor;
+
+impl<'de> Visitor<'de> for InstantOptionVisitor {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an ISO-8601 instant string, an epoch-millisecond number, or null")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: serde::de::Error>(self) -> Result<Option<String>, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D2: Deserializer<'de>>(
+        self,
+        deserializer: D2,
+    ) -> Result<Option<String>, D2::Error> {
+        instant_string(deserializer).map(Some)
+    }
+}
+
 /// The validated, deterministically ordered memory graph.
 ///
 /// Nodes are ordered by `(layer, kind order, salience desc, id asc)` — the
@@ -297,6 +397,9 @@ impl From<serde_json::Error> for ModelError {
 pub struct MemoryGraphModel {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
+    /// The optional Gaia block (G8); `None` when the document carries
+    /// none.
+    gaia: Option<crate::gaia::GaiaValue>,
     index: HashMap<NodeId, usize>,
 }
 
@@ -310,6 +413,10 @@ struct GraphJson {
     nodes: Vec<Node>,
     #[serde(default)]
     edges: Vec<Edge>,
+    /// The optional Gaia block (G8). Absent in old documents; every
+    /// field inside it is optional too.
+    #[serde(default)]
+    gaia: Option<crate::gaia::GaiaValue>,
 }
 
 impl MemoryGraphModel {
@@ -331,7 +438,7 @@ impl MemoryGraphModel {
                 )));
             }
         }
-        Self::from_parts(raw.nodes, raw.edges)
+        Self::from_parts(raw.nodes, raw.edges, raw.gaia)
     }
 
     pub fn from_json_path(path: impl AsRef<Path>) -> Result<Self, ModelError> {
@@ -341,7 +448,11 @@ impl MemoryGraphModel {
         Self::from_json_str(&source)
     }
 
-    fn from_parts(nodes: Vec<Node>, edges: Vec<Edge>) -> Result<Self, ModelError> {
+    fn from_parts(
+        nodes: Vec<Node>,
+        edges: Vec<Edge>,
+        gaia: Option<crate::gaia::GaiaValue>,
+    ) -> Result<Self, ModelError> {
         validate(&nodes, &edges)?;
 
         let mut nodes = nodes;
@@ -369,8 +480,14 @@ impl MemoryGraphModel {
         Ok(Self {
             nodes,
             edges,
+            gaia,
             index,
         })
+    }
+
+    /// The optional Gaia block (G8).
+    pub fn gaia(&self) -> Option<&crate::gaia::GaiaValue> {
+        self.gaia.as_ref()
     }
 
     pub fn nodes(&self) -> &[Node] {
@@ -508,10 +625,30 @@ pub struct VisibleCounts {
     pub total_edges: usize,
 }
 
+/// The search predicate (G2): a case-insensitive substring match over the
+/// node's `id`, `title`, `content` and joined `tags`. A blank query
+/// matches every node. Deterministic and pure — the rail, the canvas and
+/// the tests all read this one predicate.
+pub fn search_matches(node: &Node, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let q = q.to_lowercase();
+    let haystack = format!(
+        "{} {} {} {}",
+        node.id,
+        node.title,
+        node.content,
+        node.tags.join(" ")
+    )
+    .to_lowercase();
+    haystack.contains(&q)
+}
+
 /// Visibility filter for the rail (GPUI-NOTES §5): empty sets mean "all".
 /// Filters hide nodes and their incident edges without recomputing
-/// positions; a search is a case-insensitive substring over `id`, `title`,
-/// `content` and joined `tags`.
+/// positions; a search is [`search_matches`] over the node text.
 ///
 /// Toggle semantics (T43): an empty set means "all"; toggling an item while
 /// its set is empty activates only that item, and later toggles add or
@@ -549,16 +686,7 @@ impl Filter {
             }
         }
         if let Some(q) = &self.query {
-            let q = q.to_lowercase();
-            let haystack = format!(
-                "{} {} {} {}",
-                node.id,
-                node.title,
-                node.content,
-                node.tags.join(" ")
-            )
-            .to_lowercase();
-            if !haystack.contains(&q) {
+            if !search_matches(node, q) {
                 return false;
             }
         }
@@ -635,12 +763,13 @@ impl Filter {
     }
 
     /// Set (or clear, with `None`) the search query; reports whether
-    /// anything changed. A blank query clears; comparison is
+    /// anything changed. The query is kept as typed — internal and
+    /// trailing spaces are real keystrokes (G2: the old trim lost the
+    /// space between typed words, so multi-word searches never matched);
+    /// only an all-whitespace query clears it. Comparison is
     /// case-insensitive, so a case-only change is a no-op.
     pub fn set_query(&mut self, query: Option<String>) -> bool {
-        let next = query
-            .map(|q| q.trim().to_string())
-            .filter(|q| !q.is_empty());
+        let next = query.filter(|q| !q.trim().is_empty());
         let unchanged = match (&self.query, &next) {
             (None, None) => true,
             (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),

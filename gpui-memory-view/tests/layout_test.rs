@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use rhizoma_view::layout::*;
 use rhizoma_view::model::{Kind, Layer, MemoryGraphModel, Node};
+use rhizoma_view::time::parse_instant_ms;
 
 const FIXTURE: &str = include_str!("../fixtures/sample-graph.json");
 
@@ -372,11 +373,18 @@ fn swimlane_design_geometry() {
         Kind::Procedural => 440.0,
         Kind::Relational => 590.0,
     };
-    // The anchor is the corpus minimum `created` (the fixture's 2026-09-14).
-    let anchor = swimlane_anchor(&m).expect("fixture dates parse");
+    // The axis spans the corpus's real domain (G3): 2026-09-14 → 2026-12-12.
+    let domain = swimlane_domain(&m).expect("fixture dates parse");
+    assert_eq!(domain.span_days, 89);
+
     for kind in Kind::ALL {
         let mut group: Vec<&Node> = m.nodes().iter().filter(|n| n.kind == kind).collect();
-        group.sort_by(|a, b| a.created.cmp(&b.created).then(a.id.cmp(&b.id)));
+        group.sort_by(|a, b| {
+            parse_instant_ms(&a.created)
+                .cmp(&parse_instant_ms(&b.created))
+                .then(a.created.cmp(&b.created))
+                .then(a.id.cmp(&b.id))
+        });
         for (i, n) in group.iter().enumerate() {
             let p = pos[&n.id];
             let expected_y = row_of(kind) + ((i as i32 % 3) - 1) as f32 * 34.0;
@@ -387,9 +395,7 @@ fn swimlane_design_geometry() {
                 kind,
                 p
             );
-            let days = days_since_anchor(&n.created, anchor).expect("fixture dates parse") as f32;
-            let expected_x = SWIMLANE_X_ORIGIN
-                + days.clamp(0.0, SWIMLANE_MAX_DAYS) / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN;
+            let expected_x = swimlane_x(&n.created, Some(&domain));
             assert!(
                 approx(p.x, expected_x),
                 "{}: x {:?} != {expected_x}",
@@ -411,16 +417,18 @@ fn swimlane_constants_and_helpers() {
     assert_eq!(SWIMLANE_VIEWBOX, (664.0, 758.0));
     assert_eq!(SWIMLANE_ROW_Y, [140.0, 290.0, 440.0, 590.0]);
 
-    // Month gridlines at day 0, 30, 61, 91 (sept–dic).
-    let grid = swimlane_gridlines();
-    assert_eq!(
-        grid,
-        [(0.0, "sep"), (30.0, "oct"), (61.0, "nov"), (91.0, "dic")]
+    // Gridlines carry the real month labels of the corpus domain (G3).
+    let domain = swimlane_domain(&model()).expect("fixture dates parse");
+    let grid = swimlane_gridlines(Some(&domain));
+    let labels: Vec<&str> = grid.iter().map(|(_, l)| l.as_str()).collect();
+    assert!(
+        labels.contains(&"oct 26") && labels.contains(&"nov 26") && labels.contains(&"dic 26"),
+        "real month labels: {labels:?}"
     );
-    assert!(approx(gridline_x(0.0), 64.0) && approx(gridline_x(110.0), 620.0));
+    // gridline_x maps a day offset relative to the domain span.
+    assert!(approx(gridline_x(0.0, 89.0), 64.0) && approx(gridline_x(89.0, 89.0), 620.0));
 
-    // Days since an explicit anchor (2026-09-01); the ISO prefix is what
-    // parses.
+    // Days since an explicit anchor (2026-09-01); ISO and epoch-ms parse.
     assert_eq!(
         days_since_anchor("2026-09-14T10:02:00Z", "2026-09-01"),
         Some(13)
@@ -430,19 +438,27 @@ fn swimlane_constants_and_helpers() {
     assert_eq!(days_since_anchor("nonsense", "2026-09-01"), None);
     assert_eq!(days_since_anchor("", "2026-09-01"), None);
 
-    // x mapping clamps into [64, 620] relative to the anchor; unparseable
-    // dates and a missing anchor sit at the origin.
+    // x mapping is relative to the domain span; unparseable dates and a
+    // missing domain sit at the origin.
+    let d = SwimlaneDomain {
+        anchor_ms: parse_instant_ms("2026-09-01").unwrap(),
+        span_days: 100,
+    };
     assert!(approx(
-        swimlane_x("2026-09-14T10:02:00Z", Some("2026-09-01")),
-        64.0 + 13.0 / 110.0 * 556.0
+        swimlane_x("2026-09-14T10:02:00Z", Some(&d)),
+        64.0 + 13.0 / 100.0 * 556.0
     ));
-    assert!(approx(swimlane_x("2030-01-01", Some("2026-09-01")), 620.0));
-    assert!(approx(swimlane_x("2026-01-01", Some("2026-09-01")), 64.0));
-    assert!(approx(swimlane_x("garbage", Some("2026-09-01")), 64.0));
+    assert!(approx(swimlane_x("2030-01-01", Some(&d)), 620.0));
+    assert!(approx(swimlane_x("2026-01-01", Some(&d)), 64.0));
+    assert!(approx(swimlane_x("garbage", Some(&d)), 64.0));
     assert!(approx(swimlane_x("2026-09-14", None), 64.0));
 
-    // The derived anchor is the corpus minimum `created`.
-    assert_eq!(swimlane_anchor(&model()), Some("2026-09-14"));
+    // The derived domain anchors at the corpus minimum `created`.
+    let dom = swimlane_domain(&model()).expect("fixture domain");
+    assert_eq!(
+        dom.anchor_ms,
+        parse_instant_ms("2026-09-14T10:02:00Z").unwrap()
+    );
 
     // Kind bands: y = row − 62, x 8, 648 × 124, rx 7; other modes: none.
     let band = kind_band(LayoutMode::SwimlaneTime, Kind::Episodic).expect("swimlanes have bands");
@@ -550,13 +566,13 @@ fn swimlane_layout_is_deterministic_and_fits() {
     );
 }
 
-// --- P4: the swimlane time axis anchors at the corpus minimum `created` ---
+// --- P4/G3: the swimlane time axis spans the corpus's real domain ---
 
-/// The time axis anchors at the corpus minimum `created` date, not at a
-/// fixed constant: a corpus from 2024 must spread across the axis instead
-/// of clamping everything to the axis ends.
+/// The domain anchors at the corpus minimum `created` and spans to the
+/// maximum: a corpus from 2024 spreads across the axis (55 of 56 days
+/// mid-axis) instead of clamping into one corner.
 #[test]
-fn swimlane_anchor_tracks_the_corpus_min_created() {
+fn swimlane_domain_tracks_the_corpus_min_created() {
     let m = model_from(
         r#"{"nodes":[
             {"id":"late","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-03-01","created":"2024-03-01T00:00:00Z"},
@@ -564,6 +580,12 @@ fn swimlane_anchor_tracks_the_corpus_min_created() {
             {"id":"mid","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-02-29","created":"2024-02-29T00:00:00Z"}
         ],"edges":[]}"#,
     );
+    let dom = swimlane_domain(&m).expect("domain");
+    assert_eq!(
+        dom.anchor_ms,
+        parse_instant_ms("2024-01-05T08:00:00Z").unwrap()
+    );
+    assert_eq!(dom.span_days, 56, "2024-01-05 → 2024-03-01 (leap year)");
     let pos = layout_design(&m, LayoutMode::SwimlaneTime);
     // The corpus minimum (2024-01-05) sits at the axis origin (day 0) ...
     assert!(
@@ -571,27 +593,27 @@ fn swimlane_anchor_tracks_the_corpus_min_created() {
         "corpus min sits at day 0: got {:?}",
         pos["min"]
     );
-    // ... 55 days later (2024-02-29, leap year) sits mid-axis ...
-    let expected_mid = SWIMLANE_X_ORIGIN + 55.0 / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN;
+    // ... 55 days later (2024-02-29, leap year) sits at 55/56 of the axis ...
+    let expected_mid = SWIMLANE_X_ORIGIN + 55.0 / 56.0 * SWIMLANE_X_SPAN;
     assert!(
         approx(pos["mid"].x, expected_mid),
-        "2024-02-29 is 55 days after 2024-01-05: got {:?}",
+        "2024-02-29 is 55 of 56 days: got {:?}",
         pos["mid"]
     );
-    // ... and 56 days later (2024-03-01) one slot further.
-    let expected_late = SWIMLANE_X_ORIGIN + 56.0 / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN;
+    // ... and 56 days later (2024-03-01) sits at the axis end.
+    let expected_late = SWIMLANE_X_ORIGIN + SWIMLANE_X_SPAN;
     assert!(
         approx(pos["late"].x, expected_late),
-        "2024-03-01 is 56 days after 2024-01-05: got {:?}",
+        "2024-03-01 is the corpus max: got {:?}",
         pos["late"]
     );
 }
 
 /// The clamp and the unparseable-date rule stay relative to the derived
-/// anchor: beyond 110 days from the corpus minimum the node sits at the
-/// axis end; an unparseable `created` sits at the origin.
+/// domain: the corpus maximum sits at the axis end; an unparseable
+/// `created` sits at the origin.
 #[test]
-fn swimlane_clamp_and_unparseable_stay_relative_to_derived_anchor() {
+fn swimlane_clamp_and_unparseable_stay_relative_to_derived_domain() {
     let m = model_from(
         r#"{"nodes":[
             {"id":"min","kind":"semantic","layer":"L1","state":"current","title":"t","content":"c","salience":0.5,"valence":0.0,"confidence":0.9,"valid_from":"2024-01-05","created":"2024-01-05T00:00:00Z"},
@@ -600,10 +622,12 @@ fn swimlane_clamp_and_unparseable_stay_relative_to_derived_anchor() {
         ],"edges":[]}"#,
     );
     let pos = layout_design(&m, LayoutMode::SwimlaneTime);
-    // 2024-06-01 is 148 days after the corpus minimum (2024-01-05): clamped.
+    let dom = swimlane_domain(&m).expect("domain");
+    assert_eq!(dom.span_days, 148, "2024-01-05 → 2024-06-01");
+    // The corpus maximum sits at the axis end.
     assert!(
         approx(pos["far"].x, SWIMLANE_X_ORIGIN + SWIMLANE_X_SPAN),
-        "148 days clamps to the axis end: got {:?}",
+        "corpus max at the axis end: got {:?}",
         pos["far"]
     );
     // The corpus minimum sits at the axis origin.

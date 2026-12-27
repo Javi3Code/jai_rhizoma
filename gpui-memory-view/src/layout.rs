@@ -20,7 +20,11 @@
 
 use std::collections::HashMap;
 
+use crate::cluster::Cluster;
 use crate::model::{Kind, Layer, MemoryGraphModel, Node};
+use crate::time::{
+    DAY_MS, days_between, days_from_civil, month_label, month_of_ms, parse_instant_ms,
+};
 
 /// A point in layout space (design or viewport — the same struct; the
 /// transform tells you which space a point lives in).
@@ -65,10 +69,8 @@ pub const SWIMLANE_VIEWBOX: (f32, f32) = (664.0, 758.0);
 pub const SWIMLANE_ROW_Y: [f32; 4] = [140.0, 290.0, 440.0, 590.0];
 /// X origin of the time axis (day 0 of the anchor).
 pub const SWIMLANE_X_ORIGIN: f32 = 64.0;
-/// X span of the time axis (day [`SWIMLANE_MAX_DAYS`]).
+/// X span of the time axis (the corpus's real day span maps onto it).
 pub const SWIMLANE_X_SPAN: f32 = 556.0;
-/// Days after the anchor that clamp to the axis end.
-pub const SWIMLANE_MAX_DAYS: f32 = 110.0;
 /// Kind band geometry (03): `y = row − 62`, `x 8`, `648 × 124`, rx 7.
 pub const SWIMLANE_BAND_X: f32 = 8.0;
 pub const SWIMLANE_BAND_TOP_OFFSET: f32 = 62.0;
@@ -194,79 +196,192 @@ pub fn kind_band(mode: LayoutMode, kind: Kind) -> Option<KindBand> {
     }
 }
 
-/// Days from `anchor` to `date`, both read as an ISO `YYYY-MM-DD` prefix
-/// (the first 10 characters); `None` when either fails to parse. Pure
-/// integer civil-day arithmetic — no crates, no RNG (GPUI-NOTES §4).
+/// Days from `anchor` to `date`, both read as instants (ISO-8601 or epoch
+/// milliseconds, [`crate::time`]); `None` when either fails to parse.
+/// Pure integer civil-day arithmetic — no crates, no RNG (GPUI-NOTES §4).
 pub fn days_since_anchor(date: &str, anchor: &str) -> Option<i64> {
-    let d = parse_civil_day(date)?;
-    let a = parse_civil_day(anchor)?;
-    Some(d - a)
+    let d = parse_instant_ms(date)?;
+    let a = parse_instant_ms(anchor)?;
+    Some(days_between(a, d))
 }
 
-/// Parse the `YYYY-MM-DD` prefix of an ISO timestamp into a civil day
-/// number. Rejects malformed prefixes and impossible months/days.
-fn parse_civil_day(s: &str) -> Option<i64> {
-    if s.len() < 10 {
-        return None;
-    }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    Some(days_from_civil(year, month, day))
+/// The swimlane time-axis domain (G3): the corpus's real time span. The
+/// axis maps `[anchor, anchor + span_days]` onto the design span, so a
+/// corpus written over a year spreads across the whole axis instead of
+/// clamping into one corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwimlaneDomain {
+    /// Epoch milliseconds of the corpus minimum `created`.
+    pub anchor_ms: i64,
+    /// Civil days from the anchor to the corpus maximum `created`
+    /// (`0` for a single-day corpus).
+    pub span_days: i64,
 }
 
-/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm,
-/// public domain; reproduced here as pure integer arithmetic).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_prime = (month as i64 + 9) % 12; // March = 0
-    let day_of_year = (153 * month_prime + 2) / 5 + day as i64 - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-/// The time-axis anchor of the swimlane layout (03): the corpus minimum
-/// `created` date — the ISO `YYYY-MM-DD` prefix that parses as a civil
-/// day, derived the same way the timeline strip derives its earliest
-/// month. `None` when no node's `created` parses; every record then sits
-/// at the axis origin, the place an unparseable date sits.
-pub fn swimlane_anchor(model: &MemoryGraphModel) -> Option<&str> {
-    model
-        .nodes()
-        .iter()
-        .filter_map(|n| n.created.get(..10))
-        .filter(|prefix| parse_civil_day(prefix).is_some())
-        .min()
-}
-
-/// X position of a record date on the swimlane time axis relative to
-/// `anchor` (GPUI-NOTES §4, 03): `64 + clamp(days_since(anchor), 0, 110)
-/// / 110 × 556`. An unparseable `created`, or no anchor at all, sits at
-/// the axis origin.
-pub fn swimlane_x(created: &str, anchor: Option<&str>) -> f32 {
-    match anchor.and_then(|a| days_since_anchor(created, a)) {
-        Some(days) => {
-            SWIMLANE_X_ORIGIN
-                + (days as f32).clamp(0.0, SWIMLANE_MAX_DAYS) / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN
+/// The swimlane domain of a corpus (G3): the minimum and maximum parsed
+/// `created` instant. `None` when no node's `created` parses; the layout
+/// then spreads the nodes by index instead of piling them at the origin.
+pub fn swimlane_domain(model: &MemoryGraphModel) -> Option<SwimlaneDomain> {
+    let mut anchor: Option<i64> = None;
+    let mut max_ms: Option<i64> = None;
+    for n in model.nodes() {
+        if let Some(ms) = parse_instant_ms(&n.created) {
+            anchor = Some(anchor.map_or(ms, |a: i64| a.min(ms)));
+            max_ms = Some(max_ms.map_or(ms, |m: i64| m.max(ms)));
         }
-        None => SWIMLANE_X_ORIGIN,
+    }
+    let anchor_ms = anchor?;
+    let span_days = days_between(anchor_ms, max_ms.unwrap_or(anchor_ms));
+    Some(SwimlaneDomain {
+        anchor_ms,
+        span_days,
+    })
+}
+
+/// X position of a record date on the swimlane time axis relative to the
+/// domain (GPUI-NOTES §4, 03, G3): `64 + clamp(days, 0, span) / span ×
+/// 556`. An unparseable `created`, or no domain, sits at the axis origin.
+pub fn swimlane_x(created: &str, domain: Option<&SwimlaneDomain>) -> f32 {
+    let Some(d) = domain else {
+        return SWIMLANE_X_ORIGIN;
+    };
+    if d.span_days <= 0 {
+        return SWIMLANE_X_ORIGIN;
+    }
+    let Some(ms) = parse_instant_ms(created) else {
+        return SWIMLANE_X_ORIGIN;
+    };
+    let days = days_between(d.anchor_ms, ms) as f32;
+    SWIMLANE_X_ORIGIN + days.clamp(0.0, d.span_days as f32) / d.span_days as f32 * SWIMLANE_X_SPAN
+}
+
+/// Month gridlines of the swimlane time axis (03, G3): the real month
+/// starts inside the corpus domain, each labelled with its month and
+/// 2-digit year (`ene 26`). Long spans thin the grid (every 3 months
+/// past a year, every 12 past two). A degenerate single-day domain
+/// labels the origin once. Returns `(x, label)` in design space.
+pub fn swimlane_gridlines(domain: Option<&SwimlaneDomain>) -> Vec<(f32, String)> {
+    let Some(d) = domain else {
+        return Vec::new();
+    };
+    if d.span_days <= 0 {
+        return vec![(SWIMLANE_X_ORIGIN, month_label(d.anchor_ms))];
+    }
+    let Some((y0, m0)) = month_of_ms(d.anchor_ms) else {
+        return Vec::new();
+    };
+    let end_ms = d.anchor_ms + d.span_days * DAY_MS;
+    let Some((y1, m1)) = month_of_ms(end_ms) else {
+        return Vec::new();
+    };
+    let step: i64 = if d.span_days <= 400 {
+        1
+    } else if d.span_days <= 366 * 2 {
+        3
+    } else {
+        12
+    };
+    let end_index = y1 as i64 * 12 + m1 as i64 - 1;
+    let mut out = Vec::new();
+    let (mut cy, mut cm) = (y0 as i64, m0 as i64);
+    let mut i = 0_i64;
+    loop {
+        let index = cy * 12 + cm - 1;
+        if index > end_index {
+            break;
+        }
+        if i % step == 0 {
+            let month_start_ms = days_from_civil(cy, cm as u32, 1) * DAY_MS;
+            let day_offset = days_between(d.anchor_ms, month_start_ms);
+            if (0..=d.span_days).contains(&day_offset) {
+                let x = gridline_x(day_offset as f32, d.span_days as f32);
+                out.push((x, month_label(month_start_ms)));
+            }
+        }
+        i += 1;
+        cm += 1;
+        if cm > 12 {
+            cm = 1;
+            cy += 1;
+        }
+    }
+    out
+}
+
+/// X position of a day offset on the swimlane time axis, relative to the
+/// domain's day span.
+pub fn gridline_x(day: f32, span_days: f32) -> f32 {
+    SWIMLANE_X_ORIGIN + day / span_days.max(1.0) * SWIMLANE_X_SPAN
+}
+
+/// Greedy label-collision handling (G3): node id labels are offered in
+/// draw order; a label whose rect overlaps an already-placed one is
+/// skipped. Deterministic — the same node order yields the same visible
+/// labels, so the cluster no longer reads as an illegible smear.
+#[derive(Default)]
+pub struct LabelPlacer {
+    placed: Vec<(f32, f32, f32, f32)>,
+}
+
+impl LabelPlacer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Try to place a label rect (`x0, y0` top-left, `x1, y1` bottom-
+    /// right); `true` when placed (no overlap), `false` when skipped.
+    pub fn try_place(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        if self
+            .placed
+            .iter()
+            .any(|&(a0, b0, a1, b1)| x0 < a1 && a0 < x1 && y0 < b1 && b0 < y1)
+        {
+            return false;
+        }
+        self.placed.push((x0, y0, x1, y1));
+        true
+    }
+
+    /// Labels placed so far.
+    pub fn len(&self) -> usize {
+        self.placed.len()
+    }
+
+    /// Whether no label has been placed.
+    pub fn is_empty(&self) -> bool {
+        self.placed.is_empty()
     }
 }
 
-/// Month gridlines of the swimlane time axis (03): day 0, 30, 61, 91
-/// (sept–dic) with their month labels.
-pub fn swimlane_gridlines() -> [(f32, &'static str); 4] {
-    [(0.0, "sep"), (30.0, "oct"), (61.0, "nov"), (91.0, "dic")]
+/// Design-space position of one cluster bubble (G4), per layout mode:
+/// columns place it on the layer column at its kind slot, radial on the
+/// layer ring at its kind angle, swimlanes on the kind row spread by
+/// layer. Parallel to the [`clusters`](crate::cluster::clusters) slice.
+pub fn cluster_design_positions(mode: LayoutMode, clusters: &[Cluster]) -> Vec<Point> {
+    clusters.iter().map(|c| cluster_position(mode, c)).collect()
 }
 
-/// X position of a day offset on the swimlane time axis.
-pub fn gridline_x(day: f32) -> f32 {
-    SWIMLANE_X_ORIGIN + day / SWIMLANE_MAX_DAYS * SWIMLANE_X_SPAN
+fn cluster_position(mode: LayoutMode, c: &Cluster) -> Point {
+    match mode {
+        LayoutMode::LayerColumns => {
+            let x = COLUMN_X[c.layer.index() as usize];
+            let y = 34.0 + 540.0 * (c.kind.order() as f32 + 0.5) / 4.0;
+            Point { x, y }
+        }
+        LayoutMode::RadialRings => {
+            let ring = RING_RADIUS[c.layer.index() as usize];
+            let angle = (-90.0 + c.kind.order() as f32 * 90.0).to_radians();
+            Point {
+                x: RADIAL_CENTER.x + ring * angle.cos(),
+                y: RADIAL_CENTER.y + ring * angle.sin(),
+            }
+        }
+        LayoutMode::SwimlaneTime => {
+            let y = SWIMLANE_ROW_Y[c.kind.order()];
+            let x = SWIMLANE_X_ORIGIN + (c.layer.index() as f32 / 5.0) * SWIMLANE_X_SPAN;
+            Point { x, y }
+        }
+    }
 }
 
 /// Control point of the quadratic edge curve between two points, per
@@ -337,10 +452,12 @@ pub fn layout_design(model: &MemoryGraphModel, mode: LayoutMode) -> HashMap<Stri
     let mut out = HashMap::with_capacity(model.nodes().len());
 
     // Swimlane layout (03) groups by kind, not by layer: row = kind,
-    // X = record date anchored at the corpus minimum `created`, vertical
-    // slot `i mod 3`.
+    // X = record date on the corpus's real time domain (G3), vertical
+    // slot `i mod 3`. A single-day (or fully unparseable) corpus spreads
+    // its nodes by index instead of piling them at the origin.
     if mode == LayoutMode::SwimlaneTime {
-        let anchor = swimlane_anchor(model);
+        let domain = swimlane_domain(model);
+        let spread_by_index = domain.as_ref().is_none_or(|d| d.span_days <= 0);
         let mut by_kind: [Vec<&Node>; 4] = Default::default();
         for n in model.nodes() {
             by_kind[n.kind.order()].push(n);
@@ -350,18 +467,24 @@ pub fn layout_design(model: &MemoryGraphModel, mode: LayoutMode) -> HashMap<Stri
                 continue;
             }
             let mut sorted: Vec<&Node> = group.to_vec();
-            sorted.sort_by(|a, b| a.created.cmp(&b.created).then(a.id.cmp(&b.id)));
+            sorted.sort_by(|a, b| {
+                parse_instant_ms(&a.created)
+                    .cmp(&parse_instant_ms(&b.created))
+                    .then(a.created.cmp(&b.created))
+                    .then(a.id.cmp(&b.id))
+            });
             let row = SWIMLANE_ROW_Y[kind_index];
+            let n = sorted.len();
             for (i, node) in sorted.iter().enumerate() {
+                let x = if spread_by_index {
+                    let denom = (n.saturating_sub(1)).max(1) as f32;
+                    SWIMLANE_X_ORIGIN + (i as f32 / denom) * SWIMLANE_X_SPAN
+                } else {
+                    swimlane_x(&node.created, domain.as_ref())
+                };
                 let slot = (i as i32) % SWIMLANE_SLOTS;
                 let y = row + (slot - 1) as f32 * SWIMLANE_SLOT_OFFSET;
-                out.insert(
-                    node.id.clone(),
-                    Point {
-                        x: swimlane_x(&node.created, anchor),
-                        y,
-                    },
-                );
+                out.insert(node.id.clone(), Point { x, y });
             }
         }
         return out;

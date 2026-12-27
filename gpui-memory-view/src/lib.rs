@@ -44,6 +44,8 @@
 //! | Module | Role | Needs a window |
 //! | --- | --- | --- |
 //! | [`model`] | graph data contract: parse, validate, order, filter, selection/hover | no |
+//! | [`cluster`] | no-relations aggregation: kind×layer / day clusters with counts | no |
+//! | [`time`] | instant reading (ISO-8601 + epoch milliseconds) and calendar rendering | no |
 //! | [`layout`] | deterministic layouts (columns 01, radial 02, swimlane×time 03), fit, radii, edge controls | no |
 //! | [`theme`] | `0xRRGGBB` tokens + kind/layer/state/edge mappings (observatory, cortex, graphite) | no |
 //! | [`state`] | pure interaction session: display states, filters, inspector, timeline | no |
@@ -80,11 +82,15 @@
 //!   `rhizoma-cli` and `rhizoma-server::studio::export_view`, served at
 //!   `GET /api/export/view`.
 
+pub mod cluster;
+pub mod gaia;
 pub mod layout;
 pub mod model;
 pub mod state;
 pub mod telemetry;
+pub mod text;
 pub mod theme;
+pub mod time;
 
 #[cfg(feature = "ui")]
 pub mod telemetry_view;
@@ -97,9 +103,16 @@ use std::io::Read;
 #[cfg(feature = "live")]
 use std::time::Duration;
 
+pub use cluster::{Cluster, DayCluster, cluster_radius, clusters, clusters_by_day};
+pub use gaia::{
+    GaiaAction, GaiaAudit, GaiaCounters, GaiaLastRun, GaiaQuarantine, GaiaRunGroup, GaiaValue,
+    format_action_ts,
+};
 pub use layout::{
-    Band, KindBand, LayoutCache, LayoutMode, Point, Transform, Viewport, compute_layout,
-    corpus_identity, layout_design,
+    Band, KindBand, LabelPlacer, LayoutCache, LayoutMode, Point, SwimlaneDomain, Transform,
+    Viewport, cluster_design_positions, compute_layout, corpus_identity, days_since_anchor,
+    fit_transform, gridline_x, kind_band, layer_band, layout_design, node_radius, ring_radius,
+    swimlane_domain, swimlane_gridlines, swimlane_x,
 };
 pub use model::{
     Edge, Filter, Interaction, Kind, LEGACY_SCHEMA_ID, Layer, MemoryGraphModel, ModelError, Node,
@@ -112,7 +125,12 @@ pub use telemetry::{
     EpochMeta, LEDGER_SCHEMA_ID, RawPayload, RecordKind, RecordOutcome, TelemetryError,
     TelemetryModel, TelemetryRecord, TelemetrySummary, TelemetryVerdict,
 };
+pub use text::{metric_fill_fraction, strip_markdown};
 pub use theme::{NodePaint, Palette};
+pub use time::{
+    MONTH_NAMES, civil_from_days, day_of_ms, days_between, days_from_civil, format_instant_ms,
+    month_label, month_of_ms, parse_instant_ms,
+};
 
 #[cfg(feature = "ui")]
 pub use telemetry_view::TelemetryView;
