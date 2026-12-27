@@ -39,6 +39,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rhizoma_ai::{
     EmbedRequest as AiEmbedRequest, EmbedRole as AiEmbedRole, Embedder as AiEmbedder,
@@ -244,12 +245,20 @@ fn sidecar_paths(store_path: &Path) -> (PathBuf, PathBuf) {
     (PathBuf::from(snapshot), PathBuf::from(journal))
 }
 
+/// A process-unique sequence for the atomic-write temp names: two processes
+/// sharing a store path must never rename each other's partial bytes
+/// (R1-002).
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Writes `bytes` to `path` atomically: a temporary file beside the target is
 /// written first and renamed over it, so a crash never leaves a half-written
-/// sidecar behind.
+/// sidecar behind. The temp name carries the process id and a per-process
+/// counter, so two processes sharing a store path cannot clobber each other's
+/// partial bytes (R1-002).
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut temp = path.as_os_str().to_os_string();
-    temp.push(".tmp");
+    temp.push(format!(".tmp.{}.{}", std::process::id(), seq));
     let temp_path = PathBuf::from(temp);
     std::fs::write(&temp_path, bytes)?;
     std::fs::rename(&temp_path, path)
@@ -280,6 +289,19 @@ fn cache_tag(identity: &str, content: &str) -> String {
     )
 }
 
+/// The observable sidecar health counters (R4-silent): the sidecar is derived
+/// and disposable, so a persistence failure never fails a search — these
+/// counters make that silent degradation observable instead of invisible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SidecarStats {
+    /// Cache entries served from the sidecar without an embedding.
+    pub hits: u64,
+    /// Cache misses that required an embedding computation.
+    pub misses: u64,
+    /// Failed sidecar persistence writes (best effort; never fail a search).
+    pub persistence_failures: u64,
+}
+
 /// The in-memory sidecar state: the decoded cache, the journal bytes awaiting
 /// persistence, the frame count and the sidecar paths.
 struct CacheState {
@@ -289,46 +311,135 @@ struct CacheState {
     identity: String,
     snapshot_path: PathBuf,
     journal_path: PathBuf,
+    /// Observable health counters (R4-silent); they never fail a search.
+    hits: u64,
+    misses: u64,
+    persistence_failures: u64,
+    /// Once-per-burst gate for the persistence-failure surfacing (R4-silent):
+    /// true while the most recent persist had a failure, so a run of
+    /// consecutive failures logs once instead of per call; a successful persist
+    /// re-arms it.
+    last_persist_failed: bool,
 }
 
 /// Loads the sidecar: the snapshot when it decodes, then the journal replayed
 /// on top (the journal may carry operations newer than the snapshot after a
-/// crash between the two writes). Every failure degrades silently — a corrupt
-/// or missing sidecar is a recompute, never an error (ADR-007: derived and
-/// disposable).
-fn load_sidecar(snapshot_path: &Path, journal_path: &Path) -> EmbeddingCache {
+/// crash between the two writes).
+///
+/// Returns the decoded cache, the valid journal prefix to retain for the next
+/// persistence and the number of journal operations replayed. Retaining the
+/// loaded frames is what keeps the persistence guarantee below the compaction
+/// threshold: the next `persist` re-writes them instead of overwriting the
+/// journal with only the new operations (R4-journal-reload-overwrite). Every
+/// failure degrades silently — a corrupt or missing sidecar is a recompute,
+/// never an error (ADR-007: derived and disposable).
+fn load_sidecar(snapshot_path: &Path, journal_path: &Path) -> (EmbeddingCache, Vec<u8>, usize) {
     let mut cache = EmbeddingCache::new();
     if let Ok(bytes) = std::fs::read(snapshot_path) {
         if let Ok(decoded) = EmbeddingCache::decode_snapshot(&bytes) {
             cache = decoded;
         }
     }
+    let mut journal = Vec::new();
+    let mut journal_ops = 0;
     if let Ok(bytes) = std::fs::read(journal_path) {
         // A corrupt or truncated tail is dropped inside `apply_journal`,
         // keeping every committed frame; a malformed header or an unknown
-        // version leaves the cache as it is (the snapshot, if any).
-        let _ = cache.apply_journal(&bytes);
+        // version leaves the cache as it is (the snapshot, if any). Only the
+        // valid prefix is retained, so a dropped tail is never re-persisted.
+        if let Ok(stats) = cache.apply_journal(&bytes) {
+            if stats.applied > 0 {
+                let valid = bytes.len().saturating_sub(stats.dropped_tail_bytes);
+                journal = bytes[..valid].to_vec();
+                journal_ops = stats.applied;
+            }
+        }
     }
-    cache
+    (cache, journal, journal_ops)
 }
 
 /// Persists the cache after an update batch: the journal first (the
 /// crash-safe incremental state), then a compacted snapshot once the journal
 /// reaches the threshold. Every write is best effort: the sidecar is derived
 /// and disposable, so a write failure never fails the search — it only skips
-/// persistence for this batch.
+/// persistence for this batch and counts as an observable persistence failure
+/// (R4-silent).
 fn persist(state: &mut CacheState) {
-    let _ = write_atomic(&state.journal_path, &state.journal);
-    if state.journal_ops < JOURNAL_COMPACT_THRESHOLD {
-        return;
+    let mut failed = false;
+    if write_atomic(&state.journal_path, &state.journal).is_err() {
+        state.persistence_failures += 1;
+        failed = true;
     }
-    if let Ok(snapshot) = state.cache.encode_snapshot() {
-        if write_atomic(&state.snapshot_path, &snapshot).is_ok() {
-            state.journal.clear();
-            state.journal_ops = 0;
-            let _ = write_atomic(&state.journal_path, &[]);
+    if state.journal_ops >= JOURNAL_COMPACT_THRESHOLD {
+        match state.cache.encode_snapshot() {
+            Ok(snapshot) => {
+                if write_atomic(&state.snapshot_path, &snapshot).is_ok() {
+                    state.journal.clear();
+                    state.journal_ops = 0;
+                    if write_atomic(&state.journal_path, &[]).is_err() {
+                        state.persistence_failures += 1;
+                        failed = true;
+                    }
+                } else {
+                    state.persistence_failures += 1;
+                    failed = true;
+                }
+            }
+            Err(_) => {
+                state.persistence_failures += 1;
+                failed = true;
+            }
         }
     }
+    // Surface the degradation at most once per failure burst (R4-silent): the
+    // first failure of a consecutive-failure run is logged, later ones are not,
+    // and a successful persist re-arms the gate. The counters stay exact and
+    // the search path is never failed.
+    if failed {
+        if !state.last_persist_failed {
+            tracing::warn!(
+                persistence_failures = state.persistence_failures,
+                "embedding sidecar persistence failed; the derived sidecar degrades to \
+                 recompute and searches are unaffected"
+            );
+        }
+        state.last_persist_failed = true;
+    } else {
+        state.last_persist_failed = false;
+    }
+}
+
+/// The tag prefix every entry of this identity carries (`{identity}|fp:`): an
+/// entry whose provider tag lacks the prefix belongs to a different embedding
+/// function and can never be a hit under this identity.
+fn identity_tag_prefix(identity: &str) -> String {
+    format!("{identity}|fp:")
+}
+
+/// Prunes the cache entries whose provider tag belongs to a different
+/// embedding function, journaling each removal, and returns the number of
+/// pruned entries. Identity-change invalidation (verifier V1): a foreign
+/// entry can never be served, so it is removed instead of persisting forever.
+/// The sidecar is derived and disposable — a pruned entry only ever costs one
+/// recompute if the identity returns.
+fn prune_foreign_identity(
+    cache: &mut EmbeddingCache,
+    journal: &mut Vec<u8>,
+    identity: &str,
+) -> usize {
+    let prefix = identity_tag_prefix(identity);
+    let stale: Vec<MemoryId> = cache
+        .iter()
+        .filter(|(_id, entry)| !entry.provider.starts_with(&prefix))
+        .map(|(id, _entry)| id.clone())
+        .collect();
+    for id in &stale {
+        cache.remove(id);
+        // Best effort: a failed journal append leaves the entry pruned in
+        // memory only; the next open prunes it again (idempotent).
+        let _ = append_journal(journal, &CacheOp::Remove(id.clone()));
+    }
+    stale.len()
 }
 
 /// The persistent read-path vector source: the ADR-007 embedding sidecar
@@ -340,6 +451,23 @@ fn persist(state: &mut CacheState) {
 /// embedding-function identity plus an FNV-1a digest of the record content it
 /// was embedded from, so an edited record, a purged-and-reused id or a changed
 /// provider/model all miss and recompute — a stale embedding is never served.
+/// Invalidation also removes: a requested id whose record is gone, purged or
+/// contentless is dropped from the sidecar, and entries tagged with a
+/// different embedding function are pruned on open, so the sidecar does not
+/// grow monotonically with churn (verifier V1).
+///
+/// Concurrency: the state lock is never held across the blocking embed call —
+/// the cache is snapshotted under the lock, the misses are embedded outside
+/// it behind a single-flight gate (a batch another thread already filled is
+/// re-checked and skipped, never re-embedded), and the results are merged
+/// back under the lock. A warm cache hit is therefore never serialized behind
+/// a slow or hung embed (R1-001/R3-lock/R4-lock).
+///
+/// Observability: [`PersistentEmbeddingSource::stats`] exposes the hit, miss
+/// and persistence-failure counters. A persistence failure never fails a
+/// search (the sidecar is derived and disposable) but is no longer invisible
+/// (R4-silent).
+///
 /// A corrupt or missing sidecar degrades to a recompute and never surfaces an
 /// error to the caller; deleting the sidecar files never loses canonical data
 /// (the sidecar is derived, the store is the record).
@@ -352,6 +480,10 @@ pub struct PersistentEmbeddingSource {
     store: Arc<Store>,
     embedder: Arc<dyn Embedder>,
     state: Mutex<CacheState>,
+    /// The single-flight gate: held only across the blocking embed call, never
+    /// across the cache snapshot or the merge, so a warm cache hit is never
+    /// serialized behind a slow or hung embed (R1-001/R3-lock/R4-lock).
+    embed_gate: Mutex<()>,
 }
 
 impl std::fmt::Debug for PersistentEmbeddingSource {
@@ -382,81 +514,177 @@ impl PersistentEmbeddingSource {
         identity: String,
     ) -> Self {
         let (snapshot_path, journal_path) = sidecar_paths(store.path());
-        let cache = load_sidecar(&snapshot_path, &journal_path);
+        let (mut cache, mut journal, mut journal_ops) = load_sidecar(&snapshot_path, &journal_path);
+        // Identity-change invalidation: entries tagged with a different
+        // embedding function can never be a hit under this identity, so prune
+        // them and journal the removals instead of letting the sidecar grow
+        // monotonically with churn (verifier V1).
+        let pruned = prune_foreign_identity(&mut cache, &mut journal, &identity);
+        journal_ops += pruned;
         Self {
             store,
             embedder,
+            embed_gate: Mutex::new(()),
             state: Mutex::new(CacheState {
                 cache,
-                journal: Vec::new(),
-                journal_ops: 0,
+                journal,
+                journal_ops,
                 identity,
                 snapshot_path,
                 journal_path,
+                hits: 0,
+                misses: 0,
+                persistence_failures: 0,
+                last_persist_failed: false,
             }),
         }
+    }
+
+    /// The observable sidecar health counters: warm cache hits, misses that
+    /// required an embedding, and failed persistence writes. The sidecar is
+    /// derived and disposable, so these counters never fail a search; they
+    /// make silent persistence degradation observable (R4-silent).
+    #[must_use]
+    pub fn stats(&self) -> SidecarStats {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        SidecarStats {
+            hits: state.hits,
+            misses: state.misses,
+            persistence_failures: state.persistence_failures,
+        }
+    }
+}
+
+impl PersistentEmbeddingSource {
+    /// Embeds the miss batch outside the state lock, single-flight: the gate
+    /// is held only across the embed call, and a batch another thread already
+    /// filled is re-checked and skipped, so concurrent searches never stampede
+    /// duplicate embeds and warm hits never wait behind a slow embed
+    /// (R1-001/R3-lock/R4-lock).
+    fn embed_misses(
+        &self,
+        rows: &[(MemoryId, String)],
+        vectors: &mut [Option<Vec<f32>>],
+        misses: &[usize],
+    ) -> RetrievalResult<()> {
+        let _gate = self
+            .embed_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Re-check under the state lock: another thread may have filled the
+        // misses while this batch waited on the gate.
+        let mut pending: Vec<usize> = Vec::new();
+        {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            for &index in misses {
+                let (id, content) = &rows[index];
+                let tag = cache_tag(&state.identity, content);
+                match state.cache.get(id) {
+                    Some(entry) if entry.provider == tag => {
+                        vectors[index] = Some(entry.vector.clone());
+                    }
+                    _ => pending.push(index),
+                }
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let texts: Vec<String> = pending.iter().map(|index| rows[*index].1.clone()).collect();
+        let embeddings = self.embedder.embed(&texts, EmbedRole::Document)?;
+        // One vector per row, aligned by position: a cardinality mismatch
+        // refuses loudly as the typed embed failure instead of silently
+        // dropping the trailing vectors (usage-telemetry F3
+        // R2-002/R3-001).
+        if embeddings.len() != texts.len() {
+            return Err(RetrievalError::EmbedderFailed(format!(
+                "the embed provider returned a cardinality mismatch: expected {} vectors, got {}",
+                texts.len(),
+                embeddings.len()
+            )));
+        }
+        // Merge the batch back under the state lock.
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        for (slot, embedding) in pending.iter().zip(embeddings) {
+            let (id, content) = &rows[*slot];
+            let entry = CacheEntry::new(id.clone(), cache_tag(&state.identity, content), embedding)
+                .map_err(|_| {
+                    RetrievalError::VectorFailed(
+                        "the provider returned an invalid embedding vector".to_string(),
+                    )
+                })?;
+            vectors[*slot] = Some(entry.vector.clone());
+            state.cache.insert(entry.clone());
+            append_journal(&mut state.journal, &CacheOp::Put(entry)).map_err(|_| {
+                RetrievalError::VectorFailed(
+                    "the cache journal could not encode the entry".to_string(),
+                )
+            })?;
+            state.journal_ops += 1;
+        }
+        persist(&mut state);
+        Ok(())
     }
 }
 
 impl VectorSource for PersistentEmbeddingSource {
     fn vectors(&self, ids: &[MemoryId]) -> RetrievalResult<Vec<VectorEntry>> {
         let mut rows: Vec<(MemoryId, String)> = Vec::with_capacity(ids.len());
+        let mut stale_ids: Vec<MemoryId> = Vec::new();
         for id in ids {
             let record = self
                 .store
                 .get(id, None)
                 .map_err(|error| RetrievalError::SourceFailed(error.to_string()))?;
-            if let Some(record) = record.filter(|record| {
-                record.status != MemoryStatus::Purged && !record.content.trim().is_empty()
-            }) {
-                rows.push((id.clone(), record.content));
+            match record {
+                Some(record)
+                    if record.status != MemoryStatus::Purged
+                        && !record.content.trim().is_empty() =>
+                {
+                    rows.push((id.clone(), record.content));
+                }
+                _ => stale_ids.push(id.clone()),
             }
         }
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        // Snapshot the cache under the lock; the blocking embed call happens
+        // outside it, so a warm hit is never serialized behind a slow or hung
+        // embed (R1-001/R3-lock/R4-lock).
         let mut vectors: Vec<Option<Vec<f32>>> = vec![None; rows.len()];
         let mut misses: Vec<usize> = Vec::new();
-        for (index, (id, content)) in rows.iter().enumerate() {
-            let tag = cache_tag(&state.identity, content);
-            match state.cache.get(id) {
-                Some(entry) if entry.provider == tag => vectors[index] = Some(entry.vector.clone()),
-                _ => misses.push(index),
+        let mut removals = 0;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            for (index, (id, content)) in rows.iter().enumerate() {
+                let tag = cache_tag(&state.identity, content);
+                match state.cache.get(id) {
+                    Some(entry) if entry.provider == tag => {
+                        vectors[index] = Some(entry.vector.clone());
+                        state.hits += 1;
+                    }
+                    _ => {
+                        misses.push(index);
+                        state.misses += 1;
+                    }
+                }
+            }
+            // A requested id whose record is gone, purged or contentless can
+            // never be served again: drop its cached entry and journal the
+            // removal so the sidecar does not grow monotonically with churn
+            // (verifier V1).
+            for id in &stale_ids {
+                if state.cache.get(id).is_some() {
+                    state.cache.remove(id);
+                    if append_journal(&mut state.journal, &CacheOp::Remove(id.clone())).is_ok() {
+                        state.journal_ops += 1;
+                        removals += 1;
+                    }
+                }
             }
         }
         if !misses.is_empty() {
-            let texts: Vec<String> = misses.iter().map(|index| rows[*index].1.clone()).collect();
-            let embeddings = self.embedder.embed(&texts, EmbedRole::Document)?;
-            // One vector per row, aligned by position: a cardinality mismatch
-            // refuses loudly as the typed embed failure instead of silently
-            // dropping the trailing vectors (usage-telemetry F3
-            // R2-002/R3-001).
-            if embeddings.len() != texts.len() {
-                return Err(RetrievalError::EmbedderFailed(format!(
-                    "the embed provider returned a cardinality mismatch: expected {} vectors, got {}",
-                    texts.len(),
-                    embeddings.len()
-                )));
-            }
-            for (slot, embedding) in misses.iter().zip(embeddings) {
-                let (id, content) = &rows[*slot];
-                let entry =
-                    CacheEntry::new(id.clone(), cache_tag(&state.identity, content), embedding)
-                        .map_err(|_| {
-                            RetrievalError::VectorFailed(
-                                "the provider returned an invalid embedding vector".to_string(),
-                            )
-                        })?;
-                vectors[*slot] = Some(entry.vector.clone());
-                state.cache.insert(entry.clone());
-                append_journal(&mut state.journal, &CacheOp::Put(entry)).map_err(|_| {
-                    RetrievalError::VectorFailed(
-                        "the cache journal could not encode the entry".to_string(),
-                    )
-                })?;
-                state.journal_ops += 1;
-            }
+            self.embed_misses(&rows, &mut vectors, &misses)?;
+        } else if removals > 0 {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             persist(&mut state);
         }
         let mut entries = Vec::with_capacity(rows.len());
@@ -484,6 +712,11 @@ impl VectorSource for PersistentEmbeddingSource {
 pub struct CachedQueryEmbedder {
     inner: Arc<dyn Embedder>,
     cache: Mutex<HashMap<String, Vec<f32>>>,
+    /// The single-flight gate: held only across the blocking embed call, so a
+    /// warm cache hit is never serialized behind a slow embed and concurrent
+    /// misses single-flight instead of stampeding duplicate embeds
+    /// (R1-001/R3-lock/R4-lock).
+    embed_gate: Mutex<()>,
 }
 
 impl std::fmt::Debug for CachedQueryEmbedder {
@@ -501,6 +734,7 @@ impl CachedQueryEmbedder {
         Self {
             inner,
             cache: Mutex::new(HashMap::new()),
+            embed_gate: Mutex::new(()),
         }
     }
 }
@@ -510,38 +744,68 @@ impl Embedder for CachedQueryEmbedder {
         if role != EmbedRole::Query {
             return self.inner.embed(texts, role);
         }
-        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        // Snapshot the cache under the lock; the blocking embed call happens
+        // outside it, so a warm hit is never serialized behind a slow embed
+        // (R1-001/R3-lock/R4-lock).
         let mut results: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
         let mut misses: Vec<usize> = Vec::new();
-        for (index, text) in texts.iter().enumerate() {
-            match cache.get(text) {
-                Some(vector) => results[index] = Some(vector.clone()),
-                None => misses.push(index),
+        {
+            let cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+            for (index, text) in texts.iter().enumerate() {
+                match cache.get(text) {
+                    Some(vector) => results[index] = Some(vector.clone()),
+                    None => misses.push(index),
+                }
             }
         }
         if !misses.is_empty() {
-            let miss_texts: Vec<String> =
-                misses.iter().map(|index| texts[*index].clone()).collect();
-            let vectors = self.inner.embed(&miss_texts, role)?;
-            if vectors.len() != miss_texts.len() {
-                return Err(RetrievalError::EmbedderFailed(format!(
-                    "the embed provider returned a cardinality mismatch: expected {} vectors, got {}",
-                    miss_texts.len(),
-                    vectors.len()
-                )));
+            let _gate = self
+                .embed_gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // Re-check under the cache lock: another thread may have embedded
+            // the same texts while this batch waited on the gate.
+            let mut pending: Vec<usize> = Vec::new();
+            {
+                let cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+                for &index in &misses {
+                    match cache.get(&texts[index]) {
+                        Some(vector) => results[index] = Some(vector.clone()),
+                        None => pending.push(index),
+                    }
+                }
             }
-            if cache.len() + misses.len() > QUERY_CACHE_MAX_ENTRIES {
-                cache.clear();
-            }
-            for (slot, vector) in misses.iter().zip(vectors) {
-                cache.insert(texts[*slot].clone(), vector.clone());
-                results[*slot] = Some(vector);
+            if !pending.is_empty() {
+                let miss_texts: Vec<String> =
+                    pending.iter().map(|index| texts[*index].clone()).collect();
+                let vectors = self.inner.embed(&miss_texts, role)?;
+                if vectors.len() != miss_texts.len() {
+                    return Err(RetrievalError::EmbedderFailed(format!(
+                        "the embed provider returned a cardinality mismatch: expected {} vectors, got {}",
+                        miss_texts.len(),
+                        vectors.len()
+                    )));
+                }
+                let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+                if cache.len() + pending.len() > QUERY_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+                for (slot, vector) in pending.iter().zip(vectors) {
+                    cache.insert(texts[*slot].clone(), vector.clone());
+                    results[*slot] = Some(vector);
+                }
             }
         }
-        Ok(results
+        results
             .into_iter()
-            .map(|vector| vector.expect("every requested slot resolved to a vector"))
-            .collect())
+            .map(|vector| {
+                vector.ok_or_else(|| {
+                    RetrievalError::VectorFailed(
+                        "every requested slot resolved to a vector".to_string(),
+                    )
+                })
+            })
+            .collect()
     }
 
     fn name(&self) -> String {

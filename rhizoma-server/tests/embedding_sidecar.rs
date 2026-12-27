@@ -17,9 +17,10 @@
 //! The two `#[ignore]` measurement harnesses print own-scenario before/after
 //! latency numbers; they are run explicitly with `--ignored --nocapture`.
 
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rhizoma_domain::{
     AgentId, CapabilityState, Clock, EpisodicBody, KindBody, MemoryId, MemoryKind, MemoryRecord,
@@ -540,9 +541,34 @@ fn measure_repeated_search_latency_fake_provider() {
     );
 }
 
+/// Whether the loopback embed endpoint accepts a TCP connection: the harness
+/// skips with a clear message instead of measuring (or silently degrading to
+/// keyword-floor numbers) when the local inference server is not running
+/// (R3-loopback-harness-needs-server).
+fn loopback_embed_reachable() -> bool {
+    let authority = LOOPBACK_EMBED
+        .trim_start_matches("http://")
+        .trim_end_matches("/v1");
+    let Ok(addrs) = authority.to_socket_addrs() else {
+        return false;
+    };
+    addrs
+        .into_iter()
+        .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok())
+}
+
 #[test]
 #[ignore = "measurement harness: run with --ignored --nocapture against the local loopback inference server (127.0.0.1:8082)"]
 fn measure_repeated_search_latency_loopback() {
+    if !loopback_embed_reachable() {
+        println!(
+            "SKIP: the loopback measurement harness needs the local inference server at \
+             {LOOPBACK_EMBED}; it is not reachable, so no loopback numbers are measured. \
+             Start the server (or use the fake-provider harness) and re-run with \
+             --ignored --nocapture."
+        );
+        return;
+    }
     let dir = tempfile::tempdir().expect("temp dir");
     // The records persist to the store file; `AppState::open` reopens it.
     seeded_bulk(&dir, 120);
