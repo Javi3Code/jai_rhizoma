@@ -127,6 +127,11 @@ pub struct RebuildReport {
 }
 
 /// One indexed field that drifted between the canonical record and the index.
+///
+/// For the in-memory index, if only recency differs, each hexadecimal value
+/// is the shared content fingerprint XOR the corresponding update timestamp
+/// in milliseconds (cast to `u64`). Content mismatches retain the original
+/// term-and-tag fingerprints. These values are diagnostics, not record IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexMismatch {
     /// Canonical record id whose indexed fields drifted.
@@ -350,8 +355,13 @@ impl InvertedIndex {
             let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
             for posting in postings {
                 let (score, dl, _) = scores.entry(posting.doc_id.as_str()).or_insert_with(|| {
-                    let document = &self.documents[&posting.doc_id];
-                    (0.0, f64::from(document.token_count), document.updated_at_ms)
+                    // Postings normally have a live document. Retain the original
+                    // zero length and recency fallback if that invariant breaks.
+                    self.documents
+                        .get(&posting.doc_id)
+                        .map_or((0.0, 0.0, 0), |document| {
+                            (0.0, f64::from(document.token_count), document.updated_at_ms)
+                        })
                 });
                 let tf = f64::from(posting.term_freq);
                 let normalization = if avgdl > 0.0 {
@@ -506,4 +516,39 @@ fn top_k_select(mut hits: Vec<ScoredHit>, top_k: Option<usize>) -> Vec<ScoredHit
     }
     hits.sort();
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orphan_posting_preserves_zero_metadata_fallback() {
+        // Only a broken internal invariant can produce this state.
+        let mut index = InvertedIndex::new();
+        index.documents.insert(
+            "live".into(),
+            DocumentEntry {
+                term_counts: BTreeMap::new(),
+                token_count: 0,
+                tag_keys: Vec::new(),
+                updated_at_ms: 99,
+            },
+        );
+        index.postings.insert(
+            "rust".into(),
+            vec![Posting {
+                doc_id: "missing".into(),
+                term_freq: 1,
+                positions: vec![0],
+            }],
+        );
+        let hits = index
+            .search_bm25("rust", Bm25Params::default(), None)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "missing");
+        assert_eq!(hits[0].updated_at_ms, 0);
+        assert!((hits[0].score - (1.0_f64 + 0.5 / 1.5).ln()).abs() < 1e-12);
+    }
 }
