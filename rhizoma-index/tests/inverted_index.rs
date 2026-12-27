@@ -415,3 +415,22 @@ fn verify_reports_missing_extra_and_mismatched_documents() {
     assert_eq!(report.mismatches[0].expected.len(), 16);
     assert_eq!(report.mismatches[0].actual.len(), 16);
 }
+
+#[test]
+fn verify_reports_timestamp_only_drift_that_changes_tie_order() {
+    let mut records = vec![
+        record("a", "alpha", &[], 100),
+        record("b", "alpha", &[], 200),
+    ];
+    let mut index = InvertedIndex::build(&records);
+    records[0] = record("a", "alpha", &[], 300);
+    let report = index.verify(&records);
+    assert_eq!(report.mismatches.len(), 1);
+    let drift = &report.mismatches[0];
+    assert_eq!(drift.record_id, "a");
+    assert_ne!(drift.expected, drift.actual);
+    assert_eq!(index.search_exact_keyword("alpha", Some(1))[0].doc_id, "b");
+    index.upsert_record(&records[0]);
+    assert!(index.verify(&records).is_clean());
+    assert_eq!(index.search_exact_keyword("alpha", Some(1))[0].doc_id, "a");
+}

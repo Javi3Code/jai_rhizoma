@@ -176,6 +176,19 @@ fn criterion_benches(c: &mut Criterion) {
                 )
             });
         });
+        group.bench_function(BenchmarkId::new("search_bm25_miss", size), |b| {
+            b.iter(|| {
+                black_box(
+                    index
+                        .search_bm25(
+                            black_box("absent_corpus_term"),
+                            Bm25Params::default(),
+                            Some(10),
+                        )
+                        .expect("bm25 miss"),
+                )
+            });
+        });
         group.bench_function(BenchmarkId::new("fts5_search_bm25", size), |b| {
             b.iter(|| {
                 black_box(

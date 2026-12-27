@@ -310,8 +310,8 @@ impl InvertedIndex {
 
     /// BM25 search over the inverted index with configurable `k1` and `b`.
     ///
-    /// Scores the distinct query tokens whose postings are walked — never the
-    /// whole corpus — using the Okapi formula
+    /// Skips corpus length calculation for misses. For matches, scores the
+    /// postings of distinct query terms with the Okapi formula
     /// `idf * tf*(k1+1) / (tf + k1*(1 - b + b*dl/avgdl))` with
     /// `idf = ln(1 + (N - df + 0.5)/(df + 0.5))`. `top_k` behaves exactly as in
     /// [`Self::search_exact_keyword`].
@@ -328,51 +328,49 @@ impl InvertedIndex {
         }
 
         let n = self.documents.len() as f64;
+        let mut matching = query_terms
+            .iter()
+            .map(|term| self.postings(term))
+            .filter(|rows| !rows.is_empty())
+            .peekable();
+        if matching.peek().is_none() {
+            return Ok(Vec::new());
+        }
         let total_tokens: u64 = self
             .documents
             .values()
-            .map(|document| u64::from(document.token_count))
+            .map(|d| u64::from(d.token_count))
             .sum();
-        let avgdl = if total_tokens == 0 {
-            0.0
-        } else {
-            total_tokens as f64 / n
-        };
+        let avgdl = total_tokens as f64 / n;
 
-        let mut scores: BTreeMap<&str, f64> = BTreeMap::new();
-        for term in &query_terms {
-            let postings = self.postings(term);
-            if postings.is_empty() {
-                continue;
-            }
+        // Read length and recency once per hit, even across multiple query terms.
+        let mut scores = BTreeMap::new();
+        for postings in matching {
             let df = postings.len() as f64;
             let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
             for posting in postings {
-                let dl = self
-                    .documents
-                    .get(&posting.doc_id)
-                    .map_or(0, |document| document.token_count) as f64;
+                let (score, dl, _) = scores.entry(posting.doc_id.as_str()).or_insert_with(|| {
+                    let document = &self.documents[&posting.doc_id];
+                    (0.0, f64::from(document.token_count), document.updated_at_ms)
+                });
                 let tf = f64::from(posting.term_freq);
                 let normalization = if avgdl > 0.0 {
-                    1.0 - params.b + params.b * dl / avgdl
+                    1.0 - params.b + params.b * *dl / avgdl
                 } else {
                     1.0
                 };
                 let contribution =
                     idf * (tf * (params.k1 + 1.0)) / (tf + params.k1 * normalization);
-                *scores.entry(posting.doc_id.as_str()).or_insert(0.0) += contribution;
+                *score += contribution;
             }
         }
 
         let hits = scores
             .into_iter()
-            .map(|(doc_id, score)| ScoredHit {
+            .map(|(doc_id, (score, _, updated_at_ms))| ScoredHit {
                 doc_id: doc_id.to_string(),
                 score,
-                updated_at_ms: self
-                    .documents
-                    .get(doc_id)
-                    .map_or(0, |document| document.updated_at_ms),
+                updated_at_ms,
             })
             .collect();
         Ok(top_k_select(hits, top_k))
@@ -405,23 +403,37 @@ impl InvertedIndex {
 
     /// Verifies the index against the canonical records, reporting absent
     /// (`missing`), orphan (`extra`) and drifted (`mismatches`) documents.
+    /// Checks the update time as well: it determines the order of tied hits.
     pub fn verify(&self, records: &[MemoryRecord]) -> IndexReport {
-        let mut canonical: BTreeMap<String, u64> = BTreeMap::new();
+        let mut canonical = BTreeMap::new();
         for record in records {
-            canonical.insert(record.id.as_str().to_string(), project(record).fingerprint);
+            canonical.insert(
+                record.id.as_str().to_string(),
+                (project(record).fingerprint, record.updated_at.millis()),
+            );
         }
 
         let mut missing = Vec::new();
         let mut mismatches = Vec::new();
-        for (record_id, expected) in &canonical {
+        for (record_id, &(expected, updated)) in &canonical {
             match self.documents.get(record_id) {
                 None => missing.push(record_id.clone()),
                 Some(document) => {
                     let actual = fingerprint(&document.term_counts, &document.tag_keys);
-                    if actual != *expected {
+                    if actual != expected || document.updated_at_ms != updated {
+                        // Preserve existing content-drift fingerprints. For a time-only
+                        // mismatch include the tie-break key in both diagnostics.
+                        let (expected, actual) = if actual == expected {
+                            (
+                                expected ^ updated as u64,
+                                actual ^ document.updated_at_ms as u64,
+                            )
+                        } else {
+                            (expected, actual)
+                        };
                         mismatches.push(IndexMismatch {
                             record_id: record_id.clone(),
-                            expected: hex_fingerprint(*expected),
+                            expected: hex_fingerprint(expected),
                             actual: hex_fingerprint(actual),
                         });
                     }

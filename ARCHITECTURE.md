@@ -82,7 +82,9 @@ All derived artifacts are rebuildable from canonical rows and verified equal aft
   `unicode61` tokenizer declared with `tokenchars '_'` so underscore identifiers stay whole;
   `record_id` mapping so writes never orphan rows; generation-stamped layout, migrated once.
 - **Exact inverted keyword index** (`rhizoma-index/src/inverted.rs`, `tokenize.rs`): the
-  zero-dependency floor; parity with the FTS5 path is pinned (`parity.rs`).
+  zero-dependency floor; parity with the FTS5 path is pinned (`parity.rs`). BM25 skips
+  corpus statistics for misses and reads metadata once per matching document. In-memory
+  verification checks update times as well as terms and tags because recency breaks ties.
 - **Opt-in IVF sidecar** (`rhizoma-vector/src/ivf.rs`): `IVF_SNAPSHOT_VERSION = 1`,
   deterministic seeded centroids; the default path is the exact cosine scan (`scan.rs`).
   Quantisation and the embedding cache (snapshot + journal) live in the same crate.

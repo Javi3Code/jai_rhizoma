@@ -155,3 +155,33 @@ fn bm25_abstains_on_empty_and_zero_overlap_queries() {
             .is_empty()
     );
 }
+
+#[test]
+fn corpus_length_and_bm25_survive_replacements_removals_and_rebuilds() {
+    let mut docs = corpus();
+    let mut index = InvertedIndex::build(&docs);
+    let check = |idx: &InvertedIndex, current: &[rhizoma_domain::MemoryRecord], tokens| {
+        assert_eq!(idx.rebuild_report().tokens, tokens);
+        let fresh = InvertedIndex::build(current);
+        for query in ["rust memory", "absent_corpus_term"] {
+            assert_eq!(
+                idx.search_bm25(query, Bm25Params::default(), None).unwrap(),
+                fresh
+                    .search_bm25(query, Bm25Params::default(), None)
+                    .unwrap()
+            );
+        }
+    };
+    check(&index, &docs, 12);
+    docs[0] = record("doc-a", "rust", &[], 400);
+    index.upsert_record(&docs[0]);
+    check(&index, &docs, 9);
+    let removed = docs.pop().unwrap();
+    assert!(index.remove_record(&removed.id));
+    assert!(!index.remove_record(&removed.id));
+    check(&index, &docs, 5);
+    index.rebuild(&[docs[0].clone(), docs[0].clone()]);
+    check(&index, &docs[..1], 1);
+    index.rebuild(&[]);
+    check(&index, &[], 0);
+}
