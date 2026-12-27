@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [2.5.0](#250---2026-12-27) | 2026-12-27 | Optional pacing and wait budgets for sequential inference jobs |
 | [2.4.0](#240---2026-12-27) | 2026-12-27 | Atomic local Sync batches, host-bound file exchange and faster in-memory BM25 searches |
 | [2.3.0](#230---2026-12-27) | 2026-12-27 | The server hot-path performance wave: `export_view` memoized by the store write counter, an incremental sidecar fingerprint cache, O(1) usage-ledger aggregates, O(1) retrieval id lookups and viewer layout/cluster caches, the sidecar follow-ups (observable stats, bounded gate, journal-dirty), the caretaker working window covers the global scope, and accepted loopback sockets restored to blocking mode |
 | [2.2.0](#220---2026-12-27) | 2026-12-27 | The embedding-sidecar and Gaia-visibility release: the persisted ADR-007 embedding sidecar makes repeated identical semantic searches ~16x faster warm (own-scenario measurement), the GPUI viewer gains a Gaia panel with real-time layouts, and the usage-telemetry, MCP and installer waves close their advisory findings |
@@ -33,6 +34,18 @@ A local-first memory retrieval package with zero runtime dependencies.
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
 
 ---
+
+## [2.5.0] - 2026-12-27
+
+### Optional pacing for sequential inference jobs
+
+Rust callers can use `rhizoma_ai::pacing::BatchPacer` to space requests without merging queries. Keep one instance per upstream quota pool. At 120 requests per minute, starts are at least 500 ms apart.
+
+- Use `try_start` for non-blocking admission or `run` to set a local wait budget. A rejected request is not sent.
+- Apply a validated cooldown with `defer_for`. A delayed hint cannot shorten an existing hold.
+- Inspect admitted calls and local sleep separately. The budget does not cover network latency or server queuing.
+
+This release does not change interactive search, indexing, memory storage, CLI or MCP contracts. No migration, model download or proxy configuration change is required.
 
 ## [2.4.0] - 2026-12-27
 

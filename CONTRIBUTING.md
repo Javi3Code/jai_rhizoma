@@ -1,8 +1,8 @@
 # Contributing to Rhizoma
 
-This document covers the Rust workspace (19 crates, `feat/rhizoma-2` and later). The Python
-system remains installed during the transition; contributions to it are out of scope here until
-the owner's cut-over decision (`docs/deployment/CUT_OVER.md`, local-only material).
+This document covers the 19-crate Rust workspace. The Python implementation was retired
+on 2026-12-25. New contributions target Rust; see the [README](README.md) for the current
+release and local installation instructions.
 
 ## Test-first: RED / GREEN / PRESERVE
 
@@ -29,8 +29,8 @@ measurement applies — never when it merely compiles or has an interface.
 
 ```bash
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --offline
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+cargo test --locked --offline --workspace
 ```
 
 All three must be green for the touched crates before a change is proposed. `--offline` is not

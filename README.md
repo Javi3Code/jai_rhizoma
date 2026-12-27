@@ -6,17 +6,18 @@
 
 Apache 2.0-NC (SPDX `LicenseRef-Apache-2.0-NC`), source-available — see [LICENSE](LICENSE).
 
-## Status: Rust 2.4.0
+## Status: Rust 2.5.0
 
 The Rust workspace is the shipping implementation (FASE 0–9 of the migration). Current release:
-2.4.0 (2026-12-27) — local Sync and BM25 improvements; see [CHANGELOG.md](CHANGELOG.md).
+2.5.0 (2026-12-27) — [optional pacing for sequential inference jobs](#pacing-sequential-batch-jobs).
+See [CHANGELOG.md](CHANGELOG.md). Interactive search and stored memories are unchanged.
 G10 was executed 2026-12-25 under owner decision; the Python transition state was removed from
 the repository and the host, reversible via the retained backup
 at `~/.local/share/rhizoma2/legacy-retirement-backup/20261225T121006Z/`. See
 `docs/deployment/CUT_OVER.md` and `docs/deployment/CLEANUP.md` (local-only material; `docs/` is
 git-ignored).
 
-## 2.4.0: local Sync and BM25
+## Local Sync and BM25 (since 2.4.0)
 
 BM25 avoids unnecessary document lookups. Sync applies remote batches atomically and
 adds author-specific file exchange for trusted local integrations. The host must
@@ -210,8 +211,10 @@ cache: it needs one `cargo fetch` or a vendored copy before `--offline` works. S
 
 Recorded in `docs/benchmark.md` (local-only material; `docs/` is git-ignored):
 
-- 2.4.0 validation: **1,697 workspace tests and 118 headless viewer tests passed**.
-  The two sidecar measurements and one viewer measurement also passed separately.
+- 2.5.0: **1,704 workspace tests and 118 headless viewer tests passed**. The optional
+  local-inference suite passed 73 tests. Counts exclude ignored measurements.
+- Batch pacing: 18,000 simulated starts across six rates respected the configured
+  rolling-minute limits. This measures client admission, not server response time.
 - In-memory BM25, 10,000 synthetic records: Criterion estimated 29.5% less time for
   the matching query and 98.9% less for a miss versus `586579d`. These are component
   measurements, not end-to-end latency. The comparison covered 3,750 identical rankings
