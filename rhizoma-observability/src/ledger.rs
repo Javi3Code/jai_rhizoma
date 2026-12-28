@@ -28,8 +28,18 @@
 //! is never re-materialized into the active file. Failed rotations are
 //! best-effort (the write still lands) and counted in memory by
 //! [`UsageLedger::rotation_failures`].
+//!
+//! The retention passes (prune, tombstone and the combined pass) serialize
+//! with concurrent writers under the same sidecar write lock the append path
+//! takes, in the same order, and refresh the handle-local state from the
+//! persisted file under that lock before rewriting: a peer's append,
+//! tombstone flip or rotation since the handle's last read is adopted, so a
+//! rewrite never loses a peer's record, never re-flips or resurrects a
+//! peer's tombstone, never drops a peer's audit entry, and never
+//! re-materializes a rotated prefix. A failed pass leaves the handle exactly
+//! as it was (T4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -976,23 +986,58 @@ impl Drop for WriteLock {
 
 #[derive(Debug, Clone, Default)]
 struct LedgerState {
+    /// The full in-memory epoch set: the handle's genuine rotated history
+    /// ahead of the persisted disk rows the refresh adopted from the snapshot.
+    /// [`UsageLedger::epochs`] returns it; a rewrite supersedes the live file's
+    /// epoch headers with [`Self::disk_epochs`] (or, past the handle's own
+    /// rotation boundary, the headers the post-boundary records reference plus
+    /// the open header). See [`Self::rotation_boundary`].
     epochs: Vec<EpochMeta>,
+    /// The full in-memory record set: the handle's genuine rotated history
+    /// ahead of the persisted disk rows the refresh adopted from the snapshot.
+    /// [`UsageLedger::records`] returns it; a rewrite supersedes the live file
+    /// with the disk rows — `records[rotated_count..]` — so the rotated history
+    /// ahead of them is never re-materialized. See [`Self::rotated_count`].
     records: Vec<LedgerRecord>,
+    /// Number of leading [`Self::records`] that are the handle's genuine
+    /// rotated history (moved to a dated sibling by a rotation — this handle's
+    /// own or a peer's) and therefore NOT part of the disk rewrite. A rewrite
+    /// supersedes the live file with `records[rotated_count..]` — the persisted
+    /// disk rows, in disk order with multiplicity — so rotated history is never
+    /// re-materialized and legacy duplicate `seq` rows are never collapsed or
+    /// reordered (T4 blocker fix). Set by [`UsageLedger::refresh_from_disk`];
+    /// `0` until the first refresh, when the whole set is the disk rows.
+    rotated_count: usize,
+    /// The persisted disk epoch rows the refresh adopted verbatim from the
+    /// snapshot — in disk order with multiplicity, unused and duplicate headers
+    /// included. When the handle has no rotation boundary of its own, a rewrite
+    /// supersedes the live file's epoch headers with these as-is, so headers are
+    /// never collapsed, reordered or re-materialized from rotated history (T4
+    /// blocker fix). Set by [`UsageLedger::refresh_from_disk`].
+    disk_epochs: Vec<EpochMeta>,
     /// The maintained per-epoch aggregates (T4, S1/S2): counts by kind and
     /// outcome, kept byte-identical to [`build_aggregates`] over the same
     /// epochs and records. [`UsageLedger::aggregates`] returns this state
-    /// instead of rebuilding from every record on each call. Only
+    /// instead of rebuilding from every record on each call.
     /// [`UsageLedger::open_epoch_locked`] and [`UsageLedger::record_locked`]
-    /// change the aggregate inputs: prune and tombstone flip `pruned` and
-    /// strip payloads but never change a record's kind, outcome or epoch,
-    /// and rotation never touches the in-memory record set.
+    /// change the aggregate inputs incrementally: prune and tombstone flip
+    /// `pruned` and strip payloads but never change a record's kind, outcome
+    /// or epoch, and rotation never touches the in-memory record set. The
+    /// maintenance refresh ([`UsageLedger::refresh_from_disk`]) rebuilds the
+    /// aggregates wholesale over the merged state — byte-identical by
+    /// construction, since a merged peer record or epoch must keep the
+    /// invariant the incremental maintenance upholds.
     aggregates: Vec<EpochAggregate>,
     next_epoch: u64,
     next_seq: u64,
-    /// Seq of the first record written after the last successful rotation;
-    /// `None` when the file has never rotated. A rewrite supersedes only the
-    /// records at or after this boundary: the rotated prefix lives in its
-    /// dated sibling and is never re-materialized (T7 hardening, R3/R4).
+    /// Seq of the first record the handle wrote after its OWN last successful
+    /// rotation; `None` when this handle has never rotated. Set only by
+    /// [`UsageLedger::maybe_rotate`] — never inferred from a first-record seq,
+    /// which is not one. A rewrite supersedes only the records at or after it:
+    /// the handle's own rotated prefix lives in its dated sibling and is never
+    /// re-materialized (T7 hardening, R3/R4). Rows a PEER rotated are not
+    /// tracked here — they are simply absent from the snapshot the rewrite
+    /// adopts, so they are never re-materialized either (T4 blocker fix).
     rotation_boundary: Option<u64>,
     /// Failed rotation attempts since construction (T7 hardening, R4): the
     /// name reservation or the rename failed and the write still landed in
@@ -1016,7 +1061,10 @@ struct LedgerState {
 /// the live file is header-only, from the retained rotated siblings) before
 /// drawing the seq, and the re-seed→append window is serialized across
 /// writers by a dedicated sidecar write lock, so two independent writers
-/// appending to one file never reuse a seq.
+/// appending to one file never reuse a seq. The retention passes take the
+/// same lock, in the same order, and refresh the persisted active state
+/// under it before rewriting, so a concurrent append, tombstone or rotation
+/// is never lost to a rewrite (T4).
 #[derive(Debug)]
 pub struct UsageLedger {
     config: LedgerConfig,
@@ -1244,12 +1292,14 @@ impl UsageLedger {
         Ok(seq)
     }
 
-    /// In-memory reader: the retained records, in append order.
+    /// In-memory reader: the retained records, in append order — the handle's
+    /// genuine rotated history ahead of the persisted disk rows.
     pub fn records(&self) -> Vec<LedgerRecord> {
         self.lock().records.clone()
     }
 
-    /// In-memory reader: the opened epochs, in open order.
+    /// In-memory reader: the opened epochs, in open order — the handle's
+    /// rotated epoch history ahead of the persisted disk rows.
     pub fn epochs(&self) -> Vec<EpochMeta> {
         self.lock().epochs.clone()
     }
@@ -1292,11 +1342,25 @@ impl UsageLedger {
     /// and records themselves always survive; the pass is idempotent and
     /// skips only already-stripped records — a tombstoned record below the
     /// boundary keeps being stripped (the strip/tombstone skip-test split,
-    /// `retention_strip_target`).
+    /// `retention_strip_target`). The pass serializes with concurrent writers
+    /// under the sidecar write lock and refreshes the persisted active state
+    /// under it before rewriting, so a peer's append, tombstone or rotation
+    /// is never lost to the rewrite (T4).
     pub fn prune_raw_payloads(&self, before_seq: u64) -> LedgerResult<PruneReport> {
         self.config.require_enabled()?;
         let mut state = self.lock();
+        // Serialize with concurrent writers and maintenance passes: the same
+        // sidecar write lock the append path takes, in the same order (the
+        // in-process mutex first), held across the refresh→rewrite window so
+        // a peer's append, tombstone or rotation can never interleave with
+        // this rewrite and be lost to it.
+        let _lock = self.acquire_write_lock()?;
+        // Refresh the candidate from the persisted file under the lock: the
+        // handle-local state may be stale (a peer appended, tombstoned or
+        // rotated since the last read), and the rewrite supersedes the file
+        // with the candidate — a stale candidate would lose the peer's state.
         let mut candidate = state.clone();
+        self.refresh_from_disk(&mut candidate)?;
         let mut pruned = 0u64;
         for record in &mut candidate.records {
             if retention_strip_target(record, record.seq < before_seq) {
@@ -1306,11 +1370,9 @@ impl UsageLedger {
             }
         }
         self.rewrite_file(&candidate)?;
-        state.records = candidate.records;
-        // The maintained aggregates (T4) need no invalidation here: pruning
-        // flips `pruned` and strips payloads but never changes a record's
-        // kind, outcome or epoch, so the counters stay byte-identical to a
-        // fresh build over the same records.
+        // Commit the refreshed, transformed state only once the rewrite
+        // landed: a failed pass leaves the handle exactly as it was.
+        *state = candidate;
         Ok(PruneReport {
             pruned,
             records: state.records.len() as u64,
@@ -1337,11 +1399,22 @@ impl UsageLedger {
     /// recounted, and a pass that flips nothing writes nothing. Every flip
     /// appends one `tombstone_audit` line (T8 item 2) recording the seq and
     /// the instant it flipped, so the irreversible pass leaves an audit
-    /// trail of WHAT and WHEN.
+    /// trail of WHAT and WHEN. The pass serializes with concurrent writers
+    /// under the sidecar write lock and refreshes the persisted active state
+    /// under it before rewriting, so a peer's append, tombstone or rotation
+    /// is never lost to the rewrite and a peer's flip is never recounted or
+    /// resurrected (T4).
     pub fn tombstone(&self, filter: &TombstoneFilter) -> LedgerResult<TombstoneReport> {
         self.config.require_enabled()?;
         let mut state = self.lock();
+        // Serialize with concurrent writers and maintenance passes: the same
+        // sidecar write lock the append path takes, in the same order, held
+        // across the refresh→rewrite window (T4).
+        let _lock = self.acquire_write_lock()?;
+        // Refresh under the lock: a peer's tombstone flip and audit entry
+        // since the handle's last read are adopted, never overwritten.
         let mut candidate = state.clone();
+        self.refresh_from_disk(&mut candidate)?;
         let mut tombstoned = 0u64;
         let audit_ms = now_epoch_ms();
         for record in &mut candidate.records {
@@ -1357,8 +1430,9 @@ impl UsageLedger {
         if tombstoned > 0 {
             self.rewrite_file(&candidate)?;
         }
-        state.records = candidate.records;
-        state.tombstone_audits = candidate.tombstone_audits;
+        // Commit the refreshed state only once any rewrite landed: a failed
+        // pass leaves the handle exactly as it was.
+        *state = candidate;
         // The maintained aggregates (T4) need no invalidation here: a
         // tombstone flip never changes a record's kind, outcome or epoch.
         Ok(TombstoneReport {
@@ -1376,7 +1450,10 @@ impl UsageLedger {
     /// part skips only already-stripped records (a tombstoned record below
     /// the boundary is stripped too); the tombstone part skips already-
     /// flipped records. Every tombstone flip appends one `tombstone_audit`
-    /// line (T8 item 2).
+    /// line (T8 item 2). The pass serializes with concurrent writers under
+    /// the sidecar write lock and refreshes the persisted active state under
+    /// it before rewriting, so a peer's append, tombstone or rotation is
+    /// never lost to the rewrite (T4).
     pub fn prune_with_tombstones(
         &self,
         before_seq: u64,
@@ -1384,7 +1461,14 @@ impl UsageLedger {
     ) -> LedgerResult<PruneTombstoneReport> {
         self.config.require_enabled()?;
         let mut state = self.lock();
+        // Serialize with concurrent writers and maintenance passes: the same
+        // sidecar write lock the append path takes, in the same order, held
+        // across the refresh→rewrite window (T4).
+        let _lock = self.acquire_write_lock()?;
+        // Refresh under the lock: a peer's append, tombstone flip or rotation
+        // since the handle's last read is adopted, never overwritten.
         let mut candidate = state.clone();
+        self.refresh_from_disk(&mut candidate)?;
         let matched: Vec<bool> = candidate
             .records
             .iter()
@@ -1413,8 +1497,9 @@ impl UsageLedger {
         if pruned > 0 || tombstoned > 0 {
             self.rewrite_file(&candidate)?;
         }
-        state.records = candidate.records;
-        state.tombstone_audits = candidate.tombstone_audits;
+        // Commit the refreshed state only once any rewrite landed: a failed
+        // pass leaves the handle exactly as it was.
+        *state = candidate;
         // The maintained aggregates (T4) need no invalidation here: neither
         // the strip nor the flip changes a record's kind, outcome or epoch.
         Ok(PruneTombstoneReport {
@@ -1462,6 +1547,142 @@ impl UsageLedger {
                 .ok_or_else(|| LedgerError::Storage("seq counter exhausted".to_string()))?;
             state.next_seq = state.next_seq.max(next);
         }
+        Ok(())
+    }
+
+    /// Refreshes the handle-local state from the persisted ledger at the
+    /// configured path. The retention passes call this under the sidecar
+    /// write lock, before building the rewrite candidate: the handle-local
+    /// state may be stale — a peer appended, tombstoned or rotated since the
+    /// handle's last read — and the rewrite supersedes the file with the
+    /// candidate, so a stale candidate would lose the peer's state.
+    ///
+    /// The complete ordered persisted snapshot is the authority for the disk
+    /// rewrite: its record rows, epoch headers and audit lines are adopted
+    /// verbatim — in disk order, with multiplicity — so legacy duplicate
+    /// `seq` rows, unused and duplicate epoch headers and a peer's duplicate
+    /// audit line all survive a rewrite intact, and the authoritative order
+    /// never regresses into a low tail that could reuse a `seq`. A missing or
+    /// externally emptied file therefore adopts the empty snapshot instead of
+    /// resurrecting stale rows.
+    ///
+    /// The handle's full in-memory set is reconciled with the snapshot: the
+    /// handle's rows the live file no longer carries — its genuine rotated
+    /// history, in a dated sibling — are kept ahead of the adopted snapshot
+    /// rows, so [`UsageLedger::records`] / [`UsageLedger::epochs`] stay
+    /// complete and the retention transform still sees (and counts) them.
+    /// [`Self::rotated_count`] records where the rotated history ends and the
+    /// disk rows begin, and [`Self::disk_epochs`] keeps the snapshot's epoch
+    /// headers verbatim, so a rewrite supersedes the live file with exactly the
+    /// disk rows — never re-materializing rotated history, never collapsing a
+    /// legacy duplicate row. The handle's OWN rotation boundary is never
+    /// touched here and never inferred from a first-record seq (which is not
+    /// one): rows a PEER rotated are simply absent from the snapshot and are
+    /// never re-materialized. Counters re-seed from the persisted state (never
+    /// lowering), consulting the retained siblings only for a header-only live
+    /// file, and the maintained aggregates rebuild over the reconciled
+    /// in-memory set. Every merge is a single linear pass. A malformed line is
+    /// a loud [`LedgerError::Encoding`] error and the file is preserved: the
+    /// pass never rewrites a file it cannot fully parse.
+    fn refresh_from_disk(&self, state: &mut LedgerState) -> LedgerResult<()> {
+        let path = self.ledger_path()?;
+        let snapshot = read_ledger(path)?;
+
+        // The retained rotated history high-water, consulted only when the
+        // live file carries no records (a peer rotation moved them to a
+        // sibling) so the counter re-seed never drops below the rotated tail.
+        let rotated_max = if snapshot.records.is_empty() {
+            rotated_history_max_seq(path)?
+        } else {
+            None
+        };
+
+        // Re-seed the counters from the persisted state, never lowering them.
+        if let Some(max) = snapshot
+            .records
+            .iter()
+            .map(|record| record.seq)
+            .max()
+            .or(rotated_max)
+        {
+            let next = max
+                .checked_add(1)
+                .ok_or_else(|| LedgerError::Storage("seq counter exhausted".to_string()))?;
+            state.next_seq = state.next_seq.max(next);
+        }
+        if let Some(max) = snapshot.epochs.iter().map(|meta| meta.epoch).max() {
+            let next = max
+                .checked_add(1)
+                .ok_or_else(|| LedgerError::Storage("epoch counter exhausted".to_string()))?;
+            state.next_epoch = state.next_epoch.max(next);
+        }
+
+        // Records: reconcile the handle's full in-memory set with the snapshot.
+        // The snapshot rows are the disk truth, adopted verbatim (disk order,
+        // multiplicity). The handle's rows the live file no longer carries —
+        // its genuine rotated history, in a dated sibling — are kept ahead of
+        // them, so the in-memory view stays complete and the retention
+        // transform still sees them. A missing or emptied file adopts the empty
+        // snapshot, dropping stale rows instead of resurrecting them. The
+        // handle's own rotation boundary is untouched.
+        let snapshot_seqs: HashSet<u64> =
+            snapshot.records.iter().map(|record| record.seq).collect();
+        let rotated = state
+            .records
+            .iter()
+            .filter(|record| !snapshot_seqs.contains(&record.seq))
+            .cloned()
+            .collect::<Vec<LedgerRecord>>();
+        // The rotated history is the prefix of the reconciled set; the snapshot
+        // rows follow it in disk order with multiplicity. `rotated_count` marks
+        // the split so a rewrite supersedes the live file with exactly the disk
+        // rows and never re-materializes the prefix (T4 blocker fix).
+        let rotated_count = rotated.len();
+        let mut records = rotated;
+        records.extend(snapshot.records.iter().cloned());
+        state.records = records;
+        state.rotated_count = rotated_count;
+
+        // Epochs: the same reconciliation by epoch id. The snapshot headers
+        // are the disk truth (disk order, multiplicity — unused and duplicate
+        // headers survive); the handle's headers the live file no longer
+        // carries are kept ahead of them.
+        let snapshot_epoch_ids: HashSet<u64> =
+            snapshot.epochs.iter().map(|meta| meta.epoch).collect();
+        let mut epochs = state
+            .epochs
+            .iter()
+            .filter(|meta| !snapshot_epoch_ids.contains(&meta.epoch))
+            .cloned()
+            .collect::<Vec<EpochMeta>>();
+        epochs.extend(snapshot.epochs.iter().cloned());
+        state.epochs = epochs;
+        // The snapshot's epoch headers are the disk rows a rewrite supersedes
+        // the live file with verbatim when the handle has no rotation boundary
+        // of its own — disk order, multiplicity, unused and duplicate headers
+        // included (T4 blocker fix).
+        state.disk_epochs = snapshot.epochs.clone();
+
+        // Audits: the snapshot lines are the disk truth (disk order,
+        // multiplicity — a peer's duplicate audit line survives). The handle's
+        // own audit history the live file no longer carries (a rotation left
+        // it in a sibling) is appended, so the rewrite re-emits the full
+        // trail. Membership is by full row, never by seq alone, so a duplicate
+        // is never collapsed.
+        let mut audits = snapshot.tombstone_audits;
+        let handle_audits: Vec<TombstoneAudit> = state
+            .tombstone_audits
+            .iter()
+            .filter(|audit| !audits.contains(audit))
+            .cloned()
+            .collect();
+        audits.extend(handle_audits);
+        state.tombstone_audits = audits;
+
+        // The maintained aggregates rebuild over the reconciled in-memory set,
+        // staying byte-identical to a fresh build over the same epochs and
+        // records.
+        state.aggregates = build_aggregates(&state.epochs, &state.records);
         Ok(())
     }
 
@@ -1582,8 +1803,11 @@ impl UsageLedger {
             return Err(LedgerError::Storage(format!("{}: {error}", path.display())));
         }
         // The rotated prefix is now the sibling's own history: the boundary
-        // marks the first record written after this rotation, so a rewrite
-        // supersedes only the records at or after it (T7 hardening, R3/R4).
+        // marks the first record this handle writes after the rotation, so a
+        // rewrite supersedes only the records at or after it and never
+        // re-materializes the prefix (T7 hardening, R3/R4). The boundary is
+        // the handle's own and real — never inferred from a first-record seq
+        // (T4 blocker fix).
         state.rotation_boundary = Some(state.next_seq);
         // Start the fresh file with the same permissions, so a restricted
         // ledger never becomes world-readable through the rotation, and
@@ -1631,23 +1855,22 @@ impl UsageLedger {
 
     fn rewrite_file(&self, state: &LedgerState) -> LedgerResult<()> {
         let path = self.ledger_path()?;
-        // Rotation-aware supersede (T7 hardening, R3/R4): after a rotation the
-        // rotated prefix lives in its dated sibling and is never
-        // re-materialized into the active file. Only the records written
-        // after the last rotation are rewritten, plus the epoch headers they
-        // belong to and the open epoch header (so the live file stays
-        // self-describing). Before any rotation the rewrite supersedes the
-        // whole ledger, as always.
-        let rotated = state.rotation_boundary.is_some();
-        let active: Vec<&LedgerRecord> = match state.rotation_boundary {
-            Some(boundary) => state
-                .records
-                .iter()
-                .filter(|record| record.seq >= boundary)
-                .collect(),
-            None => state.records.iter().collect(),
-        };
-        let epochs: Vec<&EpochMeta> = if rotated {
+        // The rewrite supersedes the live file with the persisted disk rows:
+        // the records after the rotated-history prefix
+        // (`records[rotated_count..]`), in disk order with multiplicity, so a
+        // legacy duplicate `seq` row survives verbatim and rotated history —
+        // this handle's own or a peer's, now in a dated sibling — is never
+        // re-materialized (T4 blocker fix).
+        let active: Vec<&LedgerRecord> = state.records.iter().skip(state.rotated_count).collect();
+        // Epoch headers: past the handle's own (real) rotation boundary the
+        // rewrite keeps the live file self-describing by writing the headers
+        // the post-boundary records reference plus the open header — a stale
+        // pre-rotation header whose records moved to the sibling is dropped.
+        // Without the handle's own boundary the snapshot's headers are the disk
+        // truth and are written verbatim — in disk order with multiplicity,
+        // unused and duplicate headers included — never collapsed, reordered or
+        // re-materialized (T4 blocker fix).
+        let epochs: Vec<&EpochMeta> = if state.rotation_boundary.is_some() {
             let mut epochs: Vec<&EpochMeta> = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
             for record in &active {
@@ -1665,7 +1888,7 @@ impl UsageLedger {
             }
             epochs
         } else {
-            state.epochs.iter().collect()
+            state.disk_epochs.iter().collect()
         };
         let mut lines: Vec<String> =
             Vec::with_capacity(epochs.len() + active.len() + state.tombstone_audits.len());
