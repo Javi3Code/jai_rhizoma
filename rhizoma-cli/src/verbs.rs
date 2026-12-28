@@ -5447,6 +5447,7 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
         "detail": "no localStorePath is configured",
     });
     let mut store_issue: Option<String> = None;
+    let mut lexical_index = None;
     if let Some(choice) = &store_choice {
         let path = choice.path.display().to_string();
         let (available, detail) = if !choice.path.is_file() {
@@ -5455,24 +5456,24 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
                 format!("the store file {} does not exist", choice.path.display()),
             )
         } else {
-            match Store::open(&choice.path, StoreConfig::default()) {
-                Ok(store) => match store.verify() {
-                    Ok(report) if report.is_clean() => (
+            match Store::diagnose(&choice.path) {
+                Ok((report, health)) if report.is_clean() => {
+                    lexical_index = Some(health);
+                    (
                         true,
                         format!(
                             "the store is readable (schema version {})",
-                            store.schema_version()
+                            report.schema_version
                         ),
+                    )
+                }
+                Ok((report, _)) => (
+                    false,
+                    format!(
+                        "the store reports {} integrity problem(s)",
+                        report.problems.len()
                     ),
-                    Ok(report) => (
-                        false,
-                        format!(
-                            "the store reports {} integrity problem(s)",
-                            report.problems.len()
-                        ),
-                    ),
-                    Err(error) => (false, format!("the store could not be verified: {error}")),
-                },
+                ),
                 Err(error) => (false, format!("the store could not be opened: {error}")),
             }
         };
@@ -5481,6 +5482,7 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
             "source": choice.source,
             "path": path,
             "available": available,
+            "lexical_index": lexical_index,
             "detail": detail,
         });
         if !available {

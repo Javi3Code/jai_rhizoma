@@ -83,9 +83,15 @@ All derived artifacts are rebuildable from canonical rows and verified equal aft
   non-secret FNV fingerprints, not encryption. A collision adds work, never a scored hit.
   Current rows supply visibility, content and ranking; semantic expansion and tokenless
   requests retain the full eligible stream. Updates replace one record's postings in the
-  same transaction. An older writer makes the generation stale: reads scan until the next
-  open rebuilds the projection. Initial backfill and the existing open-time integrity check
-  still visit the store. No change to canonical schema version or scoring.
+  same transaction. Opening still checks integrity but never backfills content. Each stale
+  lexical lookup requests a page on the existing writer (at most one pending per handle).
+  A page covers up to 64 rows or 512 KiB of content, allowing one oversized row. Closing
+  drains queued work; the next lookup resumes by ID. Compatible writes maintain the prefix;
+  a counter gap or generation mismatch restarts it. Search scans the full eligible stream
+  until the last page commits. No change to canonical schema version or scoring.
+  `rhiz doctor --no-probe` reads `local_store.lexical_index` without starting a rebuild.
+  States: `ready`, `stale`, `rebuilding` (with rows scanned) or `unavailable`. The count is
+  progress through this pass, not a percentage or an estimate of current store size.
 - **FTS5** (`rhizoma-index/src/fts.rs`): derived FTS5 tables in the canonical database,
   `unicode61` tokenizer declared with `tokenchars '_'` so underscore identifiers stay whole;
   `record_id` mapping so writes never orphan rows; generation-stamped layout, migrated once.

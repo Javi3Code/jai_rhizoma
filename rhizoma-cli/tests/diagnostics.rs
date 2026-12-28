@@ -62,6 +62,7 @@ fn doctor_reports_loopback_endpoints_and_a_readable_store() {
     let sandbox = Sandbox::new("doctor-ready");
     remember(&sandbox);
     let store = sandbox.store_str();
+    let before = fs::read(&store).unwrap();
     let run = run_env(
         &sandbox,
         &["doctor", "--no-probe"],
@@ -87,6 +88,14 @@ fn doctor_reports_loopback_endpoints_and_a_readable_store() {
     assert_eq!(report["local_store"]["configured"], true);
     assert_eq!(report["local_store"]["source"], "env");
     assert_eq!(report["local_store"]["available"], true);
+    assert_eq!(fs::read(&store).unwrap(), before);
+    for suffix in ["-wal", "-shm"] {
+        assert!(!std::path::Path::new(&format!("{store}{suffix}")).exists());
+    }
+    assert_eq!(
+        report["local_store"]["lexical_index"],
+        serde_json::json!({"state": "ready", "scanned": null})
+    );
     assert!(
         report["local_store"]["detail"]
             .as_str()

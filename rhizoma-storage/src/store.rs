@@ -8,7 +8,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -386,6 +386,7 @@ type Job = Box<dyn FnOnce(&mut Connection, &AtomicU64) + Send + 'static>;
 /// Serializes every write through one actor thread that owns the write connection.
 struct WriterHandle {
     sender: Mutex<Option<mpsc::Sender<Job>>>,
+    page_pending: Arc<AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -404,8 +405,26 @@ impl WriterHandle {
             .map_err(StorageError::Io)?;
         Ok(Self {
             sender: Mutex::new(Some(sender)),
+            page_pending: Arc::new(AtomicBool::new(false)),
             join: Mutex::new(Some(join)),
         })
+    }
+
+    // At most one outstanding page per writer. A failed page never changes
+    // search results: the next stale lookup can resume the last checkpoint.
+    fn request_page(&self) {
+        if self.page_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let pending = Arc::clone(&self.page_pending);
+        let job: Job = Box::new(move |conn, _| {
+            let _ = crate::lexical::advance(conn);
+            pending.store(false, Ordering::Release);
+        });
+        let sender = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        if !sender.as_ref().is_some_and(|s| s.send(job).is_ok()) {
+            self.page_pending.store(false, Ordering::Release);
+        }
     }
 
     fn run<T, F>(&self, job: F) -> StorageResult<T>
@@ -859,6 +878,37 @@ impl Store {
         self.writer.run(move |conn, counter| {
             close_version_on(conn, counter, &record_id, at.millis(), status, kind)
         })
+    }
+
+    /// Inspect canonical integrity and lexical readiness without opening a
+    /// writer, creating derived tables, or advancing a rebuild.
+    pub fn diagnose(path: &Path) -> StorageResult<(IntegrityReport, crate::LexicalHealth)> {
+        let path = path.canonicalize()?;
+        let inspect = |conn: Connection| -> StorageResult<_> {
+            let tx = conn.unchecked_transaction()?;
+            Ok((verify_connection(&tx)?, crate::lexical::health(&tx)))
+        };
+        // SQLite mode=ro can leave WAL/SHM files on a cleanly closed store.
+        // Discard the optimistic report if a writer was observed during it.
+        let closed_stamp = || -> io::Result<_> {
+            let meta = fs::metadata(&path)?;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                if sidecar_path(&path, suffix).try_exists()? {
+                    return Ok(None);
+                }
+            }
+            Ok(Some((meta.len(), meta.modified()?)))
+        };
+        if let Some(before) = closed_stamp()? {
+            let result = inspect(open_immutable(&path)?);
+            if closed_stamp()? == Some(before) {
+                return result;
+            }
+        }
+        inspect(open_read_only(
+            &path,
+            StoreConfig::default().busy_timeout_ms,
+        )?)
     }
 
     /// Runs the full integrity check over a read snapshot and returns a
@@ -1579,10 +1629,16 @@ impl Store {
                     scope.map_or(Value::Null, Value::Text),
                 ]);
             }
-            if let Some(terms) = crate::lexical::filter(&tx, query) {
-                sql.push_str(" AND ");
-                sql.push_str(crate::lexical::MATCH_IDS);
-                bindings.push(Value::Text(terms));
+            if let Some(terms) = crate::lexical::filter(query) {
+                // Check the marker in the same snapshot as the result set.
+                // Never narrow this read with another transaction's new page.
+                if crate::lexical::current(&tx).unwrap_or(false) {
+                    sql.push_str(" AND ");
+                    sql.push_str(crate::lexical::MATCH_IDS);
+                    bindings.push(Value::Text(terms));
+                } else {
+                    self.writer.request_page();
+                }
             }
             let mut statement = tx.prepare(&sql)?;
             let mut rows = statement.query(params_from_iter(bindings))?;
@@ -2405,7 +2461,7 @@ fn escape_sqlite_uri_path(path: &Path) -> String {
     escaped
 }
 
-/// The drift-only immutable URI: `immutable=1` tells SQLite the file is a
+/// The closed-snapshot immutable URI: `immutable=1` tells SQLite the file is a
 /// stable snapshot that never changes, so it reads the main database directly
 /// and never creates `-wal`/`-shm` sidecars or takes any lock.
 fn immutable_uri(path: &Path) -> String {
@@ -2413,7 +2469,7 @@ fn immutable_uri(path: &Path) -> String {
 }
 
 /// Opens a cleanly closed store snapshot read-only and immutable (no sidecar
-/// creation, no locks). Used only by [`Store::read_import_runs_read_only`].
+/// creation, no locks). Never use for a known live WAL.
 fn open_immutable(path: &Path) -> StorageResult<Connection> {
     let conn = Connection::open_with_flags(
         immutable_uri(path),

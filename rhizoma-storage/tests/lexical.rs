@@ -65,3 +65,52 @@ fn selective_reads_follow_committed_versions_across_handles_and_reopen() {
     assert_eq!(hits(&reopened, "delta cache_key"), ["a"]);
     assert_eq!(hits(&reopened, ""), ["a", "c"]);
 }
+
+#[test]
+fn older_store_opens_without_backfill_and_resumes_between_searches() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    let open = || Store::open(&path, StoreConfig::default()).unwrap();
+    let seed = open();
+    let records: Vec<_> = (0..150)
+        .map(|n| record(&format!("row{n:03}"), &format!("document key_{n}"), 1))
+        .collect();
+    seed.put_batch(&records).unwrap();
+    drop(seed);
+    // Simulate losing a disposable projection, then a canonical-only store.
+    let health = || {
+        let (report, index) = Store::diagnose(&path).unwrap();
+        assert!(report.is_clean());
+        (index.state, index.scanned)
+    };
+    let fixture = rusqlite::Connection::open(&path).unwrap();
+    fixture
+        .execute_batch("DROP TABLE derived_lexical_postings;")
+        .unwrap();
+    assert_eq!(health(), ("unavailable", None));
+    fixture
+        .execute_batch("DROP TABLE derived_lexical_state; DROP TABLE derived_lexical_progress;")
+        .unwrap();
+    drop(fixture);
+    let store = open();
+    assert_eq!(health(), ("stale", None));
+    let before = store.content_fingerprint();
+    // Incomplete postings must not hide a match in the last page.
+    assert_eq!(hits(&store, "key_149").len(), 150);
+    drop(store);
+    assert_eq!(health(), ("rebuilding", Some(64)));
+    let store = open();
+    store.put(&version("row000", "replacement", 2)).unwrap();
+    assert_eq!(hits(&store, "replacement").len(), 150);
+    drop(store);
+    assert_eq!(health(), ("rebuilding", Some(128)));
+    let store = open();
+    assert_eq!(hits(&store, "key_149").len(), 150);
+    drop(store);
+    let store = open();
+    assert_eq!(health(), ("ready", None));
+    assert_eq!(hits(&store, "key_149"), ["row149"]);
+    assert_eq!(hits(&store, "replacement"), ["row000"]);
+    assert!(hits(&store, "key_0").is_empty());
+    assert_eq!(store.content_fingerprint().value(), before.value() + 1);
+}

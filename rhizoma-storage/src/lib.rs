@@ -20,6 +20,7 @@ mod schema;
 mod store;
 
 pub use error::{StorageError, StorageResult};
+pub use lexical::LexicalHealth;
 pub use schema::{SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS};
 pub use store::{
     AccessDecision, AccessError, AgentRow, ConflictRow, EnvelopeAuditRow, Fingerprint,

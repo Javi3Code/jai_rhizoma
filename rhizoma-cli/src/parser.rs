@@ -1046,7 +1046,7 @@ pub const VERB_SPECS: &[VerbSpec] = &[
     },
     VerbSpec {
         name: "doctor",
-        summary: "read-only local-first readiness report over the resolved provider configuration and the local store",
+        summary: "read-only readiness report for providers, local store and lexical index progress",
         opts: DOCTOR_OPTS,
         subs: NO_SUBS,
         positionals: "",
