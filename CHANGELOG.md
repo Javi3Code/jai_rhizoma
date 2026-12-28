@@ -8,6 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
+| [Unreleased](#unreleased) | — | Memory drift, decision validity, retrieval evidence, planning and evaluation; ledger and embedding improvements |
 | [2.5.0](#250---2026-12-27) | 2026-12-27 | Optional pacing and wait budgets for sequential inference jobs |
 | [2.4.0](#240---2026-12-27) | 2026-12-27 | Atomic local Sync batches, host-bound file exchange and faster in-memory BM25 searches |
 | [2.3.0](#230---2026-12-27) | 2026-12-27 | The server hot-path performance wave: `export_view` memoized by the store write counter, an incremental sidecar fingerprint cache, O(1) usage-ledger aggregates, O(1) retrieval id lookups and viewer layout/cluster caches, the sidecar follow-ups (observable stats, bounded gate, journal-dirty), the caretaker working window covers the global scope, and accepted loopback sockets restored to blocking mode |
@@ -34,6 +35,38 @@ A local-first memory retrieval package with zero runtime dependencies.
 *Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/spec/v2.0.0.html).*
 
 ---
+
+## Unreleased
+
+### Added
+
+- `rhiz migrate-rust --stage drift --from export.json` compares a source with
+  recorded imports without importing. Keep the store closed throughout. When the
+  store cannot be read safely, supply `--import-report` or expect `unknown`.
+  A fingerprint match does not establish that every row is present.
+- `rhiz search --validity-at-ms` annotates visible versions at a supplied instant
+  without reranking or reconstructing history. Not available in batch mode.
+- MCP `smart_search` returns per-hit provenance in a second guarded text block.
+  The first block remains the ranked result array. Tool inputs are unchanged.
+- Rust `rhizoma_planning::preview_plan` previews explicitly authorized, single-scope
+  pending intentions in dependency order. It reports omissions and degradation,
+  executes nothing and requires planning to be enabled.
+- Rust `rhizoma_retrieval::evaluate_checkpoints` measures recall@k, explicitly
+  contradictory hits, forgetting and relevant hits per 1,000 supplied tokens for
+  one query over caller-labelled checkpoints. Undefined ratios return `None`.
+
+### Fixed
+
+- Usage-ledger writers serialize sequence allocation across appends and rotation.
+  Retention uses the same lock and refreshes persisted state before rewriting to
+  preserve concurrent entries.
+
+### Performance
+
+- Sequence allocation reads ledger tails in reverse blocks. Retention indexes
+  complete audit rows for membership checks without reordering or deduplicating output.
+- The server embeds byte-identical missing document texts once per pending batch
+  while preserving per-record cache entries. No cross-request text cache was added.
 
 ## [2.5.0] - 2026-12-27
 
