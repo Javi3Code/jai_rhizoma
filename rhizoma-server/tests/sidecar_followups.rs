@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rhizoma_domain::{
     AgentId, Clock, EpisodicBody, KindBody, MemoryId, MemoryKind, MemoryRecord, Scope, SourceRef,
@@ -604,6 +604,226 @@ fn journal_tag(dir: &TempDir, id: &str) -> Option<String> {
         .map(|entry| entry.provider.clone())
 }
 
+// --- T2 (agent-memory-hot-paths, S1): within-batch dedup of exact document
+// --- texts in one `PersistentEmbeddingSource::embed_misses` pending batch.
+// --- The provider embeds each unique text once per batch, in first-seen
+// --- order; every row keeps its own cache entry, journal frame, per-ID tag
+// --- and vector mapping, and the failure semantics are unchanged.
+
+/// A fake embedder that records the actual texts it embeds (not just the
+/// call count): the observable seam for "the provider embeds each unique
+/// text once per pending batch, in first-seen order".
+#[derive(Default)]
+struct RecordingEmbedder {
+    calls: AtomicUsize,
+    embedded: Mutex<Vec<String>>,
+}
+
+impl RecordingEmbedder {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn embedded_texts(&self) -> Vec<String> {
+        self.embedded.lock().expect("record lock").clone()
+    }
+}
+
+impl Embedder for RecordingEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.embedded
+            .lock()
+            .expect("record lock")
+            .extend(texts.iter().cloned());
+        Ok(texts.iter().map(|text| vector_for(text)).collect())
+    }
+
+    fn name(&self) -> String {
+        EMBEDDER_IDENTITY.to_string()
+    }
+}
+
+/// An embedder that returns one vector too few for the texts it receives:
+/// the cardinality-mismatch seam for the deduplicated batch.
+struct ShortEmbedder;
+
+impl Embedder for ShortEmbedder {
+    fn embed(&self, texts: &[String], _role: EmbedRole) -> RetrievalResult<Vec<Vec<f32>>> {
+        let mut vectors: Vec<Vec<f32>> = texts.iter().map(|text| vector_for(text)).collect();
+        vectors.pop();
+        Ok(vectors)
+    }
+
+    fn name(&self) -> String {
+        EMBEDDER_IDENTITY.to_string()
+    }
+}
+
+/// The canonical store file bytes: the "no unintended mutations" pin for a
+/// failed batch (the sidecar never touches the store).
+fn store_bytes(dir: &TempDir) -> Vec<u8> {
+    std::fs::read(dir.path().join("store.sqlite3")).expect("store file exists")
+}
+
+#[test]
+fn duplicate_texts_embed_once_per_batch_with_first_seen_order_and_per_id_alignment() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // Non-adjacent exact duplicates: r3 repeats r1's text, r2 is distinct.
+    let (_state, store, _clock) = seeded(
+        &dir,
+        &[
+            ("r1", "alpha content"),
+            ("r2", "beta content"),
+            ("r3", "alpha content"),
+        ],
+    );
+    let recorder = Arc::new(RecordingEmbedder::default());
+    let recorder_dyn: Arc<dyn Embedder> = recorder.clone();
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), recorder_dyn);
+    let ids = [mem_id("r1"), mem_id("r2"), mem_id("r3")];
+
+    // COLD: the pending batch carries three rows but two unique texts; the
+    // provider embeds each unique text once, in first-seen order.
+    let first = source.vectors(&ids).expect("the cold path answers");
+    assert_eq!(first.len(), 3, "one vector per requested row");
+    assert_eq!(
+        recorder.embedded_texts(),
+        vec!["alpha content".to_string(), "beta content".to_string()],
+        "the provider embeds each unique text once, in first-seen order"
+    );
+    assert_eq!(
+        first[0].vector,
+        vector_for("alpha content"),
+        "r1 keeps its own vector"
+    );
+    assert_eq!(
+        first[1].vector,
+        vector_for("beta content"),
+        "r2 keeps its own vector"
+    );
+    assert_eq!(
+        first[2].vector,
+        vector_for("alpha content"),
+        "the duplicate row maps to the same vector as its first occurrence"
+    );
+
+    // WARM: the repeated identical request performs zero embedding
+    // computations and serves the same vectors.
+    let second = source.vectors(&ids).expect("the warm path answers");
+    assert_eq!(second, first, "the warm path serves the cached vectors");
+    assert_eq!(recorder.calls(), 1, "the warm request embeds nothing");
+    assert_eq!(
+        recorder.embedded_texts().len(),
+        2,
+        "the warm request embeds no additional texts"
+    );
+
+    // REOPENED JOURNAL: every row owns its own cache entry, so a fresh
+    // source serves all three rows from the sidecar with zero embeds.
+    drop(source);
+    let reopened_recorder = Arc::new(RecordingEmbedder::default());
+    let reopened_dyn: Arc<dyn Embedder> = reopened_recorder.clone();
+    let reopened = PersistentEmbeddingSource::open(Arc::clone(&store), reopened_dyn);
+    let third = reopened.vectors(&ids).expect("the reopened path answers");
+    assert_eq!(
+        third, first,
+        "the reopened source serves the persisted vectors"
+    );
+    assert_eq!(
+        reopened_recorder.calls(),
+        0,
+        "the reopened source embeds nothing: per-ID entries are durable"
+    );
+}
+
+#[test]
+fn a_cardinality_mismatch_on_a_deduplicated_batch_mutates_nothing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_state, store, _clock) = seeded(
+        &dir,
+        &[
+            ("r1", "alpha content"),
+            ("r2", "alpha content"),
+            ("r3", "beta content"),
+        ],
+    );
+    let before = store_bytes(&dir);
+    let short: Arc<dyn Embedder> = Arc::new(ShortEmbedder);
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), short);
+    let error = source
+        .vectors(&[mem_id("r1"), mem_id("r2"), mem_id("r3")])
+        .expect_err("the mismatch refuses the deduplicated batch as a typed error");
+    match &error {
+        rhizoma_retrieval::RetrievalError::EmbedderFailed(message) => assert!(
+            message.contains("cardinality"),
+            "the refusal names the cardinality mismatch: {message}"
+        ),
+        other => panic!("the refusal is the typed embed failure, got {other}"),
+    }
+    assert_eq!(
+        store_bytes(&dir),
+        before,
+        "a failed deduplicated batch never touches the store"
+    );
+    // No cache pollution: a fresh source re-embeds every row.
+    let good = Arc::new(RecordingEmbedder::default());
+    let good_dyn: Arc<dyn Embedder> = good.clone();
+    let source2 = PersistentEmbeddingSource::open(Arc::clone(&store), good_dyn);
+    let entries = source2
+        .vectors(&[mem_id("r1"), mem_id("r2"), mem_id("r3")])
+        .expect("the recompute answers");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        good.embedded_texts(),
+        vec!["alpha content".to_string(), "beta content".to_string()],
+        "the failed batch persisted no entry: the recompute dedups again"
+    );
+}
+
+#[test]
+fn a_mid_batch_invalid_vector_after_a_duplicate_keeps_the_failure_semantics() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // r3 repeats r1's text; r2's text embeds to NaN. The merge order is the
+    // pending order: r1 (valid) merges, r2 fails `CacheEntry::new`, the loop
+    // breaks before r3 — the A1 semantics unchanged by the dedup.
+    let (_state, store, _clock) = seeded(
+        &dir,
+        &[
+            ("r1", "alpha content"),
+            ("r2", "nan content"),
+            ("r3", "alpha content"),
+        ],
+    );
+    let nan: Arc<dyn Embedder> = Arc::new(NanEmbedder);
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), Arc::clone(&nan));
+    let result = source.vectors(&[mem_id("r1"), mem_id("r2"), mem_id("r3")]);
+    assert!(
+        result.is_err(),
+        "the invalid vector still refuses the search as a typed error"
+    );
+    drop(source);
+
+    // The r1 insertion (merged before the r2 failure) is durable; r2 and the
+    // duplicate r3 are not. A reopened source serves r1 without re-embedding
+    // and re-embeds only r3's text.
+    let verifier = Arc::new(RecordingEmbedder::default());
+    let verifier_dyn: Arc<dyn Embedder> = verifier.clone();
+    let reopened = PersistentEmbeddingSource::open(Arc::clone(&store), verifier_dyn);
+    let entries = reopened
+        .vectors(&[mem_id("r1"), mem_id("r3")])
+        .expect("the partial-batch follow-up answers");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        verifier.embedded_texts(),
+        vec!["alpha content".to_string()],
+        "only the unmerged duplicate row re-embeds; r1 was persisted before \
+         the mid-batch failure"
+    );
+    assert_eq!(entries[0].vector, vector_for("alpha content"));
+    assert_eq!(entries[1].vector, vector_for("alpha content"));
+}
+
 #[test]
 fn fingerprint_cache_invalidates_on_put_remove_and_reopen() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -742,4 +962,70 @@ fn fingerprint_cache_invalidates_on_put_remove_and_reopen() {
          computation matches the persisted entry"
     );
     assert_eq!(reopened.stats().hits, 1);
+}
+
+// --- T2 measurement harness (own-scenario numbers, run explicitly) ------------
+
+/// Paired synthetic measurement for the within-batch dedup (T2): a
+/// duplicate-heavy corpus (every record repeats one of `unique` texts) run
+/// cold (every row a miss) against warm (every row a cache hit) through the
+/// deterministic fake. Prints the fixture shape and a digest of the record
+/// list so the run is reproducible; own-scenario numbers, never a quality
+/// claim. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "measurement harness: run with --ignored --nocapture; prints fake-provider cold vs warm dedup numbers"]
+fn measure_duplicate_batch_dedup_latency_fake_provider() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    // Fixture: 120 records over 30 unique texts (4x duplication), digest of
+    // the record list printed for reproducibility.
+    let unique: Vec<String> = (0..30)
+        .map(|index| format!("duplicate batch fixture text {index:03} about memory hot paths"))
+        .collect();
+    let records: Vec<(String, String)> = (0..120)
+        .map(|index| (format!("d{index:03}"), unique[index % 30].clone()))
+        .collect();
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for (id, content) in &records {
+        for byte in id.as_bytes().iter().chain(content.as_bytes()) {
+            digest ^= u64::from(*byte);
+            digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let (_state, store, _clock) = seeded(
+        &dir,
+        &records
+            .iter()
+            .map(|(id, content)| (id.as_str(), content.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    let recorder = Arc::new(RecordingEmbedder::default());
+    let recorder_dyn: Arc<dyn Embedder> = recorder.clone();
+    let source = PersistentEmbeddingSource::open(Arc::clone(&store), recorder_dyn);
+    let ids: Vec<MemoryId> = records.iter().map(|(id, _)| mem_id(id)).collect();
+
+    let cold_start = Instant::now();
+    let cold = source.vectors(&ids).expect("the cold path answers");
+    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+    let cold_texts = recorder.embedded_texts().len();
+
+    let mut warm_ms = [0.0f64; 5];
+    for sample in &mut warm_ms {
+        let start = Instant::now();
+        let warm = source.vectors(&ids).expect("the warm path answers");
+        *sample = start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(warm, cold);
+    }
+    let warm_avg = warm_ms.iter().sum::<f64>() / warm_ms.len() as f64;
+    println!(
+        "dedup measurement (own scenario, 120 records / 30 unique texts, fixture \
+         digest {digest:016x}, deterministic fake embedder): cold={cold_ms:.3}ms \
+         warm_avg={warm_avg:.3}ms embedded_texts_cold={cold_texts} (rows=120, \
+         unique=30) embed_calls={}",
+        recorder.calls(),
+    );
+    assert_eq!(
+        cold_texts, 30,
+        "the cold batch embeds each unique text once"
+    );
+    assert_eq!(recorder.calls(), 1, "the warm requests embed nothing");
 }

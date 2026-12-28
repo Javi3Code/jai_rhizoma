@@ -667,6 +667,12 @@ fn lock_gate(gate: &Mutex<()>, timeout: Duration) -> Option<MutexGuard<'_, ()>> 
 /// degrades to the typed embed failure (the engine's lexical floor) instead
 /// of stalling forever behind a hung embed.
 ///
+/// Within-batch dedup (agent-memory-hot-paths T2, S1): one pending batch
+/// embeds each unique document text once instead of once per pending record;
+/// every row still owns its own cache entry, journal frame and per-ID tag, so
+/// the cache, the journal and the returned vector mapping are unchanged
+/// (see [`Self::embed_misses`] for the exact scope).
+///
 /// Observability: [`PersistentEmbeddingSource::stats`] exposes the hit, miss
 /// and persistence-failure counters, and the process-wide stats registry
 /// ([`sidecar_stats_for`]) makes them readable through the status surface
@@ -811,6 +817,18 @@ impl PersistentEmbeddingSource {
     /// filled is re-checked and skipped, so concurrent searches never stampede
     /// duplicate embeds and warm hits never wait behind a slow embed
     /// (R1-001/R3-lock/R4-lock).
+    ///
+    /// Scope of the within-batch dedup (agent-memory-hot-paths T2, S1): the
+    /// exact document texts of THIS pending batch are deduplicated before the
+    /// embed call, so the provider embeds each unique text once instead of
+    /// once per pending record. The dedup key is exact content equality
+    /// within the batch only — no cross-request caching, no normalization, no
+    /// query-path change, no new permission. Everything the batch owns stays
+    /// per row: one cache entry and one journal frame per pending record, the
+    /// per-ID fingerprint tag, the merge failure semantics (a mid-batch
+    /// invalid vector or journal encode error breaks the loop and persists
+    /// the entries merged before it), the durability gates and the returned
+    /// vector mapping to the original row positions.
     fn embed_misses(
         &self,
         rows: &[(MemoryId, String, i64)],
@@ -859,29 +877,65 @@ impl PersistentEmbeddingSource {
             }
             return Ok(());
         }
-        let texts: Vec<String> = pending.iter().map(|index| rows[*index].1.clone()).collect();
-        let embeddings = self.embedder.embed(&texts, EmbedRole::Document)?;
-        // One vector per row, aligned by position: a cardinality mismatch
-        // refuses loudly as the typed embed failure instead of silently
-        // dropping the trailing vectors (usage-telemetry F3
-        // R2-002/R3-001).
-        if embeddings.len() != texts.len() {
+        // T2 (agent-memory-hot-paths, S1): deduplicate the exact document
+        // texts of this pending batch. `unique_of_slot[position]` maps every
+        // pending row to its first-seen unique text, so the embed call carries
+        // each unique text once (in first-seen order) and the merge below maps
+        // the returned vectors back to every original row position. A
+        // unique-only batch takes this path with no extra work beyond the map.
+        let mut unique_texts: Vec<String> = Vec::new();
+        let mut first_seen: HashMap<&str, usize> = HashMap::new();
+        let mut unique_of_slot: Vec<usize> = Vec::with_capacity(pending.len());
+        for &index in &pending {
+            let content = rows[index].1.as_str();
+            match first_seen.entry(content) {
+                std::collections::hash_map::Entry::Occupied(occupied) => {
+                    unique_of_slot.push(*occupied.get());
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    unique_of_slot.push(unique_texts.len());
+                    unique_texts.push(content.to_string());
+                    vacant.insert(unique_texts.len() - 1);
+                }
+            }
+        }
+        let mut embeddings = self.embedder.embed(&unique_texts, EmbedRole::Document)?;
+        // One vector per unique text, aligned by position: a cardinality
+        // mismatch refuses loudly as the typed embed failure instead of
+        // silently dropping the trailing vectors (usage-telemetry F3
+        // R2-002/R3-001). The expected count is the deduplicated batch the
+        // provider was actually asked for.
+        if embeddings.len() != unique_texts.len() {
             return Err(RetrievalError::EmbedderFailed(format!(
                 "the embed provider returned a cardinality mismatch: expected {} vectors, got {}",
-                texts.len(),
+                unique_texts.len(),
                 embeddings.len()
             )));
+        }
+        // A unique-only text moves its vector out of the batch result (no
+        // clone, parity with the pre-dedup path); a repeated text clones the
+        // shared vector for every occurrence, because each row still owns its
+        // own cache entry.
+        let mut occurrences = vec![0usize; unique_texts.len()];
+        for &unique in &unique_of_slot {
+            occurrences[unique] += 1;
         }
         // Merge the batch back under the state lock.
         let (merge_error, warn_count) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let mut merge_error: Option<RetrievalError> = None;
-            for (slot, embedding) in pending.iter().zip(embeddings) {
-                let (id, content, record_time) = &rows[*slot];
+            for (position, &slot) in pending.iter().enumerate() {
+                let (id, content, record_time) = &rows[slot];
+                let unique = unique_of_slot[position];
+                let vector = if occurrences[unique] == 1 {
+                    std::mem::take(&mut embeddings[unique])
+                } else {
+                    embeddings[unique].clone()
+                };
                 let entry = match CacheEntry::new(
                     id.clone(),
                     cached_cache_tag(&mut state, id, *record_time, content),
-                    embedding,
+                    vector,
                 ) {
                     Ok(entry) => entry,
                     Err(_) => {
@@ -891,7 +945,7 @@ impl PersistentEmbeddingSource {
                         break;
                     }
                 };
-                vectors[*slot] = Some(entry.vector.clone());
+                vectors[slot] = Some(entry.vector.clone());
                 state.cache.insert(entry.clone());
                 if append_journal(&mut state.journal, &CacheOp::Put(entry)).is_err() {
                     merge_error = Some(RetrievalError::VectorFailed(
