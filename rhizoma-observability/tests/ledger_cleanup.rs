@@ -689,6 +689,76 @@ fn unused_and_duplicate_epoch_headers_survive_a_rewrite() {
     assert_eq!(record_seqs(&path), vec![5, 7], "records intact");
 }
 
+/// PRESERVE: the refresh's audit merge is membership by full row: the
+/// snapshot rows survive verbatim — disk order, multiplicity, identical
+/// duplicates included — and the handle's rows the snapshot no longer carries
+/// (including identical duplicates among them) are appended after them in
+/// handle order, never collapsed and never reordered. Pins the merge the
+/// lookup-index membership answers identically to a full-row scan.
+#[test]
+fn audit_merge_keeps_snapshot_rows_and_appends_the_handle_only_suffix() {
+    let scratch = Scratch::new("audit-merge-suffix");
+    let path = scratch.path("ledger.jsonl");
+    let epoch =
+        r#"{"type":"epoch","epoch":0,"run_id":"run-a","version":"1.0.0","started_at_ms":1000}"#;
+    let records = format!(
+        "{}\n{}\n",
+        legacy_record(0, "zero"),
+        legacy_record(1, "one")
+    );
+    let audit = |seq: u64, ms: i64| {
+        format!(r#"{{"type":"tombstone_audit","seq":{seq},"tombstoned_at_ms":{ms}}}"#)
+    };
+    // The handle loads records [0, 1] and audit rows [(0,5), (1,6), (1,6)]:
+    // an identical duplicate among its own rows.
+    fs::write(
+        &path,
+        format!(
+            "{epoch}\n{records}{}\n{}\n{}\n",
+            audit(0, 5),
+            audit(1, 6),
+            audit(1, 6)
+        ),
+    )
+    .unwrap();
+    let a = enabled_ledger(&path);
+
+    // A peer rewrites the file: records [0, 1, 2] and audit rows
+    // [(0,5), (0,5), (2,7)] — a duplicate of the handle's seq-0 row plus a
+    // new row the handle does not carry.
+    fs::write(
+        &path,
+        format!(
+            "{epoch}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            legacy_record(0, "zero"),
+            legacy_record(1, "one"),
+            legacy_record(2, "two"),
+            audit(0, 5),
+            audit(0, 5),
+            audit(2, 7)
+        ),
+    )
+    .unwrap();
+
+    a.prune_raw_payloads(0).unwrap();
+    let audits: Vec<(u64, i64)> = file_lines(&path)
+        .iter()
+        .filter(|l| l["type"] == "tombstone_audit")
+        .map(|l| {
+            (
+                l["seq"].as_u64().expect("audit seq"),
+                l["tombstoned_at_ms"].as_i64().expect("audit instant"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        audits,
+        vec![(0, 5), (0, 5), (2, 7), (1, 6), (1, 6)],
+        "snapshot rows verbatim, then the handle-only suffix in handle order"
+    );
+    assert_eq!(record_seqs(&path), vec![0, 1, 2], "records untouched");
+}
+
 /// Blocker regression: a prune whose boundary is past every seq reports the
 /// true count and persists every record. The legacy out-of-order ledger
 /// `[7, 6, 8, 9, 10, 11]` with `--before-seq 12` strips all six and keeps all

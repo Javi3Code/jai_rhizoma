@@ -462,7 +462,7 @@ pub struct TombstoneReport {
 /// WHEN as an additive `tombstone_audit` line; the schema stays
 /// `rhizoma-usage-ledger/1` and a reader that ignores unknown kinds keeps
 /// working.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TombstoneAudit {
     seq: u64,
     tombstoned_at_ms: i64,
@@ -1668,12 +1668,19 @@ impl UsageLedger {
         // own audit history the live file no longer carries (a rotation left
         // it in a sibling) is appended, so the rewrite re-emits the full
         // trail. Membership is by full row, never by seq alone, so a duplicate
-        // is never collapsed.
+        // is never collapsed. A lookup index over the snapshot rows answers
+        // each membership in O(1) instead of a linear scan of the whole
+        // snapshot per handle audit (R4-AUDIT-MERGE-QUADRATIC); the index is
+        // never iterated for output — the snapshot rows keep their disk order
+        // and multiplicity verbatim and only the handle-only rows are appended
+        // after them, so identical duplicates and the handle-only suffix
+        // survive exactly as a full-row scan would.
         let mut audits = snapshot.tombstone_audits;
+        let snapshot_audit_rows: HashSet<TombstoneAudit> = audits.iter().cloned().collect();
         let handle_audits: Vec<TombstoneAudit> = state
             .tombstone_audits
             .iter()
-            .filter(|audit| !audits.contains(audit))
+            .filter(|audit| !snapshot_audit_rows.contains(audit))
             .cloned()
             .collect();
         audits.extend(handle_audits);
