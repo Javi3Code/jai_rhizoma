@@ -581,7 +581,12 @@ impl Store {
         let schema_version = migrate(&mut conn)?;
         ensure_additive_tables(&conn)?;
 
-        let report = verify_connection(&conn)?;
+        // Verify current rows and history in one read snapshot. Release it
+        // before any index work so each page starts with a fresh view.
+        let report = {
+            let tx = conn.transaction()?;
+            verify_connection(&tx)?
+        };
         if !report.is_clean() {
             return Err(StorageError::Integrity(summarize_problems(
                 &report.problems,
@@ -589,9 +594,12 @@ impl Store {
         }
 
         crate::lexical::ensure(&mut conn)?;
-        let write_counter = Arc::new(AtomicU64::new(report.write_counter));
-        let writer = WriterHandle::spawn(conn, Arc::clone(&write_counter))?;
+        crate::lexical::catch_up(&mut conn, report.checked_records);
         let readers = ReadPool::new(&path, config.read_pool_size, config.busy_timeout_ms)?;
+        // Another handle can commit between rebuild pages. Initialize from
+        // the reader's current snapshot, not the pre-rebuild integrity report.
+        let write_counter = Arc::new(AtomicU64::new(readers.with_conn(read_write_counter)?));
+        let writer = WriterHandle::spawn(conn, Arc::clone(&write_counter))?;
 
         Ok(Self {
             path,
@@ -640,7 +648,7 @@ impl Store {
             if records.is_empty() {
                 return Ok(0);
             }
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for record in &records {
                 put_record_in_tx(&tx, record)?;
             }
@@ -1640,7 +1648,7 @@ impl Store {
                     self.writer.request_page();
                 }
             }
-            let mut statement = tx.prepare(&sql)?;
+            let mut statement = tx.prepare_cached(&sql)?;
             let mut rows = statement.query(params_from_iter(bindings))?;
             while let Some(row) = rows.next()? {
                 visit(RecordRow::from_row(row)?.to_record()?);
@@ -2218,7 +2226,9 @@ fn put_record(
     counter: &AtomicU64,
     record: &MemoryRecord,
 ) -> StorageResult<()> {
-    let tx = conn.transaction()?;
+    // Reserve the writer before reading version history. A concurrent index
+    // page can otherwise invalidate a deferred read-to-write upgrade.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     put_record_in_tx(&tx, record)?;
     tx.commit()?;
     counter.fetch_add(1, Ordering::SeqCst);
@@ -2324,7 +2334,7 @@ fn close_version_on(
 ) -> StorageResult<bool> {
     let at = Timestamp::from_millis(at_ms)
         .map_err(|error| StorageError::InvalidInput(format!("invalid timestamp: {error}")))?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let current: Option<(String, i64, Option<i64>)> = tx
         .query_row(
             "SELECT h.snapshot, h.version_no, h.superseded_at_ms FROM record_history h \
@@ -2684,6 +2694,10 @@ fn verify_connection(conn: &Connection) -> StorageResult<IntegrityReport> {
     drop(statement);
     let checked_records = rows.len();
 
+    let mut lookup_history = conn.prepare(
+        "SELECT snapshot, content_fingerprint FROM record_history \
+         WHERE record_id = ?1 AND version_no = ?2",
+    )?;
     for row in &rows {
         let record = match row.to_record() {
             Ok(record) => record,
@@ -2727,13 +2741,10 @@ fn verify_connection(conn: &Connection) -> StorageResult<IntegrityReport> {
             });
         }
 
-        let history: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT snapshot, content_fingerprint FROM record_history \
-                 WHERE record_id = ?1 AND version_no = ?2",
-                params![row.id, row.version],
-                |history_row| Ok((history_row.get(0)?, history_row.get(1)?)),
-            )
+        let history: Option<(String, i64)> = lookup_history
+            .query_row(params![row.id, row.version], |history_row| {
+                Ok((history_row.get(0)?, history_row.get(1)?))
+            })
             .optional()?;
         match history {
             None => problems.push(IntegrityProblem {
@@ -2777,6 +2788,8 @@ fn verify_connection(conn: &Connection) -> StorageResult<IntegrityReport> {
             },
         }
     }
+
+    drop(lookup_history);
 
     // History chain: contiguous versions, strictly increasing record times,
     // decodable snapshots, at most one open version per record.

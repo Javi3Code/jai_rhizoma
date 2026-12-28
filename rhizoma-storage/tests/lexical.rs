@@ -67,7 +67,70 @@ fn selective_reads_follow_committed_versions_across_handles_and_reopen() {
 }
 
 #[test]
-fn older_store_opens_without_backfill_and_resumes_between_searches() {
+fn first_and_subsequent_lookups_are_selective_after_projection_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    let open = || Store::open(&path, StoreConfig::default()).unwrap();
+    let seed = open();
+    let rows: Vec<_> = (0..150)
+        .map(|n| record(&format!("row{n:03}"), &format!("key_{n}"), 1))
+        .collect();
+    seed.put_batch(&rows).unwrap();
+    let before = seed.content_fingerprint();
+    drop(seed);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE derived_lexical_postings; DROP TABLE derived_lexical_state;")
+        .unwrap();
+    let store = open();
+    assert_eq!(hits(&store, "key_149"), ["row149"]);
+    assert_eq!(store.lexical_candidates(Some("key_1")).unwrap().len(), 1);
+    assert_eq!(Store::diagnose(&path).unwrap().1.state, "ready");
+    open().put(&version("row000", "replacement", 2)).unwrap();
+    assert_eq!(hits(&store, "replacement"), ["row000"]);
+    assert!(hits(&store, "key_0").is_empty());
+    assert_eq!(store.verify().unwrap().write_counter, before.value() + 1);
+}
+
+#[test]
+fn interrupted_second_page_resumes_from_committed_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite3");
+    let open = || Store::open(&path, StoreConfig::default()).unwrap();
+    let records: Vec<_> = (0..2049)
+        .map(|n| record(&format!("row{n:04}"), &format!("key_{n}"), 1))
+        .collect();
+    open().put_batch(&records).unwrap();
+    let fixture = rusqlite::Connection::open(&path).unwrap();
+    fixture
+        .execute_batch(
+            "DELETE FROM derived_lexical_state;
+                           DELETE FROM derived_lexical_postings;
+                           CREATE TRIGGER stop_tail BEFORE INSERT ON derived_lexical_postings
+                           WHEN NEW.record_id = 'row2048'
+                           BEGIN SELECT RAISE(ABORT, 'second page'); END;",
+        )
+        .unwrap();
+    drop(open());
+    let (_, health) = Store::diagnose(&path).unwrap();
+    assert_eq!((health.state, health.scanned), ("rebuilding", Some(2048)));
+    fixture
+        .execute_batch(
+            "DROP TRIGGER stop_tail;
+                           CREATE TRIGGER protect_prefix BEFORE DELETE ON derived_lexical_postings
+                           WHEN OLD.record_id < 'row2048'
+                           BEGIN SELECT RAISE(ABORT, 'prefix rewritten'); END;",
+        )
+        .unwrap();
+    let store = open();
+    assert_eq!(Store::diagnose(&path).unwrap().1.state, "ready");
+    assert_eq!(hits(&store, "key_2048"), ["row2048"]);
+    assert_eq!(hits(&store, "key_0"), ["row0000"]);
+    assert_eq!(store.verify().unwrap().write_counter, 2049);
+}
+
+#[test]
+fn failed_open_pages_preserve_fallback_and_resume_between_searches() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite3");
     let open = || Store::open(&path, StoreConfig::default()).unwrap();
@@ -77,7 +140,7 @@ fn older_store_opens_without_backfill_and_resumes_between_searches() {
         .collect();
     seed.put_batch(&records).unwrap();
     drop(seed);
-    // Simulate losing a disposable projection, then a canonical-only store.
+    // Simulate losing the disposable projection.
     let health = || {
         let (report, index) = Store::diagnose(&path).unwrap();
         assert!(report.is_clean());
@@ -85,26 +148,43 @@ fn older_store_opens_without_backfill_and_resumes_between_searches() {
     };
     let fixture = rusqlite::Connection::open(&path).unwrap();
     fixture
-        .execute_batch("DROP TABLE derived_lexical_postings;")
+        .execute_batch("ALTER TABLE derived_lexical_postings RENAME TO saved_postings;")
         .unwrap();
     assert_eq!(health(), ("unavailable", None));
     fixture
-        .execute_batch("DROP TABLE derived_lexical_state; DROP TABLE derived_lexical_progress;")
+        .execute_batch(
+            "ALTER TABLE saved_postings RENAME TO derived_lexical_postings;
+                        DELETE FROM derived_lexical_postings;
+                        DELETE FROM derived_lexical_state;",
+        )
         .unwrap();
     drop(fixture);
-    let store = open();
+    // Fail an actual page during each open, then allow the search-triggered
+    // transaction to commit. Never publish or trust a partial projection.
+    let interrupted = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER interrupt_page BEFORE INSERT ON derived_lexical_postings
+                          BEGIN SELECT RAISE(ABORT, 'page interrupted'); END;",
+        )
+        .unwrap();
+        let store = open();
+        db.execute_batch("DROP TRIGGER interrupt_page;").unwrap();
+        store
+    };
+    let store = interrupted();
     assert_eq!(health(), ("stale", None));
     let before = store.content_fingerprint();
     // Incomplete postings must not hide a match in the last page.
     assert_eq!(hits(&store, "key_149").len(), 150);
     drop(store);
     assert_eq!(health(), ("rebuilding", Some(64)));
-    let store = open();
+    let store = interrupted();
     store.put(&version("row000", "replacement", 2)).unwrap();
     assert_eq!(hits(&store, "replacement").len(), 150);
     drop(store);
     assert_eq!(health(), ("rebuilding", Some(128)));
-    let store = open();
+    let store = interrupted();
     assert_eq!(hits(&store, "key_149").len(), 150);
     drop(store);
     let store = open();

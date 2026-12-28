@@ -37,7 +37,7 @@ pub(crate) fn current(conn: &Connection) -> StorageResult<bool> {
     )?)
 }
 
-/// Opening never tokenizes existing content. If the projection was dropped,
+/// Initialize the schema. If the projection was dropped,
 /// discard its checkpoint too: no prefix of the new table has been verified.
 pub(crate) fn ensure(conn: &mut Connection) -> StorageResult<()> {
     let present = |conn: &Connection| -> StorageResult<i64> {
@@ -124,25 +124,43 @@ pub(crate) fn health(conn: &Connection) -> LexicalHealth {
     LexicalHealth { state, scanned }
 }
 
+/// Finish an uncontested rebuild before serving the first query. Each
+/// transaction yields the writer lock between pages. Stop on contention or
+/// a failed page: the reader can still scan and schedule a later page.
+/// Even a page containing just one oversized row advances the cursor, so the
+/// verified row count bounds this loop if other processes keep writing.
+pub(crate) fn catch_up(conn: &mut Connection, records: usize) {
+    for _ in 0..=records {
+        if !matches!(advance_page(conn, 2048), Ok(false)) {
+            break;
+        }
+    }
+}
+
 /// One cooperative page. A deferred transaction cannot promote a superseded
 /// WAL snapshot to a writer: contention leaves the last committed page intact.
-pub(crate) fn advance(conn: &mut Connection) -> StorageResult<()> {
-    const PAGE: i64 = 64;
+pub(crate) fn advance(conn: &mut Connection) -> StorageResult<bool> {
+    advance_page(conn, 64)
+}
+
+fn advance_page(conn: &mut Connection, limit: i64) -> StorageResult<bool> {
     const PAGE_BYTES: usize = 512 * 1024;
     let tx = conn.transaction()?;
     if current(&tx)? {
-        return Ok(());
+        return Ok(true);
     }
     let (mut cursor, mut scanned) = checkpoint(&tx)?.unwrap_or_default();
     let mut bytes = 0;
     let mut done = true;
+    let start = cursor.clone();
+    let mut page = Vec::new();
     {
         let mut select =
             tx.prepare("SELECT id,content,status FROM records WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-        let mut rows = select.query(params![cursor, PAGE + 1])?;
+        let mut rows = select.query(params![cursor, limit + 1])?;
         let mut count = 0;
         while let Some(row) = rows.next()? {
-            if count == PAGE || bytes >= PAGE_BYTES {
+            if count == limit || bytes >= PAGE_BYTES {
                 done = false;
                 break;
             }
@@ -153,13 +171,28 @@ pub(crate) fn advance(conn: &mut Connection) -> StorageResult<()> {
                 break;
             }
             cursor = row.get(0)?;
-            clear(&tx, &cursor)?;
             if row.get::<_, String>(2)? != MemoryStatus::Purged.as_str() {
-                insert(&tx, &cursor, &content)?;
+                page.push((cursor.clone(), terms(&content)));
             }
             bytes += content.len();
             count += 1;
             scanned = scanned.saturating_add(1);
+        }
+    }
+    // Tokenize before acquiring the writer lock. Delete only the range
+    // this transaction is replacing; rows outside it belong to other pages.
+    tx.execute(
+        "DELETE FROM derived_lexical_postings WHERE record_id > ?1 AND record_id <= ?2",
+        params![start, cursor],
+    )?;
+    {
+        let mut statement = tx.prepare_cached(
+            "INSERT INTO derived_lexical_postings(term,record_id) VALUES (?1,?2)",
+        )?;
+        for (id, keys) in page {
+            for key in keys {
+                statement.execute(params![key, id])?;
+            }
         }
     }
     if done {
@@ -174,7 +207,8 @@ pub(crate) fn advance(conn: &mut Connection) -> StorageResult<()> {
             params![generation(), cursor, scanned],
         )?;
     }
-    Ok(tx.commit()?)
+    tx.commit()?;
+    Ok(done)
 }
 
 fn clear(tx: &Transaction<'_>, id: &str) -> StorageResult<()> {
