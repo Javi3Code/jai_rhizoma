@@ -54,6 +54,31 @@ impl AppState {
         self.search_with(query, top_k, None, None)
     }
 
+    /// Opt in to semantic expansion. Authorize the snapshot and apply the
+    /// requested CLI scope before any document reaches the embedder or reranker.
+    pub fn search_expanded(
+        &self,
+        query: &str,
+        top_k: usize,
+        scope: Option<&Scope>,
+    ) -> Result<SearchResult, ServerError> {
+        let retriever = self.retriever();
+        if !retriever.capabilities.embedded() {
+            return self.search(query, top_k);
+        }
+        let request = self.search_request(query, top_k, true)?;
+        let rows = self
+            .store()
+            .list_authorized(self.local_agent(), &RecordQuery::default())?;
+        let pool = rhizoma_retrieval::RecordSet::new(
+            rows.iter()
+                .filter(|row| is_active_record(row) && scope.is_none_or(|s| s == &row.scope))
+                .map(candidate_from_record)
+                .collect(),
+        );
+        Ok(retriever.search_expanded(&request, &pool))
+    }
+
     /// Runs the adaptive retrieval engine over an optional caller-supplied
     /// candidate pool (`keyword_results`) and an optional candidate scope
     /// filter. An absent or empty pool and an absent or empty filter keep the
@@ -87,14 +112,12 @@ impl AppState {
         self.search_inner(query, top_k, None, None, false)
     }
 
-    fn search_inner(
+    fn search_request(
         &self,
         query: &str,
         top_k: usize,
-        pool: Option<&[CandidateRow]>,
-        scope: Option<&ScopeFilter>,
         record: bool,
-    ) -> Result<SearchResult, ServerError> {
+    ) -> Result<SearchRequest, ServerError> {
         if query.trim().is_empty() {
             return Err(ServerError::BadRequest("missing query".to_string()));
         }
@@ -109,6 +132,18 @@ impl AppState {
                 request = request.with_usage(usage);
             }
         }
+        Ok(request)
+    }
+
+    fn search_inner(
+        &self,
+        query: &str,
+        top_k: usize,
+        pool: Option<&[CandidateRow]>,
+        scope: Option<&ScopeFilter>,
+        record: bool,
+    ) -> Result<SearchResult, ServerError> {
+        let request = self.search_request(query, top_k, record)?;
         let pool = pool.filter(|rows| !rows.is_empty());
         if pool.is_none() && scope.is_none() {
             return Ok(self.retriever().search(&request));

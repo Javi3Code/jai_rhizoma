@@ -189,7 +189,7 @@ const SEARCH_OPTS: &[OptSpec] = &[
     ),
     flag(
         "expand",
-        "enable the opt-in semantic candidate expansion for this invocation only; with no semantic provider configured the output is byte-identical (documented honest no-op)",
+        "allow semantic plans to search beyond keyword matches (also in --batch); authorized scope only, up to 256 documents / 512 KiB, lexical fallback above budget; no-op without a semantic provider",
     ),
     flag(
         "batch",

@@ -48,7 +48,8 @@ use rhizoma_ai::{
 };
 use rhizoma_domain::{CapabilityState, MemoryId, MemoryStatus, ProcessEnv, RhizomaSettings};
 use rhizoma_retrieval::{
-    Capabilities, EmbedRole, Embedder, Reranker, RetrievalError, RetrievalResult, VectorSource,
+    Candidate, Capabilities, EmbedRole, Embedder, Reranker, RetrievalError, RetrievalResult,
+    VectorSource,
 };
 use rhizoma_storage::Store;
 use rhizoma_vector::{CacheEntry, CacheOp, EmbeddingCache, VectorEntry, append_journal};
@@ -990,13 +991,40 @@ impl PersistentEmbeddingSource {
 
 impl VectorSource for PersistentEmbeddingSource {
     fn vectors(&self, ids: &[MemoryId]) -> RetrievalResult<Vec<VectorEntry>> {
+        self.load_vectors(ids, None)
+    }
+
+    fn snapshot_vectors(&self, rows: &[&Candidate]) -> RetrievalResult<Vec<VectorEntry>> {
+        let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+        self.load_vectors(&ids, Some(rows))
+    }
+}
+
+impl PersistentEmbeddingSource {
+    fn load_vectors(
+        &self,
+        ids: &[MemoryId],
+        snapshot: Option<&[&Candidate]>,
+    ) -> RetrievalResult<Vec<VectorEntry>> {
         let mut rows: Vec<(MemoryId, String, i64)> = Vec::with_capacity(ids.len());
         let mut stale_ids: Vec<MemoryId> = Vec::new();
-        for id in ids {
+        for (index, id) in ids.iter().enumerate() {
             let record = self
                 .store
                 .get(id, None)
                 .map_err(|error| RetrievalError::SourceFailed(error.to_string()))?;
+            if let Some(snapshot) = snapshot {
+                let expected = snapshot[index];
+                if !record.as_ref().is_some_and(|row| {
+                    row.status != MemoryStatus::Purged
+                        && row.content == expected.content
+                        && Some(row.updated_at) == expected.updated_at
+                }) {
+                    return Err(RetrievalError::SourceFailed(
+                        "authorized snapshot changed".into(),
+                    ));
+                }
+            }
             match record {
                 Some(record)
                     if record.status != MemoryStatus::Purged

@@ -855,8 +855,14 @@ fn search_document(
     top_k: usize,
     scope: Option<&Scope>,
     validity_at_ms: Option<i64>,
+    expand: bool,
 ) -> Result<Value, CliError> {
-    let result = state.search(query, top_k).map_err(runtime)?;
+    let result = if expand {
+        state.search_expanded(query, top_k, scope)
+    } else {
+        state.search(query, top_k)
+    }
+    .map_err(runtime)?;
     let mut value = serde_json::to_value(&result).map_err(runtime)?;
     if let Some(scope) = scope {
         let Some(hits) = value.get("results").and_then(Value::as_array).cloned() else {
@@ -992,7 +998,14 @@ fn cmd_search(invocation: &Invocation) -> Result<Outcome, CliError> {
         invocation.bounded_int("validity-at-ms", MIN_TIMESTAMP_MILLIS, MAX_TIMESTAMP_MILLIS)?;
     let store = require_store(invocation, "search")?;
     let state = require_existing_store(&store.path)?;
-    let document = search_document(&state, &query, top_k, scope.as_ref(), validity_at_ms)?;
+    let document = search_document(
+        &state,
+        &query,
+        top_k,
+        scope.as_ref(),
+        validity_at_ms,
+        invocation.flag("expand"),
+    )?;
     Ok(Outcome::Json(document))
 }
 
@@ -1036,6 +1049,7 @@ fn cmd_search_batch(invocation: &Invocation) -> Result<Outcome, CliError> {
             line,
             default_top_k,
             default_scope.as_ref(),
+            invocation.flag("expand"),
         ));
     }
     Ok(Outcome::JsonLines(lines))
@@ -1047,6 +1061,7 @@ fn batch_line(
     line: &str,
     default_top_k: usize,
     default_scope: Option<&Scope>,
+    expand: bool,
 ) -> Value {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
@@ -1088,7 +1103,7 @@ fn batch_line(
         },
     };
     let scope = scope_value.as_ref().or(default_scope);
-    match search_document(state, query, top_k, scope, None) {
+    match search_document(state, query, top_k, scope, None, expand) {
         Ok(document) => json!({"query": query, "result": document}),
         Err(error) => json!({"line": lineno, "error": redact_env_secrets(error.message())}),
     }

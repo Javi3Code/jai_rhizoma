@@ -148,7 +148,26 @@ impl Retriever<'_> {
     /// caller-supplied instant and scopes); every ledger refusal is swallowed
     /// and never fails the search.
     pub fn search(&self, request: &SearchRequest) -> SearchResult {
-        let result = self.run(request);
+        self.search_inner(request, None)
+    }
+
+    /// Search only a caller-authorized snapshot. Semantic plans can admit
+    /// matches without lexical overlap. The embedder receives the snapshot
+    /// texts, never a new lookup by ID. The caller must authorize that use.
+    pub fn search_expanded(
+        &self,
+        request: &SearchRequest,
+        snapshot: &crate::RecordSet,
+    ) -> SearchResult {
+        self.search_inner(request, Some(snapshot))
+    }
+
+    fn search_inner(
+        &self,
+        request: &SearchRequest,
+        snapshot: Option<&crate::RecordSet>,
+    ) -> SearchResult {
+        let result = self.run(request, snapshot);
         if let Some(usage) = request.usage.as_ref() {
             let outcome = if result.abstained {
                 RecordOutcome::Abstain
@@ -206,7 +225,7 @@ impl Retriever<'_> {
     /// The pipeline itself, unchanged: analyse, plan, run strategies, fuse,
     /// dedup, tier, select, explain. [`search`](Self::search) wraps it with
     /// the optional usage emission.
-    fn run(&self, request: &SearchRequest) -> SearchResult {
+    fn run(&self, request: &SearchRequest, snapshot: Option<&crate::RecordSet>) -> SearchResult {
         let start_ms = self.clock.now().millis();
         let mut degraded: Vec<DegradedReason> = Vec::new();
         let mut stages: Vec<StageTrace> = Vec::new();
@@ -247,7 +266,11 @@ impl Retriever<'_> {
             pool_width: plan.pool_width,
             kinds,
         };
-        let candidates = match self.records.candidates(&candidate_request) {
+        let source: &dyn RecordProvider = match snapshot {
+            Some(set) => set,
+            None => self.records,
+        };
+        let mut candidates = match source.candidates(&candidate_request) {
             Ok(candidates) => candidates,
             Err(_) => {
                 push_reason(&mut degraded, DegradedReason::MemoryUnavailable);
@@ -266,8 +289,33 @@ impl Retriever<'_> {
                 );
             }
         };
-        let count = candidates.len();
         let mut now = self.clock.now().millis();
+        let mut expanded_scores = None;
+        if let Some(set) = snapshot.filter(|_| plan.needs_semantics()) {
+            let lexical_count = candidates.len();
+            stages.push(StageTrace::ran(
+                "lexical_pool",
+                duration(now, mark),
+                0,
+                lexical_count,
+            ));
+            mark = now;
+            let scores = set.expand(
+                &candidate_request,
+                self.embedder,
+                self.vectors,
+                &mut candidates,
+            );
+            if let Err(reason) = scores.as_ref() {
+                push_reason(&mut degraded, *reason);
+            }
+            expanded_scores = Some(scores);
+            now = self.clock.now().millis();
+            plan.pool_width = plan.pool_width.max(candidates.len());
+            plan.plan_reason
+                .push_str("; authorized semantic expansion requested");
+        }
+        let count = candidates.len();
         stages.push(StageTrace::ran("candidates", duration(now, mark), 0, count));
         mark = now;
         if candidates.is_empty() {
@@ -319,7 +367,14 @@ impl Retriever<'_> {
 
         // --- lexical gate (abstention) -----------------------------------
         let gate_opens = should_use_semantics(&keyword, DEFAULT_MIN_MARGIN, DEFAULT_MIN_TOP_SCORE);
-        let abstained = gate_opens;
+        let abstained = gate_opens
+            && !expanded_scores.as_ref().is_some_and(|scores| {
+                scores.as_ref().is_ok_and(|values| {
+                    values
+                        .iter()
+                        .any(|score| *score >= crate::expansion::MIN_COSINE)
+                })
+            });
         let abstain_reason = if abstained {
             Some(AbstainReason::LowLexicalSignal)
         } else {
@@ -332,7 +387,7 @@ impl Retriever<'_> {
         let mut semantic_ran = false;
         let mut semantic_note: Option<String> = None;
         if plan.needs_semantics() {
-            match self.semantic_scores(request, &candidates) {
+            match expanded_scores.unwrap_or_else(|| self.semantic_scores(request, &candidates)) {
                 Ok(scores) => {
                     semantic = scores;
                     semantic_ran = true;
@@ -363,7 +418,10 @@ impl Retriever<'_> {
         let mut rerank_note: Option<String> = None;
         let mut graph_note: Option<String> = None;
         let mut graph_stage_ran = false;
-        if plan.has_graph() {
+        if snapshot.is_some() && plan.needs_semantics() && !semantic_ran {
+            graph_note = Some("expansion degraded to keyword only".into());
+            rerank_note = Some("expansion degraded to keyword only".into());
+        } else if plan.has_graph() {
             match self.graph_scores(request, &candidates, &features) {
                 Ok(scores) => {
                     graph_signal = scores;

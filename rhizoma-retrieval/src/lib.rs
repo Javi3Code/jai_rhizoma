@@ -40,6 +40,7 @@ pub mod dedup;
 pub mod engine;
 pub mod error;
 pub mod evaluation;
+mod expansion;
 pub mod explain;
 pub mod fusion;
 pub mod plan;

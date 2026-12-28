@@ -45,6 +45,13 @@ These examples use the current source tree, not the 2.5.0 binaries.
   `matching`, `changed`, `not_imported` or `unknown`. A pending WAL needs explicit
   fallback evidence (`--import-report report.json`) or returns `unknown`. Matching
   fingerprints do not verify individual records.
+- **Different wording?** With an embedding provider configured, try
+  `rhiz search --query "fix my car" --expand`. Semantic plans also consider
+  memories with no words in common (minimum cosine similarity 0.60).
+  This can send the local agent's entire
+  readable, in-scope candidate set to the configured embedder on a cold search.
+  Use `--scope` to narrow it. Above 256 eligible documents or 512 KiB of text,
+  expansion falls back to keyword matches. Without a provider the flag is a no-op.
 - **Is the decision current?** `--validity-at-ms` annotates visible versions at an
   explicit epoch millisecond without changing rank. It does not reconstruct past
   versions and cannot be combined with `--batch`.

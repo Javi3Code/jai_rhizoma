@@ -802,3 +802,43 @@ fn the_bm25_override_scores_with_the_audited_bm25_formula() {
         assert!(close(hit.hybrid_score, hit.keyword_score));
     }
 }
+
+#[test]
+fn expanded_search_never_truncates_an_oversized_snapshot_or_sends_it_to_rerank() {
+    let records = pool();
+    let engine = Retriever {
+        selector: &RulePlanSelector::new(),
+        records: &records,
+        embedder: Some(&BagEmbedder::working()),
+        reranker: Some(&OrderReranker::descending()),
+        vectors: Some(&vectors()),
+        graph: None,
+        capabilities: Capabilities::full(),
+        clock: &SteppingClock::new(1_000, 5),
+    };
+    for (count, bytes) in [(256, 1), (1, 512 * 1024)] {
+        let mut rows: Vec<_> = (0..count)
+            .map(|i| {
+                candidate(
+                    &format!("other-{i}"),
+                    &"x".repeat(bytes),
+                    MemoryKind::Semantic,
+                )
+            })
+            .collect();
+        rows.push(candidate("last", "car engine", MemoryKind::Semantic));
+        let result =
+            engine.search_expanded(&SearchRequest::new("fix my car"), &RecordSet::new(rows));
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].id, id("last"));
+        assert_eq!(
+            result.degraded_reason,
+            Some(rhizoma_domain::DegradedReason::LlmBudgetExhausted)
+        );
+        for stage in &result.plan_trace.stages {
+            if matches!(stage.stage.as_str(), "semantic" | "rerank") {
+                assert!(!stage.ran, "{} ran above budget", stage.stage);
+            }
+        }
+    }
+}

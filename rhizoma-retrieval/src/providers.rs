@@ -128,6 +128,15 @@ pub trait Reranker: Send + Sync {
 pub trait VectorSource: Send + Sync {
     /// Returns the vectors for `ids`; ids without a vector are simply absent.
     fn vectors(&self, ids: &[MemoryId]) -> RetrievalResult<Vec<VectorEntry>>;
+
+    /// Opt-in expansion over exact authorized texts. Never resolve a newer
+    /// document by ID alone: the replacement may no longer be visible.
+    /// Unsupported sources must fall back to lexical results.
+    fn snapshot_vectors(&self, _rows: &[&Candidate]) -> RetrievalResult<Vec<VectorEntry>> {
+        Err(crate::RetrievalError::VectorFailed(
+            "source does not support snapshot vectors".into(),
+        ))
+    }
 }
 
 /// What the engine asks the graph provider for.
@@ -165,7 +174,7 @@ pub trait GraphProvider: Send + Sync {
 /// descending, then record id ascending). No clock, no randomness, no I/O.
 #[derive(Debug, Clone, Default)]
 pub struct RecordSet {
-    records: Vec<Candidate>,
+    pub(crate) records: Vec<Candidate>,
 }
 
 impl RecordSet {
