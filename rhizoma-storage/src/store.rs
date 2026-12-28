@@ -2630,6 +2630,190 @@ fn bump_write_counter(tx: &rusqlite::Transaction<'_>) -> StorageResult<()> {
     Ok(())
 }
 
+struct HistoryEntry {
+    record_id: String,
+    version_no: i64,
+    recorded_at_ms: i64,
+    superseded_at_ms: Option<i64>,
+    snapshot: String,
+    history_fingerprint: Result<i64, rusqlite::types::Type>,
+    decoded: bool,
+}
+
+/// Merge by primary key within a disjoint range. This phase only touches
+/// owned row data: the SQLite connection stays on the calling thread.
+fn verify_current_rows(
+    rows: &[RecordRow],
+    history_rows: &mut [HistoryEntry],
+) -> StorageResult<Vec<IntegrityProblem>> {
+    let mut problems = Vec::new();
+    let mut next = 0;
+    for row in rows {
+        let record = match row.to_record() {
+            Ok(record) => record,
+            Err(StorageError::Integrity(detail)) => {
+                problems.push(IntegrityProblem {
+                    record_id: Some(row.id.clone()),
+                    kind: IntegrityProblemKind::CorruptRow,
+                    detail: format!("record {} is corrupt: {detail}", row.id),
+                });
+                continue;
+            }
+            Err(other) => return Err(other),
+        };
+        if let Err(error) = record.validate() {
+            problems.push(IntegrityProblem {
+                record_id: Some(row.id.clone()),
+                kind: IntegrityProblemKind::InvalidRecord,
+                detail: format!("record {} violates its invariants: {error}", row.id),
+            });
+        }
+        let expected_fingerprint = match codec::record_fingerprint(&record) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                problems.push(IntegrityProblem {
+                    record_id: Some(row.id.clone()),
+                    kind: IntegrityProblemKind::CorruptRow,
+                    detail: format!("record {} cannot be fingerprinted: {error}", row.id),
+                });
+                continue;
+            }
+        };
+        if expected_fingerprint != row.content_fingerprint {
+            problems.push(IntegrityProblem {
+                record_id: Some(row.id.clone()),
+                kind: IntegrityProblemKind::FingerprintMismatch,
+                detail: format!(
+                    "record {} content fingerprint {} does not match the persisted \
+                     content fingerprint {}",
+                    row.id, expected_fingerprint, row.content_fingerprint
+                ),
+            });
+        }
+
+        while history_rows.get(next).is_some_and(|entry| {
+            (entry.record_id.as_str(), entry.version_no) < (row.id.as_str(), row.version)
+        }) {
+            next += 1;
+        }
+        let history = history_rows
+            .get_mut(next)
+            .filter(|entry| entry.record_id == row.id && entry.version_no == row.version);
+        match history {
+            None => problems.push(IntegrityProblem {
+                record_id: Some(row.id.clone()),
+                kind: IntegrityProblemKind::MissingHistory,
+                detail: format!(
+                    "record {} version {} is missing history row",
+                    row.id, row.version
+                ),
+            }),
+            Some(entry) => {
+                // There is at most one current record per primary key.
+                // Preserve the public error from the old two-column lookup
+                // (snapshot, content_fingerprint), not this scan's column 5.
+                let history_fingerprint = entry.history_fingerprint.map_err(|kind| {
+                    rusqlite::Error::InvalidColumnType(1, "content_fingerprint".into(), kind)
+                })?;
+                match codec::record_from_snapshot(&entry.snapshot) {
+                    Err(StorageError::Integrity(detail)) => problems.push(IntegrityProblem {
+                        record_id: Some(row.id.clone()),
+                        kind: IntegrityProblemKind::CorruptRow,
+                        detail: format!("record {} history snapshot is corrupt: {detail}", row.id),
+                    }),
+                    Err(other) => return Err(other),
+                    Ok(history_record) => {
+                        // The chain check must still report malformed snapshots separately.
+                        // Only a successful decode of this exact row can be reused.
+                        entry.decoded = true;
+                        if history_record != record {
+                            problems.push(IntegrityProblem {
+                                record_id: Some(row.id.clone()),
+                                kind: IntegrityProblemKind::HistoryMismatch,
+                                detail: format!(
+                                    "record {} current row differs from its version {} snapshot",
+                                    row.id, row.version
+                                ),
+                            });
+                        }
+                        if history_fingerprint != row.content_fingerprint {
+                            problems.push(IntegrityProblem {
+                                record_id: Some(row.id.clone()),
+                                kind: IntegrityProblemKind::FingerprintMismatch,
+                                detail: format!(
+                                    "record {} history fingerprint {} differs from the current \
+                                 fingerprint {}",
+                                    row.id, history_fingerprint, row.content_fingerprint
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(problems)
+}
+
+/// Split on record IDs, never through an individual version chain. Join in
+/// input order so the first reported problem is independent of scheduling.
+fn check_current(
+    rows: &[RecordRow],
+    history: &mut [HistoryEntry],
+    problems: &mut Vec<IntegrityProblem>,
+) -> StorageResult<()> {
+    const MIN_ROWS: usize = 1024;
+    let workers = if rows.len() < 2 * MIN_ROWS {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(4)
+            .min(rows.len() / MIN_ROWS)
+    };
+    if workers == 1 {
+        problems.extend(verify_current_rows(rows, history)?);
+        return Ok(());
+    }
+    // Each partition is owned by one computation. The mutex only lets
+    // the caller take over a slice if the OS cannot create its helper.
+    let mut parts = Vec::new();
+    let mut rest = history;
+    for chunk in rows.chunks(rows.len().div_ceil(workers)) {
+        let last = &chunk[chunk.len() - 1].id;
+        let split = rest.partition_point(|entry| entry.record_id <= *last);
+        let (part, remaining) = rest.split_at_mut(split);
+        rest = remaining;
+        parts.push((chunk, Mutex::new(part)));
+    }
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for (chunk, part) in &parts[1..] {
+            let job = std::thread::Builder::new().spawn_scoped(scope, move || {
+                verify_current_rows(chunk, &mut part.lock().unwrap_or_else(|e| e.into_inner()))
+            });
+            jobs.push(job);
+        }
+        let (first, part) = &parts[0];
+        problems.extend(verify_current_rows(
+            first,
+            &mut part.lock().unwrap_or_else(|e| e.into_inner()),
+        )?);
+        for (job, (chunk, part)) in jobs.into_iter().zip(&parts[1..]) {
+            let result = match job {
+                Ok(job) => job
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(_) => {
+                    verify_current_rows(chunk, &mut part.lock().unwrap_or_else(|e| e.into_inner()))
+                }
+            };
+            problems.extend(result?);
+        }
+        Ok(())
+    })
+}
+
 fn verify_connection(conn: &Connection) -> StorageResult<IntegrityReport> {
     let mut problems: Vec<IntegrityProblem> = Vec::new();
 
@@ -2694,126 +2878,44 @@ fn verify_connection(conn: &Connection) -> StorageResult<IntegrityReport> {
     drop(statement);
     let checked_records = rows.len();
 
-    let mut lookup_history = conn.prepare(
-        "SELECT snapshot, content_fingerprint FROM record_history \
-         WHERE record_id = ?1 AND version_no = ?2",
-    )?;
-    for row in &rows {
-        let record = match row.to_record() {
-            Ok(record) => record,
-            Err(StorageError::Integrity(detail)) => {
-                problems.push(IntegrityProblem {
-                    record_id: Some(row.id.clone()),
-                    kind: IntegrityProblemKind::CorruptRow,
-                    detail: format!("record {} is corrupt: {detail}", row.id),
-                });
-                continue;
-            }
-            Err(other) => return Err(other),
-        };
-        if let Err(error) = record.validate() {
-            problems.push(IntegrityProblem {
-                record_id: Some(row.id.clone()),
-                kind: IntegrityProblemKind::InvalidRecord,
-                detail: format!("record {} violates its invariants: {error}", row.id),
-            });
-        }
-        let expected_fingerprint = match codec::record_fingerprint(&record) {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => {
-                problems.push(IntegrityProblem {
-                    record_id: Some(row.id.clone()),
-                    kind: IntegrityProblemKind::CorruptRow,
-                    detail: format!("record {} cannot be fingerprinted: {error}", row.id),
-                });
-                continue;
-            }
-        };
-        if expected_fingerprint != row.content_fingerprint {
-            problems.push(IntegrityProblem {
-                record_id: Some(row.id.clone()),
-                kind: IntegrityProblemKind::FingerprintMismatch,
-                detail: format!(
-                    "record {} content fingerprint {} does not match the persisted \
-                     content fingerprint {}",
-                    row.id, expected_fingerprint, row.content_fingerprint
-                ),
-            });
-        }
-
-        let history: Option<(String, i64)> = lookup_history
-            .query_row(params![row.id, row.version], |history_row| {
-                Ok((history_row.get(0)?, history_row.get(1)?))
-            })
-            .optional()?;
-        match history {
-            None => problems.push(IntegrityProblem {
-                record_id: Some(row.id.clone()),
-                kind: IntegrityProblemKind::MissingHistory,
-                detail: format!(
-                    "record {} version {} is missing history row",
-                    row.id, row.version
-                ),
-            }),
-            Some((snapshot, history_fingerprint)) => match codec::record_from_snapshot(&snapshot) {
-                Err(StorageError::Integrity(detail)) => problems.push(IntegrityProblem {
-                    record_id: Some(row.id.clone()),
-                    kind: IntegrityProblemKind::CorruptRow,
-                    detail: format!("record {} history snapshot is corrupt: {detail}", row.id),
-                }),
-                Err(other) => return Err(other),
-                Ok(history_record) => {
-                    if history_record != record {
-                        problems.push(IntegrityProblem {
-                            record_id: Some(row.id.clone()),
-                            kind: IntegrityProblemKind::HistoryMismatch,
-                            detail: format!(
-                                "record {} current row differs from its version {} snapshot",
-                                row.id, row.version
-                            ),
-                        });
-                    }
-                    if history_fingerprint != row.content_fingerprint {
-                        problems.push(IntegrityProblem {
-                            record_id: Some(row.id.clone()),
-                            kind: IntegrityProblemKind::FingerprintMismatch,
-                            detail: format!(
-                                "record {} history fingerprint {} differs from the current \
-                                 fingerprint {}",
-                                row.id, history_fingerprint, row.content_fingerprint
-                            ),
-                        });
-                    }
-                }
-            },
-        }
-    }
-
-    drop(lookup_history);
-
-    // History chain: contiguous versions, strictly increasing record times,
-    // decodable snapshots, at most one open version per record.
     let mut statement = conn.prepare(
-        "SELECT record_id, version_no, recorded_at_ms, superseded_at_ms, snapshot \
+        "SELECT record_id, version_no, recorded_at_ms, superseded_at_ms, snapshot, content_fingerprint \
          FROM record_history ORDER BY record_id ASC, version_no ASC",
     )?;
-    let history_rows = statement
+    let mut history_rows = statement
         .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, String>(4)?,
-            ))
+            Ok(HistoryEntry {
+                record_id: row.get(0)?,
+                version_no: row.get(1)?,
+                recorded_at_ms: row.get(2)?,
+                superseded_at_ms: row.get(3)?,
+                snapshot: row.get(4)?,
+                // Only current rows historically checked this field.
+                history_fingerprint: match row.get(5) {
+                    Ok(value) => Ok(value),
+                    Err(rusqlite::Error::InvalidColumnType(_, _, kind)) => Err(kind),
+                    Err(other) => return Err(other),
+                },
+                decoded: false,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     let checked_history_rows = history_rows.len();
+    check_current(&rows, &mut history_rows, &mut problems)?;
 
     let mut open_versions: BTreeMap<String, usize> = BTreeMap::new();
     let mut previous: Option<(String, i64, i64)> = None;
-    for (record_id, version_no, recorded_at_ms, superseded_at_ms, snapshot) in &history_rows {
+    for HistoryEntry {
+        record_id,
+        version_no,
+        recorded_at_ms,
+        superseded_at_ms,
+        snapshot,
+        decoded,
+        ..
+    } in &history_rows
+    {
         let expected_version = match &previous {
             Some((previous_id, previous_version, previous_recorded_at))
                 if previous_id == record_id =>
@@ -2856,14 +2958,16 @@ fn verify_connection(conn: &Connection) -> StorageResult<IntegrityReport> {
         } else {
             *open_versions.entry(record_id.clone()).or_insert(0) += 1;
         }
-        if let Err(StorageError::Integrity(detail)) = codec::record_from_snapshot(snapshot) {
-            problems.push(IntegrityProblem {
-                record_id: Some(record_id.clone()),
-                kind: IntegrityProblemKind::CorruptRow,
-                detail: format!(
-                    "record {record_id} version {version_no} snapshot is corrupt: {detail}"
-                ),
-            });
+        if !decoded {
+            if let Err(StorageError::Integrity(detail)) = codec::record_from_snapshot(snapshot) {
+                problems.push(IntegrityProblem {
+                    record_id: Some(record_id.clone()),
+                    kind: IntegrityProblemKind::CorruptRow,
+                    detail: format!(
+                        "record {record_id} version {version_no} snapshot is corrupt: {detail}"
+                    ),
+                });
+            }
         }
         previous = Some((record_id.clone(), *version_no, *recorded_at_ms));
     }

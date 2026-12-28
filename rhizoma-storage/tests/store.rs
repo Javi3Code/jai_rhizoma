@@ -492,6 +492,67 @@ fn content_tampering_is_detected_by_the_record_fingerprint() {
 }
 
 #[test]
+fn verification_preserves_current_and_historical_corruption_order() {
+    let (_dir, store, path) = open_fixture();
+    // Exercise both sides of the 1,024/1,025 split with two version
+    // chains and a missing current version. SQLite binary ordering puts
+    // the 1,023 "a0..." rows before "a1" and "b0..." after "b".
+    let mut rows: Vec<_> = (0..1023)
+        .map(|n| record(&format!("a0{n}"), "left", 1))
+        .chain((0..1022).map(|n| record(&format!("b0{n}"), "right", 1)))
+        .collect();
+    rows.extend([
+        record("a1", "initial", 1),
+        record("b", "second", 1),
+        record("c", "third", 1),
+    ]);
+    store.put_batch(&rows).unwrap();
+    store.put(&version("a1", "updated", 2)).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "UPDATE record_history SET snapshot = '{' WHERE record_id IN ('a1','c');
+         DELETE FROM record_history WHERE record_id = 'b';",
+    )
+    .unwrap();
+    let report = store.verify().unwrap();
+    use IntegrityProblemKind::{CorruptRow, MissingHistory};
+    assert_eq!(
+        (
+            report.checked_records,
+            report.checked_history_rows,
+            report.write_counter
+        ),
+        (2048, 2048, 2049)
+    );
+    let observed: Vec<_> = report
+        .problems
+        .iter()
+        .map(|p| (p.record_id.as_deref().unwrap(), &p.kind))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("a1", &CorruptRow),
+            ("b", &MissingHistory),
+            ("c", &CorruptRow),
+            ("a1", &CorruptRow),
+            ("a1", &CorruptRow),
+            ("c", &CorruptRow)
+        ]
+    );
+    assert!(report.problems[3].detail.contains("version 1"));
+    assert!(report.problems[4].detail.contains("version 2"));
+
+    // Historical fingerprints were not read by the current-version check.
+    db.execute_batch("UPDATE record_history SET content_fingerprint = 'invalid' WHERE record_id = 'a1' AND version_no = 1;").unwrap();
+    assert_eq!(store.verify().unwrap().problems.len(), observed.len());
+    db.execute_batch("UPDATE record_history SET content_fingerprint = 'invalid' WHERE record_id = 'a1' AND version_no = 2;").unwrap();
+    assert!(
+        matches!(store.verify(), Err(StorageError::Sqlite(rusqlite::Error::InvalidColumnType(1, column, _))) if column == "content_fingerprint")
+    );
+}
+
+#[test]
 fn missing_history_row_is_reported_as_missing_history() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rhizoma.sqlite3");
