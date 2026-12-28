@@ -146,7 +146,13 @@ user settings (`~/.pi/agent/*.json`) or touches skills, Engram or Gaia state. Se
 
 Engram data (`~/.engram/engram.db`) is read-only from the migration pipeline and served through
 the canonical store `~/.local/share/rhizoma2/store.sqlite3` (904-row snapshot, `pending=0`);
-`rhiz migrate-rust` remains available to absorb later Engram drift. Telemetry is local-only by
+`rhiz migrate-rust` remains available to absorb later Engram drift, and `rhiz migrate-rust
+--stage drift` reports read-only whether those sources changed since the recorded import
+(`matching`, `changed`, `not_imported` or `unknown`). Supply `--from export.json` and a closed
+store. An outstanding WAL needs explicit fallback evidence (`--import-report report.json`)
+or the check returns `unknown`. Matching fingerprints do not verify individual records.
+
+Telemetry is local-only by
 architecture: Rust `rhizoma-observability` keeps `export_enabled=false` and `local_only=true`
 (redacted local metrics/traces and doctor diagnostics, no external telemetry exporter or network
 path).

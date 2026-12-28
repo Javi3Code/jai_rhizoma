@@ -524,8 +524,10 @@ impl ReadPool {
 pub struct Store {
     path: PathBuf,
     schema_version: u32,
-    writer: WriterHandle,
+    // Fields drop in declaration order. The writer must close last so SQLite
+    // can checkpoint and retire the WAL when no other handle is using it.
     readers: ReadPool,
+    writer: WriterHandle,
     write_counter: Arc<AtomicU64>,
 }
 
@@ -757,6 +759,32 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(StorageError::from)
         })
+    }
+
+    /// Reads import runs in insertion order from a closed, stable snapshot.
+    /// Even a read-only SQLite connection may write to an existing WAL index.
+    /// Refuse sidecars rather than touching them or ignoring uncheckpointed data.
+    pub fn read_import_runs_read_only(path: &Path) -> StorageResult<Vec<ImportRunRow>> {
+        if !path.is_file() {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("store file does not exist: {}", path.display()),
+            )));
+        }
+        let path = path.canonicalize()?;
+        let journal = sidecar_path(&path, "-journal").try_exists()?;
+        let wal = sidecar_path(&path, "-wal").try_exists()?;
+        let shm = sidecar_path(&path, "-shm").try_exists()?;
+        let reason = match (journal, wal, shm) {
+            (true, _, _) => "active rollback journal",
+            (_, true, false) => "WAL without its -shm index",
+            (_, true, true) => "WAL and shared-memory index",
+            (_, false, true) => "shared-memory index without a WAL",
+            _ => return query_import_runs(&open_immutable(&path)?),
+        };
+        Err(StorageError::InvalidInput(format!(
+            "the store carries a {reason}; drift requires a closed snapshot"
+        )))
     }
 
     /// Lists records matching the query, applying the scope read check and the
@@ -2283,6 +2311,11 @@ fn open_read_only(path: &Path, busy_timeout_ms: u64) -> StorageResult<Connection
 }
 
 fn read_only_uri(path: &Path) -> String {
+    format!("file:{}?mode=ro", escape_sqlite_uri_path(path))
+}
+
+/// Escapes a filesystem path for use in a SQLite URI filename.
+fn escape_sqlite_uri_path(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let mut escaped = String::with_capacity(raw.len() + 16);
     for character in raw.chars() {
@@ -2293,7 +2326,43 @@ fn read_only_uri(path: &Path) -> String {
             other => escaped.push(other),
         }
     }
-    format!("file:{escaped}?mode=ro")
+    escaped
+}
+
+/// The drift-only immutable URI: `immutable=1` tells SQLite the file is a
+/// stable snapshot that never changes, so it reads the main database directly
+/// and never creates `-wal`/`-shm` sidecars or takes any lock.
+fn immutable_uri(path: &Path) -> String {
+    format!("file:{}?immutable=1", escape_sqlite_uri_path(path))
+}
+
+/// Opens a cleanly closed store snapshot read-only and immutable (no sidecar
+/// creation, no locks). Used only by [`Store::read_import_runs_read_only`].
+fn open_immutable(path: &Path) -> StorageResult<Connection> {
+    let conn = Connection::open_with_flags(
+        immutable_uri(path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_millis(
+        StoreConfig::default().busy_timeout_ms,
+    ))?;
+    conn.execute_batch("PRAGMA query_only = ON;")?;
+    Ok(conn)
+}
+
+/// Reads every `import_runs` row in insertion order (`rowid`).
+fn query_import_runs(conn: &Connection) -> StorageResult<Vec<ImportRunRow>> {
+    let mut statement = conn.prepare(
+        "SELECT run_id, policy_version, source_fingerprint, batch_size, backup_path, \
+         cursor_json, counts_json, completed, committed_batches, state_json \
+         FROM import_runs ORDER BY rowid ASC",
+    )?;
+    let rows = statement
+        .query_map([], import_run_from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// Applies the `PRAGMA user_version` migration chain; refuses unknown versions

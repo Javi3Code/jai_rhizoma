@@ -1783,13 +1783,14 @@ fn cmd_migrate(invocation: &Invocation) -> Result<Outcome, CliError> {
 
 // --- migrate-rust (FASE 9 T1) -------------------------------------------------------
 
-const MIGRATE_RUST_STAGES: [&str; 7] = [
+const MIGRATE_RUST_STAGES: [&str; 8] = [
     "all",
     "probe",
     "backup",
     "import",
     "verify",
     "report",
+    "drift",
     "restore-rehearsal",
 ];
 
@@ -2124,6 +2125,19 @@ fn cmd_migrate_rust(invocation: &Invocation) -> Result<Outcome, CliError> {
                 MIGRATE_RUST_STAGES.join(", ")
             ))
         })?;
+    // `--import-report` is drift-only evidence: refuse it on any other stage
+    // before the invocation can fall through to the default import/all path.
+    if invocation.value("import-report").is_some() && stage != "drift" {
+        return Err(CliError::usage(
+            "--import-report is only accepted with --stage drift",
+        ));
+    }
+    if invocation
+        .value("import-report")
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        return Err(CliError::usage("--import-report requires a non-blank path"));
+    }
     let store_path = rust_store_path(invocation)?;
     let store_str = store_path.display().to_string();
     let no_backup = invocation.flag("no-backup");
@@ -2252,6 +2266,7 @@ fn cmd_migrate_rust(invocation: &Invocation) -> Result<Outcome, CliError> {
                 "verify": rehearsal["verify"],
             })))
         }
+        "drift" => cmd_migrate_rust_drift(invocation, &store_path, &store_str),
         "import" | "all" => {
             let sources = rust_sources(invocation)?;
             ensure_rust_target_safe(&store_path, &sources)?;
@@ -2376,6 +2391,457 @@ fn cmd_migrate_rust(invocation: &Invocation) -> Result<Outcome, CliError> {
         }
         _ => unreachable!("stage list and match arms stay in sync"),
     }
+}
+
+// --- migrate-rust drift (read-only memory continuity check) --------------------------
+
+/// The stable caveat every drift verdict carries: fingerprint agreement is
+/// byte-level evidence about a source, never proof about stored memories.
+const DRIFT_CAVEAT: &str = "fingerprint agreement shows the source bytes are unchanged since \
+the recorded import; it is not proof that every stored memory is present";
+
+/// True when `value` is a stable 128-bit hex source fingerprint.
+fn is_stable_fingerprint(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// One recorded source slice of the prior import evidence.
+struct RecordedSource {
+    fingerprint: String,
+    rows_total: u64,
+}
+
+/// The prior import evidence a drift verdict is computed from.
+struct DriftEvidence {
+    /// The evidence label reported in the document: `import_runs`,
+    /// `import_report` or `none`.
+    origin: &'static str,
+    run_id: Option<String>,
+    /// Recorded source slices keyed by `(kind, path)`.
+    recorded: BTreeMap<(String, PathBuf), RecordedSource>,
+    /// True when no prior import exists at all (verdict `not_imported`).
+    not_imported: bool,
+    /// `Some` when the evidence cannot support a `matching` verdict; the
+    /// reason is reported verbatim and forces `unknown` unless a source is
+    /// `changed`.
+    reason: Option<String>,
+}
+
+/// The drift stage requires explicit sources: it never discovers local ones,
+/// and a blank `--from` is refused before anything is probed.
+fn drift_sources(invocation: &Invocation) -> Result<Vec<ImportSource>, CliError> {
+    let explicit = invocation.values("from");
+    if explicit.is_empty() {
+        return Err(CliError::usage(
+            "the drift stage requires explicit --from sources: it never discovers \
+             local sources implicitly",
+        ));
+    }
+    if explicit.iter().any(|raw| raw.trim().is_empty()) {
+        return Err(CliError::usage("--from must be a non-empty path"));
+    }
+    rust_sources(invocation)
+}
+
+/// A read-only SQLite probe can still create or rewrite the WAL index.
+fn sqlite_source_probe_is_safe(path: &Path) -> Result<(), String> {
+    let path = path.canonicalize().map_err(|error| error.to_string())?;
+    let sidecar = |suffix: &str| {
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(suffix);
+        PathBuf::from(raw)
+    };
+    if sidecar("-journal").exists() {
+        return Err("carries an active rollback journal".to_string());
+    }
+    let wal = sidecar("-wal").exists();
+    let shm = sidecar("-shm").exists();
+    if wal {
+        if shm {
+            return Err("carries a WAL and shared-memory index".to_string());
+        }
+        return Err("carries a WAL without its -shm index".to_string());
+    }
+    if shm {
+        return Err("carries a shared-memory index without a WAL".to_string());
+    }
+    // No sidecars: safe only when the database is not in WAL mode, otherwise
+    // the read-only probe would recreate `-wal`/`-shm` on the source.
+    let mut header = [0u8; 20];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|error| format!("cannot read the database header: {error}"))?;
+    if header[18] == 2 || header[19] == 2 {
+        return Err(
+            "is a cleanly closed WAL database; the read-only probe would recreate its \
+             -wal/-shm sidecars"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Parses the per-source cursor journal of one recorded import run.
+fn recorded_sources_from_cursor(
+    cursor_json: &str,
+) -> Result<BTreeMap<(String, PathBuf), RecordedSource>, String> {
+    let entries: Vec<Value> = serde_json::from_str(cursor_json)
+        .map_err(|error| format!("invalid cursor journal: {error}"))?;
+    let mut recorded = BTreeMap::new();
+    for entry in entries {
+        let kind = entry["kind"]
+            .as_str()
+            .ok_or("a recorded source carries no kind")?
+            .to_string();
+        let path = PathBuf::from(
+            entry["path"]
+                .as_str()
+                .ok_or("a recorded source carries no path")?,
+        );
+        let fingerprint = entry["fingerprint"]
+            .as_str()
+            .ok_or("a recorded source carries no fingerprint")?;
+        if !is_stable_fingerprint(fingerprint) {
+            return Err(format!(
+                "the recorded fingerprint of {kind} is not a stable 128-bit hex fingerprint"
+            ));
+        }
+        let rows_total = entry["rows_total"]
+            .as_u64()
+            .ok_or("a recorded source carries no rows_total")?;
+        if recorded
+            .insert(
+                (kind.clone(), path.clone()),
+                RecordedSource {
+                    fingerprint: fingerprint.to_string(),
+                    rows_total,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!(
+                "the recorded run carries duplicate evidence for {kind} at {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(recorded)
+}
+
+/// Reads an explicit prior integrity report as drift fallback evidence. A
+/// missing or unreadable file is a runtime refusal; a malformed or
+/// inconsistent report is `unknown` evidence, never a false current verdict.
+fn read_import_report_evidence(path: &Path) -> Result<DriftEvidence, CliError> {
+    if !path.is_file() {
+        return Err(CliError::runtime(format!(
+            "the import report {} does not exist",
+            path.display()
+        )));
+    }
+    let text = fs::read_to_string(path).map_err(|error| {
+        runtime(format!(
+            "could not read the import report {}: {error}",
+            path.display()
+        ))
+    })?;
+    let invalid = |reason: String| DriftEvidence {
+        origin: "import_report",
+        run_id: None,
+        recorded: BTreeMap::new(),
+        not_imported: false,
+        reason: Some(reason),
+    };
+    let report: ImportReport = match serde_json::from_str(&text) {
+        Ok(report) => report,
+        Err(error) => {
+            return Ok(invalid(format!(
+                "the import report {} is not a valid integrity report: {error}",
+                path.display()
+            )));
+        }
+    };
+    if report.pending > 0 {
+        return Ok(invalid(format!(
+            "the import report {} records an incomplete run ({} pending row(s))",
+            path.display(),
+            report.pending
+        )));
+    }
+    if !report.verify.clean {
+        return Ok(invalid(format!(
+            "the import report {} records a failed integrity verification",
+            path.display()
+        )));
+    }
+    if report.sources.is_empty() {
+        return Ok(invalid(format!(
+            "the import report {} records no source",
+            path.display()
+        )));
+    }
+    let mut recorded = BTreeMap::new();
+    for source in &report.sources {
+        if !is_stable_fingerprint(&source.fingerprint) {
+            return Ok(invalid(format!(
+                "the import report {} carries an unstable fingerprint for {}",
+                path.display(),
+                source.path.display()
+            )));
+        }
+        if recorded
+            .insert(
+                (source.kind.as_str().to_string(), source.path.clone()),
+                RecordedSource {
+                    fingerprint: source.fingerprint.clone(),
+                    rows_total: source.rows_total,
+                },
+            )
+            .is_some()
+        {
+            return Ok(invalid(format!(
+                "the import report {} carries duplicate evidence for {} at {}",
+                path.display(),
+                source.kind.as_str(),
+                source.path.display()
+            )));
+        }
+    }
+    Ok(DriftEvidence {
+        origin: "import_report",
+        run_id: Some(report.run_id),
+        recorded,
+        not_imported: false,
+        reason: None,
+    })
+}
+
+/// Resolves the prior import evidence of the drift check: the store's own
+/// `import_runs` rows read through a truly read-only connection (never
+/// [`Store::open`], which migrates and enables WAL); when the store is absent
+/// or cannot be opened read-only, an explicit `--import-report` file is the
+/// fallback evidence.
+fn resolve_drift_evidence(
+    invocation: &Invocation,
+    store_path: &Path,
+) -> Result<DriftEvidence, CliError> {
+    match Store::read_import_runs_read_only(store_path) {
+        Ok(rows) if rows.is_empty() => Ok(DriftEvidence {
+            origin: "none",
+            run_id: None,
+            recorded: BTreeMap::new(),
+            not_imported: true,
+            reason: Some(format!(
+                "no import run recorded in {}: run `rhiz migrate-rust --stage import` first",
+                store_path.display()
+            )),
+        }),
+        Ok(rows) => {
+            let run = rows.last().expect("a non-empty run list has a last row");
+            if !run.completed {
+                let pending = serde_json::from_str::<Value>(&run.counts_json)
+                    .ok()
+                    .and_then(|counts| counts["pending"].as_u64())
+                    .unwrap_or(0);
+                return Ok(DriftEvidence {
+                    origin: "import_runs",
+                    run_id: Some(run.run_id.clone()),
+                    recorded: BTreeMap::new(),
+                    not_imported: false,
+                    reason: Some(format!(
+                        "the recorded import run {} is incomplete ({pending} pending row(s))",
+                        run.run_id
+                    )),
+                });
+            }
+            match recorded_sources_from_cursor(&run.cursor_json) {
+                Ok(recorded) => Ok(DriftEvidence {
+                    origin: "import_runs",
+                    run_id: Some(run.run_id.clone()),
+                    recorded,
+                    not_imported: false,
+                    reason: None,
+                }),
+                Err(error) => Ok(DriftEvidence {
+                    origin: "import_runs",
+                    run_id: Some(run.run_id.clone()),
+                    recorded: BTreeMap::new(),
+                    not_imported: false,
+                    reason: Some(format!(
+                        "the recorded import run {} carries an unusable cursor journal: {error}",
+                        run.run_id
+                    )),
+                }),
+            }
+        }
+        Err(error) => {
+            let report_path = invocation
+                .value("import-report")
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty())
+                .map(expand_tilde);
+            if let Some(path) = report_path {
+                return read_import_report_evidence(&path);
+            }
+            if !store_path.is_file() {
+                return Ok(DriftEvidence {
+                    origin: "none",
+                    run_id: None,
+                    recorded: BTreeMap::new(),
+                    not_imported: true,
+                    reason: Some(format!(
+                        "no canonical store at {}: nothing has been imported into it",
+                        store_path.display()
+                    )),
+                });
+            }
+            Ok(DriftEvidence {
+                origin: "none",
+                run_id: None,
+                recorded: BTreeMap::new(),
+                not_imported: false,
+                reason: Some(format!(
+                    "could not read the import_runs of {} read-only: {error}; pass \
+                     --import-report PATH with a prior integrity report",
+                    store_path.display()
+                )),
+            })
+        }
+    }
+}
+
+/// The read-only drift check: probe the explicit sources, compare their
+/// current fingerprints against the prior import evidence and report
+/// `matching`, `changed`, `not_imported` or `unknown`. Never writes a store,
+/// a source or a sidecar.
+fn cmd_migrate_rust_drift(
+    invocation: &Invocation,
+    store_path: &Path,
+    store_str: &str,
+) -> Result<Outcome, CliError> {
+    let sources = drift_sources(invocation)?;
+    // Gate the SQLite-shaped sources: drift never opens a source whose
+    // read-only probe would recreate sidecars on it (a rollback journal, a WAL
+    // without its index, or a cleanly closed WAL database). Those are reported
+    // as `unknown` instead of being probed.
+    let mut probe_sources: Vec<ImportSource> = Vec::new();
+    let mut unsafe_rows: Vec<(String, PathBuf, String)> = Vec::new();
+    for source in &sources {
+        let sqlite_path = match source {
+            ImportSource::LocalStore { path }
+            | ImportSource::Engram { path }
+            | ImportSource::MemoryGraph { path } => Some(path),
+            _ => None,
+        };
+        match sqlite_path {
+            Some(path) => match sqlite_source_probe_is_safe(path) {
+                Ok(()) => probe_sources.push(source.clone()),
+                Err(reason) => {
+                    unsafe_rows.push((source.kind().as_str().to_string(), path.clone(), reason))
+                }
+            },
+            None => probe_sources.push(source.clone()),
+        }
+    }
+    let plan = if probe_sources.is_empty() {
+        None
+    } else {
+        Some(plan_import(&probe_sources, MIGRATION_POLICY_VERSION).map_err(runtime)?)
+    };
+    let evidence = resolve_drift_evidence(invocation, store_path)?;
+    let mut reasons: Vec<String> = Vec::new();
+    if let Some(reason) = &evidence.reason {
+        reasons.push(reason.clone());
+    }
+    for (kind, path, reason) in &unsafe_rows {
+        reasons.push(format!(
+            "the source {kind} at {} cannot be probed read-only: {reason}",
+            path.display()
+        ));
+    }
+    let mut probed = BTreeSet::new();
+    let mut source_rows = Vec::new();
+    if let Some(plan) = &plan {
+        for probe in &plan.sources {
+            let key = (probe.kind.as_str().to_string(), probe.path.clone());
+            probed.insert(key.clone());
+            let recorded = evidence.recorded.get(&key);
+            let status = match recorded {
+                None => {
+                    if evidence.reason.is_none() {
+                        reasons.push(format!(
+                            "no recorded fingerprint for {} at {} in run {}",
+                            probe.kind.as_str(),
+                            probe.path.display(),
+                            evidence.run_id.as_deref().unwrap_or("unknown")
+                        ));
+                    }
+                    "unknown"
+                }
+                Some(recorded) if recorded.fingerprint == probe.fingerprint => "matching",
+                Some(_) => "changed",
+            };
+            source_rows.push(json!({
+                "kind": probe.kind.as_str(),
+                "path": probe.path.display().to_string(),
+                "recorded_fingerprint": recorded.map(|row| json!(row.fingerprint)).unwrap_or(Value::Null),
+                "current_fingerprint": probe.fingerprint,
+                "recorded_rows": recorded.map(|row| json!(row.rows_total)).unwrap_or(Value::Null),
+                "current_rows": probe.rows_expected,
+                "status": status,
+            }));
+        }
+    }
+    for (kind, path, _) in &unsafe_rows {
+        let recorded = evidence.recorded.get(&(kind.clone(), path.clone()));
+        source_rows.push(json!({
+            "kind": kind,
+            "path": path.display().to_string(),
+            "recorded_fingerprint": recorded.map(|row| json!(row.fingerprint)).unwrap_or(Value::Null),
+            "current_fingerprint": Value::Null,
+            "recorded_rows": recorded.map(|row| json!(row.rows_total)).unwrap_or(Value::Null),
+            "current_rows": Value::Null,
+            "status": "unknown",
+        }));
+    }
+    let not_probed: Vec<Value> = evidence
+        .recorded
+        .keys()
+        .filter(|key| !probed.contains(*key))
+        .map(|(kind, path)| json!({"kind": kind, "path": path.display().to_string()}))
+        .collect();
+    if !not_probed.is_empty() {
+        let labels: Vec<String> = not_probed
+            .iter()
+            .map(|entry| format!("{} at {}", entry["kind"], entry["path"]))
+            .collect();
+        reasons.push(format!(
+            "the recorded run also covers source(s) not probed: {}",
+            labels.join(", ")
+        ));
+    }
+    let verdict = if evidence.not_imported {
+        "not_imported"
+    } else if source_rows.iter().any(|row| row["status"] == "changed") {
+        "changed"
+    } else if !reasons.is_empty() {
+        "unknown"
+    } else {
+        "matching"
+    };
+    Ok(Outcome::Json(json!({
+        "command": "migrate-rust",
+        "stage": "drift",
+        "store": store_str,
+        "dry_run": true,
+        "wrote": false,
+        "verdict": verdict,
+        "evidence": evidence.origin,
+        "run_id": evidence.run_id,
+        "reason": (!reasons.is_empty()).then(|| reasons.join("; ")),
+        "sources": source_rows,
+        "not_probed": not_probed,
+        "caveat": DRIFT_CAVEAT,
+    })))
 }
 
 // --- export-view -------------------------------------------------------------------

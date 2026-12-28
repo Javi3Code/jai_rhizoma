@@ -281,7 +281,7 @@ const MIGRATE_RUST_OPTS: &[OptSpec] = &[
     ),
     value(
         "stage",
-        "pipeline stage: all | probe | backup | import | verify | report | restore-rehearsal (default: all)",
+        "pipeline stage: all | probe | backup | import | verify | report | drift | restore-rehearsal (default: all; read-only drift requires explicit --from and a closed snapshot, reports unknown for a pending WAL without fallback evidence)",
     ),
     value(
         "backup-dir",
@@ -302,6 +302,10 @@ const MIGRATE_RUST_OPTS: &[OptSpec] = &[
     value(
         "rehearsal-store",
         "fresh store path for the restore rehearsal (default: <store-dir>/rehearsals/restore-<bundle>.sqlite3)",
+    ),
+    value(
+        "import-report",
+        "a prior integrity report JSON file used as drift evidence when the store cannot be read read-only (fallback only: the store's own import_runs is authoritative)",
     ),
     flag(
         "json",
@@ -984,7 +988,7 @@ pub const VERB_SPECS: &[VerbSpec] = &[
     },
     VerbSpec {
         name: "migrate-rust",
-        summary: "FASE 9 migration pipeline: dry-run probe, mandatory backup bundle, batched import with the import_runs resume journal, index rebuild, verify, integrity report and restore rehearsal",
+        summary: "FASE 9 migration pipeline: dry-run probe, mandatory backup bundle, batched import with the import_runs resume journal, index rebuild, verify, integrity report, restore rehearsal and a read-only drift check",
         opts: MIGRATE_RUST_OPTS,
         subs: NO_SUBS,
         positionals: "",
