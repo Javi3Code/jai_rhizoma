@@ -31,7 +31,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1447,7 +1447,9 @@ impl UsageLedger {
     /// header-only right after an `open_epoch` rotation) the high-water lives
     /// in the retained rotated siblings, so those are consulted instead of
     /// seeding nothing and reusing a seq. Only the last record line of each
-    /// file is parsed, never every record.
+    /// file is parsed, never every record, and the scan is a bounded reverse
+    /// block read: the common case reads only the trailing bytes it needs, so
+    /// the lock's critical section stays short even on a large ledger.
     fn resync_next_seq(&self, state: &mut LedgerState) -> LedgerResult<()> {
         let path = self.ledger_path()?;
         let max_seq = match tail_record_seq(path)? {
@@ -1711,6 +1713,12 @@ impl UsageLedger {
     }
 }
 
+/// Size of one reverse block of the bounded tail scan: the common case — the
+/// last record line plus a few trailing lines — lands in a single block, so
+/// the re-seed scan under the write lock reads O(block) trailing bytes instead
+/// of the whole file.
+const TAIL_CHUNK_BYTES: usize = 8 * 1024;
+
 /// The seq of the last record line in the ledger at `path` — the highest seq
 /// under serialized appends. The scan walks the lines back-to-front, parsing
 /// each non-empty line until its top-level `type` is `record` (parsing rather
@@ -1718,6 +1726,126 @@ impl UsageLedger {
 /// A missing file or a file with no record lines yields `None`; a malformed
 /// line is a loud [`LedgerError::Encoding`] error, matching [`read_ledger`].
 fn tail_record_seq(path: &Path) -> LedgerResult<Option<u64>> {
+    match fs::File::open(path) {
+        Ok(mut file) => tail_record_seq_reader(&mut file, path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(LedgerError::Storage(format!("{}: {error}", path.display()))),
+    }
+}
+
+/// The bounded tail scan over an open handle: the fast reverse block scan, and
+/// on any line it cannot settle the whole-file slow path, so the exact original
+/// error line number survives.
+fn tail_record_seq_reader<R: Read + Seek>(file: &mut R, path: &Path) -> LedgerResult<Option<u64>> {
+    match tail_scan_chunked(file) {
+        Ok(settled) => Ok(settled),
+        Err(()) => tail_record_seq_whole_file(path),
+    }
+}
+
+/// The streaming reverse scan: reads the file back-to-front in blocks of
+/// [`TAIL_CHUNK_BYTES`], visiting each block's bytes exactly once and
+/// accumulating the current line in reverse, so a line longer than a block —
+/// or a long run of trailing metadata — costs linear time, never quadratic.
+/// A line settles only when the newline to its left lands (or the scan reaches
+/// the file start), so a block boundary may split a line — and a UTF-8
+/// character inside it — without ever settling a partial line. `Err(())` marks
+/// the slow path: a line the scan cannot settle (invalid UTF-8, malformed JSON,
+/// a record without a seq) or an I/O anomaly, which the caller re-reads whole.
+fn tail_scan_chunked<R: Read + Seek>(file: &mut R) -> Result<Option<u64>, ()> {
+    let len = usize::try_from(file.seek(SeekFrom::End(0)).map_err(|_| ())?).map_err(|_| ())?;
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; TAIL_CHUNK_BYTES];
+    // The current line in reverse, reversed once when it settles.
+    let mut line: Vec<u8> = Vec::new();
+    // Exclusive end of the next block; the scan stops at 0 (the file start).
+    let mut pos = len;
+    // True for the first byte only: the file's trailing newline is not a line
+    // (matches `str::lines`, which emits no final empty line).
+    let mut at_end = true;
+    while pos > 0 {
+        let start = pos.saturating_sub(TAIL_CHUNK_BYTES);
+        let block = &mut buf[..pos - start];
+        file.seek(SeekFrom::Start(start as u64)).map_err(|_| ())?;
+        read_chunk(file, block).map_err(|_| ())?;
+        for &byte in block.iter().rev() {
+            let first = at_end;
+            at_end = false;
+            if byte == b'\n' {
+                if first && line.is_empty() {
+                    continue;
+                }
+                // The line was accumulated in reverse; reverse it back to the
+                // file's forward order (which recovers the original, valid
+                // UTF-8 byte sequence) before settling it.
+                line.reverse();
+                if let Some(settled) = settle_line(&line)? {
+                    return Ok(Some(settled));
+                }
+                line.clear();
+            } else {
+                line.push(byte);
+            }
+        }
+        pos = start;
+    }
+    // The scan reached the file start: `line` holds the first line (reversed)
+    // when the file does not end with a newline.
+    if !line.is_empty() {
+        line.reverse();
+        if let Some(settled) = settle_line(&line)? {
+            return Ok(Some(settled));
+        }
+    }
+    Ok(None)
+}
+
+/// Settles one complete line (in the file's forward order): `Ok(Some(seq))`
+/// for a record carrying a seq, `Ok(None)` for an empty or non-record line,
+/// `Err(())` when the line cannot be settled — the caller routes that to the
+/// slow path.
+fn settle_line(line: &[u8]) -> Result<Option<u64>, ()> {
+    let line = std::str::from_utf8(line).map_err(|_| ())?;
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| ())?;
+    if value.get("type").and_then(|field| field.as_str()) == Some("record") {
+        return value
+            .get("seq")
+            .and_then(|field| field.as_u64())
+            .map(Some)
+            .ok_or(());
+    }
+    Ok(None)
+}
+
+/// Fills `buf` from `reader`, tolerating short reads; an unexpected EOF is an
+/// error the caller routes to the slow path.
+fn read_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..])? {
+            0 => break,
+            read => filled += read,
+        }
+    }
+    if filled < buf.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "tail scan: unexpected end of file",
+        ));
+    }
+    Ok(())
+}
+
+/// The whole-file slow path: the original read-to-string scan, kept verbatim so
+/// any line the bounded scan cannot settle still reports the exact original
+/// error line number.
+fn tail_record_seq_whole_file(path: &Path) -> LedgerResult<Option<u64>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1865,6 +1993,20 @@ mod tests {
         }
     }
 
+    /// A fresh per-test scratch directory outside the worktree, removed on drop.
+    fn scratch_dir(label: &str) -> ScratchDir {
+        let dir = ScratchDir(std::env::temp_dir().join(format!(
+            "rhizoma-ledger-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("the clock is after the epoch")
+                .as_nanos()
+        )));
+        fs::create_dir_all(&dir.0).expect("the scratch directory must be creatable");
+        dir
+    }
+
     /// T8 item 3: the post-rename epoch-header re-emit is best-effort, but
     /// every failure of the re-emit itself is counted in
     /// `epoch_reemit_failures` so the degraded state is observable. A path
@@ -1878,15 +2020,7 @@ mod tests {
     #[cfg(unix)]
     fn a_failed_epoch_header_reemit_counts_the_failure() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = ScratchDir(std::env::temp_dir().join(format!(
-            "rhizoma-ledger-reemit-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("the clock is after the epoch")
-                .as_nanos()
-        )));
-        fs::create_dir_all(&dir.0).expect("the scratch directory must be creatable");
+        let dir = scratch_dir("reemit");
         let mut state = LedgerState::default();
         state.epochs.push(EpochMeta {
             epoch: 0,
@@ -1919,6 +2053,117 @@ mod tests {
         // The ScratchDir guard removes the directory on drop, on every path.
     }
 
+    /// A `File` wrapper counting the bytes read through it: the instrumented
+    /// probe behind the bounded-tail-read pin.
+    struct CountingFile {
+        file: fs::File,
+        bytes_read: u64,
+    }
+
+    impl CountingFile {
+        fn new(file: fs::File) -> Self {
+            Self {
+                file,
+                bytes_read: 0,
+            }
+        }
+    }
+
+    impl Read for CountingFile {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.file.read(buf)?;
+            self.bytes_read += read as u64;
+            Ok(read)
+        }
+    }
+
+    impl Seek for CountingFile {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+
+    /// The tail scan reads only the trailing bytes it needs: an instrumented
+    /// probe measures the actual read cost on a ledger far larger than one
+    /// block. It calls the fast scan directly, so a hidden whole-file fallback
+    /// cannot mask an unbounded read.
+    #[test]
+    fn the_tail_scan_reads_only_the_trailing_bytes_it_needs() {
+        let dir = scratch_dir("tail-cost");
+        let path = dir.0.join("ledger.jsonl");
+        // Synthetic ledger: one epoch header plus 4000 records (~0.9 MiB) —
+        // far past a single block, so a whole-file read is unmissable.
+        let mut text = String::from(
+            "{\"type\":\"epoch\",\"epoch\":0,\"run_id\":\"run-a\",\"version\":\"1.0.0\",\"started_at_ms\":1000}\n",
+        );
+        for seq in 0..4000u64 {
+            text.push_str(&format!(
+                "{{\"type\":\"record\",\"seq\":{seq},\"epoch\":0,\"run_id\":\"run-a\",\"version\":\"1.0.0\",\"started_at_ms\":1000,\"kind\":\"query\",\"outcome\":\"ok\",\"content_digest\":\"{}\",\"raw_payload\":null,\"pruned\":false}}\n",
+                "0123456789abcdef".repeat(4)
+            ));
+        }
+        fs::write(&path, &text).expect("the synthetic ledger must be writable");
+        let file_size = text.len() as u64;
+
+        let mut counting = CountingFile::new(fs::File::open(&path).expect("the ledger must open"));
+        let settled = tail_scan_chunked(&mut counting).expect("the fast scan must settle");
+        assert_eq!(settled, Some(3999), "the scan settles the last record seq");
+        assert!(
+            counting.bytes_read <= 2 * TAIL_CHUNK_BYTES as u64,
+            "the bounded tail scan must read at most two blocks, read {} of {file_size} bytes",
+            counting.bytes_read
+        );
+    }
+
+    /// A block boundary may split a UTF-8 character inside a line. The probe
+    /// tunes a padding field so a boundary lands strictly inside a 3-byte
+    /// character of a non-final record line; the fast scan must still settle it.
+    #[test]
+    fn the_tail_scan_settles_a_utf8_character_split_by_a_chunk_boundary() {
+        let dir = scratch_dir("tail-utf8");
+        let path = dir.0.join("ledger.jsonl");
+        // A run of 3-byte characters as the record payload: longer than any
+        // block, so a block boundary inside the line splits the run.
+        let payload = "日".repeat(30_000);
+        let record = format!(
+            "{{\"type\":\"record\",\"seq\":1,\"epoch\":0,\"run_id\":\"run-a\",\"version\":\"1.0.0\",\"started_at_ms\":1000,\"kind\":\"query\",\"outcome\":\"ok\",\"content_digest\":\"{}\",\"raw_payload\":\"{payload}\",\"pruned\":false}}",
+            "0123456789abcdef".repeat(4)
+        );
+        let epoch = "{\"type\":\"epoch\",\"epoch\":0,\"run_id\":\"run-a\",\"version\":\"1.0.0\",\"started_at_ms\":1000}";
+        // The audit is the final line (no trailing newline) and a non-record;
+        // its `pad` field tunes the boundary phase without moving the payload.
+        let mut pad = String::new();
+        loop {
+            let audit = format!(
+                "{{\"type\":\"tombstone_audit\",\"seq\":1,\"tombstoned_at_ms\":5,\"pad\":\"{pad}\"}}"
+            );
+            let text = format!("{epoch}\n{record}\n{audit}");
+            let len = text.len();
+            let payload_start = text.find(&payload).expect("the payload is present");
+            let boundary = len - TAIL_CHUNK_BYTES;
+            // The boundary must fall strictly inside the payload run, and the
+            // phase must put it strictly inside a 3-byte character.
+            assert!(
+                boundary > payload_start && boundary < payload_start + payload.len(),
+                "the chunk boundary must land inside the payload run"
+            );
+            let phase = (boundary - payload_start) % 3;
+            if phase == 1 || phase == 2 {
+                fs::write(&path, &text).expect("the synthetic ledger must be writable");
+                let mut counting =
+                    CountingFile::new(fs::File::open(&path).expect("the ledger must open"));
+                let settled = tail_scan_chunked(&mut counting).expect("the fast scan must settle");
+                assert_eq!(
+                    settled,
+                    Some(1),
+                    "the scan settles the record across the split character"
+                );
+                return;
+            }
+            pad.push('a');
+        }
+    }
+
     /// T4 (S1/S2): the maintained aggregates stay byte-identical to a fresh
     /// `build_aggregates` over the same epochs and records — the internal
     /// invariant behind the O(1) [`UsageLedger::aggregates`]. The public
@@ -1926,15 +2171,7 @@ mod tests {
     /// `tests/big_o_pins.rs`.
     #[test]
     fn the_maintained_aggregates_stay_identical_to_a_fresh_build() {
-        let dir = ScratchDir(std::env::temp_dir().join(format!(
-            "rhizoma-ledger-aggregates-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("the clock is after the epoch")
-                .as_nanos()
-        )));
-        fs::create_dir_all(&dir.0).expect("the scratch directory must be creatable");
+        let dir = scratch_dir("aggregates");
         let path = dir.0.join("ledger.jsonl");
         let ledger = UsageLedger::new(LedgerConfig::new(&path).with_enabled(true))
             .expect("an enabled ledger with a path must construct");
