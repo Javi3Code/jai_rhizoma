@@ -50,6 +50,11 @@
 //! instead of erroring, with the seed injected as data and no system
 //! randomness.
 //!
+//! **Scope of T4 (preview).** [`preview::preview_plan`]: a gated, pure,
+//! dependency-first preview of a caller-authorized, single-scope pending
+//! slice — no execution, no store, no clock; omissions and degradation are
+//! reported honestly and intention content never leaks.
+//!
 //! **Scope of T5.** The experience loop closes through the memory boundary:
 //! [`ledger::PlanLedger`] is the port where a host plugs storage for `Plan`
 //! and `PlanOutcome` records (the crate itself performs no I/O),
@@ -68,6 +73,7 @@ pub mod error;
 pub mod experience;
 pub mod ledger;
 pub mod plan;
+pub mod preview;
 pub mod solver;
 
 pub use bridge::{MemorySurface, OrderingEdge, PlanningProblem, PlanningTask, build_problem};
@@ -77,6 +83,7 @@ pub use error::{PlanningError, PlanningResult};
 pub use experience::{OUTCOME_ADJUSTMENT, experience_signals};
 pub use ledger::{InMemoryLedger, LedgerEntry, PlanLedger};
 pub use plan::{PLAN_VERSION, Plan, PlanId, PlanOutcome, PlanStep};
+pub use preview::{PlanPreview, PreviewError, PreviewRequest, preview_plan};
 pub use solver::{
     Degradation, DegradationReason, GreedyFloor, STEP_COST, Solver, WEIGHT_TO_PRIORITY_SCALE,
 };
