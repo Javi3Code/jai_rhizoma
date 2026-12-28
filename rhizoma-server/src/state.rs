@@ -18,8 +18,7 @@ use rhizoma_context::{
     build_context_with, build_context_with_usage_and_config, item_token_share,
 };
 use rhizoma_domain::{
-    AgentId, Clock, MemoryId, MemoryRecord, MemoryStatus, RecordQuery, RhizomaSettings,
-    SystemClock, Timestamp,
+    AgentId, Clock, MemoryId, MemoryRecord, MemoryStatus, RhizomaSettings, SystemClock, Timestamp,
 };
 use rhizoma_memory::MemoryEngine;
 use rhizoma_observability::{
@@ -60,7 +59,7 @@ impl RecordProvider for StoreRecordProvider {
     fn candidates(&self, request: &CandidateRequest) -> RetrievalResult<Vec<Candidate>> {
         let records = self
             .store
-            .list(&RecordQuery::default())
+            .lexical_candidates((request.features.n_terms != 0).then_some(request.query.as_str()))
             .map_err(|error| RetrievalError::SourceFailed(error.to_string()))?;
         let candidates: Vec<Candidate> = records
             .iter()

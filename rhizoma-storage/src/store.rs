@@ -569,6 +569,7 @@ impl Store {
             )));
         }
 
+        crate::lexical::ensure(&mut conn)?;
         let write_counter = Arc::new(AtomicU64::new(report.write_counter));
         let writer = WriterHandle::spawn(conn, Arc::clone(&write_counter))?;
         let readers = ReadPool::new(&path, config.read_pool_size, config.busy_timeout_ms)?;
@@ -1517,6 +1518,27 @@ impl Store {
         })
     }
 
+    /// Local candidate superset for the ordinary keyword provider. As with
+    /// unscoped list(), callers must apply their own visibility and scoring.
+    /// No query, tokenless input or stale postings select all rows.
+    pub fn lexical_candidates(&self, query: Option<&str>) -> StorageResult<Vec<MemoryRecord>> {
+        let mut records = Vec::new();
+        self.visit_candidates(None, query, |row| records.push(row))?;
+        Ok(records)
+    }
+
+    /// Visit possible content matches under the same authorization as expanded search.
+    /// Score and filter the returned superset before use. Do not reenter the store.
+    pub fn visit_lexical_search_records(
+        &self,
+        agent: &AgentId,
+        scope: Option<&Scope>,
+        query: &str,
+        visit: impl FnMut(MemoryRecord),
+    ) -> StorageResult<()> {
+        self.visit_candidates(Some((agent, scope)), Some(query), visit)
+    }
+
     /// Visit authorized search rows in one SQLite snapshot, without collecting
     /// or sorting the store. Scope is an additional exact filter, not a grant.
     /// The callback holds a reader: do not reenter the store or run inference.
@@ -1525,26 +1547,45 @@ impl Store {
         &self,
         agent: &AgentId,
         scope: Option<&Scope>,
+        visit: impl FnMut(MemoryRecord),
+    ) -> StorageResult<()> {
+        self.visit_candidates(Some((agent, scope)), None, visit)
+    }
+
+    fn visit_candidates(
+        &self,
+        authorized: Option<(&AgentId, Option<&Scope>)>,
+        query: Option<&str>,
         mut visit: impl FnMut(MemoryRecord),
     ) -> StorageResult<()> {
-        let scope = scope
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|error| StorageError::InvalidInput(error.to_string()))?;
-        let sql = format!(
-            "SELECT {} FROM records r WHERE r.status NOT IN (?2, ?3) \
-             AND (?4 IS NULL OR r.scope = ?4) AND {}",
-            RECORD_COLUMNS.join(", "),
-            authorized_predicate(1, "r"),
-        );
         self.readers.with_conn(|conn| {
-            let mut statement = conn.prepare(&sql)?;
-            let mut rows = statement.query(params![
-                agent.as_str(),
-                MemoryStatus::Purged.as_str(),
-                MemoryStatus::Quarantined.as_str(),
-                scope,
-            ])?;
+            let tx = conn.unchecked_transaction()?;
+            let mut sql = format!(
+                "SELECT {} FROM records r WHERE 1",
+                RECORD_COLUMNS.join(", ")
+            );
+            let mut bindings = Vec::new();
+            if let Some((agent, scope)) = authorized {
+                let scope = scope
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|error| StorageError::InvalidInput(error.to_string()))?;
+                sql.push_str(" AND r.status NOT IN (?2, ?3) AND (?4 IS NULL OR r.scope = ?4) AND ");
+                sql.push_str(&authorized_predicate(1, "r"));
+                bindings.extend([
+                    Value::Text(agent.as_str().to_owned()),
+                    Value::Text(MemoryStatus::Purged.as_str().to_owned()),
+                    Value::Text(MemoryStatus::Quarantined.as_str().to_owned()),
+                    scope.map_or(Value::Null, Value::Text),
+                ]);
+            }
+            if let Some(terms) = crate::lexical::filter(&tx, query) {
+                sql.push_str(" AND ");
+                sql.push_str(crate::lexical::MATCH_IDS);
+                bindings.push(Value::Text(terms));
+            }
+            let mut statement = tx.prepare(&sql)?;
+            let mut rows = statement.query(params_from_iter(bindings))?;
             while let Some(row) = rows.next()? {
                 visit(RecordRow::from_row(row)?.to_record()?);
             }
@@ -2503,15 +2544,17 @@ fn upsert_sql() -> &'static str {
 }
 
 fn upsert_record(tx: &rusqlite::Transaction<'_>, row: &RecordRow) -> StorageResult<()> {
-    tx.execute(upsert_sql(), params_from_iter(row.sql_values()))?;
-    Ok(())
+    tx.prepare_cached(upsert_sql())?
+        .execute(params_from_iter(row.sql_values()))?;
+    crate::lexical::replace(tx, row)
 }
 
 fn bump_write_counter(tx: &rusqlite::Transaction<'_>) -> StorageResult<()> {
-    let updated = tx.execute(
-        "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = ?1",
-        params![schema::META_WRITE_COUNTER],
-    )?;
+    let updated = tx
+        .prepare_cached(
+            "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = ?1",
+        )?
+        .execute(params![schema::META_WRITE_COUNTER])?;
     if updated != 1 {
         return Err(StorageError::Integrity(format!(
             "meta row `{}` is missing",

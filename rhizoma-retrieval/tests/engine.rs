@@ -804,6 +804,38 @@ fn the_bm25_override_scores_with_the_audited_bm25_formula() {
 }
 
 #[test]
+fn expanded_prefilter_only_narrows_lexical_plans_with_terms() {
+    let records = pool();
+    for (capabilities, query, expected) in [
+        (
+            Capabilities::keyword_only(),
+            "servidor cache",
+            Some("servidor cache"),
+        ),
+        (Capabilities::full(), "servidor cache", None),
+        (Capabilities::keyword_only(), "", None),
+    ] {
+        let engine = Retriever {
+            selector: &RulePlanSelector::new(),
+            records: &records,
+            embedder: None,
+            reranker: None,
+            vectors: None,
+            graph: None,
+            capabilities,
+            clock: &SteppingClock::new(1_000, 5),
+        };
+        let result =
+            engine.search_expanded_with_filter(&SearchRequest::new(query), |hint, accept| {
+                assert_eq!(hint, expected);
+                accept(candidate("partial", "servidor cache", MemoryKind::Semantic));
+                Err("scan failed")
+            });
+        assert_eq!(result.unwrap_err(), "scan failed");
+    }
+}
+
+#[test]
 fn expanded_search_never_truncates_an_oversized_snapshot_or_sends_it_to_rerank() {
     let records = pool();
     let engine = Retriever {

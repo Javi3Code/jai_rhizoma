@@ -22,7 +22,7 @@ Internal dependency edges (from each crate's `Cargo.toml`):
 | --- | --- |
 | `rhizoma-domain` | — |
 | `rhizoma-observability` | — |
-| `rhizoma-storage` | domain |
+| `rhizoma-storage` | domain, index (shared tokenizer) |
 | `rhizoma-temporal` | domain |
 | `rhizoma-index` | domain, observability |
 | `rhizoma-vector` | domain |
@@ -78,6 +78,14 @@ The sync and multi-agent tables are **additive**: `ADDITIVE_SYNC_DDL` and
 
 All derived artifacts are rebuildable from canonical rows and verified equal after rebuild:
 
+- **Content prefilter** (`rhizoma-storage/src/lexical.rs`): ordinary search and lexical-only
+  expanded plans use a disposable SQLite posting table over the exact Rust tokens. Keys are
+  non-secret FNV fingerprints, not encryption. A collision adds work, never a scored hit.
+  Current rows supply visibility, content and ranking; semantic expansion and tokenless
+  requests retain the full eligible stream. Updates replace one record's postings in the
+  same transaction. An older writer makes the generation stale: reads scan until the next
+  open rebuilds the projection. Initial backfill and the existing open-time integrity check
+  still visit the store. No change to canonical schema version or scoring.
 - **FTS5** (`rhizoma-index/src/fts.rs`): derived FTS5 tables in the canonical database,
   `unicode61` tokenizer declared with `tokenchars '_'` so underscore identifiers stay whole;
   `record_id` mapping so writes never orphan rows; generation-stamped layout, migrated once.

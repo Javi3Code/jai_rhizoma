@@ -15,6 +15,7 @@
 mod codec;
 mod error;
 pub mod import;
+mod lexical;
 mod schema;
 mod store;
 

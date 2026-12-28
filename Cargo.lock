@@ -1285,6 +1285,7 @@ name = "rhizoma-storage"
 version = "0.1.0"
 dependencies = [
  "rhizoma-domain",
+ "rhizoma-index",
  "rusqlite",
  "serde",
  "serde_json",

@@ -56,7 +56,7 @@ impl AppState {
 
     /// Opt in to semantic expansion. Authorize the snapshot and apply the
     /// requested scope before ranking, even when no embedder is available.
-    /// The lexical fallback scans all eligible rows without retaining them all.
+    /// Only lexical plans can safely prefilter by content overlap.
     pub fn search_expanded(
         &self,
         query: &str,
@@ -64,12 +64,22 @@ impl AppState {
         scope: Option<&Scope>,
     ) -> Result<SearchResult, ServerError> {
         let request = self.search_request(query, top_k, true)?;
-        Ok(self.retriever().search_expanded_from(&request, |accept| {
-            self.store()
-                .visit_search_records(self.local_agent(), scope, |row| {
-                    accept(candidate_from_record(&row));
-                })
-        })?)
+        Ok(self
+            .retriever()
+            .search_expanded_with_filter(&request, |filter, accept| {
+                let visit = |row| accept(candidate_from_record(&row));
+                match filter {
+                    Some(text) => self.store().visit_lexical_search_records(
+                        self.local_agent(),
+                        scope,
+                        text,
+                        visit,
+                    ),
+                    None => self
+                        .store()
+                        .visit_search_records(self.local_agent(), scope, visit),
+                }
+            })?)
     }
 
     /// Runs the adaptive retrieval engine over an optional caller-supplied

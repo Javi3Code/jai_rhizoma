@@ -177,9 +177,24 @@ impl Retriever<'_> {
         request: &SearchRequest,
         scan: impl FnOnce(&mut dyn FnMut(Candidate)) -> Result<(), E>,
     ) -> Result<SearchResult, E> {
+        self.search_expanded_with_filter(request, |_, accept| scan(accept))
+    }
+
+    /// Like [Self::search_expanded_from], with a safe lexical prefilter hint.
+    /// When absent, the authorized stream must include zero-overlap records.
+    /// Otherwise it must include every record matching any content token.
+    pub fn search_expanded_with_filter<E>(
+        &self,
+        request: &SearchRequest,
+        scan: impl FnOnce(Option<&str>, &mut dyn FnMut(Candidate)) -> Result<(), E>,
+    ) -> Result<SearchResult, E> {
         let prepared = self.prepare(request);
-        let pool =
-            crate::RecordSet::scan(&prepared.candidates, prepared.plan.needs_semantics(), scan)?;
+        let semantic = prepared.plan.needs_semantics();
+        let filter = (!semantic && prepared.candidates.features.n_terms != 0)
+            .then_some(request.query.as_str());
+        let pool = crate::RecordSet::scan(&prepared.candidates, semantic, |accept| {
+            scan(filter, accept)
+        })?;
         Ok(self.search_inner(request, prepared, Some(&pool)))
     }
 
