@@ -196,6 +196,10 @@ const SEARCH_OPTS: &[OptSpec] = &[
         "batch mode: one JSON request per line on stdin ({\"query\": \"...\", optional \"top_k\" and \"scope\"}) and one JSONL result line per request on stdout, with per-line error isolation; mutually exclusive with --query",
     ),
     value(
+        "validity-at-ms",
+        "explicit reference instant (integer epoch milliseconds) adding a `validity` annotation to every visible hit (current, superseded, invalidated, not_yet_recorded, not_yet_valid, expired, unknown); ranking, visibility and the default document are unchanged; cannot be combined with --batch",
+    ),
+    value(
         "store",
         "the canonical store to read (default: the configured localStorePath)",
     ),

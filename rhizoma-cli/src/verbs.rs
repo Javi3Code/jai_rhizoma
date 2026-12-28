@@ -67,10 +67,11 @@ use rhizoma_domain::config::{
     RERANK_BASE_URL_ENV_CHAIN, SETTINGS_OVERRIDE_ENV, SETTINGS_OVERRIDE_LEGACY_ENV,
 };
 use rhizoma_domain::{
-    AgentId, Clock, DiskFs, EntityKey, EpisodicBody, KindBody, MemoryId, MemoryKind, MemoryRecord,
-    MemoryStatus, MetamemoryBody, ProceduralBody, ProcessEnv, ProspectiveBody, RelationKind,
-    RelationalBody, RhizomaSettings, Scope, SemanticBody, SourceRef, SystemClock, TemporalBody,
-    TemporalState, Timestamp, WorkingBody, resolve_settings,
+    AgentId, Clock, DiskFs, EntityKey, EpisodicBody, KindBody, MAX_TIMESTAMP_MILLIS,
+    MIN_TIMESTAMP_MILLIS, MemoryId, MemoryKind, MemoryRecord, MemoryStatus, MetamemoryBody,
+    ProceduralBody, ProcessEnv, ProspectiveBody, RelationKind, RelationalBody, RhizomaSettings,
+    Scope, SemanticBody, SourceRef, SystemClock, TemporalBody, TemporalState, Timestamp,
+    WorkingBody, resolve_settings,
 };
 use rhizoma_observability::compact::{
     compact_days, default_archive_path, purge_compact_archives, write_compact_archive,
@@ -853,6 +854,7 @@ fn search_document(
     query: &str,
     top_k: usize,
     scope: Option<&Scope>,
+    validity_at_ms: Option<i64>,
 ) -> Result<Value, CliError> {
     let result = state.search(query, top_k).map_err(runtime)?;
     let mut value = serde_json::to_value(&result).map_err(runtime)?;
@@ -881,7 +883,92 @@ fn search_document(
         }
         value["results"] = Value::Array(kept);
     }
+    if let Some(at_ms) = validity_at_ms {
+        annotate_validity(state, &mut value, at_ms)?;
+    }
     Ok(value)
+}
+
+/// Read validity only for visible hits, after scope filtering. Do not expose
+/// successor identifiers or change the ranked results.
+fn annotate_validity(state: &AppState, value: &mut Value, at_ms: i64) -> Result<(), CliError> {
+    let at = Timestamp::from_millis(at_ms).map_err(runtime)?;
+    let Some(hits) = value.get_mut("results").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for hit in hits.iter_mut() {
+        hit["validity"] = validity_annotation(state, hit, at)?;
+    }
+    Ok(())
+}
+
+/// The closed validity vocabulary of one hit at one reference instant:
+/// `current`, `superseded` (explicit closure by a newer version),
+/// `invalidated` (closed without the explicit supersession status),
+/// `not_yet_recorded`, `not_yet_valid` (its own `valid_from` window starts
+/// later), `expired` (that window ended) and `unknown` (missing record).
+fn validity_annotation(state: &AppState, hit: &Value, at: Timestamp) -> Result<Value, CliError> {
+    let raw = hit.get("id").and_then(Value::as_str).unwrap_or("");
+    let Ok(id) = MemoryId::new(raw) else {
+        return Ok(unknown_validity(at));
+    };
+    let Some(record) = state.store().get(&id, None).map_err(runtime)? else {
+        return Ok(unknown_validity(at));
+    };
+    Ok(validity_state(&record, at))
+}
+
+fn unknown_validity(at: Timestamp) -> Value {
+    json!({
+        "at_ms": at.millis(),
+        "state": "unknown",
+        "record_time_ms": null,
+        "valid_from_ms": null,
+        "invalidated_at_ms": null,
+    })
+}
+
+/// The domain record-time algebra over one authorized record: the half-open
+/// window `[record_time, invalidated_at)` via [`MemoryRecord::is_valid_at`],
+/// the inclusive `valid_from` boundary, and explicit supersession versus a
+/// plain invalidation closure.
+fn validity_state(record: &MemoryRecord, at: Timestamp) -> Value {
+    let temporal = &record.bi_temporal;
+    let valid_from_ms = temporal.valid_from.map(Timestamp::millis);
+    let invalidated_at_ms = temporal.invalidated_at.map(Timestamp::millis);
+    let Ok(window) = rhizoma_domain::TimeRange::new(
+        temporal.valid_from,
+        temporal.valid_until,
+        rhizoma_domain::Granularity::Instant,
+    ) else {
+        return unknown_validity(at);
+    };
+    let state = if !record.is_valid_at(at) {
+        if temporal.record_time > at {
+            "not_yet_recorded"
+        } else if record.status == MemoryStatus::Superseded {
+            "superseded"
+        } else {
+            "invalidated"
+        }
+    } else if window.contains(at) {
+        "current"
+    } else if temporal.valid_from.is_some_and(|from| at < from) {
+        "not_yet_valid"
+    } else {
+        "expired"
+    };
+    let mut annotation = json!({
+        "at_ms": at.millis(),
+        "state": state,
+        "record_time_ms": temporal.record_time.millis(),
+        "valid_from_ms": valid_from_ms,
+        "invalidated_at_ms": invalidated_at_ms,
+    });
+    if let Some(end) = temporal.valid_until {
+        annotation["valid_until_ms"] = json!(end.millis());
+    }
+    annotation
 }
 
 fn cmd_search(invocation: &Invocation) -> Result<Outcome, CliError> {
@@ -901,9 +988,11 @@ fn cmd_search(invocation: &Invocation) -> Result<Outcome, CliError> {
         .bounded_int("top-k", 1, MAX_TOP_K)?
         .unwrap_or(DEFAULT_TOP_K) as usize;
     let scope = parse_scope(invocation.value("scope"))?;
+    let validity_at_ms =
+        invocation.bounded_int("validity-at-ms", MIN_TIMESTAMP_MILLIS, MAX_TIMESTAMP_MILLIS)?;
     let store = require_store(invocation, "search")?;
     let state = require_existing_store(&store.path)?;
-    let document = search_document(&state, &query, top_k, scope.as_ref())?;
+    let document = search_document(&state, &query, top_k, scope.as_ref(), validity_at_ms)?;
     Ok(Outcome::Json(document))
 }
 
@@ -911,6 +1000,11 @@ fn cmd_search_batch(invocation: &Invocation) -> Result<Outcome, CliError> {
     if invocation.value("query").is_some() {
         return Err(CliError::usage(
             "--batch reads queries from stdin and cannot be combined with --query",
+        ));
+    }
+    if invocation.value("validity-at-ms").is_some() {
+        return Err(CliError::usage(
+            "--validity-at-ms annotates a single query and cannot be combined with --batch",
         ));
     }
     let stdin = std::io::stdin();
@@ -994,7 +1088,7 @@ fn batch_line(
         },
     };
     let scope = scope_value.as_ref().or(default_scope);
-    match search_document(state, query, top_k, scope) {
+    match search_document(state, query, top_k, scope, None) {
         Ok(document) => json!({"query": query, "result": document}),
         Err(error) => json!({"line": lineno, "error": redact_env_secrets(error.message())}),
     }
