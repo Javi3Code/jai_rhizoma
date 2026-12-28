@@ -29,6 +29,14 @@
 //! answer their documented payloads; a validation problem of a curation tool
 //! arrives as a successful result whose payload is `{"error": …}`, exactly the
 //! shape the audited transport uses.
+//!
+//! **Additive provenance (T3).** `smart_search` answers one more text content
+//! block after the frozen ranked array: a per-result retrieval provenance
+//! document tied to the visible `id` and 1-based `rank` of each returned row,
+//! built only from the search's own `HitExplanation` records and the row's
+//! closed degraded reason. The frozen first block stays byte for byte; the
+//! provenance never exposes unreturned ids, memory content, query text or raw
+//! provider/telemetry, and never infers a reason from unavailable evidence.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -47,7 +55,7 @@ use rhizoma_memory::prospective::{
 };
 use rhizoma_memory::transactive::{KnowsRecord, ScopeKind, build_index, who_knows};
 use rhizoma_observability::Level;
-use rhizoma_retrieval::{SearchHit, SearchResult};
+use rhizoma_retrieval::{HitExplanation, SearchHit, SearchResult};
 use rhizoma_server::config::DEFAULT_SEARCH_TOP_K;
 use rhizoma_server::service::{FindRelatedRequest, ScopeFilter, parse_candidate_rows};
 use rhizoma_storage::{AccessDecision, SharePermission};
@@ -271,6 +279,91 @@ fn search_payload(result: &SearchResult) -> Value {
     Value::Array(result.results.iter().map(hit_json).collect())
 }
 
+/// The concise deterministic reason of one row: the closed signal clauses its
+/// actual [`HitExplanation`] records, in fixed order, plus the row's closed
+/// degraded reason when the row degraded. Nothing is inferred.
+fn retrieval_reason(hit: &SearchHit, explanation: &HitExplanation) -> String {
+    let mut clauses: Vec<&'static str> = Vec::new();
+    if explanation.keyword > 0.0 {
+        clauses.push("keyword match");
+    }
+    if explanation.semantic > 0.0 {
+        clauses.push("semantic similarity");
+    }
+    if explanation.rerank > 0.0 {
+        clauses.push("rerank signal");
+    }
+    if explanation.graph > 0.0 {
+        clauses.push("graph relation");
+    }
+    if explanation.temporal > 0.0 {
+        clauses.push("temporal signal");
+    }
+    if clauses.is_empty() {
+        clauses.push("no per-hit retrieval signal recorded");
+    }
+    let mut reason = clauses.join("; ");
+    if let Some(degraded) = hit.degraded_reason {
+        reason.push_str("; degraded: ");
+        reason.push_str(degraded.as_str());
+    }
+    reason
+}
+
+/// The additive per-result retrieval provenance of one `smart_search` answer:
+/// one entry per returned row, tied to the visible `id` and 1-based `rank`,
+/// built only from the search's own [`HitExplanation`] records (verified by
+/// rank, id and scores) and the row's closed degraded reason. No extra reads,
+/// no unreturned ids, no memory content, no query text and no raw
+/// provider/telemetry; a row without a recorded explanation is reported as
+/// such, never guessed.
+fn search_provenance(result: &SearchResult) -> Value {
+    let entries: Vec<Value> = result
+        .results
+        .iter()
+        .enumerate()
+        .map(|(position, hit)| {
+            let rank = position + 1;
+            let id = hit.id.as_str();
+            // Retrieval emits each pair together. Caller-supplied ids can repeat,
+            // so an id-keyed map would overwrite an earlier hit's explanation.
+            let evidence = result.explanations.get(position).filter(|e| {
+                e.id == id
+                    && e.tier == hit.tier
+                    && e.keyword == hit.keyword_score
+                    && e.semantic == hit.semantic_score
+                    && e.rerank == hit.rerank_score
+                    && e.fusion == hit.fusion_score
+                    && e.hybrid == hit.hybrid_score
+            });
+            match evidence {
+                Some(explanation) => json!({
+                    "id": id,
+                    "rank": rank,
+                    "reason": retrieval_reason(hit, explanation),
+                    "signals": {
+                        "keyword": explanation.keyword,
+                        "semantic": explanation.semantic,
+                        "rerank": explanation.rerank,
+                        "graph": explanation.graph,
+                        "temporal": explanation.temporal,
+                    },
+                }),
+                None => json!({
+                    "id": id,
+                    "rank": rank,
+                    "reason": "no retrieval evidence recorded for this row",
+                }),
+            }
+        })
+        .collect();
+    json!({
+        "kind": "smart_search_provenance",
+        "count": entries.len(),
+        "results": entries,
+    })
+}
+
 /// The ids of a curated intention slice, in order.
 fn intention_ids(intentions: &[Intention]) -> Vec<String> {
     intentions
@@ -291,8 +384,20 @@ impl McpServer {
     /// (a validation problem of the three curation tools travels inside the
     /// payload as a structured `{"error": …}` result instead).
     pub fn handle_tool_call(&self, name: &str, arguments: &Map<String, Value>) -> McpResult<Value> {
+        self.handle_tool_call_with_provenance(name, arguments)
+            .map(|(payload, _)| payload)
+    }
+
+    /// Like [`handle_tool_call`], but `smart_search` also answers its additive
+    /// per-result provenance document (the second content block); every other
+    /// tool answers `None`.
+    pub(crate) fn handle_tool_call_with_provenance(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+    ) -> McpResult<(Value, Option<Value>)> {
         if MULTI_AGENT_TOOL_ORDER.contains(&name) {
-            return Ok(self.tool_multi_agent(name, arguments));
+            return Ok((self.tool_multi_agent(name, arguments), None));
         }
         if !TOOL_ORDER.contains(&name) {
             return Err(McpError::ToolNotFound(format!("Tool '{name}' not found")));
@@ -300,30 +405,28 @@ impl McpServer {
         if !tool_enabled(name, self.settings()) {
             return Err(McpError::DisabledTool(disabled_tool_message(name)));
         }
-        match name {
-            "smart_search" => self.tool_smart_search(arguments),
-            "find_related" => self.tool_find_related(arguments),
-            "build_context" => self.tool_build_context(arguments),
-            "prospective_due" => Ok(match run_prospective_due(arguments) {
-                Ok(payload) => payload,
-                Err(message) => structured_error(message),
-            }),
-            "transactive_who_knows" => Ok(match run_transactive_who_knows(arguments) {
-                Ok(payload) => payload,
-                Err(message) => structured_error(message),
-            }),
-            "schema_derive" => Ok(match run_schema_derive(arguments) {
-                Ok(payload) => payload,
-                Err(message) => structured_error(message),
-            }),
-            other => Err(McpError::ToolNotFound(format!("Tool '{other}' not found"))),
-        }
+        let payload = match name {
+            "smart_search" => {
+                let (payload, provenance) = self.tool_smart_search(arguments)?;
+                return Ok((payload, Some(provenance)));
+            }
+            "find_related" => self.tool_find_related(arguments)?,
+            "build_context" => self.tool_build_context(arguments)?,
+            "prospective_due" => run_prospective_due(arguments).unwrap_or_else(structured_error),
+            "transactive_who_knows" => {
+                run_transactive_who_knows(arguments).unwrap_or_else(structured_error)
+            }
+            "schema_derive" => run_schema_derive(arguments).unwrap_or_else(structured_error),
+            other => return Err(McpError::ToolNotFound(format!("Tool '{other}' not found"))),
+        };
+        Ok((payload, None))
     }
 
     /// `smart_search`: the audited retrieval over the service layer with an
     /// optional caller-supplied candidate pool (`keyword_results`) and an
-    /// optional candidate scope filter (`scope`).
-    fn tool_smart_search(&self, arguments: &Map<String, Value>) -> McpResult<Value> {
+    /// optional candidate scope filter (`scope`). Answers the frozen ranked
+    /// array plus the additive per-result provenance document.
+    fn tool_smart_search(&self, arguments: &Map<String, Value>) -> McpResult<(Value, Value)> {
         let query = match arguments.get("query") {
             Some(Value::String(text)) if !text.trim().is_empty() => text.clone(),
             _ => return Err(McpError::missing_parameter("query")),
@@ -342,7 +445,7 @@ impl McpServer {
         let result = self
             .state()
             .search_with(&query, top_k, pool.as_deref(), scope.as_ref())?;
-        Ok(search_payload(&result))
+        Ok((search_payload(&result), search_provenance(&result)))
     }
 
     /// `find_related`: the audited semantic neighbourhood over the service

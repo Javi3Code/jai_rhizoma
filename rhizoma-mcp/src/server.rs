@@ -251,22 +251,29 @@ impl McpServer {
                 ));
             }
         };
-        let payload = self.handle_tool_call(&name, &arguments)?;
-        Ok(self.tool_result(payload))
+        let (payload, provenance) = self.handle_tool_call_with_provenance(&name, &arguments)?;
+        Ok(self.tool_result(payload, provenance))
     }
 
-    /// The MCP result of one tool payload: the text content plus the guardrail
-    /// metadata when the capability is on (inert by default).
-    fn tool_result(&self, payload: Value) -> Value {
+    /// Keep the original payload and its guard paths intact. Scan the second
+    /// block independently: identifiers can originate in caller-supplied rows.
+    fn tool_result(&self, payload: Value, provenance: Option<Value>) -> Value {
+        let block = |value: &Value| serde_json::json!({"type": "text", "text": serialize(value)});
         if !self.settings.output_guardrail {
-            let text = serialize(&payload);
-            return serde_json::json!({"content": [{"type": "text", "text": text}]});
+            let mut content = vec![block(&payload)];
+            content.extend(provenance.as_ref().map(block));
+            return serde_json::json!({"content": content});
         }
-        let guarded = guard_result(&payload, GuardMode::Wrap);
-        let text = serialize(&guarded.value);
-        serde_json::json!({
-            "content": [{"type": "text", "text": text}],
-            "guardrail": guarded.metadata,
-        })
+        let mut guarded = guard_result(&payload, GuardMode::Wrap);
+        let mut content = vec![block(&guarded.value)];
+        if let Some(document) = provenance {
+            let extra = guard_result(&document, GuardMode::Wrap);
+            content.push(block(&extra.value));
+            for mut flag in extra.metadata.flags {
+                flag.field.insert_str(0, "provenance.");
+                guarded.metadata.flags.push(flag);
+            }
+        }
+        serde_json::json!({"content": content, "guardrail": guarded.metadata})
     }
 }

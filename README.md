@@ -88,7 +88,7 @@ committed `Cargo.lock`). The dependency DAG is enforced by the `workspace_dag` p
 | `rhizoma-consolidation` | clustering, duplicate fusion, gist promotion, plan journal with `revert`, the bounded Gaia caretaker |
 | `rhizoma-planning` | opt-in planning engine: turns Rhizoma memory into a validated planning problem, solves it with a deterministic greedy floor, and records the outcome back; ships inert (`PlanningConfig::default().enabled == false`), is pure (no clock, randomness, I/O or network) and has no MCP/CLI/server surface yet |
 | `rhizoma-server` | composition root, service layer, std-only loopback HTTP/1.1 server, Studio bundle, admin gate, the persisted ADR-007 embedding sidecar |
-| `rhizoma-mcp` | stdio JSON-RPC MCP server with the frozen tool names and input schemas |
+| `rhizoma-mcp` | stdio JSON-RPC MCP server with the frozen tool names and input schemas; `smart_search` answers an additive per-result retrieval provenance block after the frozen ranked array |
 | `rhizoma-cli` | the `rhiz` CLI (legacy alias `jai-ctx`): one JSON document on stdout, exit codes 0/1/2, credentials never printed |
 
 `gpui-memory-view/` (package `rhizoma-view`) is a standalone GPUI consumer outside the workspace:
