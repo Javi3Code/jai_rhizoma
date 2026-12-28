@@ -118,6 +118,52 @@ fn seed_scoped(fixture: &Fixture, id: &str, content: &str, owner: &str, scope: S
     }
 }
 
+#[test]
+fn expanded_keyword_scope_cannot_grant_access_to_another_agent() {
+    let fixture = default_fixture();
+    let foreign = Scope::Private(agent("other"));
+    seed_scoped(
+        &fixture,
+        "foreign",
+        "cache server",
+        "other",
+        foreign.clone(),
+    );
+    for scope in [None, Some(&foreign)] {
+        let result = fixture
+            .state
+            .search_expanded("cache server", 1, scope)
+            .unwrap();
+        assert!(result.results.is_empty());
+        assert!(result.explanations.is_empty());
+    }
+}
+
+#[test]
+fn related_search_skips_quarantined_targets_and_neighbours() {
+    let fixture = default_fixture();
+    let mut row = record("parked", "cache server", AGENT, Scope::Global);
+    row.status = rhizoma_domain::MemoryStatus::Quarantined;
+    fixture.state.write_record(row).unwrap();
+    seed_local(&fixture, "visible", "cache server notes");
+    let matches = fixture
+        .state
+        .find_related(&related_request("self", Some("cache server"), 5))
+        .unwrap();
+    assert_eq!(matches.rows.len(), 1);
+    assert_eq!(matches.rows[0].id, mem_id("visible"));
+    let hidden = fixture
+        .state
+        .find_related(&related_request("parked", None, 5))
+        .unwrap();
+    assert!(hidden.rows.is_empty());
+    let explicit = fixture
+        .state
+        .find_related(&related_request("parked", Some("cache server"), 5))
+        .unwrap();
+    assert!(explicit.rows.is_empty());
+}
+
 struct FailingPort;
 
 impl SimilarityPort for FailingPort {

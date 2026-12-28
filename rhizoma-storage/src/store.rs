@@ -1517,6 +1517,41 @@ impl Store {
         })
     }
 
+    /// Visit authorized search rows in one SQLite snapshot, without collecting
+    /// or sorting the store. Scope is an additional exact filter, not a grant.
+    /// The callback holds a reader: do not reenter the store or run inference.
+    /// On error discard any previously visited rows.
+    pub fn visit_search_records(
+        &self,
+        agent: &AgentId,
+        scope: Option<&Scope>,
+        mut visit: impl FnMut(MemoryRecord),
+    ) -> StorageResult<()> {
+        let scope = scope
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StorageError::InvalidInput(error.to_string()))?;
+        let sql = format!(
+            "SELECT {} FROM records r WHERE r.status NOT IN (?2, ?3) \
+             AND (?4 IS NULL OR r.scope = ?4) AND {}",
+            RECORD_COLUMNS.join(", "),
+            authorized_predicate(1, "r"),
+        );
+        self.readers.with_conn(|conn| {
+            let mut statement = conn.prepare(&sql)?;
+            let mut rows = statement.query(params![
+                agent.as_str(),
+                MemoryStatus::Purged.as_str(),
+                MemoryStatus::Quarantined.as_str(),
+                scope,
+            ])?;
+            while let Some(row) = rows.next()? {
+                visit(RecordRow::from_row(row)?.to_record()?);
+            }
+            Ok(())
+        })
+    }
+
     /// Lists records matching the query whose visibility (or explicit share
     /// grant) authorizes the acting agent; the visibility x permission filter
     /// runs in the SQL query itself. Order is `(created_at_ms, id)` and the

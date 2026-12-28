@@ -189,7 +189,7 @@ const SEARCH_OPTS: &[OptSpec] = &[
     ),
     flag(
         "expand",
-        "allow semantic plans to search beyond keyword matches (also in --batch); authorized scope only, up to 256 documents / 512 KiB, lexical fallback above budget; no-op without a semantic provider",
+        "filter authorized records by scope before ranking (also in --batch); semantic plans can add matches up to 256 documents / 512 KiB; keyword fallback above budget or without a provider",
     ),
     flag(
         "batch",

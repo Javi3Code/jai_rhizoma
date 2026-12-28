@@ -46,7 +46,7 @@ use rhizoma_ai::{
     EmbedRequest as AiEmbedRequest, EmbedRole as AiEmbedRole, Embedder as AiEmbedder,
     LoopbackProvider, RerankRequest as AiRerankRequest, Reranker as AiReranker,
 };
-use rhizoma_domain::{CapabilityState, MemoryId, MemoryStatus, ProcessEnv, RhizomaSettings};
+use rhizoma_domain::{CapabilityState, MemoryId, ProcessEnv, RhizomaSettings};
 use rhizoma_retrieval::{
     Candidate, Capabilities, EmbedRole, Embedder, Reranker, RetrievalError, RetrievalResult,
     VectorSource,
@@ -189,7 +189,7 @@ impl VectorSource for LiveEmbeddingSource {
                 .get(id, None)
                 .map_err(|error| RetrievalError::SourceFailed(error.to_string()))?;
             if let Some(record) = record.filter(|record| {
-                record.status != MemoryStatus::Purged && !record.content.trim().is_empty()
+                crate::state::is_searchable(record) && !record.content.trim().is_empty()
             }) {
                 rows.push((id.clone(), record.content));
             }
@@ -1016,7 +1016,7 @@ impl PersistentEmbeddingSource {
             if let Some(snapshot) = snapshot {
                 let expected = snapshot[index];
                 if !record.as_ref().is_some_and(|row| {
-                    row.status != MemoryStatus::Purged
+                    crate::state::is_searchable(row)
                         && row.content == expected.content
                         && Some(row.updated_at) == expected.updated_at
                 }) {
@@ -1027,7 +1027,7 @@ impl PersistentEmbeddingSource {
             }
             match record {
                 Some(record)
-                    if record.status != MemoryStatus::Purged
+                    if crate::state::is_searchable(&record)
                         && !record.content.trim().is_empty() =>
                 {
                     rows.push((

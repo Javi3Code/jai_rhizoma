@@ -51,7 +51,11 @@ These examples use the current source tree, not the 2.5.0 binaries.
   This can send the local agent's entire
   readable, in-scope candidate set to the configured embedder on a cold search.
   Use `--scope` to narrow it. Above 256 eligible documents or 512 KiB of text,
-  expansion falls back to keyword matches. Without a provider the flag is a no-op.
+  expansion falls back to keyword matches. Even without a provider, `--expand`
+  applies authorization and `--scope` before selecting the top results. It
+  scans eligible rows without keeping the whole store in memory. Expanded
+  and model-backed searches exclude quarantined records. Studio and ordinary
+  local keyword search still support reviewing these records.
 - **Is the decision current?** `--validity-at-ms` annotates visible versions at an
   explicit epoch millisecond without changing rank. It does not reconstruct past
   versions and cannot be combined with `--batch`.

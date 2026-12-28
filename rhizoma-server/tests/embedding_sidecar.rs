@@ -267,6 +267,90 @@ fn compose_with(dir: &TempDir, providers: RetrievalProviders) -> Arc<AppState> {
     })
 }
 
+fn expanded_state(
+    dir: &TempDir,
+    store: &Arc<Store>,
+    model: &Arc<CountingEmbedder>,
+) -> Arc<AppState> {
+    compose_with(
+        dir,
+        RetrievalProviders {
+            records: Arc::new(StoreRecordProvider::new(Arc::clone(store))),
+            embedder: Some(model.clone()),
+            vectors: Some(Arc::new(PersistentEmbeddingSource::open(
+                Arc::clone(store),
+                model.clone(),
+            ))),
+            reranker: None,
+            graph: None,
+            capabilities: semantic_capabilities(),
+        },
+    )
+}
+
+#[test]
+fn expanded_keyword_scope_precedes_top_k_without_a_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, _) = seeded_records(&dir, &[("z", "cache server notes")]);
+    let mut other = record("a", "cache server");
+    other.scope = Scope::Private(agent(AGENT));
+    state.write_record(other).unwrap();
+    let result = state
+        .search_expanded("cache server", 1, Some(&Scope::Global))
+        .unwrap();
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].id, mem_id("z"));
+    assert_eq!(result.explanations[0].id, "z");
+    assert_eq!(
+        state.search("cache server", 1).unwrap().results[0].id,
+        mem_id("a")
+    );
+}
+
+#[test]
+fn expanded_search_never_embeds_or_returns_quarantine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, store, _) = seeded_records(&dir, &[("visible", "cache server notes")]);
+    let mut hidden = record("hidden", "cache server");
+    hidden.status = rhizoma_domain::MemoryStatus::Quarantined;
+    plain.write_record(hidden).unwrap();
+    let model = Arc::new(CountingEmbedder::default());
+    let state = expanded_state(&dir, &store, &model);
+    let result = state.search_expanded("cache server", 10, None).unwrap();
+    assert_eq!(model.embedded_texts(), 2, "query and one visible record");
+    for answer in [
+        result,
+        plain.search_expanded("cache server", 10, None).unwrap(),
+        state.search("cache server", 10).unwrap(),
+    ] {
+        assert_eq!(answer.results.len(), 1);
+        assert_eq!(answer.results[0].id, mem_id("visible"));
+        assert_eq!(answer.explanations.len(), 1);
+        assert_eq!(answer.explanations[0].id, "visible");
+    }
+}
+
+#[test]
+fn expanded_overflow_keeps_the_best_late_match_and_never_calls_the_model() {
+    for (count, bytes) in [(256, 1), (1, 512 * 1024)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seeded_bulk(&dir, count - 1);
+        let model = Arc::new(CountingEmbedder::default());
+        let state = expanded_state(&dir, &store, &model);
+        state.write_record(record("m", &"x".repeat(bytes))).unwrap();
+        state.write_record(record("z", "cache server")).unwrap();
+        let result = state.search_expanded("cache server", 1, None).unwrap();
+        assert_eq!(model.calls(), 0);
+        assert_eq!(
+            result.degraded_reason,
+            Some(rhizoma_domain::DegradedReason::LlmBudgetExhausted)
+        );
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].id, mem_id("z"));
+        assert_eq!(result.explanations[0].id, "z");
+    }
+}
+
 fn snapshot_path(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join("store.sqlite3.embeddings.rzcs")
 }

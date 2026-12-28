@@ -175,12 +175,16 @@ pub trait GraphProvider: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct RecordSet {
     pub(crate) records: Vec<Candidate>,
+    pub(crate) over_budget: bool,
 }
 
 impl RecordSet {
     /// Builds a record set from its candidates.
     pub fn new(records: Vec<Candidate>) -> Self {
-        Self { records }
+        Self {
+            records,
+            over_budget: false,
+        }
     }
 
     /// Number of records held.

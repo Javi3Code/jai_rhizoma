@@ -40,6 +40,11 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ### Added
 
+- `rhiz search --expand` can retrieve semantic matches without keyword overlap.
+  It applies authorization and scope before ranking even without a model.
+  Above 256 eligible records or 512 KiB of text, it keeps the best keyword
+  candidates while scanning instead of loading the whole store.
+
 - `rhiz migrate-rust --stage drift --from export.json` compares a source with
   recorded imports without importing. Keep the store closed throughout. When the
   store cannot be read safely, supply `--import-report` or expect `unknown`.
@@ -57,6 +62,8 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ### Fixed
 
+- Expanded search, model-backed search and related-memory retrieval exclude
+  quarantined records without hiding them from Studio or local keyword review.
 - Usage-ledger writers serialize sequence allocation across appends and rotation.
   Retention uses the same lock and refreshes persisted state before rewriting to
   preserve concurrent entries.

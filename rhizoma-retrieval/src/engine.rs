@@ -139,6 +139,13 @@ pub struct Retriever<'a> {
     pub clock: &'a dyn Clock,
 }
 
+struct PreparedSearch {
+    start_ms: i64,
+    planned_ms: i64,
+    plan: RetrievalPlan,
+    candidates: CandidateRequest,
+}
+
 impl Retriever<'_> {
     /// Runs one retrieval. Never returns an error: every failure path degrades
     /// with a closed reason. When the request carries a usage emission handle,
@@ -148,7 +155,7 @@ impl Retriever<'_> {
     /// caller-supplied instant and scopes); every ledger refusal is swallowed
     /// and never fails the search.
     pub fn search(&self, request: &SearchRequest) -> SearchResult {
-        self.search_inner(request, None)
+        self.search_inner(request, self.prepare(request), None)
     }
 
     /// Search only a caller-authorized snapshot. Semantic plans can admit
@@ -159,15 +166,30 @@ impl Retriever<'_> {
         request: &SearchRequest,
         snapshot: &crate::RecordSet,
     ) -> SearchResult {
-        self.search_inner(request, Some(snapshot))
+        self.search_inner(request, self.prepare(request), Some(snapshot))
+    }
+
+    /// Search an authorized source one row at a time. The scan must supply
+    /// unique IDs. It finishes before model work; a failed scan aborts search
+    /// rather than using a partial snapshot.
+    pub fn search_expanded_from<E>(
+        &self,
+        request: &SearchRequest,
+        scan: impl FnOnce(&mut dyn FnMut(Candidate)) -> Result<(), E>,
+    ) -> Result<SearchResult, E> {
+        let prepared = self.prepare(request);
+        let pool =
+            crate::RecordSet::scan(&prepared.candidates, prepared.plan.needs_semantics(), scan)?;
+        Ok(self.search_inner(request, prepared, Some(&pool)))
     }
 
     fn search_inner(
         &self,
         request: &SearchRequest,
+        prepared: PreparedSearch,
         snapshot: Option<&crate::RecordSet>,
     ) -> SearchResult {
-        let result = self.run(request, snapshot);
+        let result = self.run(request, prepared, snapshot);
         if let Some(usage) = request.usage.as_ref() {
             let outcome = if result.abstained {
                 RecordOutcome::Abstain
@@ -222,16 +244,8 @@ impl Retriever<'_> {
         result
     }
 
-    /// The pipeline itself, unchanged: analyse, plan, run strategies, fuse,
-    /// dedup, tier, select, explain. [`search`](Self::search) wraps it with
-    /// the optional usage emission.
-    fn run(&self, request: &SearchRequest, snapshot: Option<&crate::RecordSet>) -> SearchResult {
+    fn prepare(&self, request: &SearchRequest) -> PreparedSearch {
         let start_ms = self.clock.now().millis();
-        let mut degraded: Vec<DegradedReason> = Vec::new();
-        let mut stages: Vec<StageTrace> = Vec::new();
-        let mut mark = start_ms;
-
-        // --- plan ---------------------------------------------------------
         let features = query::analyze(&request.query);
         let mut plan = match request.strategy {
             Some(strategy) => explicit_plan(
@@ -249,23 +263,44 @@ impl Retriever<'_> {
         if request.strategy.is_none() && request.rerank_depth != DEFAULT_RERANK_DEPTH {
             retune_depth(&mut plan, request.rerank_depth);
         }
-        let plan_reasons: Vec<DegradedReason> =
-            plan.pruned.iter().map(|pruned| pruned.reason).collect();
-        let now = self.clock.now().millis();
-        stages.push(StageTrace::ran("plan", duration(now, mark), 0, 1));
-        mark = now;
-
-        // --- candidates ---------------------------------------------------
         let kinds = plan
             .kind_filter()
             .map(|tag| vec![memory_kind(tag)])
             .unwrap_or_default();
         let candidate_request = CandidateRequest {
             query: request.query.clone(),
-            features: features.clone(),
+            features,
             pool_width: plan.pool_width,
             kinds,
         };
+        PreparedSearch {
+            start_ms,
+            planned_ms: self.clock.now().millis(),
+            plan,
+            candidates: candidate_request,
+        }
+    }
+
+    fn run(
+        &self,
+        request: &SearchRequest,
+        prepared: PreparedSearch,
+        snapshot: Option<&crate::RecordSet>,
+    ) -> SearchResult {
+        let PreparedSearch {
+            start_ms,
+            planned_ms,
+            mut plan,
+            candidates: candidate_request,
+        } = prepared;
+        let features = candidate_request.features.clone();
+        let mut degraded: Vec<DegradedReason> = Vec::new();
+        let mut stages: Vec<StageTrace> = Vec::new();
+        let plan_reasons: Vec<DegradedReason> =
+            plan.pruned.iter().map(|pruned| pruned.reason).collect();
+        let mut mark = planned_ms;
+        stages.push(StageTrace::ran("plan", duration(mark, start_ms), 0, 1));
+
         let source: &dyn RecordProvider = match snapshot {
             Some(set) => set,
             None => self.records,

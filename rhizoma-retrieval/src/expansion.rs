@@ -12,7 +12,64 @@ pub(crate) const MIN_COSINE: f64 = 0.60;
 const MAX_ROWS: usize = 256;
 const MAX_BYTES: usize = 512 * 1024;
 
+// Same total order as RecordProvider::candidates. Do not stop scanning at
+// the dense budget: a better lexical hit may be the very last document.
+fn keep_lexical(request: &CandidateRequest, best: &mut Vec<(f64, Candidate)>, row: Candidate) {
+    let score = rhizoma_index::keyword_score(&request.query, &row.content);
+    if request.features.n_terms != 0 && score <= 0.0 {
+        return;
+    }
+    let at = best.partition_point(|(other, hit)| {
+        other
+            .total_cmp(&score)
+            .then_with(|| row.id.cmp(&hit.id))
+            .is_gt()
+    });
+    if at < request.pool_width {
+        best.insert(at, (score, row));
+        best.truncate(request.pool_width);
+    }
+}
+
 impl RecordSet {
+    pub(crate) fn scan<E>(
+        request: &CandidateRequest,
+        semantic: bool,
+        scan: impl FnOnce(&mut dyn FnMut(Candidate)) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut pool = Self::default();
+        let mut bytes = 0;
+        let mut best = Vec::new();
+        scan(&mut |row| {
+            if !request.kinds.is_empty() && !request.kinds.contains(&row.kind) {
+                return;
+            }
+            if semantic && !pool.over_budget && request.features.n_terms != 0 {
+                if row.content.trim().is_empty() {
+                    return;
+                }
+                if pool.len() < MAX_ROWS && row.content.len() <= MAX_BYTES - bytes {
+                    bytes += row.content.len();
+                    pool.records.push(row);
+                    return;
+                }
+                pool.over_budget = true;
+                for saved in pool.records.drain(..) {
+                    keep_lexical(request, &mut best, saved);
+                }
+            }
+            keep_lexical(request, &mut best, row);
+        })?;
+        // Restore the original document batch order on the bounded subset.
+        pool.records.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        pool.records.extend(best.into_iter().map(|(_, row)| row));
+        Ok(pool)
+    }
+
     /// Append at most one plan-width of dense hits. Keep the lexical pool
     /// intact on any failure, including malformed later batches. Never
     /// truncate the snapshot by insertion order to satisfy a work budget.
@@ -23,6 +80,9 @@ impl RecordSet {
         vectors: Option<&dyn crate::VectorSource>,
         lexical: &mut Vec<Candidate>,
     ) -> Result<Vec<f64>, DegradedReason> {
+        if self.over_budget {
+            return Err(DegradedReason::LlmBudgetExhausted);
+        }
         let rows: Vec<_> = self
             .records
             .iter()

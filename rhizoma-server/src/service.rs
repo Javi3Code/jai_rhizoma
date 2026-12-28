@@ -15,7 +15,7 @@ use crate::error::ServerError;
 pub use crate::state::RelatedDegradedReason;
 use crate::state::{
     AppState, NeighbourCandidate, RowPoolProvider, candidate_from_record, display_title,
-    is_active_record,
+    is_active_record, is_searchable,
 };
 
 /// Outcome of one memory write through the service layer.
@@ -55,28 +55,21 @@ impl AppState {
     }
 
     /// Opt in to semantic expansion. Authorize the snapshot and apply the
-    /// requested CLI scope before any document reaches the embedder or reranker.
+    /// requested scope before ranking, even when no embedder is available.
+    /// The lexical fallback scans all eligible rows without retaining them all.
     pub fn search_expanded(
         &self,
         query: &str,
         top_k: usize,
         scope: Option<&Scope>,
     ) -> Result<SearchResult, ServerError> {
-        let retriever = self.retriever();
-        if !retriever.capabilities.embedded() {
-            return self.search(query, top_k);
-        }
         let request = self.search_request(query, top_k, true)?;
-        let rows = self
-            .store()
-            .list_authorized(self.local_agent(), &RecordQuery::default())?;
-        let pool = rhizoma_retrieval::RecordSet::new(
-            rows.iter()
-                .filter(|row| is_active_record(row) && scope.is_none_or(|s| s == &row.scope))
-                .map(candidate_from_record)
-                .collect(),
-        );
-        Ok(retriever.search_expanded(&request, &pool))
+        Ok(self.retriever().search_expanded_from(&request, |accept| {
+            self.store()
+                .visit_search_records(self.local_agent(), scope, |row| {
+                    accept(candidate_from_record(&row));
+                })
+        })?)
     }
 
     /// Runs the adaptive retrieval engine over an optional caller-supplied
@@ -155,9 +148,9 @@ impl AppState {
                     let canonical = self.store().get(&row.id, None)?;
                     if canonical
                         .as_ref()
-                        .is_some_and(|record| !is_active_record(record))
+                        .is_some_and(|record| !is_searchable(record))
                     {
-                        // A purged canonical row never surfaces in an active read.
+                        // Caller-supplied candidates cannot resurrect hidden rows.
                         continue;
                     }
                     if let Some(filter) = scope {
@@ -189,7 +182,7 @@ impl AppState {
                 })?;
                 records
                     .iter()
-                    .filter(|record| is_active_record(record) && filter.matches(&record.scope))
+                    .filter(|record| is_searchable(record) && filter.matches(&record.scope))
                     .map(candidate_from_record)
                     .collect()
             }
@@ -677,6 +670,18 @@ impl AppState {
             return Ok(RelatedResult::empty(RelatedDegradedReason::KeywordProvider));
         };
         let obs_id = MemoryId::new(request.obs_id.clone()).ok();
+        // Supplying text or a corpus must not bypass a canonical quarantine.
+        if let Some(id) = &obs_id {
+            if self
+                .store()
+                .get(id, None)?
+                .is_some_and(|row| !is_searchable(&row))
+            {
+                return Ok(RelatedResult::empty(
+                    RelatedDegradedReason::ContentUnresolved,
+                ));
+            }
+        }
         let target = match &request.content {
             Some(text) => Some(text.clone()),
             None => {
@@ -690,7 +695,7 @@ impl AppState {
                     None => self
                         .get_record(&request.obs_id)
                         .ok()
-                        .filter(is_active_record)
+                        .filter(is_searchable)
                         .map(|record| record.content),
                 }
             }
@@ -707,7 +712,7 @@ impl AppState {
                     let canonical = self.store().get(&row.id, None)?;
                     if canonical
                         .as_ref()
-                        .is_some_and(|record| !is_active_record(record))
+                        .is_some_and(|record| !is_searchable(record))
                     {
                         // A purged canonical row never surfaces in an active read.
                         continue;
@@ -736,7 +741,7 @@ impl AppState {
                 records
                     .into_iter()
                     .filter(|record| {
-                        is_active_record(record)
+                        is_searchable(record)
                             && request
                                 .scope
                                 .as_ref()

@@ -43,12 +43,16 @@ use crate::multi_agent::MultiAgentService;
 /// to it (ADR-003 rule 2: retrieval never depends on storage).
 pub struct StoreRecordProvider {
     store: Arc<Store>,
+    visible: fn(&MemoryRecord) -> bool,
 }
 
 impl StoreRecordProvider {
-    /// Builds the adapter over the canonical store.
+    /// Model-safe adapter over the canonical store.
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self {
+            store,
+            visible: is_searchable,
+        }
     }
 }
 
@@ -60,7 +64,7 @@ impl RecordProvider for StoreRecordProvider {
             .map_err(|error| RetrievalError::SourceFailed(error.to_string()))?;
         let candidates: Vec<Candidate> = records
             .iter()
-            .filter(|record| is_active_record(record))
+            .filter(|record| (self.visible)(record))
             .map(candidate_from_record)
             .collect();
         let set = RecordSet::new(candidates);
@@ -80,6 +84,11 @@ impl RecordProvider for StoreRecordProvider {
 /// memory `0.0` instead of deleting it).
 pub(crate) fn is_active_record(record: &MemoryRecord) -> bool {
     record.status != MemoryStatus::Purged
+}
+
+/// Quarantine remains visible to reviewers in Studio, not to retrieval models.
+pub(crate) fn is_searchable(record: &MemoryRecord) -> bool {
+    is_active_record(record) && record.status != MemoryStatus::Quarantined
 }
 
 /// The deterministic candidate projection of one canonical record: the display
@@ -358,7 +367,12 @@ impl RetrievalProviders {
     /// The default keyword floor over the canonical store.
     pub fn keyword_only(store: Arc<Store>) -> Self {
         Self {
-            records: Arc::new(StoreRecordProvider::new(store)),
+            // The original local keyword path includes reversible closures
+            // for validity annotation. Expanded search supplies its own pool.
+            records: Arc::new(StoreRecordProvider {
+                store,
+                visible: is_active_record,
+            }),
             embedder: None,
             reranker: None,
             vectors: None,
