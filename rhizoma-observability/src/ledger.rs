@@ -34,8 +34,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -54,6 +55,13 @@ pub const DEFAULT_MAX_RAW_PAYLOAD_BYTES: usize = 4096;
 /// reaches this size, the next write rotates it into a dated sibling
 /// `<path>.<UTCstamp>.jsonl` and starts a fresh file.
 pub const DEFAULT_MAX_BYTES: u64 = 1_048_576;
+
+/// Bounded wait (milliseconds) for the cross-process write lock before a
+/// writer fails loudly with a typed storage error rather than silently
+/// appending unlocked and reusing a seq. The locked critical section (re-seed
+/// scan, append, rotation) is short, so this only fires under heavy
+/// contention.
+const WRITE_LOCK_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Plain-language disclosure repeated by the ledger and its reader.
 pub const LEDGER_DISCLOSURE: &str = "durable usage ledger: append-only epoch-stamped records; \
@@ -947,6 +955,25 @@ fn encode_line(value: &serde_json::Value) -> LedgerResult<String> {
     Ok(line)
 }
 
+/// A held cross-process write lock: a SQLite `BEGIN IMMEDIATE` on the hidden
+/// sidecar `.<ledger-file-name>.lock` (never the ledger file, never a `.jsonl`
+/// rotation sibling). The lock is OS-managed and crash-releasing — a dead
+/// writer's lock is released by the OS, so no stale lockfile is left behind —
+/// and a second writer blocks for [`WRITE_LOCK_BUSY_TIMEOUT_MS`] then fails
+/// loudly instead of appending unlocked. The transaction is empty (it only
+/// takes and releases the lock); dropping the guard commits it, and closing
+/// the connection releases the lock regardless.
+struct WriteLock {
+    conn: Connection,
+}
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        // Best-effort: closing the connection releases the lock either way.
+        let _ = self.conn.execute_batch("COMMIT");
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct LedgerState {
     epochs: Vec<EpochMeta>,
@@ -985,6 +1012,11 @@ struct LedgerState {
 /// Durable usage ledger: append-only, epoch-stamped, digest-only records.
 ///
 /// Construction validates the configuration and loads any existing ledger file at the path.
+/// Every record re-seeds its seq counter from the persisted tail (and, when
+/// the live file is header-only, from the retained rotated siblings) before
+/// drawing the seq, and the re-seed→append window is serialized across
+/// writers by a dedicated sidecar write lock, so two independent writers
+/// appending to one file never reuse a seq.
 #[derive(Debug)]
 pub struct UsageLedger {
     config: LedgerConfig,
@@ -1001,10 +1033,17 @@ impl UsageLedger {
             if let Some(path) = config.ledger_path.as_deref() {
                 let snapshot = read_ledger(path)?;
                 for meta in &snapshot.epochs {
-                    state.next_epoch = state.next_epoch.max(meta.epoch + 1);
+                    let next = meta.epoch.checked_add(1).ok_or_else(|| {
+                        LedgerError::Storage("epoch counter exhausted".to_string())
+                    })?;
+                    state.next_epoch = state.next_epoch.max(next);
                 }
                 for record in &snapshot.records {
-                    state.next_seq = state.next_seq.max(record.seq + 1);
+                    let next = record
+                        .seq
+                        .checked_add(1)
+                        .ok_or_else(|| LedgerError::Storage("seq counter exhausted".to_string()))?;
+                    state.next_seq = state.next_seq.max(next);
                 }
                 state.epochs = snapshot.epochs;
                 state.records = snapshot.records;
@@ -1062,16 +1101,23 @@ impl UsageLedger {
             ));
         }
         let epoch = state.next_epoch;
+        let next_epoch = epoch
+            .checked_add(1)
+            .ok_or_else(|| LedgerError::Storage("epoch counter exhausted".to_string()))?;
         let meta = EpochMeta {
             epoch,
             run_id: run_id.to_owned(),
             version: version.to_owned(),
             started_at_ms,
         };
+        // Hold the sidecar write lock across the epoch-line append (including
+        // any rotation it triggers), so the line can never interleave with
+        // another writer's rotation or land in a file being renamed away.
+        let _lock = self.acquire_write_lock()?;
         // Advance the counter only once the epoch line is durably written:
         // a storage failure must not skip identifiers.
         self.append_line(state, &epoch_line_json(&meta))?;
-        state.next_epoch = epoch + 1;
+        state.next_epoch = next_epoch;
         state.epochs.push(meta);
         // The maintained aggregates (T4) gain the new epoch as an empty
         // entry: an epoch with zero records still reads as a zero aggregate,
@@ -1146,7 +1192,20 @@ impl UsageLedger {
         test: bool,
     ) -> LedgerResult<u64> {
         let epoch = state.epochs.last().ok_or(LedgerError::NoOpenEpoch)?.clone();
+        // Hold the sidecar write lock across the whole re-seed→append window
+        // (including any rotation): the seq counter is per-handle in-memory
+        // state, so without the lock two writers that both re-seed before
+        // either appends would draw the same seq and reuse it. The lock fails
+        // loudly on a bounded wait, never falling back to an unlocked append.
+        let _lock = self.acquire_write_lock()?;
+        // Re-seed from the persisted tail before drawing a seq: a handle
+        // opened before another writer appended would otherwise continue from
+        // a stale counter and reuse a seq already on disk.
+        self.resync_next_seq(state)?;
         let seq = state.next_seq;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| LedgerError::Storage("seq counter exhausted".to_string()))?;
         let record = LedgerRecord {
             seq,
             epoch: epoch.epoch,
@@ -1166,7 +1225,7 @@ impl UsageLedger {
         // Advance the counter only once the record line is durably written:
         // a storage failure must not skip identifiers.
         self.append_line(state, &record_line_json(&record))?;
-        state.next_seq = seq + 1;
+        state.next_seq = next_seq;
         state.records.push(record);
         // Incremental aggregate maintenance (T4): the record belongs to the
         // last-opened epoch, so the maintained aggregate for that epoch gains
@@ -1379,6 +1438,73 @@ impl UsageLedger {
             .ok_or_else(|| LedgerError::Storage("ledger_path is required but missing".to_string()))
     }
 
+    /// Re-seeds [`LedgerState::next_seq`] from the persisted ledger: the
+    /// highest record seq on disk plus one, never lowering the in-memory
+    /// counter. Runs under the sidecar write lock (see
+    /// [`UsageLedger::acquire_write_lock`]), so no other writer can append
+    /// between the scan and the append that follows. The live file's last
+    /// record is the high-water; when the live file carries no records (e.g.
+    /// header-only right after an `open_epoch` rotation) the high-water lives
+    /// in the retained rotated siblings, so those are consulted instead of
+    /// seeding nothing and reusing a seq. Only the last record line of each
+    /// file is parsed, never every record.
+    fn resync_next_seq(&self, state: &mut LedgerState) -> LedgerResult<()> {
+        let path = self.ledger_path()?;
+        let max_seq = match tail_record_seq(path)? {
+            Some(seq) => Some(seq),
+            None => rotated_history_max_seq(path)?,
+        };
+        if let Some(max_seq) = max_seq {
+            let next = max_seq
+                .checked_add(1)
+                .ok_or_else(|| LedgerError::Storage("seq counter exhausted".to_string()))?;
+            state.next_seq = state.next_seq.max(next);
+        }
+        Ok(())
+    }
+
+    /// Acquires the cross-process write lock for this ledger's path: a
+    /// `BEGIN IMMEDIATE` on the dedicated sidecar with a bounded wait
+    /// ([`WRITE_LOCK_BUSY_TIMEOUT_MS`]). The returned guard holds the lock
+    /// until it is dropped, which commits the empty transaction and releases
+    /// it. A writer that cannot take the lock within the bounded wait fails
+    /// loudly with a typed [`LedgerError::Storage`] error — it never silently
+    /// appends unlocked and risks reusing a seq.
+    fn acquire_write_lock(&self) -> LedgerResult<WriteLock> {
+        let sidecar = self.lock_sidecar_path()?;
+        let conn = Connection::open(&sidecar)
+            .map_err(|error| LedgerError::Storage(format!("{}: {error}", sidecar.display())))?;
+        conn.busy_timeout(Duration::from_millis(WRITE_LOCK_BUSY_TIMEOUT_MS))
+            .map_err(|error| LedgerError::Storage(format!("{}: {error}", sidecar.display())))?;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(|error| {
+            LedgerError::Storage(format!(
+                "{}: could not take the ledger write lock within {WRITE_LOCK_BUSY_TIMEOUT_MS}ms: {error}",
+                sidecar.display()
+            ))
+        })?;
+        Ok(WriteLock { conn })
+    }
+
+    /// The dedicated lock sidecar for this ledger: a hidden
+    /// `.<ledger-file-name>.lock` sibling in the ledger's directory. The
+    /// leading dot keeps the name clear of every rotation-sibling scan (which
+    /// match the `<ledger-file-name>.*` prefix), and the `.lock` extension
+    /// keeps it clear of the `.jsonl` rotation-sibling pattern and the
+    /// `.compact-*.json` archive pattern, so no scan ever mistakes the lock
+    /// for ledger data.
+    fn lock_sidecar_path(&self) -> LedgerResult<PathBuf> {
+        let path = self.ledger_path()?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "ledger".to_owned());
+        let sidecar = format!(".{name}.lock");
+        Ok(match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(sidecar),
+            _ => PathBuf::from(sidecar),
+        })
+    }
+
     fn append_line(&self, state: &mut LedgerState, value: &serde_json::Value) -> LedgerResult<()> {
         // Size-based rotation (the Python `_maybe_rotate` contract): a file at
         // or past DEFAULT_MAX_BYTES rotates on the next write. Rotation is
@@ -1583,6 +1709,118 @@ impl UsageLedger {
         }
         Ok(())
     }
+}
+
+/// The seq of the last record line in the ledger at `path` — the highest seq
+/// under serialized appends. The scan walks the lines back-to-front, parsing
+/// each non-empty line until its top-level `type` is `record` (parsing rather
+/// than a literal substring match, so any valid JSON spacing is accepted).
+/// A missing file or a file with no record lines yields `None`; a malformed
+/// line is a loud [`LedgerError::Encoding`] error, matching [`read_ledger`].
+fn tail_record_seq(path: &Path) -> LedgerResult<Option<u64>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(LedgerError::Storage(format!("{}: {error}", path.display())));
+        }
+    };
+    let total = text.lines().count();
+    for (offset, line) in text.lines().rev().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let number = total - offset;
+        let value: serde_json::Value = serde_json::from_str(line)
+            .map_err(|error| LedgerError::Encoding(format!("line {number}: {error}")))?;
+        if value.get("type").and_then(|field| field.as_str()) == Some("record") {
+            let seq = value
+                .get("seq")
+                .and_then(|field| field.as_u64())
+                .ok_or_else(|| {
+                    LedgerError::Encoding(format!("line {number} carries no record seq"))
+                })?;
+            return Ok(Some(seq));
+        }
+    }
+    Ok(None)
+}
+
+/// The highest record seq across the ledger's retained rotated siblings
+/// (`<file>.<stamp>.jsonl` and `<file>.<stamp>.<n>.jsonl`). Consulted only
+/// when the live file carries no records — e.g. right after an `open_epoch`
+/// rotation left it header-only — so a stale peer or a reopen recovers the
+/// high-water from the rotated history instead of seeding nothing and reusing
+/// a seq. Siblings are append-only and rotation runs under the write lock, so
+/// reading them here is race-free. A missing directory or no siblings yields
+/// `None`.
+fn rotated_history_max_seq(path: &Path) -> LedgerResult<Option<u64>> {
+    let Some(dir) = path.parent() else {
+        return Ok(None);
+    };
+    let Some(file_name) = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return Ok(None);
+    };
+    let prefix = format!("{file_name}.");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(LedgerError::Storage(format!("{}: {error}", dir.display())));
+        }
+    };
+    let mut max_seq: Option<u64> = None;
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_rotated_sibling(&name, &prefix) {
+            continue;
+        }
+        if let Some(seq) = tail_record_seq(&entry.path())? {
+            max_seq = Some(max_seq.map_or(seq, |current| current.max(seq)));
+        }
+    }
+    Ok(max_seq)
+}
+
+/// Whether `name` is a dated rotation sibling of the ledger file: the
+/// `<file>.<stamp>.jsonl` or `<file>.<stamp>.<n>.jsonl` shape with a valid
+/// `YYYYMMDDTHHMMSSZ` stamp. The hidden lock sidecar, compact archives and
+/// the ledger itself never match.
+fn is_rotated_sibling(name: &str, prefix: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(".jsonl") else {
+        return false;
+    };
+    let (stamp, suffix) = match rest.split_once('.') {
+        Some((stamp, suffix)) => (stamp, Some(suffix)),
+        None => (rest, None),
+    };
+    if !is_utc_stamp(stamp) {
+        return false;
+    }
+    match suffix {
+        Some(suffix) => !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()),
+        None => true,
+    }
+}
+
+/// Whether `stamp` has the rotation stamp shape `YYYYMMDDTHHMMSSZ`.
+fn is_utc_stamp(stamp: &str) -> bool {
+    let bytes = stamp.as_bytes();
+    bytes.len() == 16
+        && bytes[8] == b'T'
+        && bytes[15] == b'Z'
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            0..=7 | 9..=14 => byte.is_ascii_digit(),
+            _ => true,
+        })
 }
 
 /// The dated sibling name `<path>.<stamp>.jsonl`, optionally carrying a

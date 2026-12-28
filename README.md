@@ -72,7 +72,7 @@ committed `Cargo.lock`). The dependency DAG is enforced by the `workspace_dag` p
 | Crate | Role |
 | --- | --- |
 | `rhizoma-domain` | ids, `MemoryRecord` and the 8 kinds, bi-temporal types, closed reason vocabulary, config/env resolution chain (`RHIZOMA_*` > legacy `JAI_CTX_*` > `NAN_*`), compatibility contracts; zero internal dependencies |
-| `rhizoma-observability` | tracing/logging facade, redaction by construction, bounded local-only sinks; zero internal dependencies |
+| `rhizoma-observability` | tracing/logging facade, redaction by construction, bounded local-only sinks, opt-in usage ledger whose appends are serialized across writers by a sidecar lock so concurrent writers never reuse a `seq`; zero internal dependencies |
 | `rhizoma-storage` | canonical SQLite store (single source of truth), `PRAGMA user_version` migration chain, additive sync/multi-agent DDL, backup/restore/compact, import module |
 | `rhizoma-temporal` | validity algebra, as-of reconstruction, succession vs contradiction classification |
 | `rhizoma-index` | tokenisation, FTS5 derived tables, exact inverted keyword index, rebuild/verify |

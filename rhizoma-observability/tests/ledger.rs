@@ -2313,3 +2313,369 @@ fn a_payload_with_a_trailing_key_in_the_query_stays_valid_json_when_another_fiel
     assert_eq!(parsed["total_ms"], serde_json::json!(2.5));
     assert_eq!(parsed["stage_latency_ms"]["stage"], serde_json::json!(1.5));
 }
+
+// ---------------------------------------------------------------------------
+// Seq integrity: two independent writers appending to one ledger file never
+// reuse a seq. The seq counter is per-handle in-memory state seeded once at
+// construction, so a writer whose handle was opened before another appended
+// must re-seed it from the persisted tail before it writes. The probes below
+// interleave the writers deterministically or via a barrier, with no sleeps,
+// so they cannot be flaky.
+// ---------------------------------------------------------------------------
+
+/// Record seqs of a ledger file, in physical line order.
+fn record_seqs(path: &Path) -> Vec<u64> {
+    file_lines(path)
+        .iter()
+        .filter(|line| line["type"] == "record")
+        .map(|line| line["seq"].as_u64().expect("record seq"))
+        .collect()
+}
+
+#[test]
+fn two_handles_in_one_process_never_reuse_a_seq() {
+    let scratch = Scratch::new("two-handles");
+    let path = scratch.path("ledger.jsonl");
+
+    // Writer A opens first and lands seq 0.
+    let a = enabled_ledger(&path);
+    a.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    assert_eq!(a.record(Query, RO::Ok, "q1", None).unwrap(), 0);
+
+    // Writer B opens AFTER A's record: its construction-time counter seeds
+    // at 1 and it appends seq 1.
+    let b = enabled_ledger(&path);
+    assert_eq!(b.record(Query, RO::Ok, "q2", None).unwrap(), 1);
+
+    // Writer A's handle was opened before B appended, so A's counter is
+    // stale at 1. A's next record must re-seed from the persisted tail and
+    // land seq 2 — never reuse B's seq 1.
+    assert_eq!(
+        a.record(Query, RO::Ok, "q3", None).unwrap(),
+        2,
+        "a stale counter must re-seed from the file, never reuse a seq"
+    );
+
+    // No existing record was rewritten and the file stays additive: the
+    // epoch header plus three records, seqs 0, 1, 2, all distinct, and the
+    // existing reader reads the file back unchanged in shape.
+    let lines = file_lines(&path);
+    assert_eq!(lines.len(), 4, "epoch header plus three records");
+    assert_eq!(record_seqs(&path), vec![0, 1, 2]);
+    let snapshot = read_ledger(&path).expect("the ledger must read back");
+    assert_eq!(snapshot.records().len(), 3);
+    assert_eq!(
+        snapshot
+            .records()
+            .iter()
+            .map(LedgerRecord::seq)
+            .collect::<Vec<u64>>(),
+        vec![0, 1, 2],
+        "the reader collects the records in append order"
+    );
+    // Each writer's in-memory view keeps the records it loaded at
+    // construction plus its own appends: A holds seqs 0 and 2, B holds
+    // seqs 0 and 1 — distinct, never reused.
+    let seqs_of = |ledger: &UsageLedger| -> Vec<u64> {
+        ledger.records().iter().map(LedgerRecord::seq).collect()
+    };
+    assert_eq!(seqs_of(&a), vec![0, 2]);
+    assert_eq!(seqs_of(&b), vec![0, 1]);
+}
+
+/// Env carrying the ledger path into the child process of
+/// `two_processes_never_reuse_a_seq`; its presence selects the child branch.
+const CHILD_LEDGER_ENV: &str = "RHIZOMA_CHILD_LEDGER_PATH";
+
+#[test]
+fn two_processes_never_reuse_a_seq() {
+    // Child branch: a separate process appends one record through a fresh
+    // handle over the same file. It announces readiness (handle constructed,
+    // counter seeded from the file), waits for the parent's go-ahead on
+    // stdin, then appends and prints the seq it used. The harness's own
+    // status lines are skipped by scanning for the markers, so the protocol
+    // is deterministic regardless of them.
+    if let Ok(path) = std::env::var(CHILD_LEDGER_ENV) {
+        let ledger = enabled_ledger(Path::new(&path));
+        ledger.open_epoch("run-child", "1.0.0", 2_000).unwrap();
+        println!("ready");
+        let mut go = String::new();
+        std::io::stdin()
+            .read_line(&mut go)
+            .expect("the parent must signal the child");
+        assert_eq!(go.trim(), "go", "the child receives the parent's go-ahead");
+        let seq = ledger
+            .record(Query, RO::Ok, "q-child", None)
+            .expect("the child must append");
+        println!("seq {seq}");
+        return;
+    }
+
+    // Parent branch: the parent holds handle A, the child holds its own
+    // handle B over the same file — two independent writers, two processes.
+    let scratch = Scratch::new("two-processes");
+    let path = scratch.path("ledger.jsonl");
+    let a = enabled_ledger(&path);
+    a.open_epoch("run-a", "1.0.0", 1_000).unwrap();
+    assert_eq!(a.record(Query, RO::Ok, "q1", None).unwrap(), 0);
+
+    let exe = std::env::current_exe().expect("the test binary must locate itself");
+    let mut child = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("two_processes_never_reuse_a_seq")
+        .arg("--nocapture")
+        .env(CHILD_LEDGER_ENV, &path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the child process must spawn");
+
+    use std::io::{BufRead, BufReader, Write};
+    let mut stdout = BufReader::new(child.stdout.take().expect("the child stdout must pipe"));
+
+    // Wait for the child's readiness marker (skipping harness noise): the
+    // child's handle is now constructed and its counter seeded at 1 — while
+    // the parent's counter also stands at 1.
+    let mut ready = false;
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if line.trim() == "ready" {
+            ready = true;
+            break;
+        }
+    }
+    assert!(
+        ready,
+        "the child process must announce its constructed handle"
+    );
+
+    // The parent's record lands BEFORE the child's append: the child's
+    // counter (seeded at construction, before this record) is now stale.
+    assert_eq!(a.record(Query, RO::Ok, "q2", None).unwrap(), 1);
+
+    // Go-ahead: the child appends. Its handle was opened before the parent
+    // appended, so it must re-seed from the persisted tail and land seq 2 —
+    // never reuse the parent's seq 1.
+    child
+        .stdin
+        .take()
+        .expect("the child stdin must pipe")
+        .write_all(b"go\n")
+        .expect("the parent must signal the child");
+    let mut child_seq: Option<u64> = None;
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("seq ") {
+            child_seq = Some(
+                rest.trim()
+                    .parse()
+                    .expect("the child reports its seq as a number"),
+            );
+            break;
+        }
+    }
+    let status = child.wait().expect("the child process must exit");
+    assert!(
+        status.success(),
+        "the child process must succeed (seq line: {child_seq:?})"
+    );
+    assert_eq!(
+        child_seq,
+        Some(2),
+        "a separate process with a stale counter must re-seed, never reuse a seq"
+    );
+
+    // The file holds every record with a distinct seq, nothing rewritten,
+    // and the existing reader reads it back: epoch 0 (parent), record seq 0
+    // (parent), epoch 1 (child), record seq 1 (parent), record seq 2 (child).
+    assert_eq!(record_seqs(&path), vec![0, 1, 2]);
+    let snapshot = read_ledger(&path).expect("the two-process ledger must read back");
+    assert_eq!(snapshot.records().len(), 3);
+    assert_eq!(snapshot.epochs().len(), 2);
+}
+
+/// PRESERVE pin: a single writer keeps its seq progression across rotation,
+/// reopen and prune — the re-seed never regresses a counter into the rotated
+/// prefix and never renumbers a record.
+#[test]
+fn a_single_writer_continues_its_seq_progression_across_rotation_and_prune() {
+    let scratch = Scratch::new("single-writer-rotation");
+    let path = scratch.path("ledger.jsonl");
+    let ledger = oversized_ledger(&path);
+    // seq 0 lands and pushes the file past the rotation bound.
+    ledger
+        .record(Query, RO::Ok, "q1", Some(&big_payload()))
+        .unwrap();
+    // The next write rotates; seq 1 lands in the fresh file.
+    ledger.record(Query, RO::Ok, "q2", None).unwrap();
+    assert_eq!(siblings(&path).len(), 1);
+
+    // A second handle over the post-rotation file seeds from the fresh file
+    // only (the sibling's seq 0 is its own history): the writer continues at
+    // seq 2, never regressing into the rotated prefix.
+    drop(ledger);
+    let reopened = enabled_ledger(&path);
+    assert_eq!(reopened.record(Query, RO::Ok, "q3", None).unwrap(), 2);
+
+    // The prune pass supersedes the active file only; the rotated sibling
+    // keeps seq 0 and the active file keeps seqs 1 and 2.
+    let report = reopened.prune_raw_payloads(2).unwrap();
+    assert_eq!(
+        report.pruned(),
+        0,
+        "nothing below the boundary carries a payload here"
+    );
+    assert_eq!(report.records(), 2);
+    assert_eq!(record_seqs(&path), vec![1, 2]);
+    assert_eq!(record_seqs(&siblings(&path)[0]), vec![0]);
+
+    // The next append continues at seq 3: the re-seed sees seqs 1 and 2 on
+    // disk and never renumbers them.
+    assert_eq!(reopened.record(Query, RO::Ok, "q4", None).unwrap(), 3);
+    assert_eq!(record_seqs(&path), vec![1, 2, 3]);
+    assert_eq!(record_seqs(&siblings(&path)[0]), vec![0]);
+
+    // Every seq across the sibling and the active file is distinct, and the
+    // existing reader reads the active file back.
+    let snapshot = read_ledger(&path).expect("the ledger must read back");
+    assert_eq!(snapshot.records().len(), 3);
+    let mut all_seqs = record_seqs(&siblings(&path)[0]);
+    all_seqs.extend(record_seqs(&path));
+    all_seqs.sort_unstable();
+    let distinct = all_seqs.windows(2).all(|pair| pair[0] != pair[1]);
+    assert!(
+        distinct,
+        "no seq is reused across sibling and active file: {all_seqs:?}"
+    );
+}
+
+/// The read→write race: the seq counter is per-handle in-memory state, so a
+/// writer that re-seeds it from the persisted tail and then appends is two
+/// steps, not one. Two writers that both re-seed before either appends draw
+/// the SAME seq and reuse it. The probes above interleave deterministically;
+/// this one makes them genuinely simultaneous — a barrier releases every
+/// writer in the same instant, with no sleeps — so one writer's re-seed lands
+/// inside another's re-seed→append window. The seed batch widens that window:
+/// a longer tail keeps a writer inside the re-seed scan long enough for the
+/// barrier-released peers to reach their own. Every writer holds its own
+/// handle, so nothing but the shared file serializes them.
+#[test]
+fn simultaneous_writers_never_reuse_a_seq() {
+    let scratch = Scratch::new("simultaneous-writers");
+    let path = scratch.path("ledger.jsonl");
+
+    // Seed batch: one epoch and a body of records, so the re-seed scan has a
+    // real tail to walk on every append.
+    let seed = enabled_ledger(&path);
+    seed.open_epoch("run-seed", "1.0.0", 1_000).unwrap();
+    for index in 0..150 {
+        seed.record(Query, RO::Ok, &format!("seed-{index}"), None)
+            .unwrap();
+    }
+    drop(seed);
+    let seeded = record_seqs(&path);
+    assert_eq!(seeded.len(), 150, "the seed batch lands 150 records");
+
+    // Six independent writers, each with its own handle over the same file.
+    // A barrier releases all six in the same instant of every round; there are
+    // no sleeps, so the only thing that can keep a seq unique is the ledger
+    // itself serializing the re-seed→append window across writers.
+    const WRITERS: usize = 6;
+    const ROUNDS: usize = 30;
+    let barrier = Arc::new(Barrier::new(WRITERS));
+    let mut threads = Vec::with_capacity(WRITERS);
+    for writer in 0..WRITERS {
+        let path = path.clone();
+        let barrier = Arc::clone(&barrier);
+        threads.push(std::thread::spawn(move || {
+            // The handle is constructed inside the thread, after the seed
+            // batch, so every writer seeds its counter from the same tail.
+            let ledger = enabled_ledger(&path);
+            for round in 0..ROUNDS {
+                // Synchronized start: every writer waits for the others, then
+                // all six append in the same instant.
+                barrier.wait();
+                ledger
+                    .record(Query, RO::Ok, &format!("w{writer}-r{round}"), None)
+                    .expect("a writer append must succeed");
+            }
+        }));
+    }
+    for thread in threads {
+        thread.join().expect("a writer thread must not panic");
+    }
+
+    // No seq is reused: every record seq in the file is distinct, the seed
+    // batch is untouched (no existing record rewritten), and the file stays
+    // additive — seed batch plus one record per writer per round.
+    let seqs = record_seqs(&path);
+    assert_eq!(
+        seqs.len(),
+        150 + WRITERS * ROUNDS,
+        "the file stays additive: seed batch plus every writer round"
+    );
+    let mut sorted = seqs.clone();
+    sorted.sort_unstable();
+    let duplicates: Vec<u64> = sorted
+        .windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+        .collect();
+    assert!(
+        duplicates.is_empty(),
+        "simultaneous writers must never reuse a seq, found duplicates: {duplicates:?}"
+    );
+    // The seed batch is byte-for-byte the prefix it was: no existing record
+    // was rewritten by a concurrent writer.
+    assert_eq!(
+        &seqs[..150],
+        &seeded[..],
+        "the seed batch is never rewritten"
+    );
+}
+
+/// An `open_epoch` that triggers the rotation leaves the live file carrying
+/// only epoch headers — the records moved to the dated sibling. A handle that
+/// reopens such a header-only live file seeds its counter from nothing, so the
+/// re-seed must recover the high-water from the retained rotated history or it
+/// reuses a seq the sibling already carries.
+#[test]
+fn a_reopen_after_an_epoch_rotation_never_reuses_a_rotated_seq() {
+    let scratch = Scratch::new("epoch-rotation-reopen");
+    let path = scratch.path("ledger.jsonl");
+
+    // Push the live file past the rotation bound with three records (seq 0-2),
+    // each well under the bound so none of them rotates on its own.
+    let writer = oversized_ledger(&path);
+    let payload = "x".repeat(400_000);
+    writer.record(Query, RO::Ok, "q0", Some(&payload)).unwrap();
+    writer.record(Query, RO::Ok, "q1", Some(&payload)).unwrap();
+    writer.record(Query, RO::Ok, "q2", Some(&payload)).unwrap();
+
+    // open_epoch triggers the rotation: the records move to the dated sibling
+    // and the live file is left header-only.
+    writer.open_epoch("run-b", "1.1.0", 2_000).unwrap();
+    assert_eq!(siblings(&path).len(), 1, "the rotation landed one sibling");
+    assert!(
+        record_seqs(&path).is_empty(),
+        "the live file is header-only"
+    );
+    assert_eq!(record_seqs(&siblings(&path)[0]), vec![0, 1, 2]);
+
+    // A fresh handle over the header-only live file seeds its counter at 0.
+    // Its next record must continue past the rotated history, not reuse seq 0.
+    let reopen = enabled_ledger(&path);
+    assert_eq!(reopen.record(Query, RO::Ok, "q3", None).unwrap(), 3);
+    assert_eq!(record_seqs(&path), vec![3]);
+
+    // The rotated history is untouched and reads back intact.
+    assert_eq!(record_seqs(&siblings(&path)[0]), vec![0, 1, 2]);
+    let snapshot = read_ledger(&path).expect("the live ledger reads back");
+    assert_eq!(snapshot.records().len(), 1);
+}
