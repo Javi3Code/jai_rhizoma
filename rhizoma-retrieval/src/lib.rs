@@ -39,6 +39,7 @@
 pub mod dedup;
 pub mod engine;
 pub mod error;
+pub mod evaluation;
 pub mod explain;
 pub mod fusion;
 pub mod plan;
@@ -54,6 +55,9 @@ pub use dedup::{
 };
 pub use engine::{Retriever, SearchRequest};
 pub use error::{RetrievalError, RetrievalResult};
+pub use evaluation::{
+    Checkpoint, CheckpointEvaluation, FactLabel, FactLabelEntry, evaluate_checkpoints,
+};
 pub use explain::{HitExplanation, PlanTrace, StageTrace};
 pub use fusion::{
     DEFAULT_RRF_K, DEFAULT_W_KEYWORD, DEFAULT_W_RERANK, DEFAULT_W_SEMANTIC, FusionMode,

@@ -82,7 +82,7 @@ committed `Cargo.lock`). The dependency DAG is enforced by the `workspace_dag` p
 | `rhizoma-ai` | provider traits and tiers (`Deterministic`, `LoopbackHttp`, `LocalInProcess`, `RemoteHttp`), consent registry, degradation vocabulary |
 | `rhizoma-extensions` | extension manifests, deny-by-default capability grants; Wasmtime component sandbox behind the non-default `sandbox` feature |
 | `rhizoma-memory` | write path, version append, provenance, scope/permission enforcement, retention |
-| `rhizoma-retrieval` | query analysis, strategies, merging, dedup, fusion, tiering, explanation trace |
+| `rhizoma-retrieval` | query analysis, strategies, merging, dedup, fusion, tiering, explanation trace, longitudinal evaluation of caller-labelled checkpoints |
 | `rhizoma-context` | token-budgeted packing, structure-aware compaction, predictive warm-up |
 | `rhizoma-sync` | op-log, version-vector merge, conflict records (hand-rolled per-field merge, ADR-017), replica transport |
 | `rhizoma-consolidation` | clustering, duplicate fusion, gist promotion, plan journal with `revert`, the bounded Gaia caretaker |
