@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | No pending changes |
+| [Unreleased](#unreleased) | — | Exact rerank selection, build identity and semantic measurement checks |
 | [2.6.0](#260---2026-12-31) | 2026-12-31 | Scoped search, import drift, build attribution and sandbox upgrade |
 | [2.5.0](#250---2026-12-27) | 2026-12-27 | Optional pacing and wait budgets for sequential inference jobs |
 | [2.4.0](#240---2026-12-27) | 2026-12-27 | Atomic local Sync batches, host-bound file exchange and faster in-memory BM25 searches |
@@ -40,7 +40,22 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## Unreleased
 
-No pending changes.
+Large searches do less sorting, and diagnostics distinguish releases and semantic runs more reliably.
+
+> **Highlight** — When a reranker needs only a small fraction of a large pool, Rhizoma
+> selects that prefix without changing the order of tied candidates.
+
+### Changed
+
+- **Rerank selection** — Use partial selection for pools of at least 128 candidates
+  when the requested window is at most one quarter of the pool. Preserve the full-sort order.
+
+### Fixed
+
+- **Build identity** — Ignore numbered unreleased headings and invalid calendar dates.
+  Refresh the revision after Git initialization and reftable changes, including linked worktrees.
+- **Semantic measurements** — Exclude lexical fallback from cold and warm latency samples.
+  Progress events identify the sample in flight without logging query or record content.
 
 ---
 
