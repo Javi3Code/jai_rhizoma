@@ -37,8 +37,10 @@ All three must be green for the touched crates before a change is proposed. `--o
 optional: the committed `Cargo.lock` plus a populated cargo cache is the build contract, and a
 change that requires a network fetch is a change to the dependency policy, not to a test run.
 
-- **MSRV**: `rust-version = "1.85"` (workspace metadata). A dependency whose declared MSRV is
-  above 1.85 is refused (the `wasmtime = "=32.0.0"` pin exists for exactly this reason).
+- **MSRV**: default normal and build dependencies must support Rust 1.85. Only the opt-in
+  sandbox dependency graph may require Rust 1.98 (Wasmtime `=52.0.1`). Check both locks,
+  `cargo tree --workspace --locked --offline -e normal,build` and the sandbox tests separately.
+  Test and benchmark dependencies can require newer Rust than the default build.
 - **Zero required external services**: no database server, no message broker, no cloud. The
   default path is SQLite on local disk; the only network surface is the opt-in loopback proxy
   and the loopback-only server.

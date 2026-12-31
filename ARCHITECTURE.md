@@ -128,10 +128,11 @@ Recorded measurements: `docs/benchmark.md` §51.1 (local-only) — embed p50 36.
 grant registry), ABI version negotiation, capability intersection/coverage. The `sandbox`
 feature (non-default) enables the Wasmtime component model: fuel, epoch deadline, a memory
 ceiling per instance, a global call budget, audit vocabulary per decision, and containment of
-traps. `wasmtime` is pinned exactly to `=32.0.0` (declared `rust-version` 1.84.0, inside the
-workspace 1.85 invariant; newer lines were refused because they declare a higher MSRV). The pin
-makes the sandbox build reproducible: no `cargo update` can silently raise the MSRV. Recorded
-numbers and the offline-cache path: `docs/benchmark.md` §51.2 (local-only).
+traps. The optional sandbox pins Wasmtime `=52.0.1` and needs Rust 1.98 or newer.
+This replaces the 32.0.0 pin after reported security advisories. Neither the CLI nor MCP
+needs this dependency. The default workspace build keeps Rust 1.85; the sandbox is an
+explicit exception to that floor, not a feature enabled by default. Keep the root and
+fuzz lockfiles synchronized when changing the pin.
 
 Fuel limits do not depend on a timer. Epoch deadlines require an advancing engine.
 A host can retain `SandboxHost::start_epoch_ticker(interval)?` across load and run,
@@ -218,9 +219,9 @@ Settings-based loopback embeddings default to a 30-second network budget per cal
   quality benchmark. Evidence and methodology: `docs/benchmark.md` (local only).
 - **Integration gaps**: the production host must choose an epoch driver and cadence;
   `Search`/`ProvideConnector` host functions fail closed; the CLI does not use `GET /api/doctor`.
-- **MSRV**: workspace `rust-version = "1.85"`; `wasmtime =32.0.0` declares 1.84.0 (confirmed
-  with `cargo info`, recorded in §51.2). The 1.85 floor is the declared metadata; no CI matrix
-  beyond it is claimed here.
+- **MSRV**: Rust 1.85 is the declared default build floor, not a tested CI matrix.
+  The current development dependencies include Criterion (1.86) and proptest (1.88).
+  Use Rust 1.98 or newer for `--features sandbox` or `--all-features`.
 - **Duplicate-build-target manifest warning — resolved**: the transport now lives in
   `rhizoma-cli/src/lib.rs` (`rhizoma_cli::run`); the `rhiz` and `jai-ctx` bins are thin wrappers
   (`src/main.rs` and `src/bin/jai_ctx.rs`), so cargo no longer warns about the duplicate build

@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use rhizoma_domain::Clock;
 use rhizoma_observability::{Event, Level, Observer, ObserverHandle};
-use wasmtime::component::{Component, Linker};
+use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, ResourceLimiter, Store};
 
 use crate::abi::check_abi_version;
@@ -715,9 +715,10 @@ impl ExtensionHost for SandboxHost {
             }
         };
         let mut linker: Linker<HostState> = Linker::new(&self.engine);
-        if let Err(error) =
-            rhizoma::extension::host::add_to_linker(&mut linker, |state: &mut HostState| state)
-        {
+        if let Err(error) = rhizoma::extension::host::add_to_linker::<_, HasSelf<HostState>>(
+            &mut linker,
+            |state: &mut HostState| state,
+        ) {
             return rollback(Err(ExtensionError::Engine {
                 detail: bounded_detail(&format!("{error:#}"), MAX_DETAIL_BYTES),
             }));

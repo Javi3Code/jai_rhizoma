@@ -10,7 +10,7 @@ or network is needed for keyword search. Embeddings and reranking are optional.
 
 ## Try it without migrating anything
 
-Use Rust 1.85 or newer and a populated Cargo cache or vendored dependencies.
+Use Rust 1.85 or newer for the default build and a populated Cargo cache or vendored dependencies.
 These examples use the current source tree. Run them from the repository root.
 
 ```bash
@@ -107,6 +107,9 @@ invalid proposals fall back to the planner. `rhizoma-ai/local-inference` and
   A hit leaving the top k does not mean the underlying record was deleted.
 
 ## Verify locally
+
+Use Rust 1.88 or newer for the current test dependencies. The optional Wasmtime
+sandbox and `--all-features` require Rust 1.98 or newer.
 
 ```bash
 cargo fmt --check
