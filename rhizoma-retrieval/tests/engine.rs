@@ -131,6 +131,72 @@ fn a_conceptual_query_takes_the_vector_primary_plan_and_keeps_the_same_combiner(
 }
 
 #[test]
+fn rerank_window_matches_full_order_including_ties_at_the_boundary() {
+    // All documents have the same lexical score. For this fixed query the
+    // cosine decreases with the last vector coordinate, so distance is an
+    // independent ordering oracle. Equal distances keep the original index.
+    for len in [127usize, 128, 257] {
+        for shape in 0..4 {
+            let distance = |i: usize| match shape {
+                0 => i,
+                1 => len - i,
+                2 => (i * 13) % 7,
+                _ => 0,
+            };
+            let text = |i: usize| format!("servidor cache variant {i:04}");
+            let key = |i: usize| format!("r{i:04}");
+            let records = RecordSet::new(
+                (0..len)
+                    .map(|i| candidate(&key(i), &text(i), MemoryKind::Semantic))
+                    .collect(),
+            );
+            let vectors = TableVectors::new(
+                (0..len)
+                    .map(|i| (id(&key(i)), vec![1.5, 1.0, distance(i) as f32]))
+                    .collect(),
+            );
+            let mut expected: Vec<_> = (0..len).collect();
+            expected.sort_by_key(|&i| distance(i));
+            let reranker = OrderReranker::descending();
+            let retriever = Retriever {
+                selector: &RulePlanSelector::new(),
+                records: &records,
+                embedder: Some(&BagEmbedder::working()),
+                reranker: Some(&reranker),
+                vectors: Some(&vectors),
+                graph: None,
+                capabilities: Capabilities::full(),
+                clock: &SteppingClock::new(0, 1),
+            };
+            let disabled = retriever.search(
+                &SearchRequest::new("servidor cache")
+                    .with_top_k(len)
+                    .with_rerank_depth(0),
+            );
+            assert!(reranker.recorded().is_empty());
+            assert_eq!(disabled.results.len(), len);
+            assert!(disabled.results.iter().all(|hit| hit.rerank_score == 0.0));
+            let depths = [1, 20, len / 4, len / 4 + 1, len, len + 1];
+            for depth in depths {
+                let result = retriever.search(
+                    &SearchRequest::new("servidor cache")
+                        .with_top_k(len)
+                        .with_rerank_depth(depth),
+                );
+                assert_eq!(result.results.len(), len);
+                assert!(result.degraded_reasons.is_empty());
+            }
+            let calls = reranker.recorded();
+            assert_eq!(calls.len(), depths.len());
+            for (documents, depth) in calls.iter().zip(depths) {
+                let wanted: Vec<_> = expected.iter().copied().take(depth).map(text).collect();
+                assert_eq!(documents, &wanted, "len={len} shape={shape} depth={depth}");
+            }
+        }
+    }
+}
+
+#[test]
 fn rerank_runs_over_exactly_the_rerank_depth_window() {
     let candidates: Vec<Candidate> = (0..25)
         .map(|index| {

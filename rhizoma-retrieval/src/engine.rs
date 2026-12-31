@@ -857,13 +857,7 @@ impl Retriever<'_> {
             .zip(semantic)
             .map(|(k, s)| 0.5 * k + 0.5 * s)
             .collect();
-        let mut order: Vec<usize> = (0..prelim.len()).collect();
-        order.sort_by(|left, right| {
-            prelim[*right]
-                .total_cmp(&prelim[*left])
-                .then_with(|| left.cmp(right))
-        });
-        order.truncate(depth);
+        let order = rerank_window(&prelim, depth);
         let documents: Vec<String> = order
             .iter()
             .map(|index| candidates[*index].content.clone())
@@ -929,6 +923,36 @@ impl Retriever<'_> {
         }
         Ok(scores)
     }
+}
+
+/// Return exactly the indices a full sort would send to the provider.
+/// The index tie-breaker makes the order total even across the partition cut.
+fn rerank_window(scores: &[f64], depth: usize) -> Vec<usize> {
+    let compare = |left: &usize, right: &usize| {
+        scores[*right]
+            .total_cmp(&scores[*left])
+            .then_with(|| left.cmp(right))
+    };
+    if scores.len() < 128 || depth > scores.len() / 4 {
+        let mut order: Vec<_> = (0..scores.len()).collect();
+        order.sort_by(compare);
+        order.truncate(depth);
+        return order;
+    }
+
+    // Partitioning would lose the full sort's fast path for monotone inputs.
+    if scores.windows(2).all(|p| !p[0].total_cmp(&p[1]).is_lt()) {
+        return (0..depth).collect();
+    }
+    // Reversing is safe only when it cannot reverse a tie.
+    if scores.windows(2).all(|p| p[0].total_cmp(&p[1]).is_lt()) {
+        return (0..scores.len()).rev().take(depth).collect();
+    }
+    let mut order: Vec<_> = (0..scores.len()).collect();
+    order.select_nth_unstable_by(depth, compare);
+    order.truncate(depth);
+    order.sort_unstable_by(compare);
+    order
 }
 
 /// BM25 lexical signal for the explicit `Bm25` plan: the audited Okapi BM25
