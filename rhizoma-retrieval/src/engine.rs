@@ -933,6 +933,9 @@ fn rerank_window(scores: &[f64], depth: usize) -> Vec<usize> {
             .total_cmp(&scores[*left])
             .then_with(|| left.cmp(right))
     };
+    // Keep the full sort for small pools and wide windows. The paired
+    // selector benchmark started at 128 rows and went up to 32 of 128;
+    // these are conservative limits, not a universal crossover point.
     if scores.len() < 128 || depth > scores.len() / 4 {
         let mut order: Vec<_> = (0..scores.len()).collect();
         order.sort_by(compare);
