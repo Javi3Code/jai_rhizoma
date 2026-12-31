@@ -53,6 +53,10 @@ with `--allow-online-fetch` and `--uninstall`, which restores backed-up legacy s
 
 ## Search and privacy
 
+For large candidate pools, Rhizoma can select just the prefix needed for reranking.
+The reranker receives the same documents in the same order as a full sort, including ties.
+This changes selection cost, not the relevance formula or the number of model calls.
+
 - **Scope:** `search --expand` checks agent access and scope before ranking, even
   offline. Ordinary keyword search is not an access boundary. Project metadata
   alone does not isolate records.
@@ -82,9 +86,10 @@ the full migration, including writes. Always specify the intended target with
   fingerprints, not individual rows. Keep the store closed. A pending WAL needs
   `--import-report` evidence or may yield `unknown`.
 - **Usage:** Recording is opt-in and local. `rhiz version` and `doctor` report the
-  latest release plus Git revision (`unknown` if unavailable). A new build starts
-  a new epoch. Uncommitted edits and builds from the same unversioned archive
-  are indistinguishable. Legacy `0.1.0` epochs can contain multiple builds.
+  first dated `X.Y.Z` release in the changelog plus the Git revision (`unknown`
+  if unavailable). A change in that identity starts a new epoch. Uncommitted edits
+  and builds from the same unversioned archive are indistinguishable. Legacy
+  `0.1.0` epochs can contain multiple builds.
 - **Coverage:** `rhiz usage queries --ledger PATH --enabled` counts matching rows
   with and without text by epoch, after pruning and test filters but before `--top`.
   `count` is the returned size. Tag synthetic probes with `NAN_TELEMETRY_MODE=test`.
@@ -117,7 +122,9 @@ cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
 ```
 
-See [Contributing](CONTRIBUTING.md) for standalone checks and benchmark guidance.
+For an optional local measurement, see [Contributing](CONTRIBUTING.md). The loopback
+harness reports `MEASURED` only when the cold search and all five warm searches
+run the semantic stage. `SKIP` is not a latency result.
 
 ## License
 

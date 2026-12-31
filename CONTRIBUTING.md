@@ -47,6 +47,27 @@ change that requires a network fetch is a change to the dependency policy, not t
 - **No implicit downloads**: no model file, no artifact is fetched without an explicit consent
   grant; `AUTOMATIC_DOWNLOADS` stays `false`.
 
+### Optional loopback measurement
+
+Only with an approved local `Qwen3-Embedding-0.6B-4bit-DWQ` endpoint at
+`http://127.0.0.1:8082/v1`, run the synthetic 120-record measurement:
+
+```sh
+cargo test --locked --offline -p rhizoma-server --test embedding_sidecar \
+  measure_repeated_search_latency_loopback -- --ignored --exact --nocapture
+```
+
+`RZ_SAMPLE` on stderr identifies the cold search (0) and warm searches (1–5).
+`RZ_LOOPBACK_HARNESS: SKIP` means the server was unavailable or a semantic
+stage did not run. Only count a successful exit with `RZ_LOOPBACK_HARNESS: MEASURED`.
+Cargo's `--offline` controls dependency fetching, not the explicit loopback request.
+
+### Release identity
+
+Keep dated releases newest first using `## [X.Y.Z] - YYYY-MM-DD`. Source archives
+without `.git` may rerun the server build script on every build so a later checkout
+is detected without `cargo clean`.
+
 ## Forbidden heavy dependencies
 
 The `workspace_dag` policy test (`rhizoma-domain/tests/workspace_dag.rs`) enforces the rule
