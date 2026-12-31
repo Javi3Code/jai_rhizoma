@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rhizoma_domain::{Env, RhizomaSettings};
 use serde_json::{Value, json};
@@ -52,6 +52,7 @@ pub const MAX_STATUS_EXCERPT: usize = 200;
 #[derive(Debug, Clone)]
 pub struct LoopbackProvider {
     config: ProviderConfig,
+    embed_timeout: Duration,
 }
 
 impl LoopbackProvider {
@@ -65,7 +66,10 @@ impl LoopbackProvider {
     /// configured endpoint is not loopback.
     pub fn from_config(config: ProviderConfig) -> ProviderResult<Self> {
         config.validate_as_injected()?;
-        Ok(Self { config })
+        Ok(Self {
+            embed_timeout: config.timeout,
+            config,
+        })
     }
 
     /// Builds a provider from the typed settings and the environment.
@@ -74,7 +78,16 @@ impl LoopbackProvider {
     ///
     /// Propagates the resolution errors of [`ProviderConfig::from_settings`].
     pub fn from_settings(settings: &RhizomaSettings, env: &dyn Env) -> ProviderResult<Self> {
-        Self::from_config(ProviderConfig::from_settings(settings, env)?)
+        let (config, embed_timeout) = ProviderConfig::resolve_timeouts(settings, env)?;
+        let mut provider = Self::from_config(config)?;
+        provider.embed_timeout = embed_timeout;
+        Ok(provider)
+    }
+
+    /// Network budget for one embedding call, including transient retries.
+    #[must_use]
+    pub fn embed_timeout(&self) -> Duration {
+        self.embed_timeout
     }
 
     /// The resolved configuration.
@@ -149,9 +162,19 @@ impl LoopbackProvider {
             detail: format!("request body cannot be serialised: {error}"),
         })?;
 
+        let budget = Budget {
+            started: (capability == CapabilityKind::Embed).then(Instant::now),
+            timeout: if capability == CapabilityKind::Embed {
+                self.embed_timeout
+            } else {
+                self.config.timeout
+            },
+        };
         let mut attempt = 0u32;
         loop {
-            let response = self.send_once(capability, &endpoint, &authorization, &payload)?;
+            let response =
+                self.send_once(capability, &endpoint, &authorization, &payload, budget)?;
+            budget.check(capability)?;
             if (200..300).contains(&response.status) {
                 return serde_json::from_slice(&response.body).map_err(|error| {
                     ProviderError::MalformedResponse {
@@ -162,6 +185,13 @@ impl LoopbackProvider {
             }
             if is_transient_status(response.status) && attempt < self.config.max_retries {
                 let delay = retry_delay(attempt, self.config.max_retry_wait);
+                if budget.started.is_some() && delay >= budget.check(capability)? {
+                    return Err(ProviderError::Timeout {
+                        capability,
+                        after_ms: budget.millis(),
+                        detail: "retry wait exceeds remaining embedding budget".into(),
+                    });
+                }
                 if !delay.is_zero() {
                     std::thread::sleep(delay);
                 }
@@ -182,18 +212,13 @@ impl LoopbackProvider {
         endpoint: &HttpEndpoint,
         authorization: &Option<String>,
         payload: &[u8],
+        budget: Budget,
     ) -> ProviderResult<HttpResponse> {
-        let timeout = self.config.timeout;
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        let mut stream = TcpStream::connect_timeout(&endpoint.address, timeout)
+        let timeout_ms = budget.millis();
+        let socket = TcpStream::connect_timeout(&endpoint.address, budget.check(capability)?)
             .map_err(|error| io_failure(capability, timeout_ms, "connect", &error))?;
-        stream.set_read_timeout(Some(timeout)).map_err(|error| {
-            io_failure(capability, timeout_ms, "configure read timeout", &error)
-        })?;
-        stream.set_write_timeout(Some(timeout)).map_err(|error| {
-            io_failure(capability, timeout_ms, "configure write timeout", &error)
-        })?;
-        let _ = stream.set_nodelay(true);
+        let _ = socket.set_nodelay(true);
+        let mut stream = BudgetStream { socket, budget };
 
         let mut head = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: \
@@ -323,6 +348,58 @@ fn body_excerpt(body: &[u8]) -> String {
     String::from_utf8_lossy(&body[..end]).trim().to_string()
 }
 
+// Embeddings share one monotonic budget across all attempts. Reranking
+// retains the original per-operation timeout (no start instant).
+#[derive(Clone, Copy)]
+struct Budget {
+    started: Option<Instant>,
+    timeout: Duration,
+}
+
+impl Budget {
+    fn millis(self) -> u64 {
+        u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn remaining(self) -> std::io::Result<Duration> {
+        let elapsed = self.started.map_or(Duration::ZERO, |start| start.elapsed());
+        self.timeout
+            .checked_sub(elapsed)
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| ErrorKind::TimedOut.into())
+    }
+
+    fn check(self, capability: CapabilityKind) -> ProviderResult<Duration> {
+        self.remaining()
+            .map_err(|error| io_failure(capability, self.millis(), "request budget", &error))
+    }
+}
+
+struct BudgetStream {
+    socket: TcpStream,
+    budget: Budget,
+}
+
+impl Read for BudgetStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.socket
+            .set_read_timeout(Some(self.budget.remaining()?))?;
+        self.socket.read(buf)
+    }
+}
+
+impl Write for BudgetStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.socket
+            .set_write_timeout(Some(self.budget.remaining()?))?;
+        self.socket.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
+}
+
 fn io_failure(
     capability: CapabilityKind,
     timeout_ms: u64,
@@ -432,7 +509,7 @@ struct HttpResponse {
 }
 
 fn read_response(
-    stream: &mut TcpStream,
+    stream: &mut BudgetStream,
     capability: CapabilityKind,
     timeout_ms: u64,
 ) -> ProviderResult<HttpResponse> {
@@ -537,7 +614,7 @@ fn read_response(
 }
 
 fn decode_chunked(
-    stream: &mut TcpStream,
+    stream: &mut BudgetStream,
     mut buffer: Vec<u8>,
     capability: CapabilityKind,
     timeout_ms: u64,
@@ -610,7 +687,7 @@ fn decode_chunked(
 }
 
 fn read_more(
-    stream: &mut TcpStream,
+    stream: &mut BudgetStream,
     buffer: &mut Vec<u8>,
     capability: CapabilityKind,
     timeout_ms: u64,

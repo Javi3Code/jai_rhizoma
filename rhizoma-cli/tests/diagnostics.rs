@@ -1021,3 +1021,30 @@ fn gaia_option_values_are_validated_as_usage_errors() {
     let stderr = run.expect_usage();
     assert!(stderr.contains("must be an integer"), "{stderr}");
 }
+
+#[test]
+fn doctor_skips_disallowed_probes_before_address_resolution() {
+    let sandbox = Sandbox::new("doctor-guard-before-probe");
+    // Both are local test inputs: a numeric address outside the exact allowlist
+    // and a malformed endpoint. Neither needs an external DNS lookup.
+    let env = [
+        ("RHIZOMA_LOCAL_ONLY", "1"),
+        ("RHIZOMA_EMBED_BASE_URL", "http://127.0.0.2:1/v1"),
+        ("RHIZOMA_RERANK_BASE_URL", "http://"),
+    ];
+    let skipped = run_env(&sandbox, &["doctor", "--no-probe"], &env);
+    let checked = run_env(&sandbox, &["doctor"], &env);
+    assert_eq!((checked.code, skipped.code), (1, 1));
+    assert_eq!(checked.stderr, skipped.stderr);
+    let mut expected: serde_json::Value = serde_json::from_str(&skipped.stdout).unwrap();
+    for key in ["embed", "rerank"] {
+        assert_eq!(expected[key]["loopback"], false);
+        assert!(expected[key]["reachable"].is_null());
+        assert_eq!(expected[key]["detail"], "probe skipped (--no-probe)");
+        expected[key]["detail"] = "probe skipped (local-only guard)".into();
+    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&checked.stdout).unwrap(),
+        expected
+    );
+}

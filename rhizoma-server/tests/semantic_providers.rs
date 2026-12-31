@@ -224,6 +224,76 @@ fn embed_settings(base_url: &str) -> RhizomaSettings {
 // --- the composition boundary -------------------------------------------------
 
 #[test]
+fn composed_cache_waits_respect_the_provider_budget() {
+    use std::{
+        net::TcpListener,
+        thread,
+        time::{Duration, Instant},
+    };
+    let Ok(expected) = std::env::var("RHIZOMA_GATE_FIXTURE") else {
+        for (timeout, expected) in [("1.2", "600ms"), ("6", "2s")] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "composed_cache_waits_respect_the_provider_budget",
+                ])
+                .env_clear()
+                .env("RHIZOMA_GATE_FIXTURE", expected)
+                .env("RHIZOMA_TIMEOUT", timeout)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let settings = embed_settings(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    let providers = compose_retrieval_providers(seeded_store(&dir), &settings);
+    let queries = providers.embedder.unwrap();
+    let documents = providers.vectors.unwrap();
+    let query = || queries.embed(&["cache".into()], EmbedRole::Query);
+    let document = || documents.vectors(&[mem_id("r1")]);
+    thread::scope(|scope| {
+        let first = scope.spawn(query);
+        let second = scope.spawn(document);
+        let mut stalled = Vec::new();
+        let start = Instant::now();
+        while stalled.len() < 2 {
+            match listener.accept() {
+                Ok((socket, _)) => stalled.push(socket),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("{e}"),
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+        let waiting_query = scope.spawn(query);
+        let waiting_doc = scope.spawn(document);
+        let errors = [
+            waiting_query.join().unwrap().unwrap_err(),
+            waiting_doc.join().unwrap().unwrap_err(),
+        ];
+        drop(stalled);
+        assert!(first.join().unwrap().is_err());
+        assert!(second.join().unwrap().is_err());
+        for error in errors {
+            assert!(
+                matches!(error, RetrievalError::EmbedderFailed(ref detail) if detail.contains("gate") && detail.contains(&format!("over {expected} by"))),
+                "{error}"
+            );
+        }
+    });
+}
+
+#[test]
 fn the_configured_embed_endpoint_composes_the_semantic_providers() {
     let dir = tempfile::tempdir().expect("temp dir");
     let store = seeded_store(&dir);

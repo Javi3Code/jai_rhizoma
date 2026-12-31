@@ -2,115 +2,109 @@
 
 ![Rhizoma](assets/rhizoma-logo-banner.png)
 
-*The root network that remembers.* Rhizoma gives agents a local SQLite memory store,
-keyword search and token-budgeted context. It runs without a model, API key or network.
-Embeddings and reranking are optional. Use the Rust CLI, a stdio MCP server or Studio.
+*The root network that remembers.* Rhizoma stores agent memories in SQLite,
+searches them by keyword and packs results into a token budget. No model, API key
+or network is needed for keyword search. Embeddings and reranking are optional.
 
-[Latest release: 2.5.0](CHANGELOG.md#250---2026-12-27) · [Unreleased changes](CHANGELOG.md#unreleased) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+[Release 2.5.0](CHANGELOG.md#250---2026-12-27) · [Unreleased changes](CHANGELOG.md#unreleased) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
 
-## Build and run
+## Try it without migrating anything
 
-Use Rust 1.85 or newer. Offline builds need a populated Cargo cache or vendored
-dependencies. The workspace uses the committed `Cargo.lock`.
+Use Rust 1.85 or newer and a populated Cargo cache or vendored dependencies.
+These examples use the current source tree. Run them from the repository root.
 
 ```bash
 cargo build --locked --offline -p rhizoma-cli --bin rhiz
-./target/debug/rhiz --help
-./target/debug/rhiz remember --help
-./target/debug/rhiz search --help
+rhiz=./target/debug/rhiz
+store="$(mktemp -d)/demo.sqlite3"
+"$rhiz" remember --store "$store" --type knowledge --content "The release decision is recorded in the changelog."
+"$rhiz" search --store "$store" --query "release decision" --top-k 5
+"$rhiz" context --store "$store" --query "release decision" --max-tokens 512
 ```
 
-With an existing store, replace the example path and query:
-
-```bash
-./target/debug/rhiz search --store ./store.sqlite3 --query "release decision" --top-k 5
-```
-
-Use `context` for a token budget, `remember` to write a validated memory, and
-`remember --undo` to undo the latest journalled write if the store has not drifted.
-CLI commands return JSON on stdout (JSONL for `search --batch`). Exit codes are
-`0` for success, `1` for runtime or validation errors and `2` for usage errors.
-
-## Check the evidence (unreleased)
-
-These examples use the current source tree, not the 2.5.0 binaries.
-
-```bash
-./target/debug/rhiz migrate-rust --stage drift --from export.json --store ./store.sqlite3
-./target/debug/rhiz search --store ./store.sqlite3 --query "release decision" --validity-at-ms 1798761600000
-```
-
-- **Has the source changed?** Drift compares an explicit source with a recorded
-  import without importing anything. Keep the store closed throughout. Results are
-  `matching`, `changed`, `not_imported` or `unknown`. A pending WAL needs explicit
-  fallback evidence (`--import-report report.json`) or returns `unknown`. Matching
-  fingerprints do not verify individual records.
-- **Different wording?** With an embedding provider configured, try
-  `rhiz search --query "fix my car" --expand`. Semantic plans also consider
-  memories with no words in common (minimum cosine similarity 0.60).
-  This can send the local agent's entire
-  readable, in-scope candidate set to the configured embedder on a cold search.
-  Use `--scope` to narrow it. Above 256 eligible documents or 512 KiB of text,
-  expansion falls back to keyword matches. Even without a provider, `--expand`
-  applies authorization and `--scope` before selecting the top results. It
-  scans eligible rows without keeping the whole store in memory. Expanded
-  and model-backed searches exclude quarantined records. Studio and ordinary
-  local keyword search still support reviewing these records.
-- **Is the decision current?** `--validity-at-ms` annotates visible versions at an
-  explicit epoch millisecond without changing rank. It does not reconstruct past
-  versions and cannot be combined with `--batch`.
-- **Why this result?** MCP `smart_search` keeps the ranked array in `content[0]`.
-  Read `content[1]` for per-hit signals and degradation reasons.
-- **What can be planned?** Rust's opt-in [`preview_plan`](rhizoma-planning/src/preview.rs)
-  orders pending intentions by dependency and reports omissions without executing
-  anything. The caller must authorize the inputs first. A shared scope is not a grant.
-- **How does recall change?** [`evaluate_checkpoints`](rhizoma-retrieval/src/evaluation.rs)
-  compares labelled results for the same query over time. It reports recall@k,
-  contradictions, forgetting and relevant hits per 1,000 supplied tokens. Forgetting
-  means a previously recovered, still-relevant hit left the top k, not that it was deleted.
+`--store` selects the database for these commands. Configured providers and
+opt-in usage recording still apply. `remember --undo` reverses the latest
+journalled write only if the store has not drifted. Use `rhiz COMMAND --help`
+for options. Commands return JSON (JSONL for `search --batch`); exit codes are
+`0` success, `1` validation or runtime error, `2` usage error.
 
 ## Install and connect
 
-`./install.sh --check` inspects the installation without changing it. `./install.sh`
-builds offline and installs `rhiz`, the legacy `jai-ctx` alias and `rhizoma-mcp`
-into `~/.local/bin`. See `./install.sh --help` for `--dry-run`, `--prefix`,
-`--no-build`, explicit `--allow-online-fetch` and `--uninstall`. The installer backs
-up replaced legacy shims and restores them on uninstall.
+```bash
+./install.sh --dry-run
+./install.sh
+./install.sh --check
+rhiz version
+rhiz doctor --no-probe
+```
 
-| Interface | How to start |
+The installer builds offline with `--locked` and installs `rhiz`, its legacy
+alias `jai-ctx` and `rhizoma-mcp` into `~/.local/bin`. Add this directory to
+`PATH`. `--check` reports package versions; `rhiz version` identifies the build.
+See `./install.sh --help` for `--prefix`, `--no-build`, explicit cache population
+with `--allow-online-fetch` and `--uninstall`, which restores backed-up legacy shims.
+
+| Interface | Start here |
 | --- | --- |
-| Studio | `rhiz studio` starts the read-only UI at `http://127.0.0.1:8765` by default. |
-| MCP | Configure your client to run `rhizoma-mcp` over stdio. Tool names and input schemas remain compatible. |
-| Gentle Shell + Engram | `./install.sh --extensions` (alias `--gentle-shell`) installs the [Rust-backed extension](pi/rhizoma/README.md) without rewriting user settings. |
-| Standalone viewer | `rhiz export-view` produces `rhizoma-view/1`. The [GPUI viewer](gpui-memory-view/README.md) also accepts `jai-memory-view/1`. |
+| Pi or Gentle Shell | `./install.sh --extensions` installs the [extension](pi/rhizoma/README.md) without rewriting settings or migrating memories. Restart the host to load it. |
+| MCP | Run `rhizoma-mcp` over stdio. `smart_search` returns ranked results in `content[0]` and per-hit evidence in `content[1]`. |
+| Studio | `rhiz studio` starts a read-only UI at `http://127.0.0.1:8765` by default. |
+| Graph viewer | `rhiz export-view` produces `rhizoma-view/1`. The [GPUI viewer](gpui-memory-view/README.md) also accepts `jai-memory-view/1`. |
 
-`rhiz migrate-rust` reads Engram sources into the canonical store (default
-`~/.local/share/rhizoma2/store.sqlite3`). Start with `--stage probe --from export.json`
-to inspect a source. Omitting `--stage` runs the full migration, including writes.
+## Search and privacy
 
-## Privacy and optional features
+- **Scope:** `search --expand` checks agent access and scope before ranking, even
+  offline. Ordinary keyword search is not an access boundary. Project metadata
+  alone does not isolate records.
+- **Semantic expansion:** With consent, `--expand` can find matches without shared
+  words (minimum cosine similarity 0.60). A cold search can send all readable,
+  in-scope candidates to the embedder. Narrow with `--scope`. Above 256 documents
+  or 512 KiB of text it falls back to keyword matches. Expanded and model-backed
+  searches exclude quarantined records; Studio and local keyword review can inspect them.
+- **Providers:** Loopback endpoints can run without a key; remote endpoints require
+  one. Set `RHIZOMA_LOCAL_ONLY=1` to reject non-loopback endpoints. `doctor` then
+  skips disallowed probes before DNS resolution and checks resolved addresses.
+  `--no-probe` skips all network checks. Models are never downloaded implicitly.
+- **Studio:** Loopback is not authentication. Studio checks the host and origin.
+  `rhiz studio --admin` enables allowlisted writes with a per-session token.
+- **Validity:** `search --validity-at-ms` annotates visible versions without changing
+  rank or reconstructing history. It cannot be combined with `--batch`.
 
-- **Studio:** Loopback is not authentication. Studio checks the loopback host and
-  origin. `rhiz studio --admin` enables an allowlist of write routes protected by
-  a per-session token printed to the local console.
-- **Inference:** Providers require consent. Loopback endpoints such as
-  `http://127.0.0.1:8082/v1` can run without a key; remote endpoints require one.
-  The deterministic keyword path remains available without a provider. Set
-  `RHIZOMA_LOCAL_ONLY=1` to refuse non-loopback endpoints. No implicit model downloads.
-- **Telemetry:** Redacted diagnostics stay local. The usage ledger is opt-in.
-- **Sync:** For local file exchange, authenticate the sender independently. Before
-  compaction, synchronize all peers or retain the required author files.
-- **Build features:** `rhizoma-ai/local-inference` and `rhizoma-extensions/sandbox`
-  are opt-in. The Wasmtime sandbox needs its own dependencies cached or vendored.
+## Imports and diagnostics
 
-### Pacing sequential batch jobs
+**Installation does not switch memory systems.** Keep Engram in place until an
+explicit cutover. To inspect an export without importing it, use
+`rhiz migrate-rust --stage probe --from export.json`. Omitting `--stage` starts
+the full migration, including writes. Always specify the intended target with
+`--store`; the migration default is `~/.local/share/rhizoma2/store.sqlite3`.
 
-Use one [`BatchPacer`](rhizoma-ai/src/pacing.rs) per upstream quota pool.
-At 120 requests/minute, starts are at least 500 ms apart. `try_start` never sleeps;
-`run` returns the required delay without sending if it exceeds the wait budget.
-`started()` includes failed calls and `waited()` measures local sleep only. Supply
-cooldowns with `defer_for` and disable internal retries to count every attempt.
-The helper does not read proxy limits or change interactive search.
+- **Drift:** `migrate-rust --stage drift --from export.json --store PATH` compares
+  fingerprints, not individual rows. Keep the store closed. A pending WAL needs
+  `--import-report` evidence or may yield `unknown`.
+- **Usage:** Recording is opt-in and local. `rhiz version` and `doctor` report the
+  latest release plus Git revision (`unknown` if unavailable). A new build starts
+  a new epoch. Uncommitted edits and builds from the same unversioned archive
+  are indistinguishable. Legacy `0.1.0` epochs can contain multiple builds.
+- **Coverage:** `rhiz usage queries --ledger PATH --enabled` counts matching rows
+  with and without text by epoch, after pruning and test filters but before `--top`.
+  `count` is the returned size. Tag synthetic probes with `NAN_TELEMETRY_MODE=test`.
+- **Sync:** Authenticate senders independently. Before compaction, synchronize
+  every peer or retain the required files from each author.
+
+## Optional Rust features
+
+[Gaia](rhizoma-consolidation/src/gaia/mod.rs) requires opt-in for writes. Its
+planner is deterministic. A caller can inject a consented model hook; failed or
+invalid proposals fall back to the planner. `rhizoma-ai/local-inference` and
+`rhizoma-extensions/sandbox` are optional builds, not permission grants.
+
+- [BatchPacer](rhizoma-ai/src/pacing.rs) limits sequential jobs per quota pool,
+  not interactive search. Disable internal retries to count every attempt.
+- [Planning preview](rhizoma-planning/src/preview.rs) orders authorized intentions
+  without executing them. A shared scope is not a grant.
+- [Checkpoint evaluation](rhizoma-retrieval/src/evaluation.rs) measures recall,
+  contradictions, forgetting and relevant hits per 1,000 supplied tokens.
+  A hit leaving the top k does not mean the underlying record was deleted.
 
 ## Verify locally
 

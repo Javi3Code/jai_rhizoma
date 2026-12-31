@@ -438,7 +438,7 @@ fn an_existing_ledger_file_is_reused_and_appended_not_replaced() {
         let existing = UsageLedger::new(LedgerConfig::new(&ledger_path).with_enabled(true))
             .expect("an enabled ledger with a path must compose");
         existing
-            .open_epoch("run-existing", "9.9.9", 500)
+            .open_epoch("run-existing", rhizoma_server::state::BUILD_ID, 500)
             .expect("the previous run opens its epoch");
         existing
             .record(

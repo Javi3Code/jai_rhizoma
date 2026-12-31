@@ -61,4 +61,4 @@ pub use manifest::{ExtensionManifest, MAX_MANIFEST_BYTES};
 pub use registry::{ExtensionRegistry, Registration, RegistrationState};
 
 #[cfg(feature = "sandbox")]
-pub use sandbox::{ExtensionHost, ExtensionRunReport, Loaded, SandboxHost};
+pub use sandbox::{EpochTicker, ExtensionHost, ExtensionRunReport, Loaded, SandboxHost};

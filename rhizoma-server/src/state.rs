@@ -747,11 +747,13 @@ pub fn display_title(content: &str) -> String {
     first.chars().take(120).collect()
 }
 
+/// Latest product release plus source revision, shared by CLI, MCP and server.
+pub const BUILD_ID: &str = env!("RHIZOMA_BUILD_ID");
+
 /// The host usage ledger of one session (usage-telemetry T3b): the T1
 /// [`UsageLedger`] over the approved opt-in, opened through the ledger API
-/// (the file is created on the first write). With an epoch already open the
-/// existing one stays; with none, one opens stamped with a `run_id` derived
-/// from the active version (the composing crate's version) and the start
+/// (the file is created on the first write). Reuse only an epoch from this build.
+/// A build change appends a new epoch stamped with the identity and start
 /// instant. `None` keeps every emission path untouched: the ledger only
 /// exists when the host configuration asks for it.
 fn compose_usage_ledger(
@@ -766,9 +768,13 @@ fn compose_usage_ledger(
     };
     let ledger = UsageLedger::new(config)
         .map_err(|error| ServerError::Configuration(format!("usage ledger: {error}")))?;
-    if ledger.epochs().is_empty() {
+    if ledger
+        .epochs()
+        .last()
+        .is_none_or(|epoch| epoch.version() != BUILD_ID)
+    {
         let started_at_ms = clock.now().millis();
-        let version = env!("CARGO_PKG_VERSION");
+        let version = BUILD_ID;
         let run_id = format!("{version}-{started_at_ms}");
         ledger
             .open_epoch(&run_id, version, started_at_ms)

@@ -42,6 +42,10 @@ pub const DEFAULT_RERANK_MODEL: &str = "rerank";
 /// Default call timeout in seconds (the audited `DEFAULT_TIMEOUT`).
 pub const DEFAULT_TIMEOUT_SECONDS: f64 = 30.0;
 
+/// A four-second cutoff discarded valid slow loopback responses. Preserve
+/// the historical thirty-second default until an explicit timeout is set.
+pub const DEFAULT_EMBED_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Default bounded retry count (the audited `DEFAULT_MAX_RETRIES`).
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
 
@@ -208,6 +212,16 @@ impl ProviderConfig {
     /// numeric environment literal cannot be parsed (loudly, naming the
     /// variable — never a silent default).
     pub fn from_settings(settings: &RhizomaSettings, env: &dyn Env) -> ProviderResult<Self> {
+        Self::resolve_timeouts(settings, env).map(|(config, _)| config)
+    }
+
+    /// Keep the explicit timeout and its provenance in one environment snapshot.
+    pub(crate) fn resolve_timeouts(
+        settings: &RhizomaSettings,
+        env: &dyn Env,
+    ) -> ProviderResult<(Self, Duration)> {
+        let explicit = first_env_entry(env, &TIMEOUT_ENV_CHAIN);
+        let overridden = explicit.is_some();
         let embed_base_url = normalise_base_url(
             settings
                 .embed_base_url
@@ -234,22 +248,25 @@ impl ProviderConfig {
                 .unwrap_or_else(|| DEFAULT_RERANK_MODEL.to_string()),
             rerank_api_key: first_env_value(env, &RERANK_API_KEY_ENV_CHAIN),
             timeout: parse_seconds(
-                env,
-                &TIMEOUT_ENV_CHAIN,
+                explicit,
                 Duration::from_secs_f64(DEFAULT_TIMEOUT_SECONDS),
                 false,
             )?,
             max_retries: parse_retries(env, &MAX_RETRIES_ENV_CHAIN)?,
             max_retry_wait: parse_seconds(
-                env,
-                &MAX_RETRY_WAIT_ENV_CHAIN,
+                first_env_entry(env, &MAX_RETRY_WAIT_ENV_CHAIN),
                 Duration::from_secs_f64(DEFAULT_MAX_RETRY_WAIT_SECONDS),
                 true,
             )?,
             local_only: settings.local_only,
         };
         config.validate()?;
-        Ok(config)
+        let embed_timeout = if overridden {
+            config.timeout
+        } else {
+            DEFAULT_EMBED_TIMEOUT
+        };
+        Ok((config, embed_timeout))
     }
 
     /// The local-only guard over the resolved endpoints. A no-op with the guard
@@ -466,12 +483,11 @@ fn first_env_entry(env: &dyn Env, chain: &[&str]) -> Option<(String, String)> {
 /// "a number", a zero or negative value as "a positive number" (or
 /// "a non-negative number" where zero is legal).
 fn parse_seconds(
-    env: &dyn Env,
-    chain: &[&str],
+    entry: Option<(String, String)>,
     default: Duration,
     allow_zero: bool,
 ) -> ProviderResult<Duration> {
-    let Some((key, raw)) = first_env_entry(env, chain) else {
+    let Some((key, raw)) = entry else {
         return Ok(default);
     };
     let Ok(value) = raw.parse::<f64>() else {

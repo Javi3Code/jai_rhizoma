@@ -869,7 +869,7 @@ fn a_hung_embed_degrades_the_waiting_caller_instead_of_stalling_it() {
         release_rx: Mutex::new(hog_release_rx),
     });
     // A short gate bound so the test observes the timeout without waiting the
-    // production 30s; the production default stays the documented constant.
+    // production interval; the production default stays the documented constant.
     let source = Arc::new(
         PersistentEmbeddingSource::open(Arc::clone(&store), Arc::clone(&hog))
             .with_embed_gate_timeout(Duration::from_millis(250)),
@@ -953,6 +953,33 @@ fn a_hung_query_embed_degrades_the_waiting_caller_instead_of_stalling_it() {
     assert!(
         result.is_err(),
         "the waiting query caller degrades to the typed failure: {result:?}"
+    );
+}
+
+#[test]
+fn a_slow_healthy_query_can_populate_the_cache_for_waiters() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let cached = Arc::new(CachedQueryEmbedder::new(Arc::new(GateHogEmbedder {
+        started_tx,
+        release_rx: Mutex::new(release_rx),
+    })));
+    let first = Arc::clone(&cached);
+    let owner = std::thread::spawn(move || first.embed(&["hog query".into()], EmbedRole::Query));
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(850));
+        release_tx.send(()).unwrap();
+    });
+    let result = cached.embed(&["hog query".into()], EmbedRole::Query);
+    release.join().unwrap();
+    let expected = owner.join().unwrap().unwrap();
+    assert_eq!(result.unwrap(), expected);
+    assert_eq!(
+        cached
+            .embed(&["hog query".into()], EmbedRole::Query)
+            .unwrap(),
+        expected
     );
 }
 

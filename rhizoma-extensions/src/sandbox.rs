@@ -8,7 +8,8 @@
 //!   filesystem, no sockets, no environment and no clock beyond the host's
 //!   injected one;
 //! - memory is bounded by the Wasmtime resource limiter ([`SandboxLimiter`]);
-//! - execution is bounded by fuel **and** an epoch deadline with cancellation;
+//! - fuel always bounds guest execution; epoch deadlines require a ticking engine
+//!   (an external clock or [`SandboxHost::start_epoch_ticker`]);
 //! - every host call is checked against the effective `CapabilitySet` (the
 //!   operator grant ∩ the manifest request), and every decision is audited;
 //! - a guest trap is contained to the call: it is returned as
@@ -25,7 +26,9 @@
 //! }
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use rhizoma_domain::Clock;
 use rhizoma_observability::{Event, Level, Observer, ObserverHandle};
@@ -493,12 +496,32 @@ fn is_epoch_interrupt(error: &wasmtime::Error) -> bool {
         .is_some_and(|trap| matches!(trap, wasmtime::Trap::Interrupt))
 }
 
+/// Drives epoch deadlines until dropped. Dropping wakes and joins the worker
+/// before another managed ticker can start on the same host.
+#[must_use = "keep the ticker alive for the duration of guest execution"]
+pub struct EpochTicker<'host> {
+    active: &'host AtomicBool,
+    stop: mpsc::Sender<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for EpochTicker<'_> {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.active.store(false, Ordering::Release);
+    }
+}
+
 /// The host that loads extensions into the Wasmtime component sandbox.
 ///
 /// One engine serves every extension; every loaded instance gets its own store,
 /// resource limiter, fuel and epoch deadline, while the [`CallBudget`] is global.
 pub struct SandboxHost {
     engine: Engine,
+    ticker_active: AtomicBool,
     backend: SharedBackend,
     budget: Arc<CallBudget>,
     clock: Arc<dyn Clock>,
@@ -523,6 +546,7 @@ impl SandboxHost {
         })?;
         Ok(Self {
             engine,
+            ticker_active: AtomicBool::new(false),
             backend,
             budget,
             clock,
@@ -536,6 +560,51 @@ impl SandboxHost {
     pub fn with_observer(mut self, observer: Arc<ObserverHandle>) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    /// Advance the shared engine by one epoch per interval. No clock starts by
+    /// default. Keep the guard alive across loading and running guests. Do not
+    /// combine it with an external epoch driver: both advance the same clock.
+    /// Epochs interrupt guest code, not blocking host calls, and are not a
+    /// wall-clock guarantee.
+    ///
+    /// # Errors
+    /// Returns an I/O error for a zero interval, an existing managed ticker,
+    /// or failure to spawn the worker. A duplicate start leaves the existing
+    /// ticker untouched. A spawn failure releases the newly acquired slot.
+    pub fn start_epoch_ticker(&self, interval: Duration) -> std::io::Result<EpochTicker<'_>> {
+        use std::io::{Error, ErrorKind};
+        if interval.is_zero() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "epoch interval must be positive",
+            ));
+        }
+        let engine = self.engine.clone();
+        let (stop, receiver) = mpsc::channel();
+        if self.ticker_active.swap(true, Ordering::AcqRel) {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "epoch ticker already running",
+            ));
+        }
+        // Construct the guard first: a spawn error also releases the slot.
+        let mut guard = EpochTicker {
+            active: &self.ticker_active,
+            stop,
+            worker: None,
+        };
+        guard.worker = Some(
+            std::thread::Builder::new()
+                .name("rhizoma-epoch".into())
+                .spawn(move || {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(interval)
+                    {
+                        engine.increment_epoch();
+                    }
+                })?,
+        );
+        Ok(guard)
     }
 
     /// The Wasmtime engine shared by every extension instance (used to tick the

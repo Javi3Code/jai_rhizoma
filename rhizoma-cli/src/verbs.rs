@@ -57,7 +57,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -227,6 +227,9 @@ pub fn execute(invocation: &Invocation) -> Result<Outcome, CliError> {
         "restore" => cmd_restore(invocation),
         "cache" => cmd_cache(invocation),
         "envelope" => cmd_envelope(invocation),
+        "version" => Ok(Outcome::Json(
+            json!({"command":"version", "build": rhizoma_server::state::BUILD_ID}),
+        )),
         "doctor" => cmd_doctor(invocation),
         "init" => cmd_init(invocation),
         "studio" => cmd_studio(invocation),
@@ -4612,13 +4615,30 @@ fn usage_queries(path: &Path, invocation: &Invocation) -> Result<Value, CliError
     let top = invocation.bounded_int("top", 1, i64::MAX)?;
     let options = QueryMineOptions {
         sort_empty_first,
-        top: top.map(|top| top as usize),
+        top: None, // Coverage describes all matching records, not just the page.
         include_test: invocation.flag("include-test"),
         test_only: invocation.flag("test"),
     };
     let rows = mine_queries(snapshot.records(), &options);
+    let mut by_epoch = BTreeMap::new();
+    let mut with_text = 0;
+    for row in &rows {
+        let (total, present) = by_epoch.entry(row.epoch()).or_insert((0usize, 0usize));
+        *total += 1;
+        if row.query().is_some_and(|text| !text.trim().is_empty()) {
+            *present += 1;
+            with_text += 1usize;
+        }
+    }
+    let epochs: Vec<_> = by_epoch.into_iter().map(|(epoch, (total, present))| json!({
+        "epoch": epoch, "total": total, "with_text": present, "without_text": total - present
+    })).collect();
     let queries: Vec<Value> = rows
         .iter()
+        .take(
+            top.and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(usize::MAX),
+        )
         .map(|row| {
             json!({
                 "seq": row.seq(),
@@ -4639,6 +4659,10 @@ fn usage_queries(path: &Path, invocation: &Invocation) -> Result<Value, CliError
         "schema": snapshot.schema(),
         "path": path.display().to_string(),
         "ledger_present": true,
+        "coverage": {
+            "total": rows.len(), "with_text": with_text,
+            "without_text": rows.len() - with_text, "by_epoch": epochs,
+        },
         "count": queries.len(),
         "queries": queries,
         "disclosure": LEDGER_DISCLOSURE,
@@ -5302,7 +5326,41 @@ fn cmd_envelope(invocation: &Invocation) -> Result<Outcome, CliError> {
 
 // --- doctor --------------------------------------------------------------------------
 
-fn probe_endpoint(url: &str) -> (Option<bool>, String) {
+#[cfg(test)]
+#[test]
+fn doctor_checks_the_resolved_address_before_connecting() {
+    let url = "http://localhost:8082/v1";
+    assert!(is_local_endpoint(url));
+    let mut resolved = false;
+    let result = probe_endpoint_with(
+        url,
+        true,
+        |host, port| {
+            resolved = true;
+            assert_eq!((host, port), ("localhost", 8082));
+            Some(([192, 0, 2, 1], port).into())
+        },
+        |_| panic!("a non-loopback address must never reach the connector"),
+    );
+    assert!(resolved, "the address guard must run after resolution");
+    assert_eq!(result, (None, "probe skipped (local-only guard)".into()));
+}
+
+fn probe_endpoint(url: &str, local_only: bool) -> (Option<bool>, String) {
+    probe_endpoint_with(
+        url,
+        local_only,
+        |host, port| (host, port).to_socket_addrs().ok()?.next(),
+        |addr| TcpStream::connect_timeout(addr, PROBE_TIMEOUT).map(drop),
+    )
+}
+
+fn probe_endpoint_with(
+    url: &str,
+    local_only: bool,
+    resolve: impl FnOnce(&str, u16) -> Option<SocketAddr>,
+    connect: impl FnOnce(&SocketAddr) -> std::io::Result<()>,
+) -> (Option<bool>, String) {
     let Some((host, port)) = url_host(url) else {
         return (Some(false), "the endpoint URL cannot be parsed".to_string());
     };
@@ -5313,13 +5371,13 @@ fn probe_endpoint(url: &str) -> (Option<bool>, String) {
         );
     }
     let port = port.unwrap_or_else(|| if url.starts_with("https://") { 443 } else { 80 });
-    let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() else {
+    let Some(addr) = resolve(&host, port) else {
         return (Some(false), format!("could not resolve {host}:{port}"));
     };
-    let Some(addr) = addrs.next() else {
-        return (Some(false), format!("could not resolve {host}:{port}"));
-    };
-    match TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) {
+    if local_only && !addr.ip().is_loopback() {
+        return (None, "probe skipped (local-only guard)".to_string());
+    }
+    match connect(&addr) {
         Ok(_) => (Some(true), format!("connected to {addr}")),
         Err(error) => (Some(false), format!("connection to {addr} failed: {error}")),
     }
@@ -5346,12 +5404,15 @@ fn endpoint_report(
     model: &str,
     origin: String,
     no_probe: bool,
+    local_only: bool,
 ) -> Value {
     let loopback = is_local_endpoint(base_url);
     let (reachable, detail) = if no_probe {
         (None, "probe skipped (--no-probe)".to_string())
+    } else if local_only && !loopback {
+        (None, "probe skipped (local-only guard)".to_string())
     } else {
-        probe_endpoint(base_url)
+        probe_endpoint(base_url, local_only)
     };
     json!({
         "capability": capability,
@@ -5395,6 +5456,7 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
         &embed_model,
         provider_origin(&EMBED_BASE_URL_ENV_CHAIN, settings.embed_base_url.is_some()),
         no_probe,
+        local_only,
     );
     let rerank = endpoint_report(
         "rerank",
@@ -5405,6 +5467,7 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
             settings.rerank_base_url.is_some(),
         ),
         no_probe,
+        local_only,
     );
 
     let mut violations: Vec<String> = Vec::new();
@@ -5522,6 +5585,7 @@ fn cmd_doctor(invocation: &Invocation) -> Result<Outcome, CliError> {
     };
     let report = json!({
         "command": "doctor",
+        "build": rhizoma_server::state::BUILD_ID,
         "provider": provider,
         "local_only_guard": local_only,
         "settings_local_only": settings.local_only,

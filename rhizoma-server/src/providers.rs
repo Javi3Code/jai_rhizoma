@@ -238,7 +238,8 @@ const QUERY_CACHE_MAX_ENTRIES: usize = 256;
 /// cannot take the gate within this bound degrades to the typed embed failure
 /// (the engine's lexical floor) instead of stalling forever behind a hung
 /// embed. The wait never holds the gate or the state lock, and never panics.
-const EMBED_GATE_TIMEOUT: Duration = Duration::from_secs(30);
+// Keep contention bounded independently of slow network requests.
+const EMBED_GATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The poll interval of the bounded gate wait (F5): the wait retries the gate
 /// acquisition at this cadence until the bound elapses, so it never parks a
 /// thread on the mutex itself.
@@ -632,10 +633,11 @@ fn lock_gate(gate: &Mutex<()>, timeout: Duration) -> Option<MutexGuard<'_, ()>> 
             // recovery used elsewhere here does.
             Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => {
+                let remaining = timeout.checked_sub(start.elapsed())?;
+                std::thread::sleep(EMBED_GATE_POLL_INTERVAL.min(remaining));
                 if start.elapsed() >= timeout {
                     return None;
                 }
-                std::thread::sleep(EMBED_GATE_POLL_INTERVAL);
             }
         }
     }
@@ -1275,9 +1277,14 @@ pub fn compose_retrieval_providers(
     // model), so a model or endpoint change invalidates the sidecar even when
     // the reported provider name stays the same.
     let identity = provider.embed_fingerprint();
-    let embedder: Arc<dyn Embedder> = Arc::new(CachedQueryEmbedder::new(Arc::new(
-        LoopbackEmbedderAdapter::new(Arc::clone(&provider)),
-    )));
+    // A waiter should not spend a second full request budget in the queue.
+    let gate_timeout = (provider.embed_timeout() / 2).min(EMBED_GATE_TIMEOUT);
+    let embedder: Arc<dyn Embedder> = Arc::new(
+        CachedQueryEmbedder::new(Arc::new(LoopbackEmbedderAdapter::new(Arc::clone(
+            &provider,
+        ))))
+        .with_embed_gate_timeout(gate_timeout),
+    );
     let rerank_configured = settings
         .rerank_base_url
         .as_deref()
@@ -1300,11 +1307,14 @@ pub fn compose_retrieval_providers(
         records: Arc::new(StoreRecordProvider::new(Arc::clone(&store))),
         embedder: Some(Arc::clone(&embedder)),
         reranker,
-        vectors: Some(Arc::new(PersistentEmbeddingSource::open_with_identity(
-            Arc::clone(&store),
-            Arc::clone(&embedder),
-            identity,
-        )) as Arc<dyn VectorSource>),
+        vectors: Some(Arc::new(
+            PersistentEmbeddingSource::open_with_identity(
+                Arc::clone(&store),
+                Arc::clone(&embedder),
+                identity,
+            )
+            .with_embed_gate_timeout(gate_timeout),
+        ) as Arc<dyn VectorSource>),
         graph: None,
         capabilities: Capabilities {
             embedder: CapabilityState::Available,

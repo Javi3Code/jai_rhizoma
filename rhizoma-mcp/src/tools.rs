@@ -597,10 +597,10 @@ fn intention_from_mapping(item: &Value, position: usize) -> Result<Intention, St
         |message: String| format!("prospective_due: intention at position {position}: {message}");
     let mut draft = IntentionDraft {
         id: string_field(object, "id")
-            .map_err(&wrap)?
+            .map_err(wrap)?
             .unwrap_or_default(),
         content: string_field(object, "content")
-            .map_err(&wrap)?
+            .map_err(wrap)?
             .unwrap_or_default(),
         ..IntentionDraft::default()
     };
@@ -613,7 +613,7 @@ fn intention_from_mapping(item: &Value, position: usize) -> Result<Intention, St
         ("created_at", &mut draft.created_at),
         ("completed_at", &mut draft.completed_at),
     ] {
-        *slot = string_field(object, key).map_err(&wrap)?;
+        *slot = string_field(object, key).map_err(wrap)?;
     }
     Intention::from_draft(draft).map_err(|error| wrap(McpError::memory_message(&error)))
 }

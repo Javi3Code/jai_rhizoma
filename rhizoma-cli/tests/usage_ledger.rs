@@ -602,3 +602,127 @@ fn an_existing_ledger_file_survives_a_second_run() {
         "both records belong to the existing epoch"
     );
 }
+
+#[test]
+fn build_identity_matches_doctor_and_rotates_a_legacy_epoch_once() {
+    let sandbox = Sandbox::new("build-epoch");
+    let ledger = sandbox.path("usage-ledger.jsonl");
+    let values = ledger_env(&ledger);
+    let env: Vec<_> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let version = rhiz_run(&sandbox, &["version"]).expect_ok();
+    assert_eq!(version["command"], "version");
+    let build = version["build"].as_str().unwrap();
+    assert!(build.starts_with('v') && build.contains('+'));
+    assert_eq!(
+        rhiz_run(&sandbox, &["doctor", "--no-probe"]).expect_ok()["build"],
+        build
+    );
+    seed(&sandbox, "wheel", "deployment wheel");
+    let search = || {
+        run_env(
+            &sandbox,
+            &[
+                "search",
+                "--store",
+                &sandbox.store_str(),
+                "--query",
+                "deployment wheel",
+            ],
+            &env,
+        )
+        .expect_ok()
+    };
+    search();
+    let legacy = fs::read_to_string(&ledger).unwrap().replace(build, "0.1.0");
+    fs::write(&ledger, &legacy).unwrap();
+    search();
+    search();
+    assert!(fs::read_to_string(&ledger).unwrap().starts_with(&legacy));
+    let report = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "report",
+            "--enabled",
+            "--ledger",
+            ledger.to_str().unwrap(),
+        ],
+    )
+    .expect_ok();
+    let epochs = report["epochs"].as_array().unwrap();
+    assert_eq!(epochs.len(), 2);
+    assert_eq!(epochs[0]["version"], "0.1.0");
+    assert_eq!(epochs[0]["total"], 1);
+    assert_eq!(epochs[1]["version"], build);
+    assert_eq!(epochs[1]["total"], 2);
+}
+
+#[test]
+fn embedding_timeout_preserves_lexical_hits_and_reports_degradation() {
+    use std::io::Read;
+    use std::time::Duration;
+    let sandbox = Sandbox::new("embedding-timeout");
+    seed(&sandbox, "quartz", "quartz deployment manual");
+    let ledger = sandbox.path("usage-ledger.jsonl");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut values = ledger_env(&ledger);
+    values.push((
+        "RHIZOMA_EMBED_BASE_URL",
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+    ));
+    values.push(("RHIZOMA_TIMEOUT", "0.15".into()));
+    let env: Vec<_> = values
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut buf = [0; 4096];
+                assert!(stream.read(&mut buf).unwrap() > 0);
+                // Do not close first: a generic disconnect would mask a missing timeout.
+                while stream
+                    .read(&mut buf)
+                    .expect("client must close before watchdog")
+                    != 0
+                {}
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let result = run_env(
+        &sandbox,
+        &[
+            "search",
+            "--store",
+            &sandbox.store_str(),
+            "--query",
+            "quartz deployment",
+        ],
+        &env,
+    )
+    .expect_ok();
+    server.join().unwrap();
+    assert_eq!(result["results"][0]["id"], "quartz");
+    assert_eq!(result["degraded_reason"], "provider_error");
+    let mined = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "queries",
+            "--enabled",
+            "--ledger",
+            ledger.to_str().unwrap(),
+        ],
+    )
+    .expect_ok();
+    assert_eq!(mined["queries"][0]["outcome"], "degraded");
+}

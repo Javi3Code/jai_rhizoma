@@ -339,3 +339,34 @@ fn error_capability_and_retryability_follow_the_documented_policy() {
     };
     assert!(!client_error.is_retryable());
 }
+
+#[test]
+fn four_seconds_is_opt_in_and_the_settings_default_preserves_slow_embeddings() {
+    let settings = RhizomaSettings::default();
+    let provider = LoopbackProvider::from_settings(&settings, &MapEnv::empty()).unwrap();
+    assert_eq!(provider.embed_timeout(), Duration::from_secs(30));
+    assert_eq!(provider.config().timeout, Duration::from_secs(30));
+    for key in ["RHIZOMA_TIMEOUT", "JAI_CTX_TIMEOUT", "NAN_TIMEOUT"] {
+        let short =
+            LoopbackProvider::from_settings(&settings, &MapEnv::new(&[(key, "4")])).unwrap();
+        assert_eq!(short.embed_timeout(), Duration::from_secs(4));
+        let provider =
+            LoopbackProvider::from_settings(&settings, &MapEnv::new(&[(key, "30")])).unwrap();
+        assert_eq!(provider.embed_timeout(), Duration::from_secs(30));
+    }
+}
+
+#[test]
+fn timeout_provenance_uses_the_same_read_as_the_value() {
+    struct ChangingEnv(std::sync::atomic::AtomicBool);
+    impl Env for ChangingEnv {
+        fn get(&self, key: &str) -> Option<String> {
+            (key == "RHIZOMA_TIMEOUT" && !self.0.swap(true, std::sync::atomic::Ordering::SeqCst))
+                .then(|| "7".to_owned())
+        }
+    }
+    let provider =
+        LoopbackProvider::from_settings(&RhizomaSettings::default(), &ChangingEnv(false.into()))
+            .unwrap();
+    assert_eq!(provider.embed_timeout(), Duration::from_secs(7));
+}

@@ -421,3 +421,64 @@ fn the_provider_name_and_fingerprints_never_carry_a_secret() {
         "loopback:rerank:http://127.0.0.1:8082/v1"
     );
 }
+
+#[test]
+fn partial_reads_cannot_restart_the_embedding_budget() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let provider = provider_for(
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+        |c| c.timeout = Duration::from_millis(200),
+    );
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        let body = r#"{"data":[{"index":0,"embedding":[1.0]}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        for chunk in body.as_bytes().chunks(5) {
+            std::thread::sleep(Duration::from_millis(55));
+            if stream.write_all(chunk).is_err() {
+                break;
+            }
+        }
+    });
+    let result = provider.embed(&EmbedRequest::documents(&["hello".into()]));
+    server.join().unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(ProviderError::Timeout {
+                capability: CapabilityKind::Embed,
+                after_ms: 200,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn retry_wait_must_fit_the_embedding_budget() {
+    let server = MockServer::start(vec![
+        Reply::status(503, "busy"),
+        Reply::ok_json(r#"{"data":[{"index":0,"embedding":[1.0]}]}"#),
+    ]);
+    let provider = provider_for(server.base_url(), |c| {
+        c.timeout = Duration::from_millis(150)
+    });
+    let error = provider
+        .embed(&EmbedRequest::documents(&["hello".into()]))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ProviderError::Timeout { after_ms: 150, .. }
+    ));
+    assert_eq!(error.degraded_reason(), DegradedReason::ProviderError);
+    assert_eq!(server.request_count(), 1);
+}

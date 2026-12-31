@@ -1318,3 +1318,42 @@ fn usage_prune_before_filter_requires_the_strict_utc_instant_form() {
         "a refused --before leaves the ledger byte-identical"
     );
 }
+
+#[test]
+fn query_text_coverage_precedes_top_and_respects_test_filters() {
+    let sandbox = Sandbox::new("coverage");
+    let path = mining_fixture_ledger(&sandbox);
+    let data = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("alpha", " ");
+    std::fs::write(&path, &data).unwrap();
+    let result = rhiz_run(
+        &sandbox,
+        &[
+            "usage",
+            "queries",
+            "--ledger",
+            &path,
+            "--enabled",
+            "--sort",
+            "empty",
+            "--top",
+            "1",
+        ],
+    )
+    .expect_ok();
+    assert_eq!(mined_seqs(&result), vec![1]);
+    assert_eq!(result["count"], 1);
+    assert_eq!(
+        result["coverage"],
+        serde_json::json!({"total":3,"with_text":2,"without_text":1,"by_epoch":[{"epoch":0,"total":3,"with_text":2,"without_text":1}]})
+    );
+    let test = rhiz_run(
+        &sandbox,
+        &["usage", "queries", "--ledger", &path, "--enabled", "--test"],
+    )
+    .expect_ok();
+    assert_eq!(test["coverage"]["total"], 1);
+    assert_eq!(test["coverage"]["with_text"], 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), data);
+}

@@ -9,11 +9,11 @@
 #
 # Usage:
 #   ./install.sh                     reproducible build: `cargo build --release
-#                                    --offline` against the committed Cargo.lock,
+#                                    --offline --locked` against the committed Cargo.lock,
 #                                    then install `rhiz`/`jai-ctx`/`rhizoma-mcp`
 #                                    atomically
 #   ./install.sh --allow-online-fetch
-#                                    one-time `cargo build --release` (no
+#                                    one-time `cargo build --release --locked` (no
 #                                    --offline) to populate the cargo cache on
 #                                    a connected host; afterwards plain
 #                                    ./install.sh works offline again
@@ -46,7 +46,7 @@
 #   ./install.sh --help              this text
 #
 # What a (re)install does:
-#   1. build: `cargo build --release --offline` in the repository (committed
+#   1. build: `cargo build --release --offline --locked` in the repository (committed
 #      Cargo.lock, no network). When the offline build fails because the cargo
 #      registry cache or a vendored directory is missing, the installer stops
 #      with a clear error pointing at docs/deployment/README.md
@@ -787,9 +787,9 @@ build_release() {
   fi
   if [ "$DRY" = 1 ]; then
     if [ "$ONLINE" = 1 ]; then
-      say "build      : would run cargo build --release (--allow-online-fetch: one-time online fetch)"
+      say "build      : would run cargo build --release --locked (--allow-online-fetch: one-time online fetch)"
     else
-      say "build      : would run cargo build --release --offline"
+      say "build      : would run cargo build --release --offline --locked"
     fi
     return 0
   fi
@@ -801,19 +801,19 @@ build_release() {
     exit 1
   fi
   if [ "$ONLINE" = 1 ]; then
-    say "build      : cargo build --release (--allow-online-fetch: one-time cache population)"
-    if ! (cd "$REPO_ROOT" && cargo build --release); then
-      echo "error: cargo build --release failed." >&2
+    say "build      : cargo build --release --locked (--allow-online-fetch: one-time cache population)"
+    if ! (cd "$REPO_ROOT" && cargo build --release --locked); then
+      echo "error: cargo build --release --locked failed." >&2
       echo "  See $DOCS_README (section 'Offline install')." >&2
       exit 1
     fi
     say "build      : done — the cargo cache is populated; later runs work offline again"
     return 0
   fi
-  say "build      : cargo build --release --offline"
-  if ! (cd "$REPO_ROOT" && cargo build --release --offline); then
-    echo "error: offline release build failed: 'cargo build --release --offline' did not succeed." >&2
-    echo "  The cargo registry cache (or a vendored directory) is missing or incomplete on this host." >&2
+  say "build      : cargo build --release --offline --locked"
+  if ! (cd "$REPO_ROOT" && cargo build --release --offline --locked); then
+    echo "error: offline release build failed: 'cargo build --release --offline --locked' did not succeed." >&2
+    echo "  Check that Cargo.lock matches the manifests and the offline cache is complete." >&2
     echo "  Fix, one of:" >&2
     echo "    - populate the cache once: ./install.sh --allow-online-fetch" >&2
     echo "    - vendor the crates on a connected host and build against the vendor dir" >&2
@@ -933,7 +933,7 @@ do_install() {
       install_list="${keep# }"
     else
       echo "error: release binary missing:$missing in $RELEASE_DIR" >&2
-      echo "  Build them first: cargo build --release --offline (or ./install.sh without --no-build)." >&2
+      echo "  Build them first: cargo build --release --offline --locked (or ./install.sh without --no-build)." >&2
       echo "  Details: $DOCS_README (section 'Offline install')." >&2
       exit 1
     fi

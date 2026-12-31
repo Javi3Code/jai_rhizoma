@@ -270,3 +270,39 @@ fn denials_are_audited_as_denied_not_as_limited() {
     assert!(matches!(report.audit[0].decision, AuditDecision::Denied(_)));
     assert!(matches!(report.audit[1].decision, AuditDecision::Denied(_)));
 }
+
+#[test]
+fn managed_epochs_interrupt_a_guest_without_an_external_clock() {
+    let (host, _, _) = host_with_budget(100);
+    let limits = ResourceLimits {
+        fuel: 1_000_000_000,
+        epoch_deadline: 1,
+        ..ResourceLimits::default()
+    };
+    let manifest = common::manifest("ext.managed", [], limits);
+    let mut loaded = host.load(&manifest, fixtures::looper().as_bytes()).unwrap();
+    let _ticker = host
+        .start_epoch_ticker(std::time::Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(
+        loaded.run().unwrap_err(),
+        ExtensionError::LimitExceeded {
+            extension: manifest.id,
+            limit: LimitKind::Epoch,
+        }
+    );
+}
+
+#[test]
+fn managed_epoch_clock_is_exclusive_interruptible_and_restartable() {
+    use std::time::{Duration, Instant};
+    let (host, _, _) = host_with_budget(100);
+    assert!(host.start_epoch_ticker(Duration::ZERO).is_err());
+    let interval = Duration::from_secs(10);
+    let ticker = host.start_epoch_ticker(interval).unwrap();
+    assert!(host.start_epoch_ticker(interval).is_err());
+    let before = Instant::now();
+    drop(ticker);
+    assert!(before.elapsed() < Duration::from_secs(3));
+    let _replacement = host.start_epoch_ticker(interval).unwrap();
+}

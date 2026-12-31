@@ -133,6 +133,12 @@ workspace 1.85 invariant; newer lines were refused because they declare a higher
 makes the sandbox build reproducible: no `cargo update` can silently raise the MSRV. Recorded
 numbers and the offline-cache path: `docs/benchmark.md` §51.2 (local-only).
 
+Fuel limits do not depend on a timer. Epoch deadlines require an advancing engine.
+A host can retain `SandboxHost::start_epoch_ticker(interval)?` across load and run,
+or advance epochs externally, never both. The guard stops and joins the worker on
+release. The clock applies to every guest on that engine, not to blocking host calls.
+No clock, host permissions or extensions are enabled by default.
+
 ## 7. CRDT sync: hand-rolled per-field merge (ADR-017)
 
 `rhizoma-sync` implements an op-log with version-vector merge and conflict records. The CRDT
@@ -187,6 +193,10 @@ CLI's `export-view` verb; the top-level `schema` key must carry `rhizoma-view/1`
 the legacy `jai-memory-view/1` — pre-rebrand exports keep loading; any other id is rejected.
 The `live` feature adds the demo's `--url` loader against `GET /api/export/view`.
 
+### Interactive embedding waits
+
+Settings-based loopback embeddings default to a 30-second network budget per call, shared by connect, partial writes and reads, retries and backoff. `RHIZOMA_TIMEOUT` (then `JAI_CTX_TIMEOUT`, `NAN_TIMEOUT`) overrides it; injected configurations retain their supplied timeout. A short timeout such as four seconds is opt-in: it can discard a valid slow response and return lexical-only hits. Reranking retains its separate per-operation timeout. Each cache gate waits up to half the embedding budget, capped at two seconds even for long explicit timeouts, before reporting an embedding failure. The lexical fallback remains available. These are separate bounds, not an end-to-end search SLA: document and query calls, local work and reranking can add up.
+
 ## 11. Known gaps (honest list)
 
 - **Sync**: a delta cannot restore operations already pruned on the sender (R3-003).
@@ -206,7 +216,7 @@ The `live` feature adds the demo's `--url` loader against `GET /api/export/view`
 - **Measurement limits**: bounded local fuzz campaigns ran without ASan. Loopback HTTP
   timings exclude browser paint. The retrieval corpus is project-owned, not an external
   quality benchmark. Evidence and methodology: `docs/benchmark.md` (local only).
-- **Integration gaps**: epoch ticker production wiring remains at the composition root;
+- **Integration gaps**: the production host must choose an epoch driver and cadence;
   `Search`/`ProvideConnector` host functions fail closed; the CLI does not use `GET /api/doctor`.
 - **MSRV**: workspace `rust-version = "1.85"`; `wasmtime =32.0.0` declares 1.84.0 (confirmed
   with `cargo info`, recorded in §51.2). The 1.85 floor is the declared metadata; no CI matrix
