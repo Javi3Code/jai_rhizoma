@@ -679,15 +679,41 @@ fn loopback_embed_reachable() -> bool {
         .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok())
 }
 
-/// The machine-readable discriminator marker (F6): CI greps for this exact
-/// token to tell "measured" from "skipped", so a silent skip (no loopback
-/// server up) can never masquerade as a measured pass. The harness prints
-/// exactly one of these per run; local behavior (exit code, the measured
-/// numbers) is unchanged — the marker is purely additive.
+/// Keep the grep-stable marker distinct from diagnostic events on stderr.
+/// A TCP connection alone does not establish that the semantic stage ran.
 const LOOPBACK_HARNESS_MARKER: &str = "RZ_LOOPBACK_HARNESS";
 
-/// The discriminator line for one harness outcome: `MEASURED` when the
-/// loopback numbers were produced, `SKIP` when no server was reachable.
+/// Time the cold search (index 0) and five warm searches. Never include a
+/// lexical fallback in the sample or read the clock around diagnostic I/O.
+fn loopback_samples(
+    mut search: impl FnMut(usize) -> rhizoma_retrieval::SearchResult,
+    mut emit: impl FnMut(String),
+) -> Option<[f64; 6]> {
+    let mut samples = [0.0; 6];
+    for (i, sample) in samples.iter_mut().enumerate() {
+        emit(format!("RZ_SAMPLE start index={i}"));
+        let start = Instant::now();
+        let answer = search(i);
+        let elapsed = start.elapsed();
+        let ran = answer
+            .plan_trace
+            .stages
+            .iter()
+            .any(|stage| stage.stage == "semantic" && stage.ran);
+        let status = if ran { "complete" } else { "skipped" };
+        emit(format!(
+            "RZ_SAMPLE {status} index={i} elapsed_us={}",
+            elapsed.as_micros()
+        ));
+        assert!(!answer.results.is_empty(), "empty result for sample {i}");
+        if !ran {
+            return None;
+        }
+        *sample = elapsed.as_secs_f64() * 1000.0;
+    }
+    Some(samples)
+}
+
 fn loopback_harness_marker(measured: bool) -> String {
     format!(
         "{LOOPBACK_HARNESS_MARKER}: {}",
@@ -723,30 +749,27 @@ fn measure_repeated_search_latency_loopback() {
         "the loopback endpoint composes the semantic providers"
     );
     let query = "bulk record 042 about topic 42 with varied words";
-    let cold_start = Instant::now();
-    let cold = state.search(query, 10).expect("the cold search answers");
-    let cold_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
-    let cold_semantic = cold
-        .plan_trace
-        .stages
-        .iter()
-        .find(|stage| stage.stage == "semantic")
-        .is_some_and(|stage| stage.ran);
-    let mut warm_ms = [0.0f64; 5];
-    for sample in &mut warm_ms {
-        let start = Instant::now();
-        let warm = state.search(query, 10).expect("the warm search answers");
-        *sample = start.elapsed().as_secs_f64() * 1000.0;
-        assert!(!warm.results.is_empty());
-    }
+    let Some(samples) = loopback_samples(
+        |_| {
+            state
+                .search(query, 10)
+                .expect("the loopback search answers")
+        },
+        |event| eprintln!("{event}"),
+    ) else {
+        println!("SKIP: semantic stage unavailable; no loopback latency reported.");
+        println!("{}", loopback_harness_marker(false));
+        return;
+    };
+    let cold_ms = samples[0];
+    let warm_ms = &samples[1..];
     let warm_avg = warm_ms.iter().sum::<f64>() / warm_ms.len() as f64;
     println!(
         "loopback measurement (own scenario, 120 records, {LOOPBACK_EMBED_MODEL} at {LOOPBACK_EMBED}): \
-         cold={cold_ms:.3}ms warm_min={:.3}ms warm_avg={warm_avg:.3}ms cold_semantic_ran={cold_semantic}",
+         cold={cold_ms:.3}ms warm_min={:.3}ms warm_avg={warm_avg:.3}ms cold_semantic_ran=true",
         warm_ms.iter().copied().fold(f64::INFINITY, f64::min),
     );
     println!("{}", loopback_harness_marker(true));
-    assert!(!cold.results.is_empty());
 }
 
 // --- F4: the sidecar health counters are observable through the public
@@ -1043,6 +1066,49 @@ fn removals_survive_the_cardinality_mismatch_early_return() {
 }
 
 // --- F6: the loopback harness distinguishes "skipped" from "measured" --------
+
+#[test]
+fn loopback_samples_reject_cold_or_warm_lexical_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, store, _) = seeded_records(&dir, &[("r1", "servidor cache notas")]);
+    let counter = Arc::new(CountingEmbedder::default());
+    let semantic = expanded_state(&dir, &store, &counter);
+    let hit = semantic.search("servidor cache", 1).unwrap();
+    let fallback = plain.search("servidor cache", 1).unwrap();
+    assert!(!fallback.results.is_empty());
+    let calls = counter.calls();
+    for skipped in [Some(0), Some(3), Some(5), None] {
+        let mut events = Vec::new();
+        let samples = loopback_samples(
+            |i| {
+                if Some(i) == skipped {
+                    fallback.clone()
+                } else {
+                    hit.clone()
+                }
+            },
+            |event| events.push(event),
+        );
+        assert_eq!(samples.is_some(), skipped.is_none());
+        let count = skipped.unwrap_or(5) + 1;
+        assert_eq!(events.len(), 2 * count);
+        for (i, pair) in events.chunks_exact(2).enumerate() {
+            assert_eq!(pair[0], format!("RZ_SAMPLE start index={i}"));
+            let end = if Some(i) == skipped {
+                "skipped"
+            } else {
+                "complete"
+            };
+            let prefix = format!("RZ_SAMPLE {end} index={i} elapsed_us=");
+            pair[1]
+                .strip_prefix(&prefix)
+                .unwrap()
+                .parse::<u128>()
+                .unwrap();
+        }
+        assert_eq!(counter.calls(), calls);
+    }
+}
 
 /// The discriminator tokens are exact, distinct and grep-stable: CI keys on
 /// them, so a silent skip can never be mistaken for a measurement.
