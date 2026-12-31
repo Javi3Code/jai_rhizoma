@@ -8,7 +8,8 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | Exact rerank selection, build identity and semantic measurement checks |
+| [Unreleased](#unreleased) | — | No pending changes |
+| [2.6.1](#261---2026-12-31) | 2026-12-31 | Exact rerank selection, build identity and semantic measurement checks |
 | [2.6.0](#260---2026-12-31) | 2026-12-31 | Scoped search, import drift, build attribution and sandbox upgrade |
 | [2.5.0](#250---2026-12-27) | 2026-12-27 | Optional pacing and wait budgets for sequential inference jobs |
 | [2.4.0](#240---2026-12-27) | 2026-12-27 | Atomic local Sync batches, host-bound file exchange and faster in-memory BM25 searches |
@@ -39,6 +40,12 @@ A local-first memory retrieval package with zero runtime dependencies.
 ---
 
 ## Unreleased
+
+No pending changes.
+
+---
+
+## [2.6.1] - 2026-12-31
 
 Large searches do less sorting, and diagnostics distinguish releases and semantic runs more reliably.
 
