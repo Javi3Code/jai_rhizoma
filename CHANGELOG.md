@@ -8,7 +8,8 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | Scoped search, import drift, build attribution and bounded embedding waits |
+| [Unreleased](#unreleased) | — | No pending changes |
+| [2.6.0](#260---2026-12-31) | 2026-12-31 | Scoped search, import drift, build attribution and sandbox upgrade |
 | [2.5.0](#250---2026-12-27) | 2026-12-27 | Optional pacing and wait budgets for sequential inference jobs |
 | [2.4.0](#240---2026-12-27) | 2026-12-27 | Atomic local Sync batches, host-bound file exchange and faster in-memory BM25 searches |
 | [2.3.0](#230---2026-12-27) | 2026-12-27 | The server hot-path performance wave: `export_view` memoized by the store write counter, an incremental sidecar fingerprint cache, O(1) usage-ledger aggregates, O(1) retrieval id lookups and viewer layout/cluster caches, the sidecar follow-ups (observable stats, bounded gate, journal-dirty), the caretaker working window covers the global scope, and accepted loopback sockets restored to blocking mode |
@@ -39,6 +40,12 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## Unreleased
 
+No pending changes.
+
+---
+
+## [2.6.0] - 2026-12-31
+
 Search can now filter scope before ranking, and usage reports distinguish builds.
 
 > **Highlight** — `rhiz version` identifies the build behind a usage epoch. Older
@@ -67,6 +74,8 @@ Search can now filter scope before ranking, and usage reports distinguish builds
 
 ### Changed
 
+- **Sandbox runtime** — Upgraded optional Wasmtime from 32.0.0 to 52.0.1 after security advisories.
+  Sandbox builds now require Rust 1.98. The default build still targets Rust 1.85.
 - **Search limits** — Above 256 eligible records or 512 KiB, expansion keeps the best lexical
   candidates during the scan. A provider failure still leaves keyword search available.
 - **Embedding waits** — Connections, partial transfers and retries share a 30-second default per call.
@@ -448,8 +457,8 @@ repository and the host, reversible via the retained backup.
   verification: `cargo test --offline` 1312 passed / 0 failed; `./install.sh --check` rust=2,
   conflicts=0; `rhiz doctor` ok; `RHIZOMA_LOCAL_STORE_PATH=~/.local/share/rhizoma2/store.sqlite3`
   makes the migrated 904-row store available to the CLI (`rhiz search --query ...` smoke OK,
-  keyword floor with honest `no_semantic_provider` disclosure). The 2.0.0 tag remains
-  `[Unreleased]`; push and merge remain pending owner decisions.
+  keyword floor with honest `no_semantic_provider` disclosure). These were pre-release checks;
+  the 2.0.0 tag was subsequently published on 2026-12-25.
 
 ### Fixed
 

@@ -46,6 +46,9 @@ fn model(
             let Ok((mut stream, _)) = listener.accept() else {
                 continue;
             };
+            // Accepted sockets can inherit nonblocking mode on BSD/macOS.
+            // Only accept should poll; wait for the request within the existing deadline.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
