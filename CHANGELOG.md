@@ -8,7 +8,7 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | No pending changes |
+| [Unreleased](#unreleased) | — | Drift-scored consolidation plans, an opt-in adaptive filtering stage behind search and an opt-in anchor-link construction mode |
 | [2.6.1](#261---2026-12-31) | 2026-12-31 | Exact rerank selection, build identity and semantic measurement checks |
 | [2.6.0](#260---2026-12-31) | 2026-12-31 | Scoped search, import drift, build attribution and sandbox upgrade |
 | [2.5.0](#250---2026-12-27) | 2026-12-27 | Optional pacing and wait budgets for sequential inference jobs |
@@ -41,7 +41,36 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 ## Unreleased
 
-No pending changes.
+The absorption-promotion wave: three research increments land additive and default-off —
+a drift metric on consolidation plans, an adaptive filtering stage behind search and an
+anchor-link construction mode over the canonical store.
+
+> **Highlight** — `RHIZOMA_ADAPTIVE_FILTER=1` puts an adaptive threshold and dedup stage
+> behind search; every default path stays byte-identical.
+
+### Added
+
+- **Drift-scored consolidation plans** — `rhizoma-consolidation` exposes `score_plan_drift`
+  and `DriftReport`, a Structural-Fidelity-style drift metric over consolidation clusters.
+  Reporting-only: plan behavior and outputs are unchanged.
+- **Adaptive filtering behind search** — `rhizoma-retrieval`'s opt-in stage thresholds
+  candidates with `tau(q)=max(tau_min, mu_s - alpha*sigma_s)` and reuses the audited dedup
+  rule. Knob `RHIZOMA_ADAPTIVE_FILTER` / settings `adaptiveFilter`, default off; the default
+  path is byte-identical. When enabled, server search and the `context --max-tokens` path
+  run the stage, and invalid parameters (`InvalidTauMin`/`InvalidAlpha`) are named in the
+  degraded note.
+- **Anchor-link construction mode** — `rhizoma-graph`'s opt-in `anchor_links` module links
+  records through shared anchors with derived tables `anchor_link_meta/postings/edges`,
+  incremental `link_record`, `rebuild_anchor_links` and `verify_anchor_links`; no LLM calls,
+  fan-out bounded to 64 participants per anchor. Knob `RHIZOMA_ANCHOR_LINKS` / settings
+  `anchorLinks`, default off; the knob resolves but is inert until a composition layer wires
+  it (ARCHITECTURE.md §11).
+
+### Docs
+
+- **Architecture edge and known gap** — the graph→index edge (shared tokenizer for
+  anchor-link construction) is recorded in ARCHITECTURE.md §1; §11 records the anchor-link
+  knob's inert-until-wiring state.
 
 ---
 

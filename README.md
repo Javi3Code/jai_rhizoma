@@ -65,6 +65,11 @@ This changes selection cost, not the relevance formula or the number of model ca
   in-scope candidates to the embedder. Narrow with `--scope`. Above 256 documents
   or 512 KiB of text it falls back to keyword matches. Expanded and model-backed
   searches exclude quarantined records; Studio and local keyword review can inspect them.
+- **Adaptive filtering:** `RHIZOMA_ADAPTIVE_FILTER=1` (settings `adaptiveFilter`, off by
+  default) adds an opt-in stage behind search that thresholds candidates with
+  `tau(q)=max(tau_min, mu_s - alpha*sigma_s)` and reuses the audited dedup rule. The
+  default path is unchanged; when enabled, server search and `context --max-tokens`
+  run the stage.
 - **Providers:** Loopback endpoints can run without a key; remote endpoints require
   one. Set `RHIZOMA_LOCAL_ONLY=1` to reject non-loopback endpoints. `doctor` then
   skips disallowed probes before DNS resolution and checks resolved addresses.
