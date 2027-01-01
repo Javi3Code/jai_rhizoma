@@ -8,7 +8,8 @@ A local-first memory retrieval package with zero runtime dependencies.
 
 | Release | Date | In one line |
 | --- | --- | --- |
-| [Unreleased](#unreleased) | — | Drift-scored consolidation plans, an opt-in adaptive filtering stage behind search and an opt-in anchor-link construction mode |
+| [Unreleased](#unreleased) | — | No pending changes |
+| [2.7.0](#270---2027-01-01) | 2027-01-01 | Drift-scored consolidation plans, an opt-in adaptive filtering stage behind search and an opt-in anchor-link construction mode |
 | [2.6.1](#261---2026-12-31) | 2026-12-31 | Exact rerank selection, build identity and semantic measurement checks |
 | [2.6.0](#260---2026-12-31) | 2026-12-31 | Scoped search, import drift, build attribution and sandbox upgrade |
 | [2.5.0](#250---2026-12-27) | 2026-12-27 | Optional pacing and wait budgets for sequential inference jobs |
@@ -40,6 +41,12 @@ A local-first memory retrieval package with zero runtime dependencies.
 ---
 
 ## Unreleased
+
+No pending changes.
+
+---
+
+## [2.7.0] - 2027-01-01
 
 The absorption-promotion wave: three research increments land additive and default-off —
 a drift metric on consolidation plans, an adaptive filtering stage behind search and an

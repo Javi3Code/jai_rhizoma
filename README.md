@@ -6,7 +6,7 @@
 searches them by keyword and packs results into a token budget. No model, API key
 or network is needed for keyword search. Embeddings and reranking are optional.
 
-[Release 2.6.1](CHANGELOG.md#261---2026-12-31) · [Unreleased changes](CHANGELOG.md#unreleased) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+[Release 2.7.0](CHANGELOG.md#270---2027-01-01) · [Unreleased changes](CHANGELOG.md#unreleased) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
 
 ## Try it without migrating anything
 
