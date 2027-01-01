@@ -38,6 +38,7 @@ use rhizoma_vector::{VectorEntry, exact_scan};
 
 use crate::adaptive::{AdaptiveFilterConfig, keep_indices as adaptive_keep_indices};
 use crate::dedup::{DedupCandidate, DedupConfig, keep_indices};
+use crate::error::RetrievalError;
 use crate::explain::{HitExplanation, PlanTrace, StageTrace};
 use crate::fusion::{FusionMode, WeightedFusion, fuse};
 use crate::plan::{
@@ -593,9 +594,29 @@ impl Retriever<'_> {
         let mut pool_indices: Vec<usize> = (0..count).collect();
         if let Some(config) = request.adaptive_filter {
             let mut adaptive_note: Option<String> = None;
+            // The rejection note names the rejected parameter through the
+            // typed validation errors, so `InvalidTauMin`/`InvalidAlpha` are
+            // observable from the trace instead of being discarded.
             let kept = match adaptive_keep_indices(&hybrid, &config) {
                 Ok(kept) => kept,
+                Err(RetrievalError::InvalidTauMin { value }) => {
+                    push_reason(&mut degraded, DegradedReason::DegradedFusion);
+                    adaptive_note = Some(format!(
+                        "adaptive filter config rejected (tau_min = {value}); pool unchanged"
+                    ));
+                    (0..count).collect()
+                }
+                Err(RetrievalError::InvalidAlpha { value }) => {
+                    push_reason(&mut degraded, DegradedReason::DegradedFusion);
+                    adaptive_note = Some(format!(
+                        "adaptive filter config rejected (alpha = {value}); pool unchanged"
+                    ));
+                    (0..count).collect()
+                }
                 Err(_) => {
+                    // Unreachable today: `keep_indices` rejects only the two
+                    // typed adaptive parameters above. Kept as the closed
+                    // fallback so an unknown error still degrades loudly.
                     push_reason(&mut degraded, DegradedReason::DegradedFusion);
                     adaptive_note =
                         Some("adaptive filter config rejected; pool unchanged".to_string());

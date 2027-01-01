@@ -342,6 +342,94 @@ fn a_bypassed_invalid_config_is_rejected_loudly_and_keeps_the_default_pool() {
 }
 
 #[test]
+fn the_rejection_note_names_the_rejected_parameter() {
+    let records = RecordSet::new(vec![
+        candidate("r1", "el servidor reinicia la cache", MemoryKind::Semantic),
+        candidate(
+            "r2",
+            "el servidor reinicia la cache lentamente",
+            MemoryKind::Semantic,
+        ),
+    ]);
+    let clock = FixedClock::new(Timestamp::from_millis(1_000).expect("valid timestamp"));
+    let selector = RulePlanSelector::new();
+    let retriever = Retriever {
+        selector: &selector,
+        records: &records,
+        embedder: None,
+        reranker: None,
+        vectors: None,
+        graph: None,
+        capabilities: Capabilities::keyword_only(),
+        clock: &clock,
+    };
+    let default = retriever.search(&SearchRequest::new("servidor cache"));
+    let pool = |hits: &[SearchHit]| {
+        hits.iter()
+            .map(|hit| (hit.id.clone(), hit.hybrid_score))
+            .collect::<Vec<_>>()
+    };
+    let rejected_stage = |result: &rhizoma_retrieval::SearchResult| {
+        result
+            .plan_trace
+            .stages
+            .iter()
+            .find(|stage| stage.stage == "adaptive")
+            .expect("the adaptive stage is traced even when rejected")
+            .note
+            .clone()
+            .expect("the rejected stage carries a note")
+    };
+
+    // A bypassed invalid floor (tau_min = -0.1): the note names the floor
+    // parameter, never the multiplier, and the loud rejection keeps every
+    // other guarantee of the rejection contract.
+    let bypassed_floor = AdaptiveFilterConfig {
+        tau_min: -0.1,
+        alpha: 1.0,
+    };
+    let floor_result = retriever
+        .search(&SearchRequest::new("servidor cache").with_adaptive_filter(bypassed_floor));
+    assert_eq!(pool(&floor_result.results), pool(&default.results));
+    let floor_note = rejected_stage(&floor_result);
+    assert!(
+        floor_note.contains("tau_min"),
+        "the rejection note names the floor parameter: {floor_note}"
+    );
+    assert!(
+        !floor_note.contains("alpha"),
+        "the floor rejection does not name the multiplier: {floor_note}"
+    );
+    assert_eq!(
+        floor_result.degraded_reason,
+        Some(DegradedReason::DegradedFusion)
+    );
+
+    // A bypassed invalid multiplier (alpha = -1): the note names the sigma
+    // multiplier, never the floor parameter.
+    let bypassed_alpha = AdaptiveFilterConfig {
+        tau_min: 0.1,
+        alpha: -1.0,
+    };
+    let alpha_result = retriever
+        .search(&SearchRequest::new("servidor cache").with_adaptive_filter(bypassed_alpha));
+    assert_eq!(pool(&alpha_result.results), pool(&default.results));
+    let alpha_note = rejected_stage(&alpha_result);
+    assert!(
+        alpha_note.contains("alpha"),
+        "the rejection note names the multiplier parameter: {alpha_note}"
+    );
+    assert!(
+        !alpha_note.contains("tau_min"),
+        "the multiplier rejection does not name the floor: {alpha_note}"
+    );
+    assert_eq!(
+        alpha_result.degraded_reason,
+        Some(DegradedReason::DegradedFusion)
+    );
+}
+
+#[test]
 fn the_stage_cascades_into_dedup_over_the_filtered_pool() {
     let records = RecordSet::new(vec![
         candidate(
