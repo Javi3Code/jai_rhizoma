@@ -1,8 +1,15 @@
 //! Anchor-link construction mode (M6, absorption-promotion-2027-01):
 //! deterministic entity/keyword extraction, record linking through shared
 //! anchors, incremental construction, rebuild parity and verification — all
-//! through the public API of `rhizoma_graph::anchor_links`.
+//! through the public API of `rhizoma_graph::anchor_links` — plus the pin
+//! that the resolved `RHIZOMA_ANCHOR_LINKS` knob stays inert until
+//! construction is explicitly invoked (T9, advisory R3-anchor-knob-unconsumed).
 
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use rhizoma_domain::config::{ANCHOR_LINKS_ENV, Env, Fs, resolve_settings};
 use rhizoma_graph::{
     AnchorLinkProblemKind, GraphError, anchor_links_of, anchors_of, ensure_anchor_link_schema,
     extract_anchors, link_record, rebuild_anchor_links, verify_anchor_links,
@@ -825,5 +832,135 @@ fn ensure_schema_is_idempotent_and_refuses_invalid_inputs() {
         anchors_of(&conn, "rec-unknown")
             .expect("unknown anchors")
             .is_empty()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Knob non-effect pin (T9, advisory R3-anchor-knob-unconsumed): the knob
+// resolves through the public config chain, but nothing consumes it — the
+// derived layer stays invocation-only until a named composition wiring
+// lands. This is a coverage pin of the existing non-effect, not a behavior
+// change; it pins the boundary a future wiring must flip.
+// ---------------------------------------------------------------------------
+
+/// Minimal environment double carrying only the anchor-link knob, resolved
+/// through the same public chain (`resolve_settings`) every consumer reads.
+struct KnobEnv(BTreeMap<String, String>);
+
+impl Env for KnobEnv {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+}
+
+/// Minimal filesystem double with no settings files and no home: every
+/// settings layer is absent, so the environment knob decides.
+struct NoSettingsFs;
+
+impl Fs for NoSettingsFs {
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no such file: {}", path.display()),
+        ))
+    }
+
+    fn exists(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+#[test]
+fn resolved_knob_stays_inert_until_construction_is_invoked() {
+    // The knob resolves ON through the public config chain (the literal-`1`
+    // rule): resolution works and stays pinned by the domain tests.
+    let env = KnobEnv(BTreeMap::from([(
+        ANCHOR_LINKS_ENV.to_string(),
+        "1".to_string(),
+    )]));
+    let fs = NoSettingsFs;
+    let settings =
+        resolve_settings(&env, &fs, Path::new("/repo")).expect("resolve settings with the knob");
+    assert!(
+        settings.anchor_links,
+        "the knob must resolve ON through the public chain"
+    );
+
+    // A canonical fixture connection holding canonical records exposes NO
+    // anchor-link state while nothing invokes construction: with the knob
+    // resolved on, the derived layer is inert until a named composition
+    // wiring lands (the missing seam: `Store` exposes no accessor for its
+    // private writer connection, so the wiring must be a public
+    // serialized-writer job seam on `Store` or an owning graph-maintenance
+    // path in the composition layer).
+    let conn = open_records();
+    insert_record(&conn, "rec-a", "the rust compiler is fast", &[]);
+    insert_record(&conn, "rec-b", "a tool written in rust", &[]);
+
+    let before = verify_anchor_links(&conn).expect("verify before construction");
+    assert!(
+        !before.ok,
+        "a resolved knob must not expose derived state: {before:?}"
+    );
+    assert_eq!(
+        (before.posting_count, before.edge_count),
+        (0, 0),
+        "no derived state may exist before construction"
+    );
+    assert_eq!(
+        before.problems.len(),
+        3,
+        "exactly the three derived tables are missing: {:?}",
+        before.problems
+    );
+    assert!(
+        before
+            .problems
+            .iter()
+            .all(|problem| problem.kind == AnchorLinkProblemKind::MissingSchema),
+        "the only gap before construction is the missing schema: {:?}",
+        before.problems
+    );
+
+    // The read surfaces refuse on the missing schema instead of serving
+    // empty state as if it were constructed.
+    assert!(matches!(
+        anchors_of(&conn, "rec-a"),
+        Err(GraphError::MissingSchema)
+    ));
+    assert!(matches!(
+        anchor_links_of(&conn, "rec-a"),
+        Err(GraphError::MissingSchema)
+    ));
+
+    // Even the incremental surface refuses before the schema exists: no
+    // call creates state implicitly, and a refused call leaves nothing
+    // behind.
+    assert!(matches!(
+        link_record(&conn, "rec-a", "the rust compiler is fast", &[]),
+        Err(GraphError::MissingSchema)
+    ));
+    let still = verify_anchor_links(&conn).expect("verify after the refused link");
+    assert!(!still.ok);
+    assert_eq!((still.posting_count, still.edge_count), (0, 0));
+
+    // The boundary a future wiring must flip: the state appears exactly when
+    // construction is explicitly invoked — here through the rebuild
+    // reconciler, which creates the derived schema itself.
+    let rebuilt = rebuild_anchor_links(&conn).expect("rebuild after the boundary");
+    assert_eq!(rebuilt.records_scanned, 2);
+    assert!(rebuilt.anchors_written > 0);
+    assert!(rebuilt.edges_written > 0, "rec-a and rec-b share rust");
+
+    let after = verify_anchor_links(&conn).expect("verify after construction");
+    assert!(after.ok, "{:?}", after.problems);
+    assert!(
+        anchors_of(&conn, "rec-a")
+            .expect("anchors after construction")
+            .contains(&"rust".to_string())
     );
 }

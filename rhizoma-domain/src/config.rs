@@ -113,11 +113,15 @@ pub const OUTPUT_GUARDRAIL_ENV: &str = "RHIZOMA_OUTPUT_GUARDRAIL";
 pub const ADAPTIVE_FILTER_ENV: &str = "RHIZOMA_ADAPTIVE_FILTER";
 
 /// The literal-`1` knob for the anchor-link construction mode
-/// (M6, absorption-promotion-2027-01): when on, the composition layer may
-/// construct the derived anchor-link tables over the canonical store
-/// (lightweight entity/keyword extraction linking records through shared
-/// anchors, no LLM calls); the default stays absent/off and every default
-/// output is byte-identical.
+/// (M6, absorption-promotion-2027-01). Resolution is pinned by the
+/// literal-`1` rule, but consumption is explicitly inert: no composition
+/// path reads this knob yet, so on, off or absent it changes no behaviour.
+/// The construction it gates lives in `rhizoma-graph` (lightweight
+/// entity/keyword extraction linking records through shared anchors, no
+/// LLM calls) and stays invocation-only until a named wiring lands — a
+/// public serialized-writer job seam on `Store` or an owning
+/// graph-maintenance path in the composition layer. The default stays
+/// absent/off and every default output is byte-identical.
 pub const ANCHOR_LINKS_ENV: &str = "RHIZOMA_ANCHOR_LINKS";
 
 /// The model-placement planner head.
@@ -268,7 +272,9 @@ pub struct RhizomaSettings {
     /// `adaptiveFilter`; default `false`).
     pub adaptive_filter: bool,
     /// Anchor-link construction mode opt-in (`RHIZOMA_ANCHOR_LINKS`, settings
-    /// `anchorLinks`; default `false`).
+    /// `anchorLinks`; default `false`). Resolved like every other knob but
+    /// explicitly inert: no composition path consumes it yet, so it changes
+    /// no behaviour until a named wiring lands (see `ANCHOR_LINKS_ENV`).
     pub anchor_links: bool,
     /// Model-placement planner name, when configured.
     pub model_placement: Option<String>,

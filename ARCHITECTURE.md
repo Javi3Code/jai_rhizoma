@@ -219,6 +219,13 @@ Settings-based loopback embeddings default to a 30-second network budget per cal
   quality benchmark. Evidence and methodology: `docs/benchmark.md` (local only).
 - **Integration gaps**: the production host must choose an epoch driver and cadence;
   `Search`/`ProvideConnector` host functions fail closed; the CLI does not use `GET /api/doctor`.
+- **Anchor-link knob unconsumed**: `RHIZOMA_ANCHOR_LINKS` resolves through the config chain,
+  but no composition path reads it yet: `Store` exposes no accessor for its private writer
+  connection and no crate composes graph anchor links, so the derived anchor-link layer stays
+  invocation-only and the knob changes no behaviour until a public serialized-writer job seam
+  on `Store` or an owning graph-maintenance path in the composition layer lands
+  (advisory R3-anchor-knob-unconsumed; the non-effect is pinned by
+  `rhizoma-graph/tests/anchor_links.rs`).
 - **MSRV**: Rust 1.85 is the declared default build floor, not a tested CI matrix.
   The current development dependencies include Criterion (1.86) and proptest (1.88).
   Use Rust 1.98 or newer for `--features sandbox` or `--all-features`.

@@ -22,6 +22,18 @@
 //! these functions stay inert until a caller invokes them, so an absent or off
 //! knob leaves every existing behaviour and output byte-identical.
 //!
+//! Composition status (T9, advisory R3-anchor-knob-unconsumed): the knob
+//! resolves through the config chain, but nothing consumes it yet, and that
+//! is deliberate, not a pending oversight. There is no minimal composition
+//! point under the task constraints: `Store` exposes no accessor for its
+//! private writer connection, no crate composes graph anchor links, and a
+//! real consumer would need a new dependency or a raw-connection seam. The
+//! wiring that must land is a public serialized-writer job seam on `Store` or
+//! an owning graph-maintenance path in the composition layer; until then the
+//! intended non-effect is explicit and pinned — with the knob resolved on,
+//! [`verify_anchor_links`] reports the missing derived schema and the read
+//! surfaces refuse on it (`tests/anchor_links.rs`).
+//!
 //! Frequent-anchor fan-out is bounded by [`ANCHOR_FANOUT_CAP`]: an anchor
 //! shared by more than that many records links only through its participant
 //! window — the cap smallest record ids in sorted order — so derived link
