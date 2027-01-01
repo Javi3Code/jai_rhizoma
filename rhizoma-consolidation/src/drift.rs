@@ -16,11 +16,19 @@
 //! * The **post-apply partition** starts from the input partition and applies
 //!   only the structural proposals, in canonical plan order:
 //!   a [`Proposal::Merge`] relabels the survivor and every absorbed record
-//!   into one group; a [`Proposal::Promote`] regroups its source episodes
-//!   under the derived record (a promotion consolidates its sources into the
-//!   new gist, and the derived record enters the structure as a new unit);
+//!   that is a member of the partition at processing time into one group;
+//!   a [`Proposal::Promote`] regroups its source episodes under the derived
+//!   record (a promotion consolidates its sources into the new gist);
 //!   [`Proposal::Contradiction`], [`Proposal::Pattern`] and
 //!   [`Proposal::Summary`] record rows without changing cluster structure.
+//!   Introduced (derived) records — promotions whose record is not already
+//!   active — are not partition members while proposals are processed: they
+//!   enter the structure in a separate pass after every proposal, always as
+//!   one group under their promotion. Because canonical order places merges
+//!   before promotions, a merge proposal naming an introduced derived record
+//!   can never absorb it; the derived record always keeps its promotion
+//!   group. This mirrors the apply path, where such a merge is refused as a
+//!   missing record (the promotion has not created it yet).
 //! * The **drift** is the fraction of record pairs over the universe whose
 //!   co-membership relation changed between the two partitions, in `[0, 1]`;
 //!   the **structural fidelity** is `1 - drift`. An identical mapping is

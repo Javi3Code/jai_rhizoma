@@ -151,6 +151,64 @@ fn splitting_a_cluster_moves_the_drift_score() {
     assert_eq!(report.transitioned_clusters, 1);
 }
 
+/// R2-drift-order-doc pin: introduced (derived) records are not partition
+/// members while proposals are processed — they enter the structure in a
+/// separate pass after every proposal, always as one group under their
+/// promotion. Canonical order processes merges (rank 0) before promotions
+/// (rank 1), so a merge proposal naming an introduced derived record cannot
+/// absorb it; the derived record keeps its promotion group. This mirrors the
+/// apply path, where such a merge is refused as a missing record (the
+/// promotion has not created it yet). The skip is intentional and
+/// deterministic.
+#[test]
+fn a_merge_cannot_absorb_a_derived_record_the_plan_introduces() {
+    let policy = enabled_policy();
+    let records = vec![
+        semantic_record("rec-a", "alpha beta gamma delta", "agent:ada", 1_000),
+        semantic_record("rec-b", "alpha beta gamma delta", "agent:ada", 2_000),
+        semantic_record("rec-c", "epsilon zeta eta theta", "agent:ada", 3_000),
+    ];
+    let plan = plan_with(
+        vec![
+            promotion_proposal("schema:alpha", &["rec-a", "rec-b"]),
+            merge_proposal("rec-c", &["schema:alpha"]),
+        ],
+        &policy,
+    );
+    let report = score_plan_drift(&records, &plan, &policy).expect("score");
+    // The merge relabels its survivor `rec-c` only; the introduced derived
+    // record `schema:alpha` is skipped and lands in its promotion group with
+    // `rec-a`/`rec-b`. Universe: 4 records, 6 pairs. Input co-membership:
+    // only (a,b); output co-membership adds (a,schema:alpha) and
+    // (b,schema:alpha) — 2 disagreements. Had the merge absorbed the derived
+    // record instead, the disagreement would be on (rec-c, schema:alpha)
+    // alone (1), so this pins the skip.
+    assert_eq!(report.compared_pairs, 6);
+    assert_eq!(report.pair_disagreements, 2);
+    assert_eq!(report.drift, 2.0 / 6.0);
+    assert_eq!(report.merged_groups, 1);
+    assert_eq!(report.promoted_groups, 1);
+    assert_eq!(report.introduced_records, 1);
+    assert_eq!(report.removed_records, 0);
+    assert_eq!(report.input_clusters, 1);
+    assert_eq!(report.transitioned_clusters, 1);
+
+    // Deterministic: the opposite supplied order canonicalizes to the same
+    // plan and the identical report.
+    let flipped = plan_with(
+        vec![
+            merge_proposal("rec-c", &["schema:alpha"]),
+            promotion_proposal("schema:alpha", &["rec-a", "rec-b"]),
+        ],
+        &policy,
+    );
+    assert_eq!(plan.plan_id, flipped.plan_id);
+    assert_eq!(
+        score_plan_drift(&records, &flipped, &policy).expect("score"),
+        report
+    );
+}
+
 #[test]
 fn supersession_removes_records_without_reassignment_drift() {
     let policy = enabled_policy();
