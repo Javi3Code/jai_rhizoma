@@ -1,0 +1,344 @@
+//! The adaptive filtering stage (M3, absorption-promotion-2027-01 T3):
+//! formula exactness of `τ(q) = max(τ_min, μ_s − α·σ_s)`, the inclusive
+//! boundary, validation, the engine wiring (default-off byte identity,
+//! determinism, empty and single-candidate pools) and the cascade into the
+//! audited dedup rule.
+//!
+//! The formula is the source paper's (arxiv 2612.39410, handoff M:406); the
+//! paper's figures stay paper claims and are never local measurements here.
+
+mod common;
+
+use rhizoma_domain::{DegradedReason, FixedClock, MemoryId, MemoryKind, Timestamp};
+use rhizoma_retrieval::adaptive;
+use rhizoma_retrieval::{
+    AdaptiveFilterConfig, Capabilities, DEFAULT_ALPHA, DEFAULT_TAU_MIN, DedupCandidate,
+    DedupConfig, RecordSet, RetrievalError, Retriever, RulePlanSelector, SearchRequest,
+    adaptive_threshold, find_duplicates, keep_indices,
+};
+
+use common::{BagEmbedder, OrderReranker, SteppingClock, TableVectors, candidate, id};
+
+fn cfg(tau_min: f64, alpha: f64) -> AdaptiveFilterConfig {
+    AdaptiveFilterConfig::new(tau_min, alpha).expect("valid parameters")
+}
+
+fn dedup_candidate(raw_id: &str, content: &str, hybrid_score: f64) -> DedupCandidate {
+    DedupCandidate {
+        id: MemoryId::new(raw_id).expect("valid memory id"),
+        content: content.to_string(),
+        hybrid_score,
+    }
+}
+
+#[test]
+fn the_threshold_is_the_documented_formula() {
+    // A pool whose mean and population std are exact: μ = 0.5, σ = 0.5.
+    let scores = [0.0_f64, 1.0];
+    // μ branch: τ = max(0.0, 0.5 − 0.5·0.5) = 0.25.
+    assert_eq!(
+        adaptive_threshold(&scores, &cfg(0.0, 0.5)).expect("valid"),
+        0.25
+    );
+    // τ_min branch: τ = max(0.1, 0.5 − 1.0·0.5) = max(0.1, 0.0) = 0.1.
+    assert_eq!(
+        adaptive_threshold(&scores, &cfg(DEFAULT_TAU_MIN, 1.0)).expect("valid"),
+        0.1
+    );
+    // The floor wins over a negative offset: τ = max(0.3, 0.5 − 2.0·0.5) = 0.3.
+    assert_eq!(
+        adaptive_threshold(&scores, &cfg(0.3, 2.0)).expect("valid"),
+        0.3
+    );
+    // A three-score pool: μ = 0.5, population variance = 1/6 (the audited
+    // tiering estimator: squared deviations over n, never n−1).
+    let three = [0.0_f64, 0.5, 1.0];
+    let expected = 0.5 - (1.0_f64 / 6.0).sqrt();
+    let got = adaptive_threshold(&three, &cfg(0.0, 1.0)).expect("valid");
+    assert!(
+        (got - expected).abs() < 1e-12,
+        "τ = {got}, expected μ − σ = {expected}"
+    );
+    // The documented defaults: the audited abstention floor and one sigma.
+    assert_eq!(DEFAULT_TAU_MIN, 0.1);
+    assert_eq!(DEFAULT_ALPHA, 1.0);
+    let default = AdaptiveFilterConfig::default();
+    assert_eq!(default.tau_min, DEFAULT_TAU_MIN);
+    assert_eq!(default.alpha, DEFAULT_ALPHA);
+}
+
+#[test]
+fn validation_rejects_unusable_parameters() {
+    assert!(matches!(
+        AdaptiveFilterConfig::new(f64::NAN, 1.0),
+        Err(RetrievalError::InvalidTauMin { .. })
+    ));
+    assert!(matches!(
+        AdaptiveFilterConfig::new(-0.1, 1.0),
+        Err(RetrievalError::InvalidTauMin { value }) if value == -0.1
+    ));
+    assert!(matches!(
+        AdaptiveFilterConfig::new(1.5, 1.0),
+        Err(RetrievalError::InvalidTauMin { value }) if value == 1.5
+    ));
+    assert!(matches!(
+        AdaptiveFilterConfig::new(0.1, f64::NAN),
+        Err(RetrievalError::InvalidAlpha { .. })
+    ));
+    assert!(matches!(
+        AdaptiveFilterConfig::new(0.1, -1.0),
+        Err(RetrievalError::InvalidAlpha { value }) if value == -1.0
+    ));
+    // The documented bounds are accepted: floor in [0, 1], multiplier ≥ 0.
+    assert!(AdaptiveFilterConfig::new(0.0, 0.0).is_ok());
+    assert!(AdaptiveFilterConfig::new(1.0, 3.0).is_ok());
+    // A config that bypassed the constructor is refused at the threshold too.
+    let bypassed = AdaptiveFilterConfig {
+        tau_min: f64::NAN,
+        alpha: 1.0,
+    };
+    assert!(adaptive_threshold(&[0.5], &bypassed).is_err());
+}
+
+#[test]
+fn the_boundary_is_inclusive_and_below_threshold_drops() {
+    // Exact binary pool: μ = 0.5 ((0.25 + 0.5 + 0.75) / 3).
+    let scores = [0.25_f64, 0.5, 0.75];
+    // α = 0 → τ = max(τ_min, μ): the floor at 0 drops only the below-mean
+    // score; the mean itself survives the inclusive boundary.
+    assert_eq!(
+        adaptive::keep_indices(&scores, &cfg(0.0, 0.0)).expect("valid"),
+        vec![1, 2]
+    );
+    // At-threshold survives (inclusive boundary): τ_min = μ = 0.5.
+    assert_eq!(
+        adaptive::keep_indices(&scores, &cfg(0.5, 0.0)).expect("valid"),
+        vec![1, 2]
+    );
+    // Just above the at-threshold score drops it too.
+    assert_eq!(
+        adaptive::keep_indices(&scores, &cfg(0.51, 0.0)).expect("valid"),
+        vec![2]
+    );
+    // An empty pool has no distribution: the floor is the threshold and
+    // nothing can drop.
+    assert_eq!(adaptive_threshold(&[], &cfg(0.5, 1.0)).expect("valid"), 0.5);
+    assert_eq!(
+        adaptive::keep_indices(&[], &cfg(0.5, 1.0)).expect("valid"),
+        Vec::<usize>::new()
+    );
+    // A single candidate: σ = 0, so τ = max(τ_min, μ) = max(τ_min, score):
+    // it survives at or above the floor and drops below it.
+    assert_eq!(
+        adaptive::keep_indices(&[0.3], &cfg(0.1, 1.0)).expect("valid"),
+        vec![0]
+    );
+    assert_eq!(
+        adaptive::keep_indices(&[0.05], &cfg(0.1, 1.0)).expect("valid"),
+        Vec::<usize>::new()
+    );
+}
+
+#[test]
+fn the_stage_feeds_the_audited_dedup_rule() {
+    // A/B are the same sentence with different scores; C is distinct and low.
+    let pool = [
+        dedup_candidate("a", "el servidor reinicia la cache automaticamente", 0.9),
+        dedup_candidate("b", "el servidor reinicia la cache automaticamente", 0.85),
+        dedup_candidate("c", "grafos y relaciones del proyecto", 0.3),
+    ];
+    let scores: Vec<f64> = pool.iter().map(|entry| entry.hybrid_score).collect();
+    // α = 0, τ_min = 0 → τ = μ ≈ 0.683: C (0.3) drops, A and B stay.
+    let kept = adaptive::keep_indices(&scores, &cfg(0.0, 0.0)).expect("valid");
+    assert_eq!(kept, vec![0, 1]);
+    let filtered: Vec<DedupCandidate> = kept.iter().map(|&index| pool[index].clone()).collect();
+    // The audited dedup rule collapses the identical pair; the higher score
+    // wins. No rule is duplicated or weakened here — the stage feeds the
+    // existing audited rule.
+    let groups = find_duplicates(&filtered, &DedupConfig::default()).expect("valid config");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].winner_id, id("a"));
+    assert_eq!(groups[0].suppressed_ids, vec![id("b")]);
+    assert_eq!(
+        keep_indices(&filtered, &DedupConfig::default()).expect("valid"),
+        vec![0]
+    );
+}
+
+#[test]
+fn the_engine_stage_is_off_by_default_and_filters_when_enabled() {
+    let records = RecordSet::new(vec![
+        candidate("r1", "el servidor reinicia la cache", MemoryKind::Semantic).with_title("cache"),
+        candidate(
+            "r2",
+            "el servidor reinicia la cache lentamente",
+            MemoryKind::Semantic,
+        ),
+    ]);
+    let embedder = BagEmbedder::working();
+    let reranker = OrderReranker::descending();
+    let vectors = TableVectors::new(vec![
+        (id("r1"), vec![1.5, 1.0, 0.0]),
+        (id("r2"), vec![1.5, 1.0, 0.0]),
+    ]);
+    let clock = SteppingClock::new(1_000, 5);
+    let selector = RulePlanSelector::new();
+    let retriever = Retriever {
+        selector: &selector,
+        records: &records,
+        embedder: Some(&embedder),
+        reranker: Some(&reranker),
+        vectors: Some(&vectors),
+        graph: None,
+        capabilities: Capabilities::full(),
+        clock: &clock,
+    };
+
+    // Default: no adaptive stage in the trace at all; both hits answer.
+    let without = retriever.search(&SearchRequest::new("servidor cache"));
+    assert_eq!(without.results.len(), 2);
+    assert!(
+        without
+            .plan_trace
+            .stages
+            .iter()
+            .all(|stage| stage.stage != "adaptive"),
+        "the default trace carries no adaptive stage"
+    );
+
+    // α = 0, τ_min = 0 → τ = μ = (1.0 + 0.97) / 2: the 0.97 candidate drops
+    // and the top candidate survives (the audited fixture scores).
+    let with =
+        retriever.search(&SearchRequest::new("servidor cache").with_adaptive_filter(cfg(0.0, 0.0)));
+    assert_eq!(with.results.len(), 1);
+    assert_eq!(with.results[0].id, id("r1"));
+    let stage = with
+        .plan_trace
+        .stages
+        .iter()
+        .find(|stage| stage.stage == "adaptive")
+        .expect("the adaptive stage ran");
+    assert!(stage.ran);
+    assert_eq!(stage.candidates_in, 2);
+    assert_eq!(stage.candidates_out, 1);
+}
+
+#[test]
+fn the_stage_cascades_into_dedup_over_the_filtered_pool() {
+    let records = RecordSet::new(vec![
+        candidate(
+            "dup-high",
+            "el servidor reinicia la cache automaticamente",
+            MemoryKind::Semantic,
+        ),
+        candidate(
+            "dup-low",
+            "el servidor reinicia la cache automaticamente",
+            MemoryKind::Semantic,
+        ),
+        candidate(
+            "other",
+            "grafos y relaciones del proyecto",
+            MemoryKind::Semantic,
+        ),
+    ]);
+    // The deterministic keyword floor: no embedder, no vectors. The pool
+    // keeps the two matching records (the zero-score row never enters);
+    // their scores are equal, so μ = σ = the shared score and
+    // τ = max(τ_min, μ) keeps both at the inclusive boundary. Dedup then
+    // collapses the identical pair.
+    let clock = SteppingClock::new(0, 1);
+    let selector = RulePlanSelector::new();
+    let retriever = Retriever {
+        selector: &selector,
+        records: &records,
+        embedder: None,
+        reranker: None,
+        vectors: None,
+        graph: None,
+        capabilities: Capabilities::keyword_only(),
+        clock: &clock,
+    };
+    let result = retriever.search(
+        &SearchRequest::new("servidor cache")
+            .with_adaptive_filter(cfg(0.0, 0.0))
+            .with_dedup(DedupConfig::default()),
+    );
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].id, id("dup-high"));
+    let adaptive_stage = result
+        .plan_trace
+        .stages
+        .iter()
+        .find(|stage| stage.stage == "adaptive")
+        .expect("the adaptive stage ran");
+    assert!(adaptive_stage.ran);
+    assert_eq!(adaptive_stage.candidates_in, 2);
+    assert_eq!(adaptive_stage.candidates_out, 2);
+    let dedup_stage = result
+        .plan_trace
+        .stages
+        .iter()
+        .find(|stage| stage.stage == "dedup")
+        .expect("the dedup stage ran");
+    assert!(dedup_stage.ran);
+    assert_eq!(dedup_stage.candidates_in, 2);
+    assert_eq!(dedup_stage.candidates_out, 1);
+}
+
+#[test]
+fn an_empty_pool_stays_empty_with_the_stage_on() {
+    let records = RecordSet::new(vec![]);
+    let clock = FixedClock::new(Timestamp::from_millis(1_000).expect("valid timestamp"));
+    let selector = RulePlanSelector::new();
+    let retriever = Retriever {
+        selector: &selector,
+        records: &records,
+        embedder: None,
+        reranker: None,
+        vectors: None,
+        graph: None,
+        capabilities: Capabilities::keyword_only(),
+        clock: &clock,
+    };
+    let result =
+        retriever.search(&SearchRequest::new("servidor cache").with_adaptive_filter(cfg(0.0, 1.0)));
+    assert!(result.results.is_empty());
+    assert_eq!(result.degraded_reason, Some(DegradedReason::NoCandidates));
+    assert!(result.abstained);
+}
+
+#[test]
+fn a_single_candidate_survives_at_the_boundary_and_runs_are_deterministic() {
+    let records = RecordSet::new(vec![candidate(
+        "r1",
+        "el servidor reinicia la cache",
+        MemoryKind::Semantic,
+    )]);
+    let clock = FixedClock::new(Timestamp::from_millis(1_000).expect("valid timestamp"));
+    let selector = RulePlanSelector::new();
+    let retriever = Retriever {
+        selector: &selector,
+        records: &records,
+        embedder: None,
+        reranker: None,
+        vectors: None,
+        graph: None,
+        capabilities: Capabilities::keyword_only(),
+        clock: &clock,
+    };
+    // Single-candidate pool: σ = 0, so τ = max(τ_min, μ) = max(τ_min, score);
+    // with τ_min = 0 the score always survives the inclusive boundary.
+    let request = SearchRequest::new("servidor cache").with_adaptive_filter(cfg(0.0, 0.0));
+    let first = retriever.search(&request);
+    let second = retriever.search(&request);
+    assert_eq!(first.results.len(), 1);
+    assert_eq!(first.results[0].id, id("r1"));
+    // Determinism: the same request answers the same document, field for
+    // field, including the whole serialized envelope.
+    assert_eq!(first, second);
+    assert_eq!(
+        serde_json::to_value(&first).expect("serializes"),
+        serde_json::to_value(&second).expect("serializes")
+    );
+}

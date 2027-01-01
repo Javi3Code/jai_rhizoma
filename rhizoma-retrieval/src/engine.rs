@@ -36,6 +36,7 @@ use rhizoma_observability::{RecordKind, RecordOutcome};
 use rhizoma_temporal::{DEFAULT_HALF_LIFE_MS, decay_factor};
 use rhizoma_vector::{VectorEntry, exact_scan};
 
+use crate::adaptive::{AdaptiveFilterConfig, keep_indices as adaptive_keep_indices};
 use crate::dedup::{DedupCandidate, DedupConfig, keep_indices};
 use crate::explain::{HitExplanation, PlanTrace, StageTrace};
 use crate::fusion::{FusionMode, WeightedFusion, fuse};
@@ -61,6 +62,10 @@ pub struct SearchRequest {
     pub top_k: usize,
     /// Optional dedup stage (off by default, exactly like the audited default).
     pub dedup: Option<DedupConfig>,
+    /// Optional adaptive filtering stage (off by default): the query-adaptive
+    /// threshold `τ(q) = max(τ_min, μ_s − α·σ_s)` over the fused pool scores
+    /// drops candidates below the threshold before dedup and selection.
+    pub adaptive_filter: Option<AdaptiveFilterConfig>,
     /// Optional explicit strategy override; it always wins over the router.
     pub strategy: Option<Strategy>,
     /// Rerank window depth (audited default 20).
@@ -72,13 +77,14 @@ pub struct SearchRequest {
 }
 
 impl SearchRequest {
-    /// Builds a request with the audited defaults (`top_k = 10`, depth `20`, no
-    /// dedup, router decides the strategy).
+    /// Builds a request with the audited defaults (`top_k = 10`, depth `20`,
+    /// no dedup, no adaptive filter, router decides the strategy).
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
             top_k: DEFAULT_TOP_K,
             dedup: None,
+            adaptive_filter: None,
             strategy: None,
             rerank_depth: DEFAULT_RERANK_DEPTH,
             usage: None,
@@ -94,6 +100,12 @@ impl SearchRequest {
     /// Enables the dedup stage with `config`.
     pub fn with_dedup(mut self, config: DedupConfig) -> Self {
         self.dedup = Some(config);
+        self
+    }
+
+    /// Enables the adaptive filtering stage with `config`.
+    pub fn with_adaptive_filter(mut self, config: AdaptiveFilterConfig) -> Self {
+        self.adaptive_filter = Some(config);
         self
     }
 
@@ -575,21 +587,49 @@ impl Retriever<'_> {
         stages.push(StageTrace::ran("fusion", duration(now, mark), count, count));
         mark = now;
 
+        // --- adaptive filter (opt-in) ------------------------------------
+        // The stage only appears in the trace when enabled, so the default
+        // trace — and every default output — stays byte-identical.
+        let mut pool_indices: Vec<usize> = (0..count).collect();
+        if let Some(config) = request.adaptive_filter {
+            let mut adaptive_note: Option<String> = None;
+            let kept = match adaptive_keep_indices(&hybrid, &config) {
+                Ok(kept) => kept,
+                Err(_) => {
+                    push_reason(&mut degraded, DegradedReason::DegradedFusion);
+                    adaptive_note =
+                        Some("adaptive filter config rejected; pool unchanged".to_string());
+                    (0..count).collect()
+                }
+            };
+            pool_indices = kept;
+            now = self.clock.now().millis();
+            stages.push(match &adaptive_note {
+                Some(note) => StageTrace::skipped("adaptive", duration(now, mark), count, note),
+                None => StageTrace::ran("adaptive", duration(now, mark), count, pool_indices.len()),
+            });
+            mark = now;
+        }
+
         // --- dedup (opt-in) ----------------------------------------------
-        let mut survivors: Vec<usize> = (0..count).collect();
+        // The audited dedup rule stays the single decision set: the adaptive
+        // stage only decides which pool reaches it.
+        let mut survivors = pool_indices;
+        let dedup_in = survivors.len();
         let mut dedup_note: Option<String> = None;
         if let Some(config) = request.dedup {
-            let pool: Vec<DedupCandidate> = candidates
+            let pool: Vec<DedupCandidate> = survivors
                 .iter()
-                .enumerate()
-                .map(|(index, candidate)| DedupCandidate {
-                    id: candidate.id.clone(),
-                    content: candidate.content.clone(),
+                .map(|&index| DedupCandidate {
+                    id: candidates[index].id.clone(),
+                    content: candidates[index].content.clone(),
                     hybrid_score: hybrid[index],
                 })
                 .collect();
             match keep_indices(&pool, &config) {
-                Ok(kept) => survivors = kept,
+                Ok(kept) => {
+                    survivors = kept.iter().map(|&position| survivors[position]).collect();
+                }
                 Err(_) => {
                     push_reason(&mut degraded, DegradedReason::DegradedFusion);
                     dedup_note = Some("dedup config rejected; pool unchanged".to_string());
@@ -598,14 +638,14 @@ impl Retriever<'_> {
         }
         now = self.clock.now().millis();
         stages.push(match &dedup_note {
-            Some(note) => StageTrace::skipped("dedup", duration(now, mark), count, note),
+            Some(note) => StageTrace::skipped("dedup", duration(now, mark), dedup_in, note),
             None if request.dedup.is_some() => {
-                StageTrace::ran("dedup", duration(now, mark), count, survivors.len())
+                StageTrace::ran("dedup", duration(now, mark), dedup_in, survivors.len())
             }
             None => StageTrace::skipped(
                 "dedup",
                 duration(now, mark),
-                count,
+                dedup_in,
                 "dedup is off by default",
             ),
         });

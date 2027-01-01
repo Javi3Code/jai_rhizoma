@@ -33,6 +33,18 @@ pub enum RetrievalError {
         /// Rejected shingle size.
         value: usize,
     },
+    /// An adaptive-filter floor outside `[0, 1]` or not finite.
+    #[error("adaptive filter floor must be within [0, 1], got {value}")]
+    InvalidTauMin {
+        /// Rejected floor.
+        value: f64,
+    },
+    /// An adaptive-filter sigma multiplier that is negative or not finite.
+    #[error("adaptive filter sigma multiplier must be finite and at least 0, got {value}")]
+    InvalidAlpha {
+        /// Rejected multiplier.
+        value: f64,
+    },
     /// A retrieval request carried an unusable parameter.
     #[error("invalid retrieval request: {0}")]
     InvalidRequest(String),

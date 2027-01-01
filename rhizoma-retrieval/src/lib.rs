@@ -3,8 +3,9 @@
 //! One request walks one adaptive pipeline: analyse the query
 //! ([`query::analyze`]), select a plan with the deterministic rule router
 //! ([`plan::RulePlanSelector`]), run the plan's strategies over injected data
-//! providers, fuse the signals ([`fusion`]), optionally deduplicate
-//! ([`dedup`]), tier and select by the total order on `hybrid_score`
+//! providers, fuse the signals ([`fusion`]), optionally apply the
+//! query-adaptive filter ([`adaptive`]) and deduplicate ([`dedup`]), tier and
+//! select by the total order on `hybrid_score`
 //! ([`tiering`]), and return the frozen result contract with an explanation
 //! trace ([`result`], [`explain`]).
 //!
@@ -36,6 +37,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adaptive;
 pub mod dedup;
 pub mod engine;
 pub mod error;
@@ -50,6 +52,7 @@ pub mod result;
 pub mod telemetry;
 pub mod tiering;
 
+pub use adaptive::{AdaptiveFilterConfig, DEFAULT_ALPHA, DEFAULT_TAU_MIN, adaptive_threshold};
 pub use dedup::{
     DEFAULT_DEDUP_THRESHOLD, DEFAULT_SHINGLE_SIZE, DedupCandidate, DedupConfig, DuplicateGroup,
     find_duplicates, jaccard, keep_indices, normalize_tokens, shingles,

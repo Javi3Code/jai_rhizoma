@@ -21,7 +21,8 @@ use crate::tiering::Tier;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageTrace {
     /// Stage name (`plan`, `candidates`, `keyword`, `semantic`, `rerank`,
-    /// `graph`, `temporal`, `fusion`, `dedup`, `tiers`, `select`).
+    /// `graph`, `temporal`, `fusion`, `adaptive`, `dedup`, `tiers`,
+    /// `select`).
     pub stage: String,
     /// Wall-clock duration of the stage in milliseconds, from the injected clock.
     pub duration_ms: f64,
