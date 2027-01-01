@@ -14,14 +14,28 @@
 //!   crate never depends on `rhizoma-storage` (ADR-003 rule 1) and declares its
 //!   own `graph_meta`/`graph_edges` tables, rebuildable from the canonical
 //!   `records` projection byte-for-byte (ADR-007).
+//! * **Anchor-link construction mode** ([`anchor_links`], M6
+//!   absorption-promotion-2027-01): a second derived, disposable layer
+//!   (`anchor_link_meta`/`anchor_link_postings`/`anchor_link_edges`) that
+//!   links canonical records through shared lightweight anchors — keyword
+//!   tokens from the workspace tokenizer plus canonical entity keys — with
+//!   incremental linking, full rebuild parity and structured verification.
+//!   Construction only: no query-time propagation, no LLM call.
 
 #![forbid(unsafe_code)]
 
+mod anchor_links;
 mod canonical;
 mod error;
 mod graph;
 mod ontology;
 
+pub use anchor_links::{
+    ANCHOR_LINK_INDEX_VERSION, AnchorLink, AnchorLinkProblem, AnchorLinkProblemKind,
+    AnchorLinkRebuildReport, AnchorLinkReport, AnchorLinkVerifyReport, anchor_links_of, anchors_of,
+    ensure_anchor_link_schema, extract_anchors, link_record, rebuild_anchor_links,
+    verify_anchor_links,
+};
 pub use canonical::{CANONICAL_KEY_CACHE_SIZE, CanonicalKeyCache, canonical_key};
 pub use error::{GraphError, GraphResult};
 pub use graph::{

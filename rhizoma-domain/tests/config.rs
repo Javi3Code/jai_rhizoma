@@ -98,6 +98,7 @@ fn defaults_are_the_typed_contract() {
         ann: false,
         output_guardrail: false,
         adaptive_filter: false,
+        anchor_links: false,
         model_placement: None,
         mode: None,
         gaia_enabled: false,
@@ -426,6 +427,51 @@ fn adaptive_filter_follows_the_literal_one_rule_and_the_settings_key() {
 
     // A wrong-typed settings value is a loud refusal naming the path.
     let fs = MemFs::new().file("/repo/.rhizoma.json", r#"{"adaptiveFilter": "1"}"#);
+    let err = resolve(&MapEnv::new(), &fs, "/repo").expect_err("wrong type must be loud");
+    assert!(
+        matches!(err, ConfigError::MalformedFile { .. }),
+        "expected a malformed-file refusal: {err}"
+    );
+}
+
+#[test]
+fn anchor_links_follows_the_literal_one_rule_and_the_settings_key() {
+    // The knob is absent/off by default: the typed default is false.
+    let settings = resolve(&MapEnv::new(), &MemFs::new(), "/repo").expect("resolves");
+    assert!(!settings.anchor_links);
+
+    // The exact literal (whitespace tolerated) turns it on.
+    let on = MapEnv::new().set("RHIZOMA_ANCHOR_LINKS", " 1 ");
+    let settings = resolve(&on, &MemFs::new(), "/repo").expect("resolves");
+    assert!(settings.anchor_links);
+
+    // A blank value is absence, not a decision: still off.
+    let blank = MapEnv::new().set("RHIZOMA_ANCHOR_LINKS", "   ");
+    let settings = resolve(&blank, &MemFs::new(), "/repo").expect("resolves");
+    assert!(!settings.anchor_links);
+
+    // Every other non-empty value is a loud refusal naming the key.
+    for value in ["0", "true", "yes", "on", "2"] {
+        let env = MapEnv::new().set("RHIZOMA_ANCHOR_LINKS", value);
+        let err = resolve(&env, &MemFs::new(), "/repo")
+            .expect_err("non-literal value must be a loud error");
+        assert_eq!(
+            err,
+            ConfigError::InvalidLiteral {
+                key: "RHIZOMA_ANCHOR_LINKS".to_string(),
+                value: value.to_string(),
+            },
+            "unexpected error for RHIZOMA_ANCHOR_LINKS={value}"
+        );
+    }
+
+    // With the environment absent, the settings-file key decides.
+    let fs = MemFs::new().file("/repo/.rhizoma.json", r#"{"anchorLinks": true}"#);
+    let settings = resolve(&MapEnv::new(), &fs, "/repo").expect("resolves");
+    assert!(settings.anchor_links);
+
+    // A wrong-typed settings value is a loud refusal naming the path.
+    let fs = MemFs::new().file("/repo/.rhizoma.json", r#"{"anchorLinks": "1"}"#);
     let err = resolve(&MapEnv::new(), &fs, "/repo").expect_err("wrong type must be loud");
     assert!(
         matches!(err, ConfigError::MalformedFile { .. }),
@@ -1204,6 +1250,7 @@ proptest! {
             "RHIZOMA_ANN",
             "RHIZOMA_OUTPUT_GUARDRAIL",
             "RHIZOMA_ADAPTIVE_FILTER",
+            "RHIZOMA_ANCHOR_LINKS",
             "RHIZOMA_LOCAL_ONLY",
         ])
     ) {
@@ -1215,6 +1262,7 @@ proptest! {
             settings.ann,
             settings.output_guardrail,
             settings.adaptive_filter,
+            settings.anchor_links,
             settings.local_only,
         ];
         prop_assert!(flags.iter().any(|flag| *flag));

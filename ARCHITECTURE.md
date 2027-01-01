@@ -26,7 +26,7 @@ Internal dependency edges (from each crate's `Cargo.toml`):
 | `rhizoma-temporal` | domain |
 | `rhizoma-index` | domain, observability |
 | `rhizoma-vector` | domain |
-| `rhizoma-graph` | domain, observability |
+| `rhizoma-graph` | domain, observability, index (shared tokenizer for anchor-link construction) |
 | `rhizoma-intelligence` | domain |
 | `rhizoma-ai` | domain |
 | `rhizoma-extensions` | domain, observability |

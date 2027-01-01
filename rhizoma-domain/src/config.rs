@@ -112,6 +112,14 @@ pub const OUTPUT_GUARDRAIL_ENV: &str = "RHIZOMA_OUTPUT_GUARDRAIL";
 /// byte-identical.
 pub const ADAPTIVE_FILTER_ENV: &str = "RHIZOMA_ADAPTIVE_FILTER";
 
+/// The literal-`1` knob for the anchor-link construction mode
+/// (M6, absorption-promotion-2027-01): when on, the composition layer may
+/// construct the derived anchor-link tables over the canonical store
+/// (lightweight entity/keyword extraction linking records through shared
+/// anchors, no LLM calls); the default stays absent/off and every default
+/// output is byte-identical.
+pub const ANCHOR_LINKS_ENV: &str = "RHIZOMA_ANCHOR_LINKS";
+
 /// The model-placement planner head.
 pub const MODEL_PLACEMENT_ENV: &str = "RHIZOMA_MODEL_PLACEMENT";
 
@@ -259,6 +267,9 @@ pub struct RhizomaSettings {
     /// Adaptive filtering stage opt-in (`RHIZOMA_ADAPTIVE_FILTER`, settings
     /// `adaptiveFilter`; default `false`).
     pub adaptive_filter: bool,
+    /// Anchor-link construction mode opt-in (`RHIZOMA_ANCHOR_LINKS`, settings
+    /// `anchorLinks`; default `false`).
+    pub anchor_links: bool,
     /// Model-placement planner name, when configured.
     pub model_placement: Option<String>,
     /// Retrieval mode (`RHIZOMA_MODE`, legacy `JAI_CTX_MODE`, settings
@@ -308,6 +319,7 @@ impl Default for RhizomaSettings {
             ann: false,
             output_guardrail: false,
             adaptive_filter: false,
+            anchor_links: false,
             model_placement: None,
             mode: None,
             gaia_enabled: false,
@@ -448,6 +460,10 @@ pub fn resolve_settings(
         Some(value) => value,
         None => layer_bool(&layers, &["adaptiveFilter"])?.unwrap_or(false),
     };
+    let anchor_links = match env_bool(env, &[ANCHOR_LINKS_ENV])? {
+        Some(value) => value,
+        None => layer_bool(&layers, &["anchorLinks"])?.unwrap_or(false),
+    };
     let model_placement = match env_string(env, &[MODEL_PLACEMENT_ENV]) {
         Some(value) => Some(value),
         None => layer_string(&layers, &["modelPlacement"])?,
@@ -525,6 +541,7 @@ pub fn resolve_settings(
         ann,
         output_guardrail,
         adaptive_filter,
+        anchor_links,
         model_placement,
         mode,
         gaia_enabled,

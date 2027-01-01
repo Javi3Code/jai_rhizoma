@@ -93,6 +93,19 @@ pub enum GraphError {
         /// The version this build writes.
         expected: u32,
     },
+    /// A stored anchor-link row is corrupt (invalid record id, unsorted
+    /// endpoint pair or an impossible shared count); a corrupted derived row
+    /// is never silently fixed.
+    #[error("corrupt anchor-link row: {0}")]
+    CorruptAnchorLink(String),
+    /// The derived anchor-link tables declare a different index version.
+    #[error("unknown anchor-link index version {found} (expected {expected})")]
+    AnchorLinkVersionMismatch {
+        /// The version found in `anchor_link_meta`.
+        found: u32,
+        /// The version this build writes.
+        expected: u32,
+    },
 }
 
 /// Convenience result alias used across the crate.

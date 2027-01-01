@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 rhizoma-domain = { path = "../rhizoma-domain" }
+rhizoma-index = { path = "../rhizoma-index" }
 rhizoma-observability = { path = "../rhizoma-observability" }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -1224,6 +1224,7 @@ dependencies = [
  "criterion",
  "proptest",
  "rhizoma-domain",
+ "rhizoma-index",
  "rhizoma-observability",
  "rusqlite",
  "serde",
