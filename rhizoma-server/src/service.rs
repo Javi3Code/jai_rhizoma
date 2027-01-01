@@ -7,7 +7,7 @@ use std::fs;
 
 use rhizoma_domain::{AgentId, MemoryId, MemoryRecord, RecordQuery, Scope};
 use rhizoma_observability::REDACTED;
-use rhizoma_retrieval::{Candidate, SearchRequest, SearchResult};
+use rhizoma_retrieval::{AdaptiveFilterConfig, Candidate, SearchRequest, SearchResult};
 use serde_json::{Value, json};
 
 use crate::config::{MAX_CONTEXT_MAX_TOKENS, MAX_SEARCH_TOP_K, ServerFacts};
@@ -130,6 +130,14 @@ impl AppState {
             )));
         }
         let mut request = SearchRequest::new(query).with_top_k(top_k);
+        // The adaptive filtering opt-in (`RHIZOMA_ADAPTIVE_FILTER`, settings
+        // `adaptiveFilter`, M3): when on, the query-adaptive threshold stage
+        // runs behind every search the service composes (plain, expanded and
+        // the context path); with the knob absent/off the request stays
+        // untouched and every default output is byte-identical.
+        if self.settings().adaptive_filter {
+            request = request.with_adaptive_filter(AdaptiveFilterConfig::default());
+        }
         if record {
             if let Some(usage) = self.usage_emission() {
                 request = request.with_usage(usage);

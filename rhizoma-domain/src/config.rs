@@ -105,6 +105,13 @@ pub const ANN_ENV: &str = "RHIZOMA_ANN";
 /// The literal-`1` knob for the output guardrail.
 pub const OUTPUT_GUARDRAIL_ENV: &str = "RHIZOMA_OUTPUT_GUARDRAIL";
 
+/// The literal-`1` knob for the adaptive filtering stage behind search
+/// (M3, absorption-promotion-2027-01): when on, the retrieval behind the
+/// service applies the query-adaptive threshold + dedup filtering stage
+/// after fusion; the default stays absent/off and every default output is
+/// byte-identical.
+pub const ADAPTIVE_FILTER_ENV: &str = "RHIZOMA_ADAPTIVE_FILTER";
+
 /// The model-placement planner head.
 pub const MODEL_PLACEMENT_ENV: &str = "RHIZOMA_MODEL_PLACEMENT";
 
@@ -249,6 +256,9 @@ pub struct RhizomaSettings {
     pub ann: bool,
     /// Output guardrail opt-in (default `false`).
     pub output_guardrail: bool,
+    /// Adaptive filtering stage opt-in (`RHIZOMA_ADAPTIVE_FILTER`, settings
+    /// `adaptiveFilter`; default `false`).
+    pub adaptive_filter: bool,
     /// Model-placement planner name, when configured.
     pub model_placement: Option<String>,
     /// Retrieval mode (`RHIZOMA_MODE`, legacy `JAI_CTX_MODE`, settings
@@ -297,6 +307,7 @@ impl Default for RhizomaSettings {
             engram_bound: false,
             ann: false,
             output_guardrail: false,
+            adaptive_filter: false,
             model_placement: None,
             mode: None,
             gaia_enabled: false,
@@ -433,6 +444,10 @@ pub fn resolve_settings(
         Some(value) => value,
         None => layer_bool(&layers, &["outputGuardrail"])?.unwrap_or(false),
     };
+    let adaptive_filter = match env_bool(env, &[ADAPTIVE_FILTER_ENV])? {
+        Some(value) => value,
+        None => layer_bool(&layers, &["adaptiveFilter"])?.unwrap_or(false),
+    };
     let model_placement = match env_string(env, &[MODEL_PLACEMENT_ENV]) {
         Some(value) => Some(value),
         None => layer_string(&layers, &["modelPlacement"])?,
@@ -509,6 +524,7 @@ pub fn resolve_settings(
         engram_bound,
         ann,
         output_guardrail,
+        adaptive_filter,
         model_placement,
         mode,
         gaia_enabled,

@@ -97,6 +97,7 @@ fn defaults_are_the_typed_contract() {
         engram_bound: false,
         ann: false,
         output_guardrail: false,
+        adaptive_filter: false,
         model_placement: None,
         mode: None,
         gaia_enabled: false,
@@ -338,12 +339,14 @@ fn literal_one_knobs_only_turn_on_for_the_exact_literal() {
         .set("RHIZOMA_KEYWORD_INDEX", "1")
         .set("RHIZOMA_ENGRAM_BOUND", "1")
         .set("RHIZOMA_ANN", "1")
-        .set("RHIZOMA_OUTPUT_GUARDRAIL", "1");
+        .set("RHIZOMA_OUTPUT_GUARDRAIL", "1")
+        .set("RHIZOMA_ADAPTIVE_FILTER", "1");
     let settings = resolve(&env, &MemFs::new(), "/repo").expect("resolves");
     assert!(settings.keyword_index);
     assert!(settings.engram_bound);
     assert!(settings.ann);
     assert!(settings.output_guardrail);
+    assert!(settings.adaptive_filter);
 
     let padded = MapEnv::new().set("RHIZOMA_KEYWORD_INDEX", " 1 ");
     let settings = resolve(&padded, &MemFs::new(), "/repo").expect("resolves");
@@ -359,6 +362,7 @@ fn literal_one_knobs_refuse_any_other_non_empty_value() {
         "RHIZOMA_ENGRAM_BOUND",
         "RHIZOMA_ANN",
         "RHIZOMA_OUTPUT_GUARDRAIL",
+        "RHIZOMA_ADAPTIVE_FILTER",
         "RHIZOMA_ENABLE_SMART_SEARCH",
         "JAI_CTX_ENABLE_FIND_RELATED",
     ];
@@ -382,6 +386,51 @@ fn literal_one_knobs_refuse_any_other_non_empty_value() {
             );
         }
     }
+}
+
+#[test]
+fn adaptive_filter_follows_the_literal_one_rule_and_the_settings_key() {
+    // The knob is absent/off by default: the typed default is false.
+    let settings = resolve(&MapEnv::new(), &MemFs::new(), "/repo").expect("resolves");
+    assert!(!settings.adaptive_filter);
+
+    // The exact literal (whitespace tolerated) turns it on.
+    let on = MapEnv::new().set("RHIZOMA_ADAPTIVE_FILTER", " 1 ");
+    let settings = resolve(&on, &MemFs::new(), "/repo").expect("resolves");
+    assert!(settings.adaptive_filter);
+
+    // A blank value is absence, not a decision: still off.
+    let blank = MapEnv::new().set("RHIZOMA_ADAPTIVE_FILTER", "   ");
+    let settings = resolve(&blank, &MemFs::new(), "/repo").expect("resolves");
+    assert!(!settings.adaptive_filter);
+
+    // Every other non-empty value is a loud refusal naming the key.
+    for value in ["0", "true", "yes", "on", "2"] {
+        let env = MapEnv::new().set("RHIZOMA_ADAPTIVE_FILTER", value);
+        let err = resolve(&env, &MemFs::new(), "/repo")
+            .expect_err("non-literal value must be a loud error");
+        assert_eq!(
+            err,
+            ConfigError::InvalidLiteral {
+                key: "RHIZOMA_ADAPTIVE_FILTER".to_string(),
+                value: value.to_string(),
+            },
+            "unexpected error for RHIZOMA_ADAPTIVE_FILTER={value}"
+        );
+    }
+
+    // With the environment absent, the settings-file key decides.
+    let fs = MemFs::new().file("/repo/.rhizoma.json", r#"{"adaptiveFilter": true}"#);
+    let settings = resolve(&MapEnv::new(), &fs, "/repo").expect("resolves");
+    assert!(settings.adaptive_filter);
+
+    // A wrong-typed settings value is a loud refusal naming the path.
+    let fs = MemFs::new().file("/repo/.rhizoma.json", r#"{"adaptiveFilter": "1"}"#);
+    let err = resolve(&MapEnv::new(), &fs, "/repo").expect_err("wrong type must be loud");
+    assert!(
+        matches!(err, ConfigError::MalformedFile { .. }),
+        "expected a malformed-file refusal: {err}"
+    );
 }
 
 #[test]
@@ -1154,6 +1203,7 @@ proptest! {
             "RHIZOMA_ENGRAM_BOUND",
             "RHIZOMA_ANN",
             "RHIZOMA_OUTPUT_GUARDRAIL",
+            "RHIZOMA_ADAPTIVE_FILTER",
             "RHIZOMA_LOCAL_ONLY",
         ])
     ) {
@@ -1164,6 +1214,7 @@ proptest! {
             settings.engram_bound,
             settings.ann,
             settings.output_guardrail,
+            settings.adaptive_filter,
             settings.local_only,
         ];
         prop_assert!(flags.iter().any(|flag| *flag));
