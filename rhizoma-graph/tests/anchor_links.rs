@@ -473,6 +473,287 @@ fn verify_detects_a_stale_index_version_and_a_missing_schema() {
 }
 
 // ---------------------------------------------------------------------------
+// Non-canonical record ids: the loud-detection contract end to end.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn link_record_with_noncanonical_record_id_is_detected_loudly_by_verify() {
+    let conn = open_records();
+    ensure_anchor_link_schema(&conn).expect("ensure schema");
+    // A canonical partner sharing the anchor "rust" with the ghost record.
+    insert_record(&conn, "rec-real", "rust compiler notes", &[]);
+    link_record(&conn, "rec-real", "rust compiler notes", &[]).expect("link real");
+
+    // A well-formed record id absent from the canonical `records` table:
+    // link_record validates the id shape only — canonical existence is the
+    // documented loud-detection contract of verify_anchor_links, not a
+    // construction-time refusal.
+    let report = link_record(&conn, "rec-ghost", "rust tooling guide", &[]).expect("link ghost");
+    assert_eq!(report.anchors, 3, "rust, tooling, guide");
+    assert_eq!(report.links_added, 1, "shares rust with rec-real");
+    assert_eq!(report.links_removed, 0);
+
+    let verify = verify_anchor_links(&conn).expect("verify");
+    assert!(!verify.ok);
+    assert_eq!(verify.edge_count, 1);
+    assert_eq!(verify.posting_count, 6);
+    // The ghost's postings and its edge endpoint both dangle.
+    let dangling: Vec<&str> = verify
+        .problems
+        .iter()
+        .filter(|problem| problem.kind == AnchorLinkProblemKind::DanglingRecordEndpoint)
+        .map(|problem| problem.detail.as_str())
+        .collect();
+    assert!(
+        dangling
+            .iter()
+            .any(|detail| detail.contains("posting") && detail.contains("rec-ghost")),
+        "dangling posting must be reported: {dangling:?}"
+    );
+    assert!(
+        dangling
+            .iter()
+            .any(|detail| detail.contains("link endpoint") && detail.contains("rec-ghost")),
+        "dangling link endpoint must be reported: {dangling:?}"
+    );
+    // The ghost rows are also extra against the canonical projection.
+    assert!(
+        verify
+            .problems
+            .iter()
+            .any(|problem| problem.kind == AnchorLinkProblemKind::ExtraPosting)
+    );
+    assert!(
+        verify
+            .problems
+            .iter()
+            .any(|problem| problem.kind == AnchorLinkProblemKind::ExtraEdge)
+    );
+
+    // The derived rows are disposable: a rebuild from the canonical table
+    // alone restores a clean structure.
+    rebuild_anchor_links(&conn).expect("rebuild");
+    let verify = verify_anchor_links(&conn).expect("verify after rebuild");
+    assert!(verify.ok, "{:?}", verify.problems);
+    assert_eq!(verify.edge_count, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Parity guarantee: a property of the construction contract, not of any
+// single call. link_record is partial; rebuild is the reconciler.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rebuild_parity_holds_when_a_record_is_relinked_after_its_anchors_change() {
+    // The construction contract: write the canonical row, then link. When a
+    // record's anchors change, the contract is honoured by re-linking it —
+    // and parity with a rebuild must hold under that contract.
+    let incremental = open_records();
+    ensure_anchor_link_schema(&incremental).expect("ensure schema");
+    insert_record(&incremental, "rec-a", "rust compiler", &[]);
+    insert_record(&incremental, "rec-b", "rust tooling", &[]);
+    insert_record(&incremental, "rec-c", "tooling notes", &[]);
+    link_record(&incremental, "rec-a", "rust compiler", &[]).expect("link a");
+    link_record(&incremental, "rec-b", "rust tooling", &[]).expect("link b");
+    link_record(&incremental, "rec-c", "tooling notes", &[]).expect("link c");
+    // A-B links through "rust"; B-C through "tooling".
+    assert_eq!(links(&incremental, "rec-a"), vec![("rec-b".to_string(), 1)]);
+
+    // A's canonical row changes (its anchors are removed/renamed) and A is
+    // re-linked: the documented write-then-link contract.
+    incremental
+        .execute(
+            "UPDATE records SET content = 'garden tools' WHERE id = 'rec-a'",
+            [],
+        )
+        .expect("update canonical content");
+    link_record(&incremental, "rec-a", "garden tools", &[]).expect("relink a");
+
+    let rebuilt = open_records();
+    ensure_anchor_link_schema(&rebuilt).expect("ensure schema");
+    insert_record(&rebuilt, "rec-a", "garden tools", &[]);
+    insert_record(&rebuilt, "rec-b", "rust tooling", &[]);
+    insert_record(&rebuilt, "rec-c", "tooling notes", &[]);
+    let report = rebuild_anchor_links(&rebuilt).expect("rebuild");
+    assert!(report.edges_written > 0);
+
+    for id in ["rec-a", "rec-b", "rec-c"] {
+        assert_eq!(
+            anchors_of(&incremental, id).expect("incremental anchors"),
+            anchors_of(&rebuilt, id).expect("rebuilt anchors"),
+            "anchors of {id} must match"
+        );
+        assert_eq!(
+            links(&incremental, id),
+            links(&rebuilt, id),
+            "links of {id} must match"
+        );
+    }
+    // A no longer shares anything; B-C remains.
+    assert!(links(&incremental, "rec-a").is_empty());
+    assert_eq!(links(&incremental, "rec-b"), vec![("rec-c".to_string(), 1)]);
+    let incremental_verify = verify_anchor_links(&incremental).expect("verify incremental");
+    let rebuilt_verify = verify_anchor_links(&rebuilt).expect("verify rebuilt");
+    assert!(incremental_verify.ok && rebuilt_verify.ok);
+    assert_eq!(incremental_verify.edge_count, rebuilt_verify.edge_count);
+    assert_eq!(
+        incremental_verify.posting_count,
+        rebuilt_verify.posting_count
+    );
+}
+
+#[test]
+fn stale_derived_rows_diverge_loudly_until_rebuild_reconciles() {
+    let conn = open_records();
+    ensure_anchor_link_schema(&conn).expect("ensure schema");
+    insert_record(&conn, "rec-a", "rust compiler", &[]);
+    insert_record(&conn, "rec-b", "rust tooling", &[]);
+    link_record(&conn, "rec-a", "rust compiler", &[]).expect("link a");
+    link_record(&conn, "rec-b", "rust tooling", &[]).expect("link b");
+    assert_eq!(links(&conn, "rec-a"), vec![("rec-b".to_string(), 1)]);
+
+    // A's canonical row changes without a re-link: the derived layer goes
+    // stale. link_record is a partial operation — re-linking the *other*
+    // record recomputes only that record against the stale postings and
+    // does not reconcile the divergence.
+    conn.execute(
+        "UPDATE records SET content = 'garden tools' WHERE id = 'rec-a'",
+        [],
+    )
+    .expect("update canonical content");
+    link_record(&conn, "rec-b", "rust tooling", &[]).expect("relink b");
+
+    let verify = verify_anchor_links(&conn).expect("verify");
+    assert!(!verify.ok, "the divergence must stay loud");
+    assert!(
+        verify
+            .problems
+            .iter()
+            .any(|problem| problem.kind == AnchorLinkProblemKind::ExtraEdge)
+    );
+    assert!(
+        verify
+            .problems
+            .iter()
+            .any(|problem| problem.kind == AnchorLinkProblemKind::ExtraPosting)
+    );
+    assert!(
+        verify
+            .problems
+            .iter()
+            .any(|problem| problem.kind == AnchorLinkProblemKind::MissingPosting)
+    );
+
+    // rebuild_anchor_links is the deterministic reconciler: it derives the
+    // whole layer from the canonical table alone, whatever the prior state.
+    rebuild_anchor_links(&conn).expect("rebuild");
+    let verify = verify_anchor_links(&conn).expect("verify after rebuild");
+    assert!(verify.ok, "{:?}", verify.problems);
+    assert!(links(&conn, "rec-a").is_empty());
+    assert!(links(&conn, "rec-b").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Frequent-anchor fan-out bound: deterministic, parity-preserving.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn frequent_anchor_fanout_is_bounded_and_parity_holds_under_the_bound() {
+    let cap = rhizoma_graph::ANCHOR_FANOUT_CAP;
+    let total = cap + 2; // the bound is active: fan-out exceeds the cap.
+    let rows: Vec<(String, String)> = (0..total)
+        .map(|index| (format!("rec-{index:03}"), format!("rust unique{index}")))
+        .collect();
+
+    // Incremental construction in sorted record-id order (the construction
+    // contract under the bound).
+    let incremental = open_records();
+    ensure_anchor_link_schema(&incremental).expect("ensure schema");
+    for (id, content) in &rows {
+        insert_record(&incremental, id, content, &[]);
+    }
+    for (id, content) in &rows {
+        link_record(&incremental, id, content, &[]).expect("link");
+    }
+
+    // Rebuild from the same canonical rows.
+    let rebuilt = open_records();
+    ensure_anchor_link_schema(&rebuilt).expect("ensure schema");
+    for (id, content) in &rows {
+        insert_record(&rebuilt, id, content, &[]);
+    }
+    let report = rebuild_anchor_links(&rebuilt).expect("rebuild");
+
+    // The bound: the frequent anchor contributes at most C(cap, 2) links —
+    // not C(total, 2) as it would without the bound.
+    let bounded_edges = cap * (cap - 1) / 2;
+    assert_eq!(report.edges_written, bounded_edges);
+    // Postings are never capped: every record keeps its full anchor set.
+    assert_eq!(report.anchors_written, total * 2);
+
+    let incremental_verify = verify_anchor_links(&incremental).expect("verify incremental");
+    let rebuilt_verify = verify_anchor_links(&rebuilt).expect("verify rebuilt");
+    assert!(incremental_verify.ok, "{:?}", incremental_verify.problems);
+    assert!(rebuilt_verify.ok, "{:?}", rebuilt_verify.problems);
+    assert_eq!(incremental_verify.edge_count, bounded_edges);
+    assert_eq!(incremental_verify.posting_count, total * 2);
+
+    // Records outside the participant window carry no links; participants
+    // link only within the window, over the single shared anchor.
+    for (id, _) in rows.iter().skip(cap) {
+        assert!(
+            links(&incremental, id).is_empty(),
+            "{id} must be outside the participant window"
+        );
+    }
+    let first_links = links(&incremental, "rec-000");
+    assert_eq!(first_links.len(), cap - 1);
+    assert!(first_links.iter().all(|(_, shared)| *shared == 1));
+}
+
+#[test]
+fn construction_order_outside_the_bound_diverges_loudly_until_rebuild_reconciles() {
+    let cap = rhizoma_graph::ANCHOR_FANOUT_CAP;
+    let total = cap + 2;
+    let rows: Vec<(String, String)> = (0..total)
+        .map(|index| (format!("rec-{index:03}"), format!("rust unique{index}")))
+        .collect();
+
+    let conn = open_records();
+    ensure_anchor_link_schema(&conn).expect("ensure schema");
+    for (id, content) in &rows {
+        insert_record(&conn, id, content, &[]);
+    }
+    // Reverse order: a record linked early sees a smaller posting set and
+    // participates in the frequent anchor even though the final window (the
+    // cap smallest ids) excludes it. Under the bound, parity requires sorted
+    // construction order; any other order must leave a divergence that
+    // verify reports loudly.
+    for (id, content) in rows.iter().rev() {
+        link_record(&conn, id, content, &[]).expect("link");
+    }
+
+    let verify = verify_anchor_links(&conn).expect("verify");
+    assert!(!verify.ok);
+    assert!(
+        verify
+            .problems
+            .iter()
+            .any(|problem| problem.kind == AnchorLinkProblemKind::ExtraEdge)
+    );
+    assert!(
+        verify.edge_count > cap * (cap - 1) / 2,
+        "the divergent construction must exceed the bound"
+    );
+
+    // The reconciler restores parity regardless of construction order.
+    rebuild_anchor_links(&conn).expect("rebuild");
+    let verify = verify_anchor_links(&conn).expect("verify after rebuild");
+    assert!(verify.ok, "{:?}", verify.problems);
+    assert_eq!(verify.edge_count, cap * (cap - 1) / 2);
+}
+
+// ---------------------------------------------------------------------------
 // Boundaries: empty store and single record.
 // ---------------------------------------------------------------------------
 

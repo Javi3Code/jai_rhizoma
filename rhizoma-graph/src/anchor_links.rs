@@ -21,6 +21,15 @@
 //! `RHIZOMA_ANCHOR_LINKS` (settings `anchorLinks`, [`rhizoma_domain::config`]);
 //! these functions stay inert until a caller invokes them, so an absent or off
 //! knob leaves every existing behaviour and output byte-identical.
+//!
+//! Frequent-anchor fan-out is bounded by [`ANCHOR_FANOUT_CAP`]: an anchor
+//! shared by more than that many records links only through its participant
+//! window — the cap smallest record ids in sorted order — so derived link
+//! rows, rebuild and link work, and peak memory stay bounded instead of
+//! growing quadratically with the fan-out. Postings are never capped: every
+//! record keeps its full anchor set. The bound is applied identically in
+//! [`link_record`], [`rebuild_anchor_links`] and [`verify_anchor_links`],
+//! and fan-outs within the cap are byte-identical to uncapped construction.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +43,27 @@ use crate::error::{GraphError, GraphResult};
 /// version is refused loudly (the audited `PRAGMA user_version` convention,
 /// mirrored per derived layer).
 pub const ANCHOR_LINK_INDEX_VERSION: u32 = 1;
+
+/// Maximum number of records an anchor may fan out to for link derivation.
+///
+/// When more than this many records post an anchor, only the first this-many
+/// record ids in sorted order — the anchor's *participant window* —
+/// participate in that anchor's links: pair enumeration, shared counts and
+/// candidate discovery all restrict to the window. This bounds derived link
+/// rows (at most `CAP * (CAP - 1) / 2` per anchor), rebuild and link work,
+/// and peak memory instead of letting them grow quadratically with the
+/// fan-out. Postings are never capped: every record keeps its full anchor
+/// set, so [`anchors_of`] and the posting verification stay exact.
+///
+/// The window is a pure deterministic function of the anchor's posting set
+/// (the cap smallest record ids, byte order), applied identically in
+/// [`link_record`], [`rebuild_anchor_links`] and [`verify_anchor_links`],
+/// so incremental construction and rebuild agree and verification stays
+/// consistent. Fan-outs within the cap are byte-identical to uncapped
+/// construction. Under the bound, incremental/rebuild parity additionally
+/// requires sorted record-id construction order (see
+/// [`rebuild_anchor_links`]).
+pub const ANCHOR_FANOUT_CAP: usize = 64;
 
 const ANCHOR_LINK_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS anchor_link_meta (
@@ -259,10 +289,27 @@ fn pair_of(left: &str, right: &str) -> (String, String) {
     }
 }
 
+/// The participant window of one anchor: the first [`ANCHOR_FANOUT_CAP`]
+/// record ids posting the anchor, in sorted order — the deterministic
+/// fan-out bound, identical in construction, rebuild and verification.
+fn anchor_window(conn: &Connection, anchor: &str) -> GraphResult<Vec<String>> {
+    let mut rows = conn.prepare(
+        "SELECT record_id FROM anchor_link_postings WHERE anchor = ?1 ORDER BY record_id LIMIT ?2",
+    )?;
+    let found = rows
+        .query_map(params![anchor, ANCHOR_FANOUT_CAP as i64], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(found)
+}
+
 /// Clears every derived row touching one record and inserts its fresh anchor
 /// postings, then links it with the prior records sharing anchors — read from
 /// the current postings, so the touched record's own stale links are the only
-/// ones removed. Nothing else is rebuilt or disturbed.
+/// ones removed. Nothing else is rebuilt or disturbed: this is a partial
+/// operation by design, and [`rebuild_anchor_links`] is the reconciler of
+/// stale rows of untouched records.
 ///
 /// The caller writes the canonical record first and links it here; a record
 /// absent from the canonical table is detected loudly by
@@ -299,17 +346,35 @@ pub fn link_record(
     }
 
     // Partners are discovered through the anchor postings of the *other*
-    // records, which are untouched: only this record's rows changed.
+    // records, which are untouched: only this record's rows changed. The
+    // fan-out bound applies here: an anchor links only through its
+    // participant window (the ANCHOR_FANOUT_CAP smallest record ids, sorted),
+    // the touched record participates in an anchor only when it is inside
+    // that window, and a shared anchor counts only when both records are
+    // inside it — the same deterministic rule rebuild and verify derive
+    // through.
+    let mut windows: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for anchor in &anchors {
+        windows.insert(anchor.as_str(), anchor_window(&transaction, anchor)?);
+    }
+    let in_window = |record: &str, anchor: &str| {
+        windows
+            .get(anchor)
+            .is_some_and(|window| window.iter().any(|id| id == record))
+    };
+
     let mut candidates: BTreeSet<String> = BTreeSet::new();
     for anchor in &anchors {
-        let mut rows = transaction.prepare(
-            "SELECT record_id FROM anchor_link_postings \
-             WHERE anchor = ?1 AND record_id != ?2",
-        )?;
-        let found = rows
-            .query_map(params![anchor, record_id], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        candidates.extend(found);
+        if let Some(window) = windows.get(anchor.as_str()) {
+            if window.iter().any(|id| id.as_str() == record_id.as_str()) {
+                candidates.extend(
+                    window
+                        .iter()
+                        .filter(|id| id.as_str() != record_id.as_str())
+                        .cloned(),
+                );
+            }
+        }
     }
 
     let anchor_set: BTreeSet<String> = anchors.iter().cloned().collect();
@@ -317,11 +382,17 @@ pub fn link_record(
     for candidate in candidates {
         let mut rows =
             transaction.prepare("SELECT anchor FROM anchor_link_postings WHERE record_id = ?1")?;
-        let partner_anchors = rows
+        let partner_anchors: BTreeSet<String> = rows
             .query_map([&candidate], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect();
         let shared = anchor_set
-            .intersection(&partner_anchors.into_iter().collect::<BTreeSet<_>>())
+            .iter()
+            .filter(|anchor| partner_anchors.contains(*anchor))
+            .filter(|anchor| {
+                in_window(&record_id, anchor.as_str()) && in_window(&candidate, anchor.as_str())
+            })
             .count();
         if shared == 0 {
             continue;
@@ -395,6 +466,9 @@ fn expected_anchors(rows: &[AnchorRecordRow]) -> GraphResult<BTreeMap<String, BT
 }
 
 /// The links the anchor postings imply, keyed by the canonical record pair.
+/// Each anchor contributes pairs only within its participant window (the
+/// [`ANCHOR_FANOUT_CAP`] smallest record ids, sorted), bounding the fan-out
+/// of frequent anchors.
 fn expected_links(
     anchors: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeMap<(String, String), usize> {
@@ -407,8 +481,9 @@ fn expected_links(
     let mut shared: BTreeMap<(String, String), usize> = BTreeMap::new();
     for members in by_anchor.values() {
         let members: Vec<&str> = members.iter().copied().collect();
-        for (index, left) in members.iter().enumerate() {
-            for right in members.iter().skip(index + 1) {
+        let window = members.len().min(ANCHOR_FANOUT_CAP);
+        for (index, left) in members[..window].iter().enumerate() {
+            for right in members[..window].iter().skip(index + 1) {
                 let pair = pair_of(left, right);
                 *shared.entry(pair).or_insert(0) += 1;
             }
@@ -421,8 +496,33 @@ fn expected_links(
 ///
 /// Atomic: clears and rewrites the postings and links inside one transaction,
 /// so a failure leaves no partial structure behind. Idempotent: a second
-/// rebuild produces byte-identical rows and equals the result of constructing
-/// the same records one at a time with [`link_record`].
+/// rebuild produces byte-identical rows.
+///
+/// # Parity with incremental construction
+///
+/// This rebuild is the layer's deterministic reconciler: it derives the whole
+/// structure — postings and links under the [`ANCHOR_FANOUT_CAP`] fan-out
+/// bound — from the canonical table alone, whatever the prior derived state
+/// was, so it always restores agreement with what the canonical records
+/// imply.
+///
+/// [`link_record`], by contrast, is a partial operation: it recomputes only
+/// the touched record and deliberately leaves every other derived row —
+/// including stale ones — untouched. Parity between the two is therefore a
+/// property of the construction contract, not of any single call: when every
+/// canonical record is written and then linked with [`link_record`] (each
+/// record's last link matching its last canonical write, starting from an
+/// empty derived layer), the final incremental state is byte-identical to a
+/// rebuild of the same canonical table. Under the fan-out bound the sorted
+/// record-id order is additionally required for that parity: the window
+/// selects the cap smallest ids, and sorted order makes each record's window
+/// membership at link time equal to its final membership. A record whose
+/// canonical row changed after its last link, a deleted record, or a
+/// construction order that diverges under the bound leaves stale derived rows
+/// behind; [`link_record`] does not reconcile those — the divergence stays
+/// loud for [`verify_anchor_links`] (extra or missing postings and links,
+/// dangling endpoints) until the touched records are re-linked or this
+/// rebuild runs.
 pub fn rebuild_anchor_links(conn: &Connection) -> GraphResult<AnchorLinkRebuildReport> {
     if !table_exists(conn, "records")? {
         return Err(GraphError::MissingCanonicalTable("records"));
