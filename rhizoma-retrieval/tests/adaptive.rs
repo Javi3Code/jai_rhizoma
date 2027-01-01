@@ -1,8 +1,9 @@
 //! The adaptive filtering stage (M3, absorption-promotion-2027-01 T3):
 //! formula exactness of `τ(q) = max(τ_min, μ_s − α·σ_s)`, the inclusive
-//! boundary, validation, the engine wiring (default-off byte identity,
-//! determinism, empty and single-candidate pools) and the cascade into the
-//! audited dedup rule.
+//! boundary, validation, the engine wiring (default-off byte identity, loud
+//! rejection of a bypassed invalid config, determinism, empty and
+//! single-candidate pools) and the cascade into the audited dedup rule, over
+//! the remapped survivor pool when the adaptive stage actually drops.
 //!
 //! The formula is the source paper's (arxiv 2612.39410, handoff M:406); the
 //! paper's figures stay paper claims and are never local measurements here.
@@ -13,7 +14,7 @@ use rhizoma_domain::{DegradedReason, FixedClock, MemoryId, MemoryKind, Timestamp
 use rhizoma_retrieval::adaptive;
 use rhizoma_retrieval::{
     AdaptiveFilterConfig, Capabilities, DEFAULT_ALPHA, DEFAULT_TAU_MIN, DedupCandidate,
-    DedupConfig, RecordSet, RetrievalError, Retriever, RulePlanSelector, SearchRequest,
+    DedupConfig, RecordSet, RetrievalError, Retriever, RulePlanSelector, SearchHit, SearchRequest,
     adaptive_threshold, find_duplicates, keep_indices,
 };
 
@@ -224,6 +225,123 @@ fn the_engine_stage_is_off_by_default_and_filters_when_enabled() {
 }
 
 #[test]
+fn a_bypassed_invalid_config_is_rejected_loudly_and_keeps_the_default_pool() {
+    let records = RecordSet::new(vec![
+        candidate("r1", "el servidor reinicia la cache", MemoryKind::Semantic),
+        candidate(
+            "r2",
+            "el servidor reinicia la cache lentamente",
+            MemoryKind::Semantic,
+        ),
+    ]);
+    let clock = FixedClock::new(Timestamp::from_millis(1_000).expect("valid timestamp"));
+    let selector = RulePlanSelector::new();
+    let retriever = Retriever {
+        selector: &selector,
+        records: &records,
+        embedder: None,
+        reranker: None,
+        vectors: None,
+        graph: None,
+        capabilities: Capabilities::keyword_only(),
+        clock: &clock,
+    };
+
+    // The default search: no adaptive stage in the trace, both hits answer,
+    // and fusion is not degraded.
+    let default = retriever.search(&SearchRequest::new("servidor cache"));
+    assert_eq!(default.results.len(), 2);
+    assert!(
+        default
+            .plan_trace
+            .stages
+            .iter()
+            .all(|stage| stage.stage != "adaptive"),
+        "the default trace carries no adaptive stage"
+    );
+    assert!(
+        !default
+            .plan_trace
+            .degraded_reasons
+            .contains(&DegradedReason::DegradedFusion),
+        "the default search does not degrade fusion"
+    );
+
+    // A config that bypassed the validated constructor (a NAN floor) is
+    // refused at the engine: the pool stays exactly the default pool and the
+    // rejection is reported loudly — a traced adaptive stage that did not
+    // run, a note naming the rejection, and the fusion degraded reason. The
+    // per-hit degradation stamp is reporting, not pool content: the default
+    // rows carry the keyword-floor reason, the rejected rows the fusion
+    // rejection — the loud report also reaches the hits themselves.
+    let bypassed = AdaptiveFilterConfig {
+        tau_min: f64::NAN,
+        alpha: 1.0,
+    };
+    let rejected =
+        retriever.search(&SearchRequest::new("servidor cache").with_adaptive_filter(bypassed));
+    let pool = |hits: &[SearchHit]| {
+        hits.iter()
+            .map(|hit| {
+                (
+                    hit.id.clone(),
+                    hit.title.clone(),
+                    hit.content.clone(),
+                    hit.keyword_score,
+                    hit.semantic_score,
+                    hit.rerank_score,
+                    hit.fusion_score,
+                    hit.hybrid_score,
+                    hit.provider.clone(),
+                    hit.tier,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pool(&rejected.results), pool(&default.results));
+    assert!(
+        default
+            .results
+            .iter()
+            .all(|hit| hit.degraded_reason == Some(DegradedReason::NoSemanticProvider)),
+        "the default rows carry the keyword-floor reason"
+    );
+    assert!(
+        rejected
+            .results
+            .iter()
+            .all(|hit| hit.degraded_reason == Some(DegradedReason::DegradedFusion)),
+        "the rejected rows carry the fusion rejection"
+    );
+    let stage = rejected
+        .plan_trace
+        .stages
+        .iter()
+        .find(|stage| stage.stage == "adaptive")
+        .expect("the adaptive stage is traced even when rejected");
+    assert!(!stage.ran);
+    assert_eq!(stage.candidates_in, stage.candidates_out);
+    assert!(
+        stage
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("rejected")),
+        "the rejection note names the rejection: {:?}",
+        stage.note
+    );
+    assert_eq!(
+        rejected.degraded_reason,
+        Some(DegradedReason::DegradedFusion)
+    );
+    assert!(
+        rejected
+            .plan_trace
+            .degraded_reasons
+            .contains(&DegradedReason::DegradedFusion)
+    );
+}
+
+#[test]
 fn the_stage_cascades_into_dedup_over_the_filtered_pool() {
     let records = RecordSet::new(vec![
         candidate(
@@ -282,6 +400,76 @@ fn the_stage_cascades_into_dedup_over_the_filtered_pool() {
         .find(|stage| stage.stage == "dedup")
         .expect("the dedup stage ran");
     assert!(dedup_stage.ran);
+    assert_eq!(dedup_stage.candidates_in, 2);
+    assert_eq!(dedup_stage.candidates_out, 1);
+}
+
+#[test]
+fn an_adaptive_drop_cascades_into_dedup_over_the_remapped_survivors() {
+    let records = RecordSet::new(vec![
+        candidate(
+            "dup-high",
+            "el servidor reinicia la cache automaticamente",
+            MemoryKind::Semantic,
+        ),
+        candidate(
+            "dup-low",
+            "el servidor reinicia la cache automaticamente",
+            MemoryKind::Semantic,
+        ),
+        candidate(
+            "weak",
+            "el servidor funciona lentamente",
+            MemoryKind::Semantic,
+        ),
+    ]);
+    // The deterministic keyword floor: no embedder, no vectors. The query
+    // "servidor cache" matches both tokens in the identical pair (score 1.0)
+    // and one token in the weak row (score 0.5), so μ = 5/6 and the α = 0
+    // threshold drops the weak candidate; the identical pair then collapses
+    // in dedup over the remapped survivors.
+    let clock = FixedClock::new(Timestamp::from_millis(1_000).expect("valid timestamp"));
+    let selector = RulePlanSelector::new();
+    let retriever = Retriever {
+        selector: &selector,
+        records: &records,
+        embedder: None,
+        reranker: None,
+        vectors: None,
+        graph: None,
+        capabilities: Capabilities::keyword_only(),
+        clock: &clock,
+    };
+    let result = retriever.search(
+        &SearchRequest::new("servidor cache")
+            .with_adaptive_filter(cfg(0.0, 0.0))
+            .with_dedup(DedupConfig::default()),
+    );
+    // The weak candidate never reaches the results: the adaptive stage
+    // dropped it before dedup ran, and the dedup winner is the pair's higher
+    // arrival (the equal-score tie goes to the earlier candidate).
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].id, id("dup-high"));
+    let adaptive_stage = result
+        .plan_trace
+        .stages
+        .iter()
+        .find(|stage| stage.stage == "adaptive")
+        .expect("the adaptive stage ran");
+    assert!(adaptive_stage.ran);
+    assert_eq!(adaptive_stage.candidates_in, 3);
+    assert_eq!(adaptive_stage.candidates_out, 2);
+    let dedup_stage = result
+        .plan_trace
+        .stages
+        .iter()
+        .find(|stage| stage.stage == "dedup")
+        .expect("the dedup stage ran");
+    assert!(dedup_stage.ran);
+    // The remap contract: dedup runs over exactly the adaptive survivors, so
+    // its entry count is the adaptive exit count — the survivor ids the dedup
+    // rule decided over are the remapped ones, not the original pool rows.
+    assert_eq!(dedup_stage.candidates_in, adaptive_stage.candidates_out);
     assert_eq!(dedup_stage.candidates_in, 2);
     assert_eq!(dedup_stage.candidates_out, 1);
 }
