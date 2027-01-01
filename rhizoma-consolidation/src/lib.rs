@@ -40,6 +40,12 @@
 //!   [`health::HealthPanel`] composed from caller-hand-in sources (the usage
 //!   ledger snapshot, the memory-health counts, the Gaia caretaker state and
 //!   the doctor report); absent sources are reported absent, never as zero.
+//! - **Structural-fidelity drift metric (M1, absorption-promotion-2027-01)**
+//!   — [`drift`]: a pure, deterministic [`drift::score_plan_drift`] scoring
+//!   the cluster-transition drift a consolidation plan introduces over the
+//!   input cluster structure (reassignments, merges, splits, promotions and
+//!   removals); additive and reporting-only — no default `propose`, `apply`,
+//!   `revert`, journal or CLI/MCP contract reads it.
 //!
 //! **Allowed dependencies (ADR-003).** `rhizoma-domain`,
 //! `rhizoma-observability`, `rhizoma-memory`, `rhizoma-retrieval`,
@@ -60,6 +66,7 @@
 #![forbid(unsafe_code)]
 
 pub mod contradiction;
+pub mod drift;
 pub mod engine;
 pub mod error;
 pub mod gaia;
@@ -77,6 +84,7 @@ pub use contradiction::{
     ClaimSnapshot, ContradictionCase, ContradictionRecord, TemporalClass, Verdict, WindowEvidence,
     classify_records, classify_temporal_change, detect_claims, window_evidence,
 };
+pub use drift::{DriftReport, score_plan_drift};
 pub use engine::{
     AgentPrincipal, ConsolidationCounts, ConsolidationReport, Consolidator, Principal,
     ProposalRefusal, ScopeGuard,
